@@ -75,6 +75,31 @@ ffmpeg -threads 4 -i source.mkv -frames:v 180 \
   -movflags +faststart+write_colr -an outputs/break-hevc422-1080p.mp4
 ```
 
+### 串流生成 10 位 HEVC 4:4:4 成片
+
+集群上的 PPM 位于登录目录下的 `outputs/break-1080p/` 时，可通过 SSH 把无损 RGB 素材直接送入本机 FFmpeg。以下命令需要集群 FFmpeg 的 `libx264rgb`、本机 FFmpeg 的 `libx265` 和支持 10 位 HEVC 4:4:4 的播放器。
+
+```sh
+set -o pipefail
+ssh -T i1 'srun -p compute -N1 -n1 -c2 --mem=2G -t 00:01:00 \
+  ffmpeg -v error -xerror -nostdin -framerate 30 -i outputs/break-1080p/frame-%04d.ppm -frames:v 180 \
+  -c:v libx264rgb -threads 2 -crf 0 -pix_fmt rgb24 -preset ultrafast -f matroska pipe:1' |
+  ffmpeg -v error -xerror -nostdin -threads 4 -i pipe:0 -frames:v 180 \
+  -vf 'scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=bicubic+accurate_rnd+full_chroma_int' \
+  -filter_threads 4 -c:v libx265 -threads 4 -profile:v main444-10 -tag:v hvc1 \
+  -pix_fmt yuv444p10le -preset ultrafast -crf 0 -g 24 \
+  -x265-params 'pools=4:frame-threads=4:log-level=error' \
+  -color_range tv -color_primaries bt709 -color_trc iec61966-2-1 -colorspace bt709 \
+  -bsf:v 'hevc_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0' \
+  -movflags +faststart+write_colr -an outputs/break-hevc444-encode.mp4
+
+ffmpeg -v error -xerror -nostdin -i outputs/break-hevc444-encode.mp4 \
+  -map 0:v:0 -c:v copy -tag:v hvc1 \
+  -color_range tv -color_primaries bt709 -color_trc iec61966-2-1 -colorspace bt709 \
+  -bsf:v 'hevc_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0' \
+  -movflags +faststart+write_colr outputs/break-hevc444-1080p.mp4
+```
+
 ## 代码从哪里读
 
 - [`physics.py`](physics.py)：可重复的开球模拟，输出各帧的球心坐标。
