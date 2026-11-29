@@ -42,7 +42,7 @@ ffmpeg -framerate 30 -i outputs/break-1080p/frame-%04d.ppm \
 
 集群上只需在 GPU 作业中运行 `--phase render`；编译、轨迹生成和编码不需要 GPU。脚本不会自行提交 Slurm 作业。`timings.csv` 分别记录场景准备、上传、渲染、回读和写盘时间。
 
-上面的 CRF 12 命令可复现上一版编码。复现高画质快生成版时，将 `-preset medium -crf 12` 改为 `-preset fast -crf 8`，并使用下文的 80/192 spp 配置。已有源帧时直接运行编码命令。
+复现 CRF 6 快编码版时，将上面的 `-preset medium -crf 12` 改为 `-preset superfast -crf 6`，并使用下文的 80/192 spp 配置。已有源帧时可直接编码。完整成片对照中，相比 CRF 8 `fast`，编码耗时下降 41.3%，文件从 5.26 MB 增至 14.76 MB。
 
 如果想重现**分层降噪版**，用一个新输出目录，把上面的 `--spp 48` 改为 `--spp 96`，并在 `--phase render` 的命令前加 `ACG_FELT_CACHE=384 ACG_FELT_LOCAL_SPP=24`。它用高采样锚点重建台布的低频漫反射光照；球、球袋和半影仍走完整路径。该模式只支持 CUDA 单姿态 stage 2，不与其他阴影缓存叠加。
 
