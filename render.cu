@@ -195,12 +195,13 @@ __global__ void sample_felt_anchors(Vec* values,int nx,int ny,int w,int h,int sp
         return;
     }
     const Ray ray={{p.x,camera_height,p.z},{0,-1,0}};
+    const float pixel_width=camera_pixel_width(w,h);
     const u32 key=mix_bits(seed^mix_bits(static_cast<u32>(i)^0x4d2a1e67u));
     Vec sum{};
     for(int s=0;s<spp;++s) {
         Rng rng={mix_bits(key+static_cast<u32>(s))};
         const FirstSample light={random_light?~0u:static_cast<u32>(s),mix_bits(key^0x9e764389u)};
-        sum=sum+trace_felt_pass<FeltPass::Basis>(ray,*balls,2,0.f,rng,false,-1.f,{},0.f,light);
+        sum=sum+trace_felt_pass<FeltPass::Basis>(ray,*balls,2,0.f,rng,false,-1.f,{},pixel_width,light);
     }
     const Vec v=sum*(1.f/spp);
     values[i]=(v.x>=0 && isfinite(v.x) && isfinite(v.y) && isfinite(v.z))?v:acg_felt::invalid;
@@ -223,13 +224,14 @@ __device__ inline RGB8 render_felt_pixel(int x,int y,int w,int h,int spp,const B
     const u32 first=mix_bits(row.sample_key^column);
     const u32 path_key=row.path_key^hash32(column+0x9e3779b9u);
     const u32 light_key=mix_bits(first^0x9e764389u);
+    const float pixel_width=camera_pixel_width(w,h);
     Vec sum{};
     for(int s=0;s<spp;++s) {
         const u32 seed=mix_bits(first+static_cast<u32>(s));
         Rng rng={hash32((seed?seed:base_seed)^path_key)};
         const Ray ray=camera(x,y,w,h,2,rng);
         const FirstSample light={random_light?~0u:static_cast<u32>(s),light_key};
-        sum=sum+trace_felt_pass<FeltPass::Residual>(ray,balls,2,0.f,rng,false,-1.f,irradiance,0.f,light);
+        sum=sum+trace_felt_pass<FeltPass::Residual>(ray,balls,2,0.f,rng,false,-1.f,irradiance,pixel_width,light);
     }
     const float inv=1.f/spp;
     return {display_byte(sum.x*inv),display_byte(sum.y*inv),display_byte(sum.z*inv)};
@@ -402,9 +404,10 @@ int main(int argc, char** argv) try {
     if(requested_anchors && (stage!=2 || poses!=1 || w>8192 || h>8192 || analytic_shadow ||
                              std::getenv("ACG_INTERPOLATE")))
         throw std::runtime_error("ACG_FELT_CACHE requires single-pose stage 2, dimensions <=8192 and no shadow cache");
-    const int anchor_spp=acg_scene_detail::overhead_slate_clear?requested_anchors:0;
+    const int anchor_spp=acg_scene_detail::overhead_slate_clear && !acg_scene_detail::surface_relief_enabled?
+                         requested_anchors:0;
     if(requested_anchors && !anchor_spp)
-        std::cerr << "Felt pyramid disabled: no certified clear slate.\n";
+        std::cerr << "Felt pyramid disabled: it requires a certified slate and flat shading normals.\n";
 #endif
     BallBVH prior{};
     const std::uint64_t count64 = static_cast<std::uint64_t>(w) * h;

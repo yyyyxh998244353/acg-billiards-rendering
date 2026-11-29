@@ -162,6 +162,14 @@ constexpr float cushion_rise=(rail_top-cushion_nose_y-cushion_shoulder)/feathers
 constexpr float side_mouth_half=.064f,corner_jaw_setback=.082f;
 constexpr float cushion_bound_span=.642f;
 constexpr float table_clear_x=1.20f,table_clear_z=.55f;
+constexpr float glass_radius=.055f;
+constexpr Vec glass_center={-.600f,rail_top+glass_radius+.0037f,-rail_z};
+constexpr int glass_prop_stage=3; // Prim::side tag for the stage-2 prop and its seat.
+#ifdef ACG_FLAT_SURFACES
+constexpr bool surface_relief_enabled=false;
+#else
+constexpr bool surface_relief_enabled=true;
+#endif
 template<int LeafSize=3>
 ACG_HD constexpr StaticScene make_room() {
     StaticScene s={};
@@ -192,9 +200,14 @@ ACG_HD constexpr StaticScene make_room() {
                   {cx+pocket_bound,pocket_top,cz+pocket_bound},Leather,Well);
         }
     }
-    // Keep the transmissive reference object out of the primary table image.
-#ifdef ACG_GLASS_REFERENCE
-    s.add({-.852f,.079f,-.822f},{-.682f,.249f,-.652f},Glass,Globe,2);
+    // Two low seat rails hold the paperweight clear of the timber at its center.
+#if !defined(ACG_NO_GLASS)
+    s.add(glass_center-grey(glass_radius),glass_center+grey(glass_radius),Glass,Globe,glass_prop_stage);
+    for(int side=-1;side<=1;side+=2) {
+        const float x=glass_center.x+side*.023f;
+        s.add({x-.004f,rail_top,glass_center.z-.015f},
+              {x+.004f,rail_top+.0071f,glass_center.z+.015f},Ebony,Block,glass_prop_stage);
+    }
 #endif
     s.add({.635f,.118f,-.744f},{.957f,.266f,-.743f},Grille,Screen,2);
     s.build<LeafSize>(0,s.size); return s;
@@ -701,7 +714,7 @@ ACG_HD inline bool clip_table_part(Span& s,Ray ray,const Prim& part,float margin
 // Above the bed the cavity is a cut in the real rail assembly, not a free
 // sheet. Reuse the extrusion half-planes for point containment; preserve
 // cloth on the cut cushion, and use the inserted liner on the wood backing.
-ACG_HD inline bool backed_liner(Vec point,Surface& mat) {
+ACG_HD inline bool backed_liner(Vec point,Surface& mat,int& shape) {
     const StaticScene& scene=room();
     constexpr float margin=.25f*eps;
     bool timber=false;
@@ -714,7 +727,11 @@ ACG_HD inline bool backed_liner(Vec point,Surface& mat) {
            point.z<b.a.z-margin || point.z>b.b.z+margin) continue;
         Span unused{};
         if(!clip_table_part(unused,{point,{}},part,margin)) continue;
-        if(cloth) { mat=CushionCloth; return true; }
+        if(cloth) {
+            mat=CushionCloth;
+            shape=part.shape;
+            return true;
+        }
         timber=true;
     }
     return timber;
@@ -758,8 +775,9 @@ void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h) {
         if(point.y<=0 || point.y>rail_top || dot(point,frame.out)<frame.mouth) continue;
         const float opening=pocket_opening(point.y);
         Surface mat=Leather;
-        if(pocket_distance_to_slot2(point,frame)<=opening*opening && backed_liner(point,mat))
-            record(h,t,NeedNormal?unit(-normal):Vec{},mat);
+        int shape=-1;
+        if(pocket_distance_to_slot2(point,frame)<=opening*opening && backed_liner(point,mat,shape))
+            record(h,t,NeedNormal?unit(-normal):Vec{},mat,shape);
     }
     // The two upper stages extend the straight slot into the curved back.
     // Below the bed only the closed, stepped taper remains.
@@ -781,7 +799,8 @@ void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h) {
             if(point.y<=0 || point.y<y0 || point.y>y1 || depth<0 || dot(local,frame.out)>0 ||
                fabsf(dot(local,frame.across))>frame.half_mouth+frame.flare*depth) continue;
             Surface mat=Leather;
-            if(backed_liner(point,mat)) record(h,t,NeedNormal?unit(Vec{-n.x,k,-n.z}):Vec{},mat);
+            int shape=-1;
+            if(backed_liner(point,mat,shape)) record(h,t,NeedNormal?unit(Vec{-n.x,k,-n.z}):Vec{},mat,shape);
         }
         const float a=d.x*d.x+d.z*d.z-rd*rd;
         const float beta=o.x*d.x+o.z*d.z-r0*rd;
@@ -801,13 +820,14 @@ void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h) {
             if(depth<(y<=0?frame.shelf:0.f)) continue;
             const Vec local=o+d*t;
             Surface mat=Leather;
+            int shape=-1;
             if(y>0 && (dot(local,frame.out)<0 || fabsf(dot(local,frame.across))>frame.half_mouth+frame.flare*depth ||
-                       !backed_liner(point,mat))) continue;
+                       !backed_liner(point,mat,shape))) continue;
             if constexpr(NeedNormal) {
                 const Vec inward={-local.x,k*(section_radius+k*(y-y0))-dot(local,shear),-local.z};
-                record(h,t,unit(inward),mat);
+                record(h,t,unit(inward),mat,shape);
             } else {
-                record(h,t,{},mat);
+                record(h,t,{},mat,shape);
             }
         }
     }
@@ -867,10 +887,12 @@ ACG_HD inline void primitive(const Prim &p,Ray r,Vec inv,float t0,Hit &h) {
 #ifdef ACG_PACKED_ROOM
         const Vec n=NeedNormal?((cushion||rail)?unit(k?s.nb:s.na):
             (k?box_face<true>(crossings.far,inv):box_face<false>(crossings.near,inv))):Vec{};
-        record(h,t,n,p.mat);
+        record(h,t,n,p.mat,p.shape);
         break;
 #else
-        Vec n=k?s.nb:s.na; record(h,t,NeedNormal?((cushion||rail)?unit(n):n):Vec{},p.mat); break;
+        const Vec n=k?s.nb:s.na;
+        record(h,t,NeedNormal?((cushion||rail)?unit(n):n):Vec{},p.mat,p.shape);
+        break;
 #endif
     }
 }
@@ -889,7 +911,6 @@ constexpr bool clear_slate_column(float height) {
     bool have_slate=false;
     for(int i=0;i<host_room.size;++i) {
         const Prim& p=host_room.p[i];
-        if(p.shape==Globe) return false;
         const Box b=p.box;
         if(b.b.y< -eps || b.a.y>height ||
            b.b.x< -table_clear_x || b.a.x>table_clear_x ||
@@ -941,7 +962,8 @@ ACG_HD inline void intersect_static(const Prim* primitives,const TreeNode* nodes
         if(!slabs(node,h.t)) { i=indices.escape; continue; }
         for(int j=indices.first;j<indices.first+indices.count;++j) {
             const Prim& p=primitives[j];
-            if(stage!=0 || p.side!=2) primitive<NeedNormal>(p,ray,inv,t0,h);
+            if((stage!=0 || p.side!=2) && (stage==2 || p.side!=glass_prop_stage))
+                primitive<NeedNormal>(p,ray,inv,t0,h);
         }
         ++i;
     }
@@ -1081,22 +1103,36 @@ ACG_HD inline float grain(Vec p,float footprint=0) {
     return clamp(.53f+rings+lines+pores,0,1);
 }
 
-ACG_HD inline float cloth_finish(float along,float across) {
-    // Use a visible weave scale at the replay camera's sampling density.
-    const float nap=sinf(39*along+17*across+.8f*sinf(12*across));
-    const float weave=sinf(875*along+22*across)*sinf(760*across);
-    return .955f+.018f*nap+.036f*weave;
+// The signal modulates the finish. Its slope is scaled by the height in metres.
+struct Relief { float height; Vec gradient; };
+
+ACG_HD inline Relief relief_wave(Vec p,Vec frequency,float footprint,float depth,Vec normal={}) {
+    const Vec tangent=frequency-normal*dot(frequency,normal);
+    const float band=texture_band((fabsf(tangent.x)+fabsf(tangent.y)+fabsf(tangent.z))*footprint);
+    if(band==0) return {};
+    const float phase=dot(p,frequency);
+    return {band*sinf(phase),frequency*(band*depth*cosf(phase))};
 }
 
-ACG_HD inline float rail_grain(Vec p) {
+ACG_HD inline Relief cloth_weave(Vec p,bool end,float footprint,Vec normal={0,1,0}) {
+    const Vec yarn=end?Vec{p.z,p.y,p.x}:p;
+    const Vec yarn_normal=end?Vec{normal.z,normal.y,normal.x}:normal;
+    const Relief warp=relief_wave(yarn,{495,240,188},footprint,.00032f,yarn_normal);
+    const Relief weft=relief_wave(yarn,{171,260,-540},footprint,.00024f,yarn_normal);
+    const Vec slope=warp.gradient+weft.gradient;
+    return {.62f*warp.height+.38f*weft.height,end?Vec{slope.z,slope.y,slope.x}:slope};
+}
+
+ACG_HD inline float rail_grain(Vec p,float footprint) {
     // Longitudinal figure, narrow growth bands and finer vessel streaks.
     const float bend=.005f*sinf(5*p.x+2*p.z)+.0015f*sinf(27*p.x+9*p.y);
     const float cross=p.z+.4f*p.y+bend;
     const float phase=274*cross+1.4f*sinf(109*cross+5*p.x);
     const float latewood=.5f+.5f*sinf(phase);
-    const float figure=sinf(17*p.x+85*cross)*sinf(47*cross-4*p.x);
-    const float pores=sinf(572*cross+7*p.x)*sinf(84*p.x+66*cross);
-    return clamp(.60f-.30f*latewood*latewood+.095f*figure+.066f*pores,0,1);
+    const float rings=.375f+texture_band(465*footprint)*(latewood*latewood-.375f);
+    const float figure=texture_band(140*footprint)*sinf(17*p.x+85*cross)*sinf(47*cross-4*p.x);
+    const float pores=texture_band(800*footprint)*sinf(572*cross+7*p.x)*sinf(84*p.x+66*cross);
+    return clamp(.62f-.43f*rings+.13f*figure+.065f*pores,0,1);
 }
 // Original bitmap digits, three columns by five rows, top row in high bits.
 ACG_HD inline unsigned glyph(int n) {
@@ -1110,23 +1146,32 @@ ACG_HD inline bool digit(int n,float u,float v) {
     int x=int(floorf(u)),y=int(floorf(v));
     return x>=0 && x<3 && y>=0 && y<5 && ((glyph(n)>>(14-3*y-x))&1u);
 }
+template<bool Inverse=false>
 ACG_HD inline Vec unroll(Vec v,Vec delta) {
-    float dist=sqrtf(delta.x*delta.x+delta.z*delta.z);
-    return dist<eps?v:rotate(v,{delta.z/dist,0,-delta.x/dist},-dist/radius);
+    const float dist=sqrtf(delta.x*delta.x+delta.z*delta.z);
+    return dist<eps?v:rotate(v,{delta.z/dist,0,-delta.x/dist},(Inverse?dist:-dist)/radius);
 }
+template<bool Inverse=false>
 ACG_HD inline Vec ball_local(Vec n,int slot,Vec center,float t) {
-    int row,col; Vec start=resting(slot,row,col);
+    int row,col;
+    const Vec start=resting(slot,row,col);
+    Vec first{},second=center-start;
     if(slot==0 && t>contact_t) {
-        n=unroll(n,center-cue_at_contact()); n=unroll(n,cue_at_contact()-start);
-    } else {
-        if(t>3.97f && (slot==1 || slot==7 || slot==12)) {
-            Vec d=Vec{slot==1?-.108f:.093f,0,.032f}*ease_out((t-3.97f)/1.45f);
-            n=unroll(n,d); center=center-d;
-        }
-        n=unroll(n,center-start);
+        first=center-cue_at_contact();
+        second=cue_at_contact()-start;
+    } else if(t>3.97f && (slot==1 || slot==7 || slot==12)) {
+        first=Vec{slot==1?-.108f:.093f,0,.032f}*ease_out((t-3.97f)/1.45f);
+        second=second-first;
     }
-    n=rotate(n,{0,1,0},-.38f+.41f*sinf(3.7f*slot));
-    return rotate(n,{1,0,0},.61f+.13f*sinf(1.91f*slot));
+    const float yaw=-.38f+.41f*sinf(3.7f*slot);
+    const float pitch=.61f+.13f*sinf(1.91f*slot);
+    if constexpr(Inverse) {
+        n=rotate(rotate(n,{1,0,0},-pitch),{0,1,0},-yaw);
+        return unroll<true>(unroll<true>(n,second),first);
+    } else {
+        n=unroll(unroll(n,first),second);
+        return rotate(rotate(n,{0,1,0},yaw),{1,0,0},pitch);
+    }
 }
 ACG_HD inline Vec enamel(int num,Vec n,Vec body) {
     if(num==0)
@@ -1153,9 +1198,10 @@ ACG_HD inline float marble_vein(float phase,float footprint) {
     return mean+(vein-mean)*texture_band(68*footprint);
 }
 
-struct Material { Vec diffuse,f0; float rough; };
-ACG_HD inline Material varnish(Vec c,float rough) { return {c,grey(.044f),rough}; }
-ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage,float footprint=0) {
+struct Material { Vec diffuse,f0; float rough; Vec gradient={}; };
+ACG_HD inline Material varnish(Vec c,float rough,Vec gradient={}) { return {c,grey(.044f),rough,gradient}; }
+ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage,float footprint=0,
+                                float ball_footprint=0) {
     if(stage==0) {
         Vec c;
         switch(h.mat) {
@@ -1169,24 +1215,33 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
     }
     switch(h.mat) {
         case Ball: {
-            int num=number_for(h.id); Vec n=ball_local(h.normal,h.id,balls.c[h.id],t);
-            if(num==2) { // No diffuse lobe: tinted polished copper.
-                return {grey(0),{.954f,.612f,.359f},.145f};
+            const int num=number_for(h.id);
+            const Vec n=ball_local(h.normal,h.id,balls.c[h.id],t);
+            const float polish=relief_wave(n,{31,46,13},ball_footprint,0,n).height;
+            if(num==2) {
+                return {grey(0),Vec{.954f,.612f,.359f}*(.97f+.025f*polish),.14f+.025f*polish};
             }
-            Vec base=pigment(num); float rough=.15f;
+            Vec base=pigment(num);
+            float rough=.145f+.045f*polish;
+            Vec slope{};
             if(num==5) { // Marquetry, with a clear dielectric finish (not a metal).
-                base=mix({.112f,.031f,.012f},{.64f,.301f,.088f},grain(n*.53f,footprint*.53f)); rough=.205f;
+                base=mix({.088f,.023f,.009f},{.64f,.301f,.088f},grain(n*.53f,ball_footprint*.53f));
+                rough=.20f+.03f*polish;
+                slope=relief_wave(n,{16,94,34},ball_footprint,.000035f/radius,n).gradient;
             }
             if(num==4) { // Veined marble, evaluated in ball-local coordinates.
                 float bend=.21f*sinf(8*n.z)+.09f*sinf(19*n.x+11*n.z);
-                const float vein=marble_vein(13*(n.y+bend),footprint);
-                base=mix({.76f,.73f,.66f},{.14f,.18f,.23f},vein); rough=.23f;
+                const float vein=marble_vein(13*(n.y+bend),ball_footprint);
+                base=mix({.76f,.73f,.66f},{.14f,.18f,.23f},vein);
+                rough=.18f+.15f*vein;
             } else if(num==6) { // Layered ceramic glaze with mottled pigment.
-                float mottling=.5f+.5f*sinf(17*n.x+3*sinf(13*n.z))*sinf(19*n.y);
-                base=mix({.016f,.085f,.19f},{.16f,.58f,.66f},mottling); rough=.18f;
-            } else if(num==7) { // Keep weave only where the projected thread pitch resolves.
+                const float mottling=.5f+.5f*texture_band(62*ball_footprint)*
+                    sinf(17*n.x+3*sinf(13*n.z))*sinf(19*n.y);
+                base=mix({.016f,.085f,.19f},{.16f,.58f,.66f},mottling);
+                rough=.135f+.12f*mottling;
+            } else if(num==7) {
                 constexpr Vec average={.27675f,.1465f,.0745f};
-                const float band=texture_band(48*footprint/hi(.18f,sqrtf(hi(0,1-n.y*n.y))));
+                const float band=texture_band(48*ball_footprint/hi(.18f,sqrtf(hi(0,1-n.y*n.y))));
                 base=average;
                 if(band>0) {
                     const float a=atan2f(n.x,n.z)*(12/pi),b=asinf(clamp(n.y,-1,1))*(12/pi);
@@ -1196,28 +1251,35 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
                                         :mix({.064f,.037f,.021f},{.38f,.24f,.11f},weft);
                     base=mix(average,woven,band);
                 }
-                rough=.46f;
+                const Relief threads=relief_wave(n,{20,41,76},ball_footprint,.000065f/radius,n);
+                rough=.45f+.075f*threads.height;
+                slope=threads.gradient;
             }
             // Camera samples already integrate these sharp graphic marks.
-            return varnish(enamel(num,n,base),rough);
+            if(surface_relief_enabled && dot(slope,slope)>0)
+                slope=ball_local<true>(slope,h.id,balls.c[h.id],t);
+            return varnish(enamel(num,n,base),rough,slope);
         }
-        case Felt: {
-            const float tone=cloth_finish(p.x,p.z);
-            return {Vec{.027f,.248f,.154f}*tone,grey(.019f),.82f+.10f*(tone-.955f)};
-        }
+        case Felt:
         case CushionCloth: {
-            const bool end=fabsf(p.x)>1.25f && fabsf(p.z)<.59f;
-            const float along=end?p.z:p.x;
-            const float cross_rail=end?fabsf(p.x)-table_nose_x:fabsf(p.z)-table_nose_z;
-            const float weave=cloth_finish(along,cross_rail+.30f*p.y);
-            const float binding=1-.10f*hi(0,1-fabsf(cross_rail-featherstrip)/.0016f);
-            return {Vec{.024f,.214f,.133f}*(weave*binding),grey(.021f),.88f};
+            const bool cushion=h.mat==CushionCloth;
+            const bool end=cushion && h.id==CushionZ;
+            const Relief weave=cloth_weave(p,end,footprint,h.normal);
+            const float nap=.035f*sinf(39*p.x+17*p.z+.8f*sinf(12*p.z));
+            const float tone=.94f+nap+(cushion?.15f:.16f)*weave.height;
+            const float across=end?fabsf(p.x)-table_nose_x:fabsf(p.z)-table_nose_z;
+            const float binding=cushion?1-.16f*hi(0,1-fabsf(across-featherstrip)/.002f):1;
+            const Vec base=cushion?Vec{.029f,.205f,.112f}:Vec{.026f,.236f,.139f};
+            return {base*(tone*binding),grey(.022f),.78f+.10f*weave.height,weave.gradient};
         }
         case Timber: {
             const float joint=(fabsf(p.x)-rail_x)-(fabsf(p.z)-rail_z);
             const bool end=joint>0;
             const Vec wood=end?Vec{p.z+.27f,p.y,p.x}:p;
-            Vec c=mix({.081f,.029f,.011f},{.276f,.122f,.044f},rail_grain(wood));
+            const Relief vessels=relief_wave(wood,{18,235,638},footprint,.00013f);
+            const Vec slope=end?Vec{vessels.gradient.z,vessels.gradient.y,vessels.gradient.x}:vessels.gradient;
+            Vec c=mix({.054f,.018f,.006f},{.322f,.141f,.055f},rail_grain(wood,footprint));
+            c=c*(.96f+.09f*vessels.height);
             const float across=end?fabsf(p.x)-rail_x:fabsf(p.z)-rail_z;
             // A narrow dark inlay follows the grain along the outer edge.
             c=c*(1-.36f*hi(0,1-fabsf(across-.031f)/.0028f));
@@ -1232,32 +1294,55 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
                 if(has_sight && diamond<1 && pocket_distance2(p,pocket_at(p))>pocket_bound*pocket_bound)
                     c=mix(c,{.71f,.66f,.53f},clamp((1-diamond)*9,0,1));
             }
-            return varnish(c,.29f);
+            return varnish(c,.27f+.08f*vessels.height,slope);
         }
-        case Brass:case Grille:return {grey(0),{.83f,.592f,.283f},h.mat==Grille?.31f:.235f};
+        case Brass:
+        case Grille: {
+            const Relief brushing=relief_wave(p,{77,480,515},footprint,.00008f);
+            const float tone=.94f+.06f*brushing.height;
+            const float rough=h.mat==Grille?.35f:.245f;
+            return {grey(0),Vec{.83f,.592f,.283f}*tone,rough+.06f*brushing.height,brushing.gradient};
+        }
         case Ebony: {
-            const float weave=.84f+.16f*sinf(820*p.x)*sinf(730*p.z);
-            return varnish(Vec{.039f,.031f,.024f}*weave,.86f);
+            const Relief grain=relief_wave(p,{665,110,575},footprint,.00014f);
+            return varnish(Vec{.036f,.029f,.023f}*(.84f+.17f*grain.height),.83f,grain.gradient);
         }
         case Leather: {
-            const float pebble=.91f+.06f*sinf(610*p.x+310*p.y)*sinf(570*p.z-240*p.y);
+            const Relief pebble=relief_wave(p,{495,410,-670},footprint,.00015f);
+            const Relief stipple=relief_wave(p,{770,-560,280},footprint,.00009f);
             const float seam=hi(0,1-fabsf(p.y-pocket_neck_y)/.002f);
-            const Vec leather=p.y>=pocket_neck_y?Vec{.058f,.047f,.039f}:Vec{.036f,.028f,.023f};
-            return varnish(leather*(pebble*(1-.21f*seam)),.74f);
+            const Vec leather=p.y>=pocket_neck_y?Vec{.065f,.050f,.040f}:Vec{.037f,.029f,.023f};
+            const float tone=.87f+.09f*pebble.height+.06f*stipple.height;
+            return varnish(leather*(tone*(1-.25f*seam)),.76f+.07f*pebble.height,pebble.gradient+stipple.gradient);
         }
         case Wall: {
             float z=fabsf(h.normal.x)>.5f?p.z:p.x;
             bool molding=fabsf(p.y-.12f)<.022f || (p.y<.12f && fract(z/.46f)<.048f);
             Vec c=p.y>.142f?Vec{.32f,.364f,.351f}:(molding?Vec{.081f,.105f,.094f}:Vec{.124f,.151f,.137f});
-            return varnish(c,.74f);
+            const Relief paint=relief_wave(p,{485,450,310},footprint,.00010f);
+            return varnish(c*(.99f+.05f*paint.height),.74f+.075f*paint.height,paint.gradient);
         }
         case Floor: {
             float row=floorf(p.z/.155f),u=fract(p.x/1.07f+row*.38197f),v=fract(p.z/.155f);
-            Vec c=mix({.086f,.051f,.030f},{.291f,.177f,.095f},grain({p.x,p.y+row,p.z}));
-            return varnish(c*((v<.008f || u<.0014f)?.48f:.93f+.07f*sinf(row+floorf(p.x/1.07f+row*.38197f))),.43f);
+            const Vec plank={p.x,p.y+row,p.z};
+            const Relief grooves=relief_wave(p,{32,0,415},footprint,.00014f);
+            const Vec c=mix({.074f,.043f,.024f},{.312f,.183f,.100f},grain(plank,footprint));
+            const float joints=(v<.008f || u<.0014f)?.48f:.93f+.07f*sinf(row+floorf(p.x/1.07f+row*.38197f));
+            return varnish(c*(joints*(1+.07f*grooves.height)),.45f+.08f*grooves.height,grooves.gradient);
+        }
+        case Ceiling: {
+            const Relief plaster=relief_wave(p,{390,0,575},footprint,.00007f);
+            return varnish(Vec{.67f,.65f,.594f}*(.99f+.025f*plaster.height),.83f,plaster.gradient);
         }
         default:return varnish({.67f,.65f,.594f},.82f);
     }
+}
+
+ACG_HD inline Vec relief_normal(Vec geometric,Vec outgoing,Vec gradient,bool front) {
+    const Vec tangent=gradient-geometric*dot(gradient,geometric);
+    if(dot(tangent,tangent)==0) return geometric;
+    const Vec shifted=geometric-tangent*(front?1.f:-1.f);
+    return dot(shifted,outgoing)>0?unit(shifted):geometric;
 }
 
 struct Frame { Vec x,y,z; };
@@ -1398,9 +1483,10 @@ ACG_HD inline Vec area_brdf(Vec f,Material m) {
 
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intensity,bool area,
-                                Material m,const BrdfView& view,const Balls &balls,int stage,float cached,bool compete) {
+                                Material m,const BrdfView& view,const Balls &balls,int stage,float cached,bool compete,
+                                Vec geometric={}) {
     Vec delta=source-p; float d2=dot(delta,delta),dist=sqrtf(d2); Vec wi=delta*(1/dist);
-    float c=dot(n,wi); if(c<=0 || (area && wi.y<=0)) return grey(0);
+    float c=dot(n,wi); if(c<=0 || dot(geometric,wi)<0 || (area && wi.y<=0)) return grey(0);
     // Aim from the offset origin to the actual sample (including near grazing).
     float vis=cached>=0?cached:visibility_to_light(org,source,balls,stage); if(vis==0) return grey(0);
     float pdf; const Vec f=brdf(m,n,wo,wi,view,pdf);
@@ -1442,10 +1528,11 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,co
     // Stage 2 uses a large key over the table and a weak fill. Stage 0/1
     // retain the unmodified point-light diagnostic.
     Vec I=stage==2?Vec{.36f,.326f,.304f}:Vec{8.05f,7.35f,6.37f};
-    const Vec origin=p+n*eps;
+    const Vec geometric=dot(hit.normal,wo)>0?hit.normal:-hit.normal;
+    const Vec origin=p+geometric*eps;
     Vec out{};
     if constexpr (Pass!=FeltPass::Basis)
-        out=direct_sample(p,n,wo,origin,point_light_position,I,false,m,view,balls,stage,cached,false);
+        out=direct_sample(p,n,wo,origin,point_light_position,I,false,m,view,balls,stage,cached,false,geometric);
     if(stage==2 && p.y<light_y) {
         const bool eligible=Pass==FeltPass::Full && analytic && soft_eligible(stage,hit,p,n,balls.c);
         const bool r2=first.sample!=~0u;
@@ -1476,7 +1563,7 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,co
             }
             // Only the certified felt passes may reuse full lamp visibility.
             constexpr float vis=Pass==FeltPass::Full?-1.f:1.f;
-            out=out+direct_sample<Pass>(p,n,wo,origin,q,emission(),true,m,view,balls,stage,vis,compete);
+            out=out+direct_sample<Pass>(p,n,wo,origin,q,emission(),true,m,view,balls,stage,vis,compete,geometric);
         }
     }
     return out;
@@ -1511,7 +1598,8 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
             t0=hit.t+eps;
         }
         Vec p=ray.o+ray.d*hit.t,wo=-ray.d;
-        bool front=dot(wo,hit.normal)>0; Vec n=front?hit.normal:-hit.normal;
+        const bool front=dot(wo,hit.normal)>0;
+        const Vec geometric=front?hit.normal:-hit.normal;
         if(room_has_glass && inside) beta=beta*Vec{expf(-1.63f*hit.t),expf(-.24f*hit.t),expf(-.45f*hit.t)};
         if(hit.mat==Lamp) {
             if(front) {
@@ -1527,17 +1615,20 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
         Vec wi;
         if(room_has_glass && hit.mat==Glass) {
 #ifdef ACG_NO_REFRACTION
-            wi=ray.d-n*(2*dot(ray.d,n));
+            wi=ray.d-geometric*(2*dot(ray.d,geometric));
 #else
-            float w; bool transmit=glass_bounce(ray.d,n,front,rng,wi,w);
+            float w;
+            const bool transmit=glass_bounce(ray.d,geometric,front,rng,wi,w);
             if(transmit) { inside=front; beta=beta*w; eta_scale/=w; }
 #endif
             delta=true;
         } else {
-            const float footprint=depth==0 && hit.mat==Ball?
-                lo(.30f,(.5f*pixel_width/radius)/hi(.14f,dot(n,wo))):0.f;
-            Material m=material(hit,p,balls,t,stage,footprint);
-            const float vis=depth==0 && hit.mat==Felt && n.y==1 && fabsf(p.y)<eps?cached:-1.f;
+            const float half_pixel=hi(.5f*pixel_width,depth>0?.0015f:0.f);
+            const float footprint=half_pixel/hi(.20f,dot(geometric,wo));
+            const float ball_footprint=hit.mat==Ball?lo(.30f,footprint/radius):0.f;
+            Material m=material(hit,p,balls,t,stage,footprint,ball_footprint);
+            const Vec n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
+            const float vis=depth==0 && hit.mat==Felt && geometric.y==1 && fabsf(p.y)<eps?cached:-1.f;
             const bool continue_path=stage!=0 && depth+1<max_hits;
             const BrdfView view=prepare_brdf_view(m,n,wo);
             if(felt)
@@ -1550,7 +1641,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
             if(!continue_path) break;
             wi=sample_direction(n,wo,m.rough,view.specular_probability,rng,depth==0?first:FirstSample{});
             const float c=dot(wi,n);
-            if(c<=0) break;
+            if(c<=0 || dot(wi,geometric)<=0) break;
             Vec f=brdf(m,n,wo,wi,view,prev_pdf); if(prev_pdf<=0) break;
             // Keep the same sampling PDF and both sides of the emitter MIS
             // partition for the basis and signed residual.
@@ -1560,7 +1651,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
         if(depth>=3) {
             float q=clamp(peak(beta)*eta_scale,.08f,.95f); if(rng.next()>=q) break; beta=beta*(1/q);
         }
-        ray={p+n*(dot(wi,n)>0?eps:-eps),wi};
+        ray={p+geometric*(dot(wi,geometric)>0?eps:-eps),wi};
     }
     return out;
 }

@@ -15,6 +15,12 @@ python3 physics.py outputs/first-look --seed 42 --fps 60 --frames 0 90
 
 `before.ppm` 是开球前，`after.ppm` 是 1.5 秒后。命令里的 `2` 选择带材质、点光源和矩形面光源的完整渲染路径；`8` 是每像素的采样数（spp）。提高 spp 可以减少颗粒，提高分辨率可以看清更多细节；两者都会增加渲染时间。
 
+完整材质场景采用随像素足迹衰减的程序高度场。台布和库边包布的交织纹、木轨和地板的木孔、袋衬的颗粒、刷纹金属以及墙面涂层会改变光照法线。球面保留号码与条带，木纹球和编织球的凹凸会随球滚动。近光侧木轨上的两条低托座支撑直径 110 mm 的玻璃镇纸，折射路径落在下面的木轨顶面。
+
+编译时可用 `-DACG_FLAT_SURFACES` 对照凹凸光照，用 `-DACG_NO_REFRACTION` 对照玻璃的镜面反射，用 `-DACG_NO_GLASS` 去掉镇纸。
+
+观察回放材质时用 1280×720、24 spp，渲染阶段设置 `ACG_LOCAL_SPP=64 ACG_BACKGROUND_SPP=10 ACG_LOCAL_SOBOL=1 ACG_RAIL_SOBOL=1 ACG_BVH=rebuild ACG_SAMPLE_SEED=6035729`。拍摄 1080p 细节图时使用 104 spp、球周 144 spp 和桌外 32 spp。凹凸场景通过完整路径计算台布光照。
+
 想看球滚动，可以安装 [Pillow](https://pillow.readthedocs.io/en/stable/installation/basic-installation.html) 后，生成一小段 WebP 动画，在浏览器里打开 `outputs/quick-replay/replay.webp`。每次使用一个新的输出目录。
 
 ```sh
@@ -44,9 +50,9 @@ ffmpeg -framerate 30 -i outputs/break-1080p/frame-%04d.ppm \
 
 复现 CRF 6 快编码版时，将上面的 `-preset medium -crf 12` 改为 `-preset superfast -crf 6`，并使用下文的 80/192 spp 配置。已有源帧时可直接编码。完整成片对照中，相比 CRF 8 `fast`，编码耗时下降 41.3%，文件从 5.26 MB 增至 14.76 MB。
 
-如果想重现**分层降噪版**，用一个新输出目录，把上面的 `--spp 48` 改为 `--spp 96`，并在 `--phase render` 的命令前加 `ACG_FELT_CACHE=384 ACG_FELT_LOCAL_SPP=24`。它用高采样锚点重建台布的低频漫反射光照；球、球袋和半影仍走完整路径。该模式只支持 CUDA 单姿态 stage 2，不与其他阴影缓存叠加。
+平面法线对照可用 `-DACG_FLAT_SURFACES` 编译并测试台布分层降噪。在新输出目录里执行 `--phase render`，将采样设为 `--spp 96` 并设置 `ACG_FELT_CACHE=384 ACG_FELT_LOCAL_SPP=24`。该模式只支持 CUDA 单姿态 stage 2，并使用平面台布的低频光照缓存。
 
-在新版灯光下复现**球周优先版**，改用 `--spp 72`，渲染阶段设置 `ACG_FELT_CACHE=320 ACG_FELT_LOCAL_SPP=20 ACG_LOCAL_SPP=144`。额外样本只分配给球周，默认首交面灯使用低差异序列。
+复现早期球周采样试验时，用平面法线构建和 `--spp 72`，渲染阶段设置 `ACG_FELT_CACHE=320 ACG_FELT_LOCAL_SPP=20 ACG_LOCAL_SPP=144`。额外样本只分配给球周，默认首交面灯使用低差异序列。
 
 新版轨盖和袋衬参考实物装配；轨口内的包布、石板台阶和袋衬各有真实求交面。复现新版成片时可在上一条配置中加 `ACG_BACKGROUND_SPP=24`，只降低带安全边距的桌外像素预算。
 
@@ -54,7 +60,7 @@ ffmpeg -framerate 30 -i outputs/break-1080p/frame-%04d.ppm \
 
 在同一配置加 `ACG_RAIL_SOBOL=1`，对库边、球袋及紧邻库边的台布也启用联合分层。库边仍使用 72 spp。
 
-复现 80/192 spp 画质版时，渲染阶段把 `--spp` 设为 `80`、`ACG_LOCAL_SPP` 设为 `192`，沿用上述台布缓存、桌外预算和 Sobol 选项。
+在早期 80/192 spp 对照中，常规区域用 `--spp 80`，球周用 `ACG_LOCAL_SPP=192`。新版凹凸场景用完整路径计算台布光照，其他区域的采样设置可沿用。
 
 单张 H100 PCIe 渲染上述 80/192 spp 混合配置时，可将编译命令中的 `--maxrregcount=128` 改为 `--maxrregcount=96`。CUDA 台布缓存和回退路径以 8×16 像素块调度。分块与 96 寄存器上限合用，两组对照的整帧中位耗时比原 128 上限构建下降 10.4% 和 11.8%，八张抽查源帧逐字节一致。
 

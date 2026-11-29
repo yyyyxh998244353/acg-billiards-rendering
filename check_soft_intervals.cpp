@@ -57,6 +57,30 @@ int main() {
         }
     }
     {
+        const Vec up={0,1,0};
+        const Relief near=cloth_weave({0,0,0},false,.5f*camera_pixel_width(640,360));
+        const Relief coarse=cloth_weave({0,0,0},false,.010f);
+        const Vec left=relief_normal(up,up,near.gradient,true);
+        const Vec right=relief_normal(up,up,-near.gradient,true);
+        const Vec flat=relief_normal(up,up,coarse.gradient,true);
+        const Vec lamp=unit({.8f,1,0});
+        if(!(dot(left,lamp)<dot(up,lamp) && dot(right,lamp)>dot(up,lamp)) ||
+           flat.x!=0 || flat.y!=1 || flat.z!=0) {
+            std::fputs("Cloth relief lost its light response or aliased past the sample footprint.\n",stderr);
+            return 1;
+        }
+        const Material m=varnish(grey(.2f),.5f);
+        const Vec incident=unit({1,-.01f,0});
+        const Vec tilted=unit({.2f,1,0});
+        const Balls no_balls{};
+        const Vec leaked=direct_sample({},tilted,up,up*eps,incident,grey(1),false,m,
+                                       prepare_brdf_view(m,tilted,up),no_balls,2,1,false,up);
+        if(peak(leaked)!=0) {
+            std::fputs("A shading normal let light pass through the geometric surface.\n",stderr);
+            return 1;
+        }
+    }
+    {
         // First-hit sequence and interval quadrature must agree with
         // ordinary ray visibility in a genuinely partial ball shadow.
         Balls balls{};
@@ -259,6 +283,61 @@ int main() {
         if(!ball_cutoffs_match() || !match) {
             std::fputs("Point shadow changed the ball hit interval.\n",stderr);
             return 1;
+        }
+    }
+    {
+        static_assert(overhead_slate_clear,"The glass paperweight must clear the overhead slate column.");
+        Balls balls{};
+        float positions[32];
+        for(auto& p:positions) p=3;
+        place_balls(balls,0,positions);
+        const Ray ray={{glass_center.x+.020f,camera_height,glass_center.z},{0,-1,0}};
+        Hit entry;
+        for(int stage=0;stage<2;++stage) {
+            if(!intersect(ray,balls,stage,eps,far_t,entry) || entry.mat!=Timber) {
+                std::fputs("The glass prop interferes with the geometry diagnostic.\n",stderr);
+                return 1;
+            }
+        }
+#ifndef ACG_NO_GLASS
+        static_assert(room_has_glass,"The complete scene includes a glass paperweight.");
+#endif
+        if constexpr(room_has_glass) {
+            if(!intersect(ray,balls,2,eps,far_t,entry) || entry.mat!=Glass || entry.normal.y<=0) {
+                std::fputs("The overhead ray missed the glass paperweight.\n",stderr);
+                return 1;
+            }
+            const Ray center={{glass_center.x,camera_height,glass_center.z},{0,-1,0}};
+            Hit top,bottom,cap;
+            if(!intersect(center,balls,2,eps,far_t,top) ||
+               !intersect(center,balls,2,top.t+eps,far_t,bottom) || bottom.mat!=Glass ||
+               bottom.normal.y>=0 ||
+               !intersect({center.o+center.d*bottom.t+bottom.normal*eps,center.d},balls,2,eps,far_t,cap) ||
+               cap.mat!=Timber || cap.normal.y<.99f) {
+                std::fputs("The glass center does not transmit onto the rail top.\n",stderr);
+                return 1;
+            }
+            bool reached_wood=false;
+            for(unsigned seed=1;seed<64 && !reached_wood;++seed) {
+                Rng rng={hash32(seed)};
+                Vec through;
+                float weight;
+                if(!glass_bounce(ray.d,entry.normal,true,rng,through,weight)) continue;
+                const Ray inside={ray.o+ray.d*entry.t-entry.normal*eps,through};
+                Hit exit;
+                if(!intersect(inside,balls,2,eps,far_t,exit) || exit.mat!=Glass ||
+                   dot(exit.normal,through)<=0) continue;
+                Vec outside;
+                if(!glass_bounce(through,-exit.normal,false,rng,outside,weight)) continue;
+                const Ray refracted={inside.o+through*exit.t+exit.normal*eps,outside};
+                Hit wood;
+                reached_wood=fabsf(outside.x)>.01f &&
+                    intersect(refracted,balls,2,eps,far_t,wood) && wood.mat==Timber && wood.normal.y>.99f;
+            }
+            if(!reached_wood) {
+                std::fputs("The glass entry and exit failed to refract a ray onto the rail.\n",stderr);
+                return 1;
+            }
         }
     }
     {
@@ -515,9 +594,10 @@ int main() {
                 for(int i=0;i<n;++i) {
                     Rng a={hash32(i+32957u)},b=a,c=a;
                     const FirstSample first={static_cast<uint32_t>(i),4928531u,sobol};
-                    const Vec f=trace(ray,balls,2,0,a,false,-1.f,0.f,first);
-                    const Vec basis=trace_felt_pass<FeltPass::Basis>(ray,balls,2,0,b,false,-1.f,{},0.f,first);
-                    const Vec rebuilt=trace_felt_pass<FeltPass::Residual>(ray,balls,2,0,c,false,-1.f,basis,0.f,first);
+                    constexpr float pixel_width=camera_pixel_width(1920,1080);
+                    const Vec f=trace(ray,balls,2,0,a,false,-1.f,pixel_width,first);
+                    const Vec basis=trace_felt_pass<FeltPass::Basis>(ray,balls,2,0,b,false,-1.f,{},pixel_width,first);
+                    const Vec rebuilt=trace_felt_pass<FeltPass::Residual>(ray,balls,2,0,c,false,-1.f,basis,pixel_width,first);
                     const Vec error=rebuilt-f;
                     for(int j=0;j<3;++j) {
                         const double v=axis(error,j); sum[j]+=v; squares[j]+=v*v;
