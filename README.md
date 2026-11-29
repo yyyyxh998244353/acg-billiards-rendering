@@ -66,10 +66,10 @@ ffmpeg -framerate 30 -i outputs/break-1080p/frame-%04d.ppm \
 ffmpeg -framerate 30 -i outputs/break-1080p/frame-%04d.ppm -frames:v 180 \
   -c:v libx264rgb -threads 2 -preset ultrafast -crf 0 -pix_fmt rgb24 source.mkv
 
-ffmpeg -threads 2 -i source.mkv -frames:v 180 \
+ffmpeg -threads 4 -i source.mkv -frames:v 180 \
   -vf 'scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=bicubic+accurate_rnd+full_chroma_int' \
-  -filter_threads 2 -c:v hevc_videotoolbox -allow_sw 0 -profile:v main42210 \
-  -tag:v hvc1 -q:v 84 -pix_fmt p210le -prio_speed 1 \
+  -filter_threads 4 -c:v hevc_videotoolbox -allow_sw 0 -profile:v main42210 \
+  -tag:v hvc1 -q:v 86 -pix_fmt p210le -prio_speed 1 -g 24 \
   -color_range tv -color_primaries bt709 -color_trc iec61966-2-1 -colorspace bt709 \
   -bsf:v 'hevc_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0' \
   -movflags +faststart+write_colr -an outputs/break-hevc422-1080p.mp4
