@@ -58,6 +58,23 @@ ffmpeg -framerate 30 -i outputs/break-1080p/frame-%04d.ppm \
 
 单张 H100 PCIe 渲染上述 80/192 spp 混合配置时，可将编译命令中的 `--maxrregcount=128` 改为 `--maxrregcount=96`。CUDA 台布缓存和回退路径以 8×16 像素块调度。分块与 96 寄存器上限合用，两组对照的整帧中位耗时比原 128 上限构建下降 10.4% 和 11.8%，八张抽查源帧逐字节一致。
 
+### Apple Silicon 硬件编码
+
+用已有 PPM 打包无损 RGB 素材。素材在集群上时，可将 `source.mkv` 下载到 Mac 后执行第二条命令。需要含 VideoToolbox 和 `hevc_metadata` 的 FFmpeg，以及支持 10 位 HEVC 4:2:2 的编码器和播放器。
+
+```sh
+ffmpeg -framerate 30 -i outputs/break-1080p/frame-%04d.ppm -frames:v 180 \
+  -c:v libx264rgb -threads 2 -preset ultrafast -crf 0 -pix_fmt rgb24 source.mkv
+
+ffmpeg -threads 2 -i source.mkv -frames:v 180 \
+  -vf 'scale=in_range=full:out_range=tv:out_color_matrix=bt709:flags=bicubic+accurate_rnd+full_chroma_int' \
+  -filter_threads 2 -c:v hevc_videotoolbox -allow_sw 0 -profile:v main42210 \
+  -tag:v hvc1 -q:v 84 -pix_fmt p210le -prio_speed 1 \
+  -color_range tv -color_primaries bt709 -color_trc iec61966-2-1 -colorspace bt709 \
+  -bsf:v 'hevc_metadata=colour_primaries=1:transfer_characteristics=13:matrix_coefficients=1:video_full_range_flag=0' \
+  -movflags +faststart+write_colr -an outputs/break-hevc422-1080p.mp4
+```
+
 ## 代码从哪里读
 
 - [`physics.py`](physics.py)：可重复的开球模拟，输出各帧的球心坐标。
