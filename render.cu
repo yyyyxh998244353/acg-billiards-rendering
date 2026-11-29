@@ -237,6 +237,14 @@ __device__ inline RGB8 render_felt_pixel(int x,int y,int w,int h,int spp,const B
 
 enum class PixelPass { Full, Felt, Fallback };
 
+constexpr unsigned threads=128;
+constexpr unsigned felt_tile_width=acg_felt::pitch;
+constexpr unsigned felt_tile_height=threads/felt_tile_width;
+static_assert(threads>=BallBVH::node_count);
+static_assert(threads%32==0 && 32%felt_tile_width==0 &&
+              acg_felt::pitch%(32/felt_tile_width)==0 && felt_tile_height%acg_felt::pitch==0,
+              "Each CUDA warp must stay within one felt cell.");
+
 template<bool SharedPose,PixelPass Pass=PixelPass::Full>
 __global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,int stage,int spp,const Balls* device_balls,
                               unsigned poses,u32 sample_seed,const float* cache,Sampling sampling,Grid felt={}) {
@@ -257,17 +265,26 @@ __global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,int stage,in
         __syncthreads();
         device_balls = block_pose;
     }
-    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
-    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
-        const int x = static_cast<int>(i % w), y = static_cast<int>(i / w);
-        const RowSeed row=row_seed(y,sample_seed);
+    if constexpr (Pass==PixelPass::Full) {
+        const size_t stride=static_cast<size_t>(blockDim.x)*gridDim.x;
+        for(size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=stride) {
+            const int x=static_cast<int>(i%w),y=static_cast<int>(i/w);
+            pixels[i]=render_pixel(x,y,w,h,stage,spp,device_balls,poses,row_seed(y,sample_seed),
+                                   cache?cache[i]:-1.f,sampling);
+        }
+    } else {
+        // Keep the mask decision uniform across each in-bounds warp.
+        const int x=blockIdx.x*felt_tile_width+threadIdx.x%felt_tile_width;
+        const int y=blockIdx.y*felt_tile_height+threadIdx.x/felt_tile_width;
+        if(x>=w || y>=h) return;
+        const size_t i=static_cast<size_t>(y)*w+x;
         if constexpr (Pass==PixelPass::Felt) {
             const Vec irradiance=acg_felt::bilinear(felt,x,y,acg_felt::pitch);
-            if(irradiance.x>=0) pixels[i]=render_felt_pixel(x,y,w,h,spp,*device_balls,row,irradiance,sampling.random_light);
-        } else {
-            if constexpr (Pass==PixelPass::Fallback)
-                if(acg_felt::valid_cell(felt,x,y,acg_felt::pitch)) continue;
-            pixels[i]=render_pixel(x,y,w,h,stage,spp,device_balls,poses,row,cache?cache[i]:-1.f,sampling);
+            if(irradiance.x>=0)
+                pixels[i]=render_felt_pixel(x,y,w,h,spp,*device_balls,row_seed(y,sample_seed),
+                                            irradiance,sampling.random_light);
+        } else if(!acg_felt::valid_cell(felt,x,y,acg_felt::pitch)) {
+            pixels[i]=render_pixel(x,y,w,h,stage,spp,device_balls,poses,row_seed(y,sample_seed),-1.f,sampling);
         }
     }
 }
@@ -410,8 +427,6 @@ int main(int argc, char** argv) try {
     cudaEvent_t begin, end;
     CUDA_CHECK(cudaEventCreate(&begin));
     CUDA_CHECK(cudaEventCreate(&end));
-    constexpr unsigned threads = 128;
-    static_assert(threads >= BallBVH::node_count);
     Vec *fine=nullptr,*coarse=nullptr;
     const int nx=(w-1)/acg_felt::pitch+1,ny=(h-1)/acg_felt::pitch+1;
     const int cx=(nx+1)/2,cy=(ny+1)/2;
@@ -506,16 +521,17 @@ int main(int argc, char** argv) try {
         blend_felt<<<fine_blocks,threads>>>(fine,nx,ny,coarse_grid);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(felt_end));
+        const dim3 felt_blocks((w-1)/felt_tile_width+1,(h-1)/felt_tile_height+1);
         // Separate the two paths so their shaders don't spill into a single
         // oversized kernel. Every pixel belongs to exactly one dispatch.
         if(use_tree) {
-            render_pixels<true,PixelPass::Felt><<<blocks,threads>>>(device,count,w,h,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<true,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
             CUDA_CHECK(cudaGetLastError());
-            render_pixels<true,PixelPass::Fallback><<<blocks,threads>>>(device,count,w,h,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<true,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
         } else {
-            render_pixels<false,PixelPass::Felt><<<blocks,threads>>>(device,count,w,h,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<false,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
             CUDA_CHECK(cudaGetLastError());
-            render_pixels<false,PixelPass::Fallback><<<blocks,threads>>>(device,count,w,h,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<false,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
         }
     } else if (poses == 1 && use_tree)
         render_pixels<true><<<blocks, threads>>>(device,count,w,h,stage,spp,device_balls,poses,sample_seed,device_cache,sampling);

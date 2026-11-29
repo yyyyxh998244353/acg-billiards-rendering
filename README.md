@@ -56,6 +56,8 @@ ffmpeg -framerate 30 -i outputs/break-1080p/frame-%04d.ppm \
 
 复现 80/192 spp 画质版时，渲染阶段把 `--spp` 设为 `80`、`ACG_LOCAL_SPP` 设为 `192`，沿用上述台布缓存、桌外预算和 Sobol 选项。
 
+单张 H100 PCIe 渲染上述 80/192 spp 混合配置时，可将编译命令中的 `--maxrregcount=128` 改为 `--maxrregcount=96`。CUDA 台布缓存和回退路径以 8×16 像素块调度。分块与 96 寄存器上限合用，两组对照的整帧中位耗时比原 128 上限构建下降 10.4% 和 11.8%，八张抽查源帧逐字节一致。
+
 ## 代码从哪里读
 
 - [`physics.py`](physics.py)：可重复的开球模拟，输出各帧的球心坐标。
