@@ -59,11 +59,12 @@ ACG_HD inline double soft_cosine_integral(double a,double b,double h2,double s2,
 }
 
 // Build one slice at a supplied world z (draw it in [lamp.z-hz,lamp.z+hz]).
-// Finite scene inputs, lamp above the receiver, and 16 equal opaque spheres.
+// Finite scene inputs, lamp above the receiver, and 16 spherical blockers.
 // Use shadow_dy=0 for mathematical visibility from p. Use eps after a successful
 // soft_eligible check to match direct_sample's displaced visibility origin;
 // the two cosines and inverse square ALWAYS use the undisplaced shading point.
 // false means unsupported configuration (fall back), NOT a black sample.
+template<bool StageTwoBallRadii=false>
 ACG_HD inline bool soft_slice(Vec p,const Vec centers[16],double z,SoftSlice &out,
                               SoftEmitter lamp=soft_lamp,double rad=radius,float shadow_dy=0) {
     out.count=0; out.geometry=0;
@@ -75,11 +76,12 @@ ACG_HD inline bool soft_slice(Vec p,const Vec centers[16],double z,SoftSlice &ou
     // Use the output array as sorted blocker scratch, in receiver-relative X.
     int nblocked=0;
     for(int i=0;i<16;++i) {
+        const double ball_radius=StageTwoBallRadii?double(ball_surface_radius(i,2)):rad;
         const double cy=double(centers[i].y)-org_y, cz=double(centers[i].z)-p.z;
-        const double perp=cy*ez-cz*ey, r2=(rad-perp)*(rad+perp);
+        const double perp=cy*ez-cz*ey, r2=(ball_radius-perp)*(ball_radius+perp);
         if(r2<=0) continue;
         const double u=double(centers[i].x)-p.x, v=cy*ey+cz*ez;
-        const double outside=u*u+cz*cz+(cy-rad)*(cy+rad);
+        const double outside=u*u+cz*cz+(cy-ball_radius)*(cy+ball_radius);
         double a=xmin,b=xmax;
         if(!soft_disk_interval(u,v,r2,outside,length,a,b)) continue;
         if(a==xmin && b==xmax) return true;

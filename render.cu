@@ -181,11 +181,15 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,con
         if(sampling.glass_spp) {
             const float rounding=(float(w)+float(h))*0x1p-22f;
             const float support=radius+camera_aperture+(.7072f+rounding)*footprint;
-            const Vec center=balls->c[glass_ball_slot];
-            const float dx=point.x-center.x,dz=point.z-camera_screen_z(center);
-            if(dx*dx+dz*dz<=support*support) {
-                spp=spp>sampling.glass_spp?spp:sampling.glass_spp;
-                sobol=!sampling.random_light;
+            constexpr int glass_slots[]={glass_ball_slot,amber_ball_slot};
+            for(int slot:glass_slots) {
+                const Vec center=balls->c[slot];
+                const float dx=point.x-center.x,dz=point.z-camera_screen_z(center);
+                if(dx*dx+dz*dz<=support*support) {
+                    spp=spp>sampling.glass_spp?spp:sampling.glass_spp;
+                    sobol=!sampling.random_light;
+                    break;
+                }
             }
         }
     }

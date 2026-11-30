@@ -67,6 +67,28 @@ int main() {
             std::fputs("The physical eight ball lost its classic black finish.\n",stderr);
             return 1;
         }
+        const Vec up={0,1,0};
+        const Material copper=material({1,up,Ball,2},balls.c[2]+up*radius,balls,0,2);
+        const Material leather=optical_finish(7,up,.025f);
+        const Material distant=optical_finish(7,up,.25f);
+        if(peak(copper.diffuse)!=0 || !(copper.f0.x>copper.f0.z && copper.rough<leather.rough) ||
+           dot(leather.gradient,leather.gradient)<=0 || dot(distant.gradient,distant.gradient)!=0) {
+            std::fputs("The optical ball finishes lost their conductor or filtered height response.\n",stderr);
+            return 1;
+        }
+    }
+    {
+        Vec centers[16];
+        for(auto& center:centers) center={0,2,2};
+        centers[amber_ball_slot]={0,.5f,radius-2*eps};
+        const SoftEmitter lamp={1,0,1,1};
+        SoftSlice nominal,actual;
+        if(!soft_slice({},centers,0,nominal,lamp) ||
+           !soft_slice<true>({},centers,0,actual,lamp) ||
+           soft_visible(nominal,0) || !soft_visible(actual,0)) {
+            std::fputs("Analytic shadows lost the glass sphere's actual silhouette.\n",stderr);
+            return 1;
+        }
     }
     {
         constexpr float x=.375f,z=-.625f,step=.0005f;
@@ -330,22 +352,23 @@ int main() {
             }
         }
         for(float z:{-.24f,.26f}) {
-            positions[2*glass_ball_slot]=.30f;
-            positions[2*glass_ball_slot+1]=z;
+            const int slot=z<0?glass_ball_slot:amber_ball_slot;
+            positions[2*slot]=.30f;
+            positions[2*slot+1]=z;
             place_balls(balls,0,positions);
-            const Vec center=balls.c[glass_ball_slot];
+            const Vec center=balls.c[slot];
             const Ray ray=camera_guide({center.x+.010f,0,camera_screen_z(center)},2);
             Hit entry,exit,slate;
             Vec through,outside;
             float weight;
-            if(!intersect(ray,balls,2,eps,far_t,entry) || entry.mat!=Ball || entry.id!=glass_ball_slot ||
-               !glass_bounce(ray.d,entry.normal,true,.9f,through,weight)) {
+            if(!intersect(ray,balls,2,eps,far_t,entry) || entry.mat!=Ball || entry.id!=slot ||
+               !glass_bounce(ray.d,entry.normal,true,glass_ior(slot),.9f,through,weight)) {
                 std::fputs("The tilted camera lost the moving glass ball.\n",stderr);
                 return 1;
             }
             const Ray inside={ray.o+ray.d*entry.t-entry.normal*eps,through};
-            if(!intersect(inside,balls,2,eps,far_t,exit) || exit.mat!=Ball || exit.id!=glass_ball_slot ||
-               !glass_bounce(through,-exit.normal,false,.9f,outside,weight)) {
+            if(!intersect(inside,balls,2,eps,far_t,exit) || exit.mat!=Ball || exit.id!=slot ||
+               !glass_bounce(through,-exit.normal,false,glass_ior(slot),.9f,outside,weight)) {
                 std::fputs("The glass ball failed to transmit through both interfaces.\n",stderr);
                 return 1;
             }
@@ -355,12 +378,34 @@ int main() {
                 return 1;
             }
             const Ray contact={{center.x,center.y,center.z},{0,-1,0}};
-            if(!intersect(contact,balls,2,eps,far_t,exit) || exit.mat!=Ball || exit.id!=glass_ball_slot ||
+            if(!intersect(contact,balls,2,eps,far_t,exit) || exit.mat!=Ball || exit.id!=slot ||
                !intersect({contact.o+contact.d*exit.t+exit.normal*eps,contact.d},balls,2,eps,far_t,slate) ||
                slate.mat!=Felt || slate.normal.y<.99f) {
                 std::fputs("The glass exit offset skipped the slate at the contact point.\n",stderr);
                 return 1;
             }
+        }
+        const Vec amber=balls.c[amber_ball_slot];
+        const Ray edge={{amber.x+radius-2*eps,camera_height,amber.z},{0,-1,0}};
+        const auto amber_silhouette_matches=[&] {
+            Hit hit;
+            for(int stage:{0,1})
+                if(!intersect(edge,balls,stage,eps,far_t,hit) ||
+                   hit.mat!=Ball || hit.id!=amber_ball_slot) return false;
+            return intersect(edge,balls,2,eps,far_t,hit) && hit.mat==Felt;
+        };
+        bool silhouette=amber_silhouette_matches();
+#ifdef ACG_PACKED_ROOM
+        PackedBalls packed;
+        prepare_packed_balls(balls,packed);
+        silhouette=amber_silhouette_matches() && silhouette;
+#endif
+        BallBVH tree;
+        build_ball_bvh(tree,balls);
+        balls.tree=&tree;
+        if(!amber_silhouette_matches() || !silhouette) {
+            std::fputs("The amber refraction gap changed a diagnostic ball silhouette.\n",stderr);
+            return 1;
         }
     }
     {

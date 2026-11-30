@@ -72,7 +72,7 @@ inline void refit_ball_bvh(BallBVH &tree,const Balls &balls) {
 // only for a ball strictly inside (t0, h.t); leave all of h alone on miss.
 template<bool NeedNormal=true>
 ACG_HD inline bool intersect_ball_bvh(const BallBVH &tree,const Balls &balls,Ray r,Vec inv,
-                                      float t0,Hit &h) {
+                                      int stage,float t0,Hit &h) {
     const float limit=h.t;
     float best=limit;
     int slot=BallBVH::slot_count;
@@ -89,7 +89,7 @@ ACG_HD inline bool intersect_ball_bvh(const BallBVH &tree,const Balls &balls,Ray
             // sphere_t has a strict upper bound. Use the incoming limit here
             // so a later leaf can still win an exact-distance tie by slot.
             float t;
-            if(sphere_t(r,balls.c[tag],ball_surface_radius(tag),t0,limit,t) &&
+            if(sphere_t(r,balls.c[tag],ball_surface_radius(tag,stage),t0,limit,t) &&
                (t<best || (t==best && tag<slot))) { best=t; slot=tag; }
         }
         ++i;

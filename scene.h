@@ -164,11 +164,20 @@ constexpr float cushion_rise=(rail_top-cushion_nose_y-cushion_shoulder)/feathers
 constexpr float side_mouth_half=.064f,corner_jaw_setback=.082f;
 constexpr float cushion_bound_span=.642f;
 constexpr float table_clear_x=1.20f,table_clear_z=.55f;
-constexpr int glass_ball_slot=6;
-// Keep a numerical interface gap at the slate. The nominal radius still
-// controls physics, centers, and the conservative traversal bounds.
-ACG_HD constexpr float ball_surface_radius(int slot) {
-    return slot==glass_ball_slot?radius-4*eps:radius;
+constexpr int glass_ball_slot=6,amber_ball_slot=9;
+ACG_HD constexpr bool is_glass_ball(int slot) {
+    return slot==glass_ball_slot || slot==amber_ball_slot;
+}
+ACG_HD constexpr float glass_ior(int slot) {
+    return slot==amber_ball_slot?1.47f:1.52f;
+}
+ACG_HD constexpr Vec glass_absorption(int slot) {
+    return slot==amber_ball_slot?Vec{.18f,6.f,45.f}:Vec{.35f,.12f,.28f};
+}
+// Keep a numerical interface gap at the slate. Slot 6 retains its legacy
+// radius in the diagnostic stages. Physics and broad phase use the nominal radius.
+ACG_HD constexpr float ball_surface_radius(int slot,int stage) {
+    return (slot==glass_ball_slot || (stage==2 && slot==amber_ball_slot))?radius-4*eps:radius;
 }
 #ifdef ACG_FLAT_SURFACES
 constexpr bool surface_relief_enabled=false;
@@ -579,12 +588,12 @@ inline uint32_t packed_overhead_candidates(const PackedBalls& packed,Ray ray,flo
 #endif
 
 template<bool NeedNormal=true>
-ACG_HD inline void intersect_ball_slot(const Balls& balls,Ray r,int slot,float t0,Hit &h) {
+ACG_HD inline void intersect_ball_slot(const Balls& balls,Ray r,int slot,int stage,float t0,Hit &h) {
 #ifdef ACG_COUNT_TRAVERSAL
     ++ball_counters.spheres;
 #endif
     float t;
-    if(sphere_t(r,balls.c[slot],ball_surface_radius(slot),t0,h.t,t))
+    if(sphere_t(r,balls.c[slot],ball_surface_radius(slot,stage),t0,h.t,t))
         record(h,t,NeedNormal?unit((r.o-balls.c[slot])+r.d*t):Vec{},Ball,slot);
 }
 
@@ -952,23 +961,23 @@ ACG_HD inline void intersect_static(const Prim* primitives,const TreeNode* nodes
 }
 
 template<bool NeedNormal=true,bool Overhead=false>
-ACG_HD inline void intersect_balls(Ray r,Vec inv,const Balls &balls,float t0,Hit &h) {
+ACG_HD inline void intersect_balls(Ray r,Vec inv,const Balls &balls,int stage,float t0,Hit &h) {
 #ifdef ACG_COUNT_TRAVERSAL
     ++ball_counters.rays;
     if(!balls.tree) ++ball_counters.boxes;
 #endif
     if(balls.tree) {
-        intersect_ball_bvh<NeedNormal>(*balls.tree,balls,r,inv,t0,h);
+        intersect_ball_bvh<NeedNormal>(*balls.tree,balls,r,inv,stage,t0,h);
     } else if(overlaps(balls.box,r,inv,t0,h.t)) {
 #ifdef ACG_PACKED_ROOM
         if(balls.packed && (Overhead || packed_ball_ray(r))) {
             const uint32_t candidates=Overhead?packed_overhead_candidates(*balls.packed,r,inv.y):
                                                packed_ball_candidates(*balls.packed,r);
             for(uint32_t slots=candidates;slots;slots&=slots-1)
-                intersect_ball_slot<NeedNormal>(balls,r,__builtin_ctz(slots),t0,h);
+                intersect_ball_slot<NeedNormal>(balls,r,__builtin_ctz(slots),stage,t0,h);
         } else
 #endif
-        for(int i=0;i<16;++i) intersect_ball_slot<NeedNormal>(balls,r,i,t0,h);
+        for(int i=0;i<16;++i) intersect_ball_slot<NeedNormal>(balls,r,i,stage,t0,h);
     }
 }
 
@@ -985,7 +994,7 @@ template<bool NeedNormal=true>
 ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int stage,float t0,float t1,
                                           Hit &h,bool interior=false,bool skip_static=false) {
     h.t=t1;
-    intersect_balls<NeedNormal>(r,inv,balls,t0,h);
+    intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
     if(skip_static) return h.t<t1;
     const StaticScene &s=room();
 #if defined(ACG_PACKED_ROOM)
@@ -1034,7 +1043,7 @@ ACG_HD inline bool intersect(Ray r,const Balls &balls,int stage,float t0,float t
                 fabsf(r.o.x)<table_clear_x-inset && fabsf(r.o.z)<table_clear_z-inset;
             if(clear && depth>t0 && depth<t1) {
                 h.t=t1;
-                intersect_balls<true,true>(r,inv,balls,t0,h);
+                intersect_balls<true,true>(r,inv,balls,stage,t0,h);
                 // Balls keep priority when their hit is exactly at slate depth.
                 if(depth<h.t) record(h,depth,{0,1,0},Felt);
                 return true;
@@ -1186,22 +1195,22 @@ ACG_HD inline Vec ball_local(Vec n,int slot,Vec center,float t) {
     }
 }
 
-ACG_HD inline Vec print_normal(Vec normal,int slot,const Balls& balls,float t) {
+template<bool Inverse=false>
+ACG_HD inline Vec finish_local(Vec normal,int slot,const Balls& balls,float t) {
     if(balls.from_snapshot) {
         // Slot-indexed row and column matching physics.py's rack().
         constexpr int row[]={0,0,4,2,1,3,4,3,2,3,4,1,4,3,2,4};
         constexpr int column[]={0,0,0,0,1,1,2,3,1,0,3,0,4,2,2,1};
         const Vec origin={table_nose_x*.5f+1.732051f*radius*row[slot],radius,radius*(2*column[slot]-row[slot])};
-        return unroll(normal,balls.c[slot]-origin);
+        return unroll<Inverse>(normal,balls.c[slot]-origin);
     }
     int row,column;
-    Vec delta=balls.c[slot]-resting(slot,row,column);
-    if(t>3.97f && (slot==1 || slot==7 || slot==12)) {
-        const Vec late=Vec{slot==1?-.108f:.093f,0,.032f}*ease_out((t-3.97f)/1.45f);
-        normal=unroll(normal,late);
-        delta=delta-late;
-    }
-    return unroll(normal,delta);
+    const Vec delta=balls.c[slot]-resting(slot,row,column);
+    Vec late{};
+    if(t>3.97f && (slot==1 || slot==7 || slot==12))
+        late=Vec{slot==1?-.108f:.093f,0,.032f}*ease_out((t-3.97f)/1.45f);
+    if constexpr(Inverse) return unroll<true>(unroll<true>(normal,delta-late),late);
+    return unroll(unroll(normal,late),delta-late);
 }
 ACG_HD inline Vec enamel(int num,Vec n,Vec body) {
     if(num==0)
@@ -1221,8 +1230,6 @@ ACG_HD inline Vec enamel(int num,Vec n,Vec body) {
     return c;
 }
 
-#include "ball_prints.h"
-
 ACG_HD inline float marble_vein(float phase,float footprint) {
     float vein=1-fabsf(sinf(phase));
     vein*=vein; vein*=vein; vein*=vein;
@@ -1232,12 +1239,14 @@ ACG_HD inline float marble_vein(float phase,float footprint) {
 
 struct Material { Vec diffuse,f0; float rough; Vec gradient={}; };
 ACG_HD inline Material varnish(Vec c,float rough,Vec gradient={}) { return {c,grey(.044f),rough,gradient}; }
+#include "ball_finishes.h"
 ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage,float footprint=0,
                                 float ball_footprint=0) {
     if(stage==0) {
         Vec c;
         switch(h.mat) {
-            case Felt:c={.035f,.30f,.175f};break; case Ball:c=pigment(number_for(h.id));break;
+            case Felt:c={.035f,.30f,.175f};break;
+            case Ball:c=pigment(balls.from_snapshot?h.id:number_for(h.id));break;
             case CushionCloth:c={.027f,.21f,.13f};break; case Leather:c={.052f,.043f,.036f};break;
             case Brass:c={.55f,.33f,.109f};break; case Timber:c={.245f,.091f,.036f};break;
             case Floor:c={.17f,.136f,.106f};break; case Ceiling:case Wall:c=grey(.48f);break;
@@ -1247,10 +1256,12 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
     }
     switch(h.mat) {
         case Ball: {
-            const int num=stage==2 && balls.from_snapshot?h.id:number_for(h.id);
-            if(stage==2 && num!=0 && num!=8 && h.id!=glass_ball_slot) {
-                const Vec rolling=print_normal(h.normal,h.id,balls,t);
-                return varnish(printed_enamel(num,rolling,ball_footprint),.23f);
+            const int num=balls.from_snapshot?h.id:number_for(h.id);
+            if(stage==2 && num!=0 && num!=8 && !is_glass_ball(h.id)) {
+                Material finish=optical_finish(num,finish_local(h.normal,h.id,balls,t),ball_footprint);
+                if(surface_relief_enabled && dot(finish.gradient,finish.gradient)>0)
+                    finish.gradient=finish_local<true>(finish.gradient,h.id,balls,t);
+                return finish;
             }
             const Vec n=ball_local(h.normal,h.id,balls.c[h.id],t);
             const float polish=relief_wave(n,{31,46,13},ball_footprint,0,n).height;
@@ -1537,7 +1548,7 @@ inline
 #endif
 bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,Material m,const BrdfView& view,const Balls& balls,Vec& result,bool compete) {
     SoftSlice slice;
-    if(!soft_slice(p,balls.c,q.z,slice,soft_lamp,radius,eps)) return false;
+    if(!soft_slice<true>(p,balls.c,q.z,slice,soft_lamp,radius,eps)) return false;
     Vec c=m.diffuse*(1/pi);
     Vec sum=c*float(slice.geometry);
     if(soft_visible(slice,q.x)) {
@@ -1604,8 +1615,8 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,co
     }
     return out;
 }
-ACG_HD inline bool glass_bounce(Vec d,Vec n,bool entering,float choice,Vec &dir,float &weight) {
-    float eta=entering?1/1.52f:1.52f,ci=clamp(-dot(d,n),0,1);
+ACG_HD inline bool glass_bounce(Vec d,Vec n,bool entering,float ior,float choice,Vec &dir,float &weight) {
+    const float eta=entering?1/ior:ior,ci=clamp(-dot(d,n),0,1);
     float ct2=1-eta*eta*(1-ci*ci),ct=sqrtf(hi(0,ct2)),R=1;
     if(ct2>0) {
         float rs=(eta*ci-ct)/(eta*ci+ct),rp=(ci-eta*ct)/(ci+eta*ct); R=.5f*(rs*rs+rp*rp);
@@ -1617,7 +1628,10 @@ template<FeltPass Pass>
 ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,Rng &rng,
                                   bool analytic=false,float cached=-1,Vec irradiance={},float pixel_width=0,
                                   FirstSample first={}) {
-    Vec out={},beta=grey(1),prev={}; float prev_pdf=0,eta_scale=1; bool delta=true,inside=false;
+    Vec out={},beta=grey(1),prev={};
+    float prev_pdf=0,eta_scale=1;
+    bool delta=true;
+    int medium=-1;
 #ifndef ACG_MAX_HITS
 #define ACG_MAX_HITS 14
 #endif
@@ -1636,7 +1650,10 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
         Vec p=ray.o+ray.d*hit.t,wo=-ray.d;
         const bool front=dot(wo,hit.normal)>0;
         const Vec geometric=front?hit.normal:-hit.normal;
-        if(inside) beta=beta*Vec{expf(-1.63f*hit.t),expf(-.24f*hit.t),expf(-.45f*hit.t)};
+        if(medium>=0) {
+            const Vec absorption=glass_absorption(medium);
+            beta=beta*Vec{expf(-absorption.x*hit.t),expf(-absorption.y*hit.t),expf(-absorption.z*hit.t)};
+        }
         if(hit.mat==Lamp) {
             if(front) {
                 float w=1;
@@ -1649,18 +1666,18 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
             break;
         }
         Vec wi;
-        if(stage==2 && hit.mat==Ball && hit.id==glass_ball_slot) {
+        if(stage==2 && hit.mat==Ball && is_glass_ball(hit.id)) {
 #ifdef ACG_NO_REFRACTION
             wi=ray.d-geometric*(2*dot(ray.d,geometric));
 #else
             float w;
             float choice=rng.next();
             // A primary glass path has no lobe/direction draw before these interfaces.
-            if(first.sobol && (depth==0 || (depth==1 && inside)))
+            if(first.sobol && (depth==0 || (depth==1 && medium==hit.id)))
                 choice=primary_sobol(first,depth==0?Lobe:DirectionU);
-            const bool transmit=glass_bounce(ray.d,geometric,front,choice,wi,w);
+            const bool transmit=glass_bounce(ray.d,geometric,front,glass_ior(hit.id),choice,wi,w);
             if(transmit) {
-                inside=front;
+                medium=front?hit.id:-1;
                 beta=beta*w;
                 eta_scale/=w;
             }
