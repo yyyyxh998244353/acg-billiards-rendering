@@ -81,10 +81,10 @@ ACG_HD inline bool overlaps(Box b,Ray r,Vec inv,float t0,float t1) {
            lo(t1,lo(hi(l.x,h.x),lo(hi(l.y,h.y),hi(l.z,h.z))));
 }
 
-enum Surface { Felt, Timber, Brass, Ebony, Leather, Floor, Wall, Ceiling, Glass, Grille, Ball, Lamp, CushionCloth };
-enum Shape { Block, BoredBlock, CushionX, CushionZ, Well, Globe, Screen, RailX, RailZ };
+enum Surface { Felt, Timber, Brass, Ebony, Leather, Floor, Wall, Ceiling, Grille, Ball, Lamp, CushionCloth };
+enum Shape { Block, BoredBlock, CushionX, CushionZ, Well, Screen, RailX, RailZ };
 ACG_HD constexpr bool uses_box_span(Shape shape) {
-    return shape!=Globe && shape!=Screen;
+    return shape!=Screen;
 }
 struct Prim { Box box; Shape shape; Surface mat; int side; };
 constexpr int static_scene_capacity=96;
@@ -141,6 +141,7 @@ struct StaticScene {
 constexpr float table_nose_x=1.270f,table_nose_z=.635f;
 // 9 ft Gold Crown envelope: the gap between the two nose lines is unchanged.
 constexpr float rail_top=.04445f,rail_width=.186f,cushion_width=.052f,featherstrip=.050f;
+constexpr float rail_bottom=-.115f;
 constexpr float rail_half_width=(rail_width-featherstrip)*.5f;
 constexpr float rail_x=table_nose_x+featherstrip+rail_half_width;
 constexpr float rail_z=table_nose_z+featherstrip+rail_half_width;
@@ -162,9 +163,12 @@ constexpr float cushion_rise=(rail_top-cushion_nose_y-cushion_shoulder)/feathers
 constexpr float side_mouth_half=.064f,corner_jaw_setback=.082f;
 constexpr float cushion_bound_span=.642f;
 constexpr float table_clear_x=1.20f,table_clear_z=.55f;
-constexpr float glass_radius=.055f;
-constexpr Vec glass_center={-.600f,rail_top+glass_radius+.0037f,-rail_z};
-constexpr int glass_prop_stage=3; // Prim::side tag for the stage-2 prop and its seat.
+constexpr int glass_ball_slot=6;
+// Keep a numerical interface gap at the slate. The nominal radius still
+// controls physics, centers, and the conservative traversal bounds.
+ACG_HD constexpr float ball_surface_radius(int slot) {
+    return slot==glass_ball_slot?radius-4*eps:radius;
+}
 #ifdef ACG_FLAT_SURFACES
 constexpr bool surface_relief_enabled=false;
 #else
@@ -184,8 +188,8 @@ ACG_HD constexpr StaticScene make_room() {
     for(int side=-1;side<=1;side+=2) {
         const float z=side*rail_z,x=side*rail_x;
         constexpr float extent_x=rail_x+rail_half_width,extent_z=rail_z+rail_half_width;
-        s.add({-extent_x,-.115f,z-rail_half_width},{extent_x,rail_top,z+rail_half_width},Timber,RailX,side);
-        s.add({x-rail_half_width,-.115f,-extent_z},{x+rail_half_width,rail_top,extent_z},Timber,RailZ,side);
+        s.add({-extent_x,rail_bottom,z-rail_half_width},{extent_x,rail_top,z+rail_half_width},Timber,RailX,side);
+        s.add({x-rail_half_width,rail_bottom,-extent_z},{x+rail_half_width,rail_top,extent_z},Timber,RailZ,side);
         const float qz=side*table_nose_z,qx=side*table_nose_x;
         const float az=qz+side*cushion_width,ax=qx+side*cushion_width;
         for(int half=-1;half<=1;half+=2) {
@@ -200,28 +204,10 @@ ACG_HD constexpr StaticScene make_room() {
                   {cx+pocket_bound,pocket_top,cz+pocket_bound},Leather,Well);
         }
     }
-    // Two low seat rails hold the paperweight clear of the timber at its center.
-#if !defined(ACG_NO_GLASS)
-    s.add(glass_center-grey(glass_radius),glass_center+grey(glass_radius),Glass,Globe,glass_prop_stage);
-    for(int side=-1;side<=1;side+=2) {
-        const float x=glass_center.x+side*.023f;
-        s.add({x-.004f,rail_top,glass_center.z-.015f},
-              {x+.004f,rail_top+.0071f,glass_center.z+.015f},Ebony,Block,glass_prop_stage);
-    }
-#endif
     s.add({.635f,.118f,-.744f},{.957f,.266f,-.743f},Grille,Screen,2);
     s.build<LeafSize>(0,s.size); return s;
 }
 static constexpr StaticScene host_room=make_room<1>();
-
-// Both room BVHs are built from the same primitive definitions.
-static constexpr bool room_has_glass=[] {
-    for(int i=0;i<host_room.size;++i) {
-        const Prim& p=host_room.p[i];
-        if(p.shape==Globe || p.mat==Glass) return true;
-    }
-    return false;
-}();
 
 #if !defined(__CUDA_ARCH__)
 constexpr Box room_interior={{-3.6f,-.82f,-2.65f},{3.6f,2.55f,3.65f}};
@@ -595,7 +581,7 @@ ACG_HD inline void intersect_ball_slot(const Balls& balls,Ray r,int slot,float t
     ++ball_counters.spheres;
 #endif
     float t;
-    if(sphere_t(r,balls.c[slot],radius,t0,h.t,t))
+    if(sphere_t(r,balls.c[slot],ball_surface_radius(slot),t0,h.t,t))
         record(h,t,NeedNormal?unit((r.o-balls.c[slot])+r.d*t):Vec{},Ball,slot);
 }
 
@@ -836,12 +822,6 @@ void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h) {
 template<bool NeedNormal=true>
 ACG_HD inline void primitive(const Prim &p,Ray r,Vec inv,float t0,Hit &h) {
     const Box b=p.box;
-    if(p.shape==Globe) {
-        Vec c=(b.a+b.b)*.5f; float t;
-        if(sphere_t(r,c,(b.b.x-b.a.x)*.5f,t0,h.t,t))
-            record(h,t,NeedNormal?unit((r.o-c)+r.d*t):Vec{},Glass);
-        return;
-    }
     if(p.shape==Screen) {
         if(fabsf(r.d.z)<1.e-12f) return;
         float t=(b.b.z-r.o.z)*inv.z;
@@ -962,8 +942,7 @@ ACG_HD inline void intersect_static(const Prim* primitives,const TreeNode* nodes
         if(!slabs(node,h.t)) { i=indices.escape; continue; }
         for(int j=indices.first;j<indices.first+indices.count;++j) {
             const Prim& p=primitives[j];
-            if((stage!=0 || p.side!=2) && (stage==2 || p.side!=glass_prop_stage))
-                primitive<NeedNormal>(p,ray,inv,t0,h);
+            if(stage!=0 || p.side!=2) primitive<NeedNormal>(p,ray,inv,t0,h);
         }
         ++i;
     }
@@ -1630,7 +1609,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
         Vec p=ray.o+ray.d*hit.t,wo=-ray.d;
         const bool front=dot(wo,hit.normal)>0;
         const Vec geometric=front?hit.normal:-hit.normal;
-        if(room_has_glass && inside) beta=beta*Vec{expf(-1.63f*hit.t),expf(-.24f*hit.t),expf(-.45f*hit.t)};
+        if(inside) beta=beta*Vec{expf(-1.63f*hit.t),expf(-.24f*hit.t),expf(-.45f*hit.t)};
         if(hit.mat==Lamp) {
             if(front) {
                 float w=1;
@@ -1643,7 +1622,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
             break;
         }
         Vec wi;
-        if(room_has_glass && hit.mat==Glass) {
+        if(stage==2 && hit.mat==Ball && hit.id==glass_ball_slot) {
 #ifdef ACG_NO_REFRACTION
             wi=ray.d-geometric*(2*dot(ray.d,geometric));
 #else
@@ -1653,7 +1632,11 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
             if(first.sobol && (depth==0 || (depth==1 && inside)))
                 choice=primary_sobol(first,depth==0?Lobe:DirectionU);
             const bool transmit=glass_bounce(ray.d,geometric,front,choice,wi,w);
-            if(transmit) { inside=front; beta=beta*w; eta_scale/=w; }
+            if(transmit) {
+                inside=front;
+                beta=beta*w;
+                eta_scale/=w;
+            }
 #endif
             delta=true;
         } else {
@@ -1701,6 +1684,21 @@ ACG_HD constexpr float camera_pixel_width(int w,int h) {
 ACG_HD constexpr Vec camera_plane(float x,float y,int w,int h,float pitch) {
     return {(x-.5f*w)*pitch,0,(y-.5f*h)*pitch};
 }
+
+constexpr float camera_sin=.207911691f,camera_cos=.978147601f; // 12 degrees from overhead.
+constexpr float camera_aperture=.004f;
+ACG_HD constexpr float camera_screen_z(Vec p) {
+    return camera_cos*p.z-camera_sin*(p.y-radius);
+}
+ACG_HD constexpr Ray camera_guide(Vec raster,int stage) {
+    const float y=camera_height;
+    if(stage!=2) return {{raster.x,y,raster.z},{0,-1,0}};
+    return {{raster.x,y,(raster.z+camera_sin*(y-radius))/camera_cos},
+            {0,-camera_cos,-camera_sin}};
+}
+ACG_HD inline Vec camera_receiver(Ray ray) {
+    return ray.o+ray.d*(-ray.o.y*recip(ray.d.y));
+}
 ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,Rng &rng,FirstSample first={}) {
     const float pitch=camera_pixel_width(w,h);
     float jx=rng.next(), jy=rng.next();
@@ -1708,17 +1706,16 @@ ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,Rng &rng,FirstSample 
 #ifdef ACG_NO_AA
     jx=jy=.5f;
 #endif
-    Vec origin=camera_plane(float(x)+jx,float(y)+jy,w,h,pitch);
-    origin.y=camera_height;
-    const Vec down={0,-1,0};
-    if(stage==0) return {origin,down};
-    // Orthographic thin lens: zero aperture gives parallel primary rays.
-    float rad=.004f*sqrtf(rng.next()),phi=2*pi*rng.next();
-    Vec lens={rad*cosf(phi),0,rad*sinf(phi)};
+    const Ray guide=camera_guide(camera_plane(float(x)+jx,float(y)+jy,w,h,pitch),stage);
+    if(stage==0) return guide;
+    const float rad=camera_aperture*sqrtf(rng.next()),phi=2*pi*rng.next();
+    const float v=rad*sinf(phi);
+    Vec lens={rad*cosf(phi),stage==2?-camera_sin*v:0.f,stage==2?camera_cos*v:v};
 #ifdef ACG_PINHOLE
     lens={0,0,0};
 #endif
-    return {origin+lens,unit(down*(camera_height-radius)-lens)};
+    const float focus=(camera_height-radius)/(-guide.d.y);
+    return {guide.o+lens,unit(guide.d*focus-lens)};
 }
 } // namespace acg_scene_detail
 

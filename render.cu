@@ -149,14 +149,15 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,con
     bool sobol=false;
     if(sampling.local_spp || sampling.background_spp || sampling.rail_sobol || sampling.glass_spp) {
         const Vec point=camera_plane(x+.5f,y+.5f,w,h,footprint);
-        if(sampling.local_spp && near_ball_pixel(point,*balls)) {
+        const Vec ball_point={point.x,0,point.z/camera_cos};
+        if(sampling.local_spp && near_ball_pixel(ball_point,*balls)) {
             spp=sampling.local_spp;
             sobol=sampling.local_sobol;
         } else if(sampling.background_spp || sampling.rail_sobol) {
-            // The inset covers the complete jittered pixel and thin lens.
-            const float guard=rail_width+.010f+.5f*footprint;
-            const float x=fabsf(point.x),z=fabsf(point.z);
-            if(x>table_nose_x+guard || z>table_nose_z+guard) {
+            const float guard=rail_width+.010f+.7072f*footprint/camera_cos;
+            constexpr float rail_projection=(radius-rail_bottom)*(camera_sin/camera_cos);
+            const float x=fabsf(point.x),z=fabsf(ball_point.z);
+            if(x>table_nose_x+guard || z>table_nose_z+guard+rail_projection) {
                 if(sampling.background_spp) spp=sampling.background_spp;
             } else {
                 // Include the felt strip that receives the cushion shadow.
@@ -164,12 +165,15 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,con
                 sobol=sampling.rail_sobol && (x>table_nose_x-bed_margin || z>table_nose_z-bed_margin);
             }
         }
-        if(sampling.glass_spp>spp) {
-            // Include float coordinate rounding at very large image dimensions.
+        if(sampling.glass_spp) {
             const float rounding=(float(w)+float(h))*0x1p-22f;
-            const float support=glass_radius+.004f+(.7072f+rounding)*footprint;
-            const float dx=point.x-glass_center.x,dz=point.z-glass_center.z;
-            if(dx*dx+dz*dz<=support*support) spp=sampling.glass_spp;
+            const float support=radius+camera_aperture+(.7072f+rounding)*footprint;
+            const Vec center=balls->c[glass_ball_slot];
+            const float dx=point.x-center.x,dz=point.z-camera_screen_z(center);
+            if(dx*dx+dz*dz<=support*support) {
+                spp=spp>sampling.glass_spp?spp:sampling.glass_spp;
+                sobol=!sampling.random_light;
+            }
         }
     }
     const u32 light_key=mix_bits(first^0x9e764389u);
@@ -201,7 +205,7 @@ __global__ void sample_felt_anchors(Vec* values,int nx,int ny,int w,int h,int sp
         values[i]=acg_felt::invalid;
         return;
     }
-    const Ray ray={{p.x,camera_height,p.z},{0,-1,0}};
+    const Ray ray={p-camera_guide({},2).d*(camera_height/camera_cos),camera_guide({},2).d};
     const float pixel_width=camera_pixel_width(w,h);
     const u32 key=mix_bits(seed^mix_bits(static_cast<u32>(i)^0x4d2a1e67u));
     Vec sum{};
@@ -324,15 +328,16 @@ float scene_time(const char* text) {
 
 struct Receiver : acg_interpolate::Guide { Vec point; };
 
-constexpr Vec guide_direction={0,-1,0};
 constexpr float contact_distance=.13f;
 static_assert(2*acg_scene_detail::radius*acg_scene_detail::radius < contact_distance*contact_distance);
 
 // The guide point lies on y=0. place_balls() fixes every center at y=radius.
-inline Receiver probe_receiver(Vec point,const Balls& balls,const acg_scene_detail::Box& contact_bounds,
+inline Receiver probe_receiver(acg_scene_detail::Ray ray,const Balls& balls,const acg_scene_detail::Box& contact_bounds,
                                Vec inverse,int stage) {
     using namespace acg_scene_detail;
     Receiver guide{};
+    const float slate_depth=-ray.o.y*inverse.y;
+    const Vec point=camera_receiver(ray);
     guide.point=point;
     // The contact check also excludes every possible ball hit on this ray.
     if(point.x>=contact_bounds.a.x && point.x<=contact_bounds.b.x &&
@@ -342,11 +347,9 @@ inline Receiver probe_receiver(Vec point,const Balls& balls,const acg_scene_deta
             if(dot(offset,offset)<contact_distance*contact_distance) return guide;
         }
     }
-    float depth=camera_height;
-    if(!(overhead_slate_clear && fabsf(point.x)<table_clear_x && fabsf(point.z)<table_clear_z)) {
-        const Ray ray={point+Vec{0,camera_height,0},guide_direction};
-        // Farther hits cannot pass the receiver height check.
-        constexpr float limit=camera_height+2*eps;
+    float depth=slate_depth;
+    if(!(stage!=2 && overhead_slate_clear && fabsf(point.x)<table_clear_x && fabsf(point.z)<table_clear_z)) {
+        const float limit=slate_depth+2*eps;
 #if !defined(__CUDA_ARCH__)
         const bool interior=inside_room(ray.o,inverse,limit);
 #else
@@ -354,7 +357,7 @@ inline Receiver probe_receiver(Vec point,const Balls& balls,const acg_scene_deta
 #endif
         Hit hit;
         if(!intersect_with_inverse(ray,inverse,balls,stage,eps,limit,hit,interior) ||
-           hit.mat!=Felt || hit.normal.y!=1 || fabsf(hit.t-camera_height)>eps) return guide;
+           hit.mat!=Felt || hit.normal.y!=1 || fabsf(hit.t-slate_depth)>eps) return guide;
         depth=hit.t;
     }
     return {{true,0,Felt,depth,{0,1,0}},point};
@@ -386,8 +389,8 @@ int main(int argc, char** argv) try {
     Sampling sampling;
     if(const char* s=std::getenv("ACG_LOCAL_SPP")) sampling.local_spp=integer(s,spp,imax,"ball-neighborhood spp");
     if(const char* s=std::getenv("ACG_GLASS_SPP")) {
-        if(stage!=2 || !acg_scene_detail::room_has_glass)
-            throw std::runtime_error("ACG_GLASS_SPP requires a stage 2 build with the glass prop");
+        if(stage!=2 || poses!=1)
+            throw std::runtime_error("ACG_GLASS_SPP requires single-pose stage 2");
         sampling.glass_spp=integer(s,spp,imax,"glass-neighborhood spp");
     }
     if(const char* s=std::getenv("ACG_BACKGROUND_SPP")) {
@@ -494,11 +497,11 @@ int main(int argc, char** argv) try {
         config.spacing=integer(setting,1,64,"interpolation grid spacing");
         cache.assign(count,-1.f);
         const float pitch=camera_pixel_width(w,h);
-        const Vec guide_inverse=invdir(guide_direction);
+        const Vec guide_inverse=invdir(camera_guide({},stage).d);
         const Box contact_bounds={state.box.a-grey(contact_distance),state.box.b+grey(contact_distance)};
         auto guide=[&](int x,int y) noexcept {
             const Vec point=camera_plane(x+.5f,y+.5f,w,h,pitch);
-            return probe_receiver(point,state,contact_bounds,guide_inverse,stage);
+            return probe_receiver(camera_guide(point,stage),state,contact_bounds,guide_inverse,stage);
         };
         auto exact=[&](int,int,const Receiver& g) noexcept {
             if(!g.smooth_diffuse) return 0.f;

@@ -1,4 +1,5 @@
-"""Overlay ball-center paths on ortho-cpu.png rendered with this revision's camera."""
+"""Overlay ball-center paths on a stage-2 image pair rendered with this camera."""
+import math
 from pathlib import Path
 from PIL import Image, ImageDraw
 
@@ -14,12 +15,13 @@ with Image.open(out / 'ortho-cpu.png') as pair:
     before.save(out / 'overhead-before.png')
     after.save(out / 'overhead-after.png')
 scale = h / (2 * max(.865, 1.54 / (w / h)))  # Mirrors scene.h's camera_half_height.
+vertical_scale = scale * math.cos(math.radians(12))
 canvas = after.resize((w * 2, h * 2)).convert('RGBA')
 ink = Image.new('RGBA', canvas.size)
 draw = ImageDraw.Draw(ink)
 colors = ['white', '#ffcc52', '#91caff', '#ff9bad', '#c4b5fd', '#a7efa0', '#ffc085', '#72e4ed']
 for i, path in enumerate(zip(*frames)):
-    xy = [(round(w + 2*x*scale), round(h + 2*z*scale)) for x, z in path]
+    xy = [(round(w + 2*x*scale), round(h + 2*z*vertical_scale)) for x, z in path]
     draw.line(xy, fill=colors[i % len(colors)], width=3, joint='curve')
 result = Image.alpha_composite(canvas, ink).convert('RGB').resize((w, h), Image.Resampling.LANCZOS)
 result.save(out / 'overhead-trajectory.png')

@@ -303,56 +303,50 @@ int main() {
         }
     }
     {
-        static_assert(overhead_slate_clear,"The glass paperweight must clear the overhead slate column.");
+        static_assert(overhead_slate_clear,"The static scene must leave the slate column clear.");
         Balls balls{};
         float positions[32];
         for(auto& p:positions) p=3;
         place_balls(balls,0,positions);
-        const Ray ray={{glass_center.x+.020f,camera_height,glass_center.z},{0,-1,0}};
-        Hit entry;
-        for(int stage=0;stage<2;++stage) {
-            if(!intersect(ray,balls,stage,eps,far_t,entry) || entry.mat!=Timber) {
-                std::fputs("The glass prop interferes with the geometry diagnostic.\n",stderr);
+        for(float x:{-.623f,-.600f,-.577f}) {
+            const Ray rail={{x,camera_height,-rail_z},{0,-1,0}};
+            Hit hit;
+            if(!intersect(rail,balls,2,eps,far_t,hit) || hit.mat!=Timber ||
+               fabsf(hit.t-(camera_height-rail_top))>2*eps) {
+                std::fputs("The former paperweight area must expose the timber cap.\n",stderr);
                 return 1;
             }
         }
-#ifndef ACG_NO_GLASS
-        static_assert(room_has_glass,"The complete scene includes a glass paperweight.");
-#endif
-        if constexpr(room_has_glass) {
-            if(!intersect(ray,balls,2,eps,far_t,entry) || entry.mat!=Glass || entry.normal.y<=0) {
-                std::fputs("The overhead ray missed the glass paperweight.\n",stderr);
+        for(float z:{-.24f,.26f}) {
+            positions[2*glass_ball_slot]=.30f;
+            positions[2*glass_ball_slot+1]=z;
+            place_balls(balls,0,positions);
+            const Vec center=balls.c[glass_ball_slot];
+            const Ray ray=camera_guide({center.x+.010f,0,camera_screen_z(center)},2);
+            Hit entry,exit,slate;
+            Vec through,outside;
+            float weight;
+            if(!intersect(ray,balls,2,eps,far_t,entry) || entry.mat!=Ball || entry.id!=glass_ball_slot ||
+               !glass_bounce(ray.d,entry.normal,true,.9f,through,weight)) {
+                std::fputs("The tilted camera lost the moving glass ball.\n",stderr);
                 return 1;
             }
-            const Ray center={{glass_center.x,camera_height,glass_center.z},{0,-1,0}};
-            Hit top,bottom,cap;
-            if(!intersect(center,balls,2,eps,far_t,top) ||
-               !intersect(center,balls,2,top.t+eps,far_t,bottom) || bottom.mat!=Glass ||
-               bottom.normal.y>=0 ||
-               !intersect({center.o+center.d*bottom.t+bottom.normal*eps,center.d},balls,2,eps,far_t,cap) ||
-               cap.mat!=Timber || cap.normal.y<.99f) {
-                std::fputs("The glass center does not transmit onto the rail top.\n",stderr);
+            const Ray inside={ray.o+ray.d*entry.t-entry.normal*eps,through};
+            if(!intersect(inside,balls,2,eps,far_t,exit) || exit.mat!=Ball || exit.id!=glass_ball_slot ||
+               !glass_bounce(through,-exit.normal,false,.9f,outside,weight)) {
+                std::fputs("The glass ball failed to transmit through both interfaces.\n",stderr);
                 return 1;
             }
-            bool reached_wood=false;
-            for(unsigned seed=1;seed<64 && !reached_wood;++seed) {
-                Rng rng={hash32(seed)};
-                Vec through;
-                float weight;
-                if(!glass_bounce(ray.d,entry.normal,true,rng.next(),through,weight)) continue;
-                const Ray inside={ray.o+ray.d*entry.t-entry.normal*eps,through};
-                Hit exit;
-                if(!intersect(inside,balls,2,eps,far_t,exit) || exit.mat!=Glass ||
-                   dot(exit.normal,through)<=0) continue;
-                Vec outside;
-                if(!glass_bounce(through,-exit.normal,false,rng.next(),outside,weight)) continue;
-                const Ray refracted={inside.o+through*exit.t+exit.normal*eps,outside};
-                Hit wood;
-                reached_wood=fabsf(outside.x)>.01f &&
-                    intersect(refracted,balls,2,eps,far_t,wood) && wood.mat==Timber && wood.normal.y>.99f;
+            const Ray refracted={inside.o+through*exit.t+exit.normal*eps,outside};
+            if(!intersect(refracted,balls,2,eps,far_t,slate) || slate.mat!=Felt || slate.normal.y<.99f) {
+                std::fputs("The moving glass ball failed to reveal the slate.\n",stderr);
+                return 1;
             }
-            if(!reached_wood) {
-                std::fputs("The glass entry and exit failed to refract a ray onto the rail.\n",stderr);
+            const Ray contact={{center.x,center.y,center.z},{0,-1,0}};
+            if(!intersect(contact,balls,2,eps,far_t,exit) || exit.mat!=Ball || exit.id!=glass_ball_slot ||
+               !intersect({contact.o+contact.d*exit.t+exit.normal*eps,contact.d},balls,2,eps,far_t,slate) ||
+               slate.mat!=Felt || slate.normal.y<.99f) {
+                std::fputs("The glass exit offset skipped the slate at the contact point.\n",stderr);
                 return 1;
             }
         }
@@ -420,8 +414,9 @@ int main() {
         constexpr float pitch=camera_pixel_width(1920,1080);
         constexpr Vec top_left=camera_plane(0,0,1920,1080,pitch);
         constexpr Vec bottom_right=camera_plane(1920,1080,1920,1080,pitch);
-        static_assert(top_left.x<-(table_nose_x+rail_width) && top_left.z<-(table_nose_z+rail_width));
-        static_assert(bottom_right.x>table_nose_x+rail_width && bottom_right.z>table_nose_z+rail_width);
+        constexpr float outer_x=table_nose_x+rail_width,outer_z=table_nose_z+rail_width;
+        static_assert(top_left.x<-outer_x && top_left.z<camera_screen_z({0,rail_top,-outer_z}));
+        static_assert(bottom_right.x>outer_x && bottom_right.z>camera_screen_z({0,rail_bottom,outer_z}));
         for(int side:{-1,1}) for(int column:{-1,0,1}) {
             const float x=column*pocket_x,z=side*(column?pocket_z:side_pocket_z);
             Hit catcher;
@@ -588,7 +583,8 @@ int main() {
             for(auto& value:positions) value=3;
             place_balls(balls,0,positions);
             Vec p;
-            const Vec off_center=camera_plane(512.5f,528.5f,1920,1080,camera_pixel_width(1920,1080));
+            const Vec off_center=camera_receiver(camera_guide(
+                camera_plane(512.5f,528.5f,1920,1080,camera_pixel_width(1920,1080)),2));
             if(anchor(0,0,1920,1080,balls,p) || !anchor(512,528,1920,1080,balls,p) ||
                p.x!=off_center.x || p.z!=off_center.z || !anchor(960,540,1920,1080,balls,p)) {
                 std::fputs("Felt pyramid admitted a rail or rejected the open slate.\n",stderr);

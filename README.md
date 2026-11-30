@@ -15,13 +15,11 @@ python3 physics.py outputs/first-look --seed 42 --fps 60 --frames 0 90
 
 `before.ppm` 是开球前，`after.ppm` 是 1.5 秒后。命令里的 `2` 选择带材质、点光源和矩形面光源的完整渲染路径；`8` 是每像素的采样数（spp）。提高 spp 可以减少颗粒，提高分辨率可以看清更多细节；两者都会增加渲染时间。
 
-完整材质场景采用随像素足迹衰减的程序高度场。台布和库边包布的交织纹、木轨和地板的木孔、袋衬的颗粒、刷纹金属以及墙面涂层会改变光照法线。球面保留号码与条带，木纹球和编织球的凹凸会随球滚动。近光侧木轨上的两条低托座支撑直径 110 mm 的玻璃镇纸，折射路径落在下面的木轨顶面。
+台布和库边包布的交织纹、木轨和地板的木孔、袋衬的颗粒、刷纹金属以及墙面涂层通过随像素足迹衰减的程序高度场改变光照法线。球面保留号码与条带，木纹球和编织球的凹凸随球滚动。木纹沿板材方向延伸，并按投影足迹衰减细木孔和凹凸。
 
-编译时可用 `-DACG_FLAT_SURFACES` 对照凹凸光照，用 `-DACG_NO_REFRACTION` 对照玻璃的镜面反射，用 `-DACG_NO_GLASS` 去掉镇纸。
+完整场景从俯视偏 12°，镜头对侧的袋口可见内壁。球阵里的 6 号球使用玻璃材质，沿模拟轨迹滚动。可用 `-DACG_FLAT_SURFACES` 对照凹凸光照，用 `-DACG_NO_REFRACTION` 对照玻璃的镜面反射。
 
-观察回放材质时用 1280×720、24 spp，渲染阶段设置 `ACG_LOCAL_SPP=64 ACG_BACKGROUND_SPP=10 ACG_LOCAL_SOBOL=1 ACG_RAIL_SOBOL=1 ACG_BVH=rebuild ACG_SAMPLE_SEED=6035729`。拍摄 1080p 细节图时使用 104 spp、球周 144 spp 和桌外 32 spp。凹凸场景通过完整路径计算台布光照。
-
-可在 stage 2 结合 `ACG_GLASS_SPP=352 ACG_RAIL_SOBOL=1` 提高玻璃轮廓和抗锯齿边界的采样预算，并对相机射线的前两次玻璃界面采样分层。木轨使用随板材方向延伸的不规则木纹，并按投影足迹衰减细木孔和凹凸。
+完整材质回放使用原生 1920×1080、30 FPS、180 帧。渲染阶段设置 `ACG_LOCAL_SPP=64 ACG_GLASS_SPP=256 ACG_BACKGROUND_SPP=10 ACG_LOCAL_SOBOL=1 ACG_RAIL_SOBOL=1 ACG_BVH=rebuild ACG_SAMPLE_SEED=6035729`，常规区域使用 24 spp。玻璃的采样预算随球在镜头里的投影移动。
 
 想看球滚动，可以安装 [Pillow](https://pillow.readthedocs.io/en/stable/installation/basic-installation.html) 后，生成一小段 WebP 动画，在浏览器里打开 `outputs/quick-replay/replay.webp`。每次使用一个新的输出目录。
 

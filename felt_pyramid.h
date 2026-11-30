@@ -9,6 +9,7 @@ using namespace acg_scene_detail;
 constexpr int pitch=8;
 constexpr Vec invalid={-1,0,0};
 constexpr float contact_pad=.085f;
+static constexpr bool clear_camera_segment=clear_slate_column(camera_height+camera_aperture);
 
 struct Grid {
     const Vec* values;
@@ -18,12 +19,14 @@ struct Grid {
 // Each node certifies a square extending one fine pitch in every direction.
 // Four certified corners therefore cover the full support of either level.
 ACG_HD inline bool anchor(int x,int y,int w,int h,const Balls& balls,Vec& p) {
-    if(!overhead_slate_clear) return false;
+    if constexpr(!clear_camera_segment) return false;
     const float metres_per_pixel=camera_pixel_width(w,h);
-    p=camera_plane(x+.5f,y+.5f,w,h,metres_per_pixel);
-    // Full pixel jitter, a conservative 4 mm thin-lens bound, and roundoff.
-    const float support=(pitch+.5f)*metres_per_pixel+.004f+4*eps;
-    if(fabsf(p.x)+support>=table_clear_x || fabsf(p.z)+support>=table_clear_z) return false;
+    const Ray ray=camera_guide(camera_plane(x+.5f,y+.5f,w,h,metres_per_pixel),2);
+    p=camera_receiver(ray);
+    // Bound the support at both endpoints of the camera segment.
+    const float support=((pitch+.5f)*metres_per_pixel+camera_aperture+4*eps)/camera_cos;
+    if(hi(fabsf(ray.o.x),fabsf(p.x))+support>=table_clear_x ||
+       hi(fabsf(ray.o.z),fabsf(p.z))+support>=table_clear_z) return false;
     for(const Vec c:balls.c)
         if(fabsf(c.x-p.x)<=support+contact_pad && fabsf(c.z-p.z)<=support+contact_pad) return false;
 

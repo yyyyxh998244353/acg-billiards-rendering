@@ -89,7 +89,7 @@ ACG_HD inline bool intersect_ball_bvh(const BallBVH &tree,const Balls &balls,Ray
             // sphere_t has a strict upper bound. Use the incoming limit here
             // so a later leaf can still win an exact-distance tie by slot.
             float t;
-            if(sphere_t(r,balls.c[tag],radius,t0,limit,t) &&
+            if(sphere_t(r,balls.c[tag],ball_surface_radius(tag),t0,limit,t) &&
                (t<best || (t==best && tag<slot))) { best=t; slot=tag; }
         }
         ++i;

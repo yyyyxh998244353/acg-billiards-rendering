@@ -54,7 +54,7 @@ def ball_roi(args, frame):
     pixels = set()
     radius = .11*scale
     for x, z in zip(coords[::2], coords[1::2]):
-        cx, cy = w/2 + scale*x, h/2 + scale*z
+        cx, cy = w/2 + scale*x, h/2 + scale*z*math.cos(math.radians(12))
         for row in range(max(0, math.floor(cy-radius)), min(h, math.ceil(cy+radius))):
             for col in range(max(0, math.floor(cx-radius)), min(w, math.ceil(cx+radius))):
                 if (col+.5-cx)**2 + (row+.5-cy)**2 <= radius**2:
