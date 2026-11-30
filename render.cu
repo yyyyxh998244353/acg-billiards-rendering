@@ -61,7 +61,7 @@ RENDER_HD inline RowSeed row_seed(int y,u32 sample_seed) {
 }
 
 struct Sampling {
-    int local_spp=0,background_spp=0,glass_spp=0;
+    int local_spp=0,background_spp=0,glass_spp=0,bed_spp=0;
     bool random_light=false;
     bool local_sobol=false,rail_sobol=false;
 };
@@ -147,13 +147,14 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,con
     const u32 path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
     const float footprint=camera_pixel_width(w,h);
     bool sobol=false;
-    if(sampling.local_spp || sampling.background_spp || sampling.rail_sobol || sampling.glass_spp) {
+    if(sampling.local_spp || sampling.background_spp || sampling.rail_sobol || sampling.glass_spp || sampling.bed_spp) {
         const Vec point=camera_plane(x+.5f,y+.5f,w,h,footprint);
         const Vec ball_point={point.x,0,point.z/camera_cos};
-        if(sampling.local_spp && near_ball_pixel(ball_point,*balls)) {
+        const bool near_ball=(sampling.local_spp || sampling.bed_spp) && near_ball_pixel(ball_point,*balls);
+        if(sampling.local_spp && near_ball) {
             spp=sampling.local_spp;
             sobol=sampling.local_sobol;
-        } else if(sampling.background_spp || sampling.rail_sobol) {
+        } else if(sampling.background_spp || sampling.rail_sobol || sampling.bed_spp) {
             const float guard=rail_width+.010f+.7072f*footprint/camera_cos;
             constexpr float rail_projection=(radius-rail_bottom)*(camera_sin/camera_cos);
             const float x=fabsf(point.x),z=fabsf(ball_point.z);
@@ -162,7 +163,19 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,con
             } else {
                 // Include the felt strip that receives the cushion shadow.
                 constexpr float bed_margin=.035f;
-                sobol=sampling.rail_sobol && (x>table_nose_x-bed_margin || z>table_nose_z-bed_margin);
+                const bool near_rail=x>table_nose_x-bed_margin || z>table_nose_z-bed_margin;
+                sobol=sampling.rail_sobol && near_rail;
+                if(sampling.bed_spp && !near_ball && !near_rail) {
+                    const float rounding=(float(w)+float(h))*0x1p-22f;
+                    const float support=camera_aperture+(.7072f+rounding)*footprint;
+                    const float bed_z=ball_point.z-radius*camera_sin/camera_cos;
+                    // Keep jittered primary rays clear of the cushions and balls.
+                    if(support<.02f && x+support<table_nose_x-bed_margin &&
+                       fabsf(bed_z)+support/camera_cos<table_nose_z-bed_margin) {
+                        spp=sampling.bed_spp;
+                        sobol=true;
+                    }
+                }
             }
         }
         if(sampling.glass_spp) {
@@ -408,6 +421,11 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("ACG_LOCAL_SOBOL and ACG_RANDOM_LIGHT are mutually exclusive");
     if(sampling.local_spp && (stage!=2 || poses!=1))
         throw std::runtime_error("The ball-neighborhood sampler requires single-pose stage 2");
+    if(const char* s=std::getenv("ACG_BED_SPP")) {
+        if(stage!=2 || poses!=1 || sampling.random_light || std::getenv("ACG_FELT_CACHE"))
+            throw std::runtime_error("ACG_BED_SPP requires single-pose stage 2 with low-discrepancy light and no felt cache");
+        sampling.bed_spp=integer(s,1,spp,"table-bed Sobol spp");
+    }
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
     if(felt_local && !felt_setting) throw std::runtime_error("ACG_FELT_LOCAL_SPP requires ACG_FELT_CACHE");

@@ -242,3 +242,9 @@ clang++ "${acg_flags[@]}" -fprofile-use="$acg_pgo_work/tilted.profdata" \
   -Werror=profile-instr-out-of-date -Werror=profile-instr-unprofiled \
   render.cu -o outputs/render_cpu_pgo
 ```
+
+## 台布中央的 Sobol 采样
+
+`ACG_BED_SPP` 为远离库边和球周的台布像素指定采样数，并对其首跳启用 Sobol。此选项用于单姿态 stage 2，要求低差异光源且关闭台布缓存。常规路径采样数仍由命令行指定。
+
+印花场景的原生 1080p 对照采用五个姿态、两个种子和独立种子的 1536 spp 参考。台布中央从常规 24 spp 切换到 `ACG_BED_SPP=16` 后，8 位 sRGB RMSE 从 0.9222 降至 0.6843。第 14、89 帧的两轮配对测试中，整帧耗时分别下降 8.98% 和 16.66%，采样区外的像素逐字节一致。原始记录在 `outputs/final-video/billiards-printed-bed/`。
