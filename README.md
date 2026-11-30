@@ -21,7 +21,7 @@ python3 physics.py outputs/first-look --seed 42 --fps 60 --frames 0 90
 
 观察回放材质时用 1280×720、24 spp，渲染阶段设置 `ACG_LOCAL_SPP=64 ACG_BACKGROUND_SPP=10 ACG_LOCAL_SOBOL=1 ACG_RAIL_SOBOL=1 ACG_BVH=rebuild ACG_SAMPLE_SEED=6035729`。拍摄 1080p 细节图时使用 104 spp、球周 144 spp 和桌外 32 spp。凹凸场景通过完整路径计算台布光照。
 
-可在 stage 2 设置 `ACG_GLASS_SPP=384`，只提高玻璃轮廓及抗锯齿边界的采样预算。木轨使用随板材方向延伸的不规则木纹，并按投影足迹衰减细木孔和凹凸。
+可在 stage 2 结合 `ACG_GLASS_SPP=352 ACG_RAIL_SOBOL=1` 提高玻璃轮廓和抗锯齿边界的采样预算，并对相机射线的前两次玻璃界面采样分层。木轨使用随板材方向延伸的不规则木纹，并按投影足迹衰减细木孔和凹凸。
 
 想看球滚动，可以安装 [Pillow](https://pillow.readthedocs.io/en/stable/installation/basic-installation.html) 后，生成一小段 WebP 动画，在浏览器里打开 `outputs/quick-replay/replay.webp`。每次使用一个新的输出目录。
 

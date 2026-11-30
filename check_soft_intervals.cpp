@@ -339,13 +339,13 @@ int main() {
                 Rng rng={hash32(seed)};
                 Vec through;
                 float weight;
-                if(!glass_bounce(ray.d,entry.normal,true,rng,through,weight)) continue;
+                if(!glass_bounce(ray.d,entry.normal,true,rng.next(),through,weight)) continue;
                 const Ray inside={ray.o+ray.d*entry.t-entry.normal*eps,through};
                 Hit exit;
                 if(!intersect(inside,balls,2,eps,far_t,exit) || exit.mat!=Glass ||
                    dot(exit.normal,through)<=0) continue;
                 Vec outside;
-                if(!glass_bounce(through,-exit.normal,false,rng,outside,weight)) continue;
+                if(!glass_bounce(through,-exit.normal,false,rng.next(),outside,weight)) continue;
                 const Ray refracted={inside.o+through*exit.t+exit.normal*eps,outside};
                 Hit wood;
                 reached_wood=fabsf(outside.x)>.01f &&

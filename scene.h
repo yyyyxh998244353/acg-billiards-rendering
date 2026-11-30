@@ -1598,13 +1598,13 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,co
     }
     return out;
 }
-ACG_HD inline bool glass_bounce(Vec d,Vec n,bool entering,Rng &rng,Vec &dir,float &weight) {
+ACG_HD inline bool glass_bounce(Vec d,Vec n,bool entering,float choice,Vec &dir,float &weight) {
     float eta=entering?1/1.52f:1.52f,ci=clamp(-dot(d,n),0,1);
     float ct2=1-eta*eta*(1-ci*ci),ct=sqrtf(hi(0,ct2)),R=1;
     if(ct2>0) {
         float rs=(eta*ci-ct)/(eta*ci+ct),rp=(ci-eta*ct)/(ci+eta*ct); R=.5f*(rs*rs+rp*rp);
     }
-    if(rng.next()<R) { dir=unit(d+n*(2*ci)); weight=1; return false; }
+    if(choice<R) { dir=unit(d+n*(2*ci)); weight=1; return false; }
     dir=unit(d*eta+n*(eta*ci-ct)); weight=eta*eta; return true;
 }
 template<FeltPass Pass>
@@ -1648,7 +1648,11 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
             wi=ray.d-geometric*(2*dot(ray.d,geometric));
 #else
             float w;
-            const bool transmit=glass_bounce(ray.d,geometric,front,rng,wi,w);
+            float choice=rng.next();
+            // A primary glass path has no lobe/direction draw before these interfaces.
+            if(first.sobol && (depth==0 || (depth==1 && inside)))
+                choice=primary_sobol(first,depth==0?Lobe:DirectionU);
+            const bool transmit=glass_bounce(ray.d,geometric,front,choice,wi,w);
             if(transmit) { inside=front; beta=beta*w; eta_scale/=w; }
 #endif
             delta=true;
