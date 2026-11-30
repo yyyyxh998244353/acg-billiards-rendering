@@ -61,7 +61,7 @@ RENDER_HD inline RowSeed row_seed(int y,u32 sample_seed) {
 }
 
 struct Sampling {
-    int local_spp=0,background_spp=0;
+    int local_spp=0,background_spp=0,glass_spp=0;
     bool random_light=false;
     bool local_sobol=false,rail_sobol=false;
 };
@@ -147,7 +147,7 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,con
     const u32 path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
     const float footprint=camera_pixel_width(w,h);
     bool sobol=false;
-    if(sampling.local_spp || sampling.background_spp || sampling.rail_sobol) {
+    if(sampling.local_spp || sampling.background_spp || sampling.rail_sobol || sampling.glass_spp) {
         const Vec point=camera_plane(x+.5f,y+.5f,w,h,footprint);
         if(sampling.local_spp && near_ball_pixel(point,*balls)) {
             spp=sampling.local_spp;
@@ -163,6 +163,13 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,con
                 constexpr float bed_margin=.035f;
                 sobol=sampling.rail_sobol && (x>table_nose_x-bed_margin || z>table_nose_z-bed_margin);
             }
+        }
+        if(sampling.glass_spp>spp) {
+            // Include float coordinate rounding at very large image dimensions.
+            const float rounding=(float(w)+float(h))*0x1p-22f;
+            const float support=glass_radius+.004f+(.7072f+rounding)*footprint;
+            const float dx=point.x-glass_center.x,dz=point.z-glass_center.z;
+            if(dx*dx+dz*dz<=support*support) spp=sampling.glass_spp;
         }
     }
     const u32 light_key=mix_bits(first^0x9e764389u);
@@ -378,6 +385,11 @@ int main(int argc, char** argv) try {
     const unsigned poses=sequence_mode?1:argc-7;
     Sampling sampling;
     if(const char* s=std::getenv("ACG_LOCAL_SPP")) sampling.local_spp=integer(s,spp,imax,"ball-neighborhood spp");
+    if(const char* s=std::getenv("ACG_GLASS_SPP")) {
+        if(stage!=2 || !acg_scene_detail::room_has_glass)
+            throw std::runtime_error("ACG_GLASS_SPP requires a stage 2 build with the glass prop");
+        sampling.glass_spp=integer(s,spp,imax,"glass-neighborhood spp");
+    }
     if(const char* s=std::getenv("ACG_BACKGROUND_SPP")) {
         if(stage!=2) throw std::runtime_error("ACG_BACKGROUND_SPP requires stage 2");
         sampling.background_spp=integer(s,1,spp,"background spp");

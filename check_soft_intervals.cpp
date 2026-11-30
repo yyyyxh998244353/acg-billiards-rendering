@@ -57,6 +57,23 @@ int main() {
         }
     }
     {
+        constexpr float x=.375f,z=-.625f,step=.0005f;
+        const Relief center=wood_band(x,z);
+        const float dx=(wood_band(x+step,z).height-wood_band(x-step,z).height)/(2*step);
+        const float dz=(wood_band(x,z+step).height-wood_band(x,z-step).height)/(2*step);
+        if(fabsf(center.gradient.x-dx)>.002f || fabsf(center.gradient.z-dz)>.002f) {
+            std::fputs("Rail relief failed to match its height field.\n",stderr);
+            return 1;
+        }
+        for(float along:{-.41f,0.f,.36f}) {
+            const Relief unresolved=rail_grain({along,rail_top,-.77f},.1f,{0,1,0});
+            if(unresolved.height!=.52f || dot(unresolved.gradient,unresolved.gradient)!=0) {
+                std::fputs("Unresolved rail grain failed to preserve its mean finish.\n",stderr);
+                return 1;
+            }
+        }
+    }
+    {
         const Vec up={0,1,0};
         const Relief near=cloth_weave({0,0,0},false,.5f*camera_pixel_width(640,360));
         const Relief coarse=cloth_weave({0,0,0},false,.010f);
@@ -435,9 +452,9 @@ int main() {
            !from_above(.064f,side_pocket_z+.020f,lining) ||
            lining.mat!=Leather || lining.normal.x>=0 || lining.normal.y<=0 ||
            !from_above(.4f,rail_z+rail_half_width-.004f,long_bevel) || long_bevel.mat!=Timber ||
-           long_bevel.normal.y<.70f || long_bevel.normal.z<.70f ||
+           long_bevel.id!=RailX || long_bevel.normal.y<.70f || long_bevel.normal.z<.70f ||
            !from_above(rail_x+rail_half_width-.004f,0,end_bevel) || end_bevel.mat!=Timber ||
-           end_bevel.normal.y<.70f || end_bevel.normal.x<.70f) {
+           end_bevel.id!=RailZ || end_bevel.normal.y<.70f || end_bevel.normal.x<.70f) {
             std::fputs("Pocket lining, clear cloth, or timber bevel is incorrect.\n",stderr);
             return 1;
         }

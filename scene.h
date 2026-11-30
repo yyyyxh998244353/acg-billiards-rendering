@@ -1123,16 +1123,46 @@ ACG_HD inline Relief cloth_weave(Vec p,bool end,float footprint,Vec normal={0,1,
     return {.62f*warp.height+.38f*weft.height,end?Vec{slope.z,slope.y,slope.x}:slope};
 }
 
-ACG_HD inline float rail_grain(Vec p,float footprint) {
-    // Longitudinal figure, narrow growth bands and finer vessel streaks.
-    const float bend=.005f*sinf(5*p.x+2*p.z)+.0015f*sinf(27*p.x+9*p.y);
-    const float cross=p.z+.4f*p.y+bend;
-    const float phase=274*cross+1.4f*sinf(109*cross+5*p.x);
-    const float latewood=.5f+.5f*sinf(phase);
-    const float rings=.375f+texture_band(465*footprint)*(latewood*latewood-.375f);
-    const float figure=texture_band(140*footprint)*sinf(17*p.x+85*cross)*sinf(47*cross-4*p.x);
-    const float pores=texture_band(800*footprint)*sinf(572*cross+7*p.x)*sinf(84*p.x+66*cross);
-    return clamp(.62f-.43f*rings+.13f*figure+.065f*pores,0,1);
+ACG_HD inline float wood_lattice(int along,int across) {
+    const uint32_t key=uint32_t(along)*0x9e3779b9u^uint32_t(across)*0x85ebca6bu;
+    return float(hash32(key)>>8)*0x1p-23f-1;
+}
+
+ACG_HD inline Relief wood_band(float along,float across) {
+    const int i=int(floorf(along)),j=int(floorf(across));
+    const float u=along-i,v=across-j;
+    const float a=wood_lattice(i,j),b=wood_lattice(i+1,j);
+    const float c=wood_lattice(i,j+1),d=wood_lattice(i+1,j+1);
+    const float x=u*u*(3-2*u),z=v*v*(3-2*v);
+    const float lower=a+(b-a)*x,upper=c+(d-c)*x;
+    return {lower+(upper-lower)*z,
+            {6*u*(1-u)*((b-a)*(1-z)+(d-c)*z),0,6*v*(1-v)*(upper-lower)}};
+}
+
+ACG_HD inline Relief rail_grain(Vec p,float footprint,Vec normal) {
+    // Thin, irregular latewood streaks follow a slower warp along the board.
+    const Relief warp=wood_band(3*p.x,14*p.z);
+    const float cross=p.z+.42f*p.y+.019f*warp.height;
+    const Vec cross_gradient={.057f*warp.gradient.x,.42f,1+.266f*warp.gradient.z};
+    const auto tangent_extent=[normal](Vec gradient) {
+        const Vec tangent=gradient-normal*dot(gradient,normal);
+        return fabsf(tangent.x)+fabsf(tangent.y)+fabsf(tangent.z);
+    };
+    const float along_extent=2*pi*footprint*tangent_extent({1,0,0});
+    const float cross_extent=2*pi*footprint*tangent_extent(cross_gradient);
+    const float figure_filter=texture_band(6*along_extent+47*cross_extent);
+    const float growth_filter=texture_band(16*along_extent+232*cross_extent);
+    const float pore_filter=texture_band(73*along_extent+660*cross_extent);
+    const Relief figure=figure_filter>0?wood_band(6*p.x,47*cross):Relief{};
+    const Relief growth=growth_filter>0?wood_band(16*p.x,232*cross):Relief{};
+    const Relief pores=pore_filter>0?wood_band(73*p.x,660*cross):Relief{};
+    const float across_slope=.00022f*232*growth_filter*growth.gradient.z+
+                             .000047f*660*pore_filter*pores.gradient.z;
+    const float along_slope=.00022f*16*growth_filter*growth.gradient.x+
+                            .000047f*73*pore_filter*pores.gradient.x;
+    const float tone=.52f+.16f*figure_filter*figure.height+
+                     .27f*growth_filter*growth.height+.09f*pore_filter*pores.height;
+    return {clamp(tone,0,1),cross_gradient*across_slope+Vec{along_slope,0,0}};
 }
 // Original bitmap digits, three columns by five rows, top row in high bits.
 ACG_HD inline unsigned glyph(int n) {
@@ -1274,12 +1304,12 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
         }
         case Timber: {
             const float joint=(fabsf(p.x)-rail_x)-(fabsf(p.z)-rail_z);
-            const bool end=joint>0;
+            const bool end=h.id==RailZ;
             const Vec wood=end?Vec{p.z+.27f,p.y,p.x}:p;
-            const Relief vessels=relief_wave(wood,{18,235,638},footprint,.00013f);
-            const Vec slope=end?Vec{vessels.gradient.z,vessels.gradient.y,vessels.gradient.x}:vessels.gradient;
-            Vec c=mix({.054f,.018f,.006f},{.322f,.141f,.055f},rail_grain(wood,footprint));
-            c=c*(.96f+.09f*vessels.height);
+            const Vec normal=end?Vec{h.normal.z,h.normal.y,h.normal.x}:h.normal;
+            const Relief figure=rail_grain(wood,footprint,normal);
+            const Vec slope=end?Vec{figure.gradient.z,figure.gradient.y,figure.gradient.x}:figure.gradient;
+            Vec c=mix({.046f,.016f,.006f},{.318f,.133f,.050f},figure.height);
             const float across=end?fabsf(p.x)-rail_x:fabsf(p.z)-rail_z;
             // A narrow dark inlay follows the grain along the outer edge.
             c=c*(1-.36f*hi(0,1-fabsf(across-.031f)/.0028f));
@@ -1294,7 +1324,7 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
                 if(has_sight && diamond<1 && pocket_distance2(p,pocket_at(p))>pocket_bound*pocket_bound)
                     c=mix(c,{.71f,.66f,.53f},clamp((1-diamond)*9,0,1));
             }
-            return varnish(c,.27f+.08f*vessels.height,slope);
+            return varnish(c,.24f+.14f*figure.height,slope);
         }
         case Brass:
         case Grille: {
