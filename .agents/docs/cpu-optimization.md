@@ -203,3 +203,42 @@ Apple M5 Pro 上使用原生成片配置（1920×1080、常规 24 spp、球周 6
 | 2 | 3861.921 | 3449.625 | 10.68% |
 
 两轮共六组 1080p PPM 逐字节一致。本机回放配置使用 `OMP_NUM_THREADS=15`。原始计时位于 `outputs/final-video/billiards-tilted-traversal/`。
+
+## 微倾回放的 Apple Clang PGO
+
+Apple M5 Pro 使用 Apple Clang 21 和 15 个 OpenMP 线程。基线与候选都以 `-O3` 编译。候选用 480×270 的第 7、44、120 帧训练，采样种子为 `9347211`。测试使用原生 1920×1080、采样种子 `6035729`、常规 24 spp、球周 64 spp、玻璃区 256 spp、桌外 10 spp。两轮反序运行以第 0 帧预热，计时统计第 14、89、179 帧，整帧耗时包含写盘。
+
+| 轮次 | 基线整帧 p50（ms） | PGO 整帧 p50（ms） | 配对耗时降幅 |
+|---|---:|---:|---:|
+| 1 | 3717.107 | 3358.986 | 8.91% |
+| 2 | 4128.033 | 3391.116 | 17.18% |
+
+八组原生 1080p PPM 逐字节一致。原始计时位于 `outputs/final-video/billiards-tilted-pgo/`。
+
+从仓库根目录用 Bash 构建经过训练的 CPU 渲染器。需安装 Xcode 工具链和 Homebrew 的 `libomp`。
+
+```bash
+set -euo pipefail
+acg_pgo_work=$(mktemp -d -t acg-tilted-pgo)
+trap 'rm -r -- "$acg_pgo_work"' EXIT
+acg_omp=$(brew --prefix libomp)
+acg_flags=(-O3 -std=c++17 -x c++ -Xpreprocessor -fopenmp
+  -I"$acg_omp/include" -L"$acg_omp/lib" -Wl,-rpath,"$acg_omp/lib" -lomp)
+clang++ "${acg_flags[@]}" -fprofile-generate="$acg_pgo_work/profiles" \
+  -fprofile-update=atomic render.cu -o "$acg_pgo_work/train"
+python3 physics.py "$acg_pgo_work/poses" --seed 42 --fps 30 --frames 7 44 120
+for acg_frame in 7 44 120; do
+  printf 'poses/frame_%06d.txt train-%04d.ppm\n' "$acg_frame" "$acg_frame"
+done > "$acg_pgo_work/frames.txt"
+env -u LLVM_PROFILE_FILE -u ACG_FELT_CACHE -u ACG_FELT_LOCAL_SPP -u ACG_INTERPOLATE \
+  -u ACG_RANDOM_LIGHT -u ACG_TIMING_ONLY \
+  OMP_WAIT_POLICY=PASSIVE OMP_DYNAMIC=FALSE OMP_NUM_THREADS=15 \
+  ACG_BVH=rebuild ACG_SAMPLE_SEED=9347211 ACG_LOCAL_SPP=64 ACG_LOCAL_SOBOL=1 \
+  ACG_RAIL_SOBOL=1 ACG_BACKGROUND_SPP=10 ACG_GLASS_SPP=256 \
+  "$acg_pgo_work/train" 2 480 270 24 --sequence 0 "$acg_pgo_work/frames.txt"
+xcrun llvm-profdata merge "$acg_pgo_work/profiles/"*.profraw -o "$acg_pgo_work/tilted.profdata"
+mkdir -p outputs
+clang++ "${acg_flags[@]}" -fprofile-use="$acg_pgo_work/tilted.profdata" \
+  -Werror=profile-instr-out-of-date -Werror=profile-instr-unprofiled \
+  render.cu -o outputs/render_cpu_pgo
+```
