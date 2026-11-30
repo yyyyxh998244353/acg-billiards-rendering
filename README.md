@@ -19,6 +19,8 @@ python3 physics.py outputs/first-look --seed 42 --fps 60 --frames 0 90
 
 完整场景从俯视偏 12°，镜头对侧的袋口可见内壁。球阵里的 6 号球使用玻璃材质，沿模拟轨迹滚动。可用 `-DACG_FLAT_SURFACES` 对照凹凸光照，用 `-DACG_NO_REFRACTION` 对照玻璃的镜面反射。
 
+Stage 2 的 13 个球带原创滚动印花，图案包括奶蛙梗的大眼、像素幽灵、煎蛋、鲨鱼笑脸、土星和骰子。母球和黑八用经典球面，第 6 号球用玻璃材质。
+
 完整材质回放使用原生 1920×1080、30 FPS、180 帧。渲染阶段设置 `ACG_LOCAL_SPP=64 ACG_GLASS_SPP=256 ACG_BACKGROUND_SPP=10 ACG_LOCAL_SOBOL=1 ACG_RAIL_SOBOL=1 ACG_BVH=rebuild ACG_SAMPLE_SEED=6035729`，常规区域使用 24 spp。玻璃的采样预算随球在镜头里的投影移动。
 
 想看球滚动，可以安装 [Pillow](https://pillow.readthedocs.io/en/stable/installation/basic-installation.html) 后，生成一小段 WebP 动画，在浏览器里打开 `outputs/quick-replay/replay.webp`。每次使用一个新的输出目录。

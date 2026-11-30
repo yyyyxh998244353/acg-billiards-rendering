@@ -57,6 +57,18 @@ int main() {
         }
     }
     {
+        float positions[32]{};
+        positions[16]=table_nose_x*.5f+2*1.732051f*radius;
+        Balls balls{};
+        place_balls(balls,0,positions);
+        const Vec normal=ball_local<true>({0,1,0},8,balls.c[8],0);
+        const Hit hit={1,normal,Ball,8};
+        if(peak(material(hit,balls.c[8]+normal*radius,balls,0,2).diffuse)>.08f) {
+            std::fputs("The physical eight ball lost its classic black finish.\n",stderr);
+            return 1;
+        }
+    }
+    {
         constexpr float x=.375f,z=-.625f,step=.0005f;
         const Relief center=wood_band(x,z);
         const float dx=(wood_band(x+step,z).height-wood_band(x-step,z).height)/(2*step);

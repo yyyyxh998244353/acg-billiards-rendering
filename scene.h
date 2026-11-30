@@ -29,6 +29,7 @@ constexpr float pi = 3.14159265358979323846f;
 constexpr float radius = .028575f; // metres; world Y is up
 constexpr float eps = .000012f;
 constexpr float far_t = 1.e19f;
+constexpr float camera_sin=.207911691f,camera_cos=.978147601f; // 12 degrees from overhead.
 
 ACG_HD constexpr Vec grey(float a) { return {a,a,a}; }
 ACG_HD constexpr Vec operator+(Vec a, Vec b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
@@ -455,6 +456,7 @@ struct Balls {
     Vec c[16];
     Box box;
     const BallBVH* tree=nullptr;
+    bool from_snapshot=false;
 #ifdef ACG_PACKED_ROOM
     const PackedBalls* packed=nullptr;
 #endif
@@ -463,6 +465,7 @@ ACG_HD inline void place_balls(Balls &balls,float t,const float *positions) {
 #ifdef ACG_PACKED_ROOM
     balls.packed=nullptr;
 #endif
+    balls.from_snapshot=positions!=nullptr;
     if(positions) {
         for(int i=0;i<16;++i) {
             Vec p={positions[2*i],radius,positions[2*i+1]};
@@ -1182,6 +1185,24 @@ ACG_HD inline Vec ball_local(Vec n,int slot,Vec center,float t) {
         return rotate(rotate(n,{0,1,0},yaw),{1,0,0},pitch);
     }
 }
+
+ACG_HD inline Vec print_normal(Vec normal,int slot,const Balls& balls,float t) {
+    if(balls.from_snapshot) {
+        // Slot-indexed row and column matching physics.py's rack().
+        constexpr int row[]={0,0,4,2,1,3,4,3,2,3,4,1,4,3,2,4};
+        constexpr int column[]={0,0,0,0,1,1,2,3,1,0,3,0,4,2,2,1};
+        const Vec origin={table_nose_x*.5f+1.732051f*radius*row[slot],radius,radius*(2*column[slot]-row[slot])};
+        return unroll(normal,balls.c[slot]-origin);
+    }
+    int row,column;
+    Vec delta=balls.c[slot]-resting(slot,row,column);
+    if(t>3.97f && (slot==1 || slot==7 || slot==12)) {
+        const Vec late=Vec{slot==1?-.108f:.093f,0,.032f}*ease_out((t-3.97f)/1.45f);
+        normal=unroll(normal,late);
+        delta=delta-late;
+    }
+    return unroll(normal,delta);
+}
 ACG_HD inline Vec enamel(int num,Vec n,Vec body) {
     if(num==0)
         return hi(fabsf(n.x),hi(fabsf(n.y),fabsf(n.z)))>.994f?Vec{.48f,.046f,.041f}:body;
@@ -1199,6 +1220,8 @@ ACG_HD inline Vec enamel(int num,Vec n,Vec body) {
     }
     return c;
 }
+
+#include "ball_prints.h"
 
 ACG_HD inline float marble_vein(float phase,float footprint) {
     float vein=1-fabsf(sinf(phase));
@@ -1224,7 +1247,11 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
     }
     switch(h.mat) {
         case Ball: {
-            const int num=number_for(h.id);
+            const int num=stage==2 && balls.from_snapshot?h.id:number_for(h.id);
+            if(stage==2 && num!=0 && num!=8 && h.id!=glass_ball_slot) {
+                const Vec rolling=print_normal(h.normal,h.id,balls,t);
+                return varnish(printed_enamel(num,rolling,ball_footprint),.23f);
+            }
             const Vec n=ball_local(h.normal,h.id,balls.c[h.id],t);
             const float polish=relief_wave(n,{31,46,13},ball_footprint,0,n).height;
             if(num==2) {
@@ -1685,7 +1712,6 @@ ACG_HD constexpr Vec camera_plane(float x,float y,int w,int h,float pitch) {
     return {(x-.5f*w)*pitch,0,(y-.5f*h)*pitch};
 }
 
-constexpr float camera_sin=.207911691f,camera_cos=.978147601f; // 12 degrees from overhead.
 constexpr float camera_aperture=.004f;
 ACG_HD constexpr float camera_screen_z(Vec p) {
     return camera_cos*p.z-camera_sin*(p.y-radius);
