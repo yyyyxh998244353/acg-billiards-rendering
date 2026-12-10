@@ -2633,6 +2633,58 @@ int main() {
                         }
                     }
                 }
+                // Round 17 SVGF checks: fast_exp2_neg4_biased parity + prev_flat_z_ depth-jump invalidation + dirty-span Pass 3.
+                {
+#ifdef ACG_SVGF_NEON
+                    const float xs[8]={0.f,0.01f,0.75f,2.5f,8.25f,15.9f,16.01f,qnan};
+                    for(int k=0;k<8;k+=4) {
+                        const float32x4_t xv={xs[k],xs[k+1],xs[k+2],xs[k+3]};
+                        const float32x4_t yv=vmulq_n_f32(xv,1.4426950408889634f);
+                        const float32x4_t r124=acg_svgf::fast_exp2_neg4_biased<124>(yv);
+                        const float32x4_t r123=acg_svgf::fast_exp2_neg4_biased<123>(yv);
+                        alignas(16) float a124[4], a123[4];
+                        vst1q_f32(a124,r124); vst1q_f32(a123,r123);
+                        for(int j=0;j<4;++j) {
+                            const float ref=acg_svgf::fast_exp_neg(xs[k+j]);
+                            if(std::fabs(a124[j]-0.125f*ref)>1.e-6f || std::fabs(a123[j]-0.0625f*ref)>1.e-6f) {
+                                std::fprintf(stderr,"fast_exp2_neg4_biased mismatch at x=%g\n",xs[k+j]);
+                                return 1;
+                            }
+                        }
+                    }
+#endif
+                    // Verify prev_flat_z_ rejects temporal reuse when a flat mesh shifts depth with identical normal.
+                    const int sw=24, sh=16;
+                    acg_svgf::FilterState st;
+                    st.reset(sw,sh);
+                    std::vector<float> rgb(size_t(sw)*sh*3,0.4f);
+                    std::vector<acg_svgf::GBufferPixel> gb(size_t(sw)*sh);
+                    float bdx[16]{}, bdy[16]{};
+                    for(auto& g:gb) { g.ny=1.f; g.depth=2.0f; g.ar=g.ag=g.ab=0.5f; g.mesh_id=0; g.demodulate=1; }
+                    st.process(rgb.data(),gb.data(),bdx,bdy,2,4,3);
+                    // Frame 1 at identical depth must accept 100% (hits 4-wide NEON Pass 2 path).
+                    std::fill(rgb.begin(),rgb.end(),0.42f);
+                    rgb[0]=qnan; rgb[1]=pinf; rgb[2]=-1.f;
+                    const auto s_same=st.process(rgb.data(),gb.data(),bdx,bdy,2,4,3);
+                    if(s_same.accept_rate<0.99) {
+                        std::fprintf(stderr,"SVGF flat same-depth accept_rate too low: %.4f\n",s_same.accept_rate);
+                        return 1;
+                    }
+                    // Frame 2 with depth shifted by +0.5 m (same normal!) must reject 100%.
+                    for(auto& g:gb) g.depth=2.5f;
+                    std::fill(rgb.begin(),rgb.end(),0.5f);
+                    const auto s_jump=st.process(rgb.data(),gb.data(),bdx,bdy,2,4,3);
+                    if(s_jump.accept_rate>0.0) {
+                        std::fprintf(stderr,"SVGF prev_flat_z_ depth-jump failed to reject: accept_rate=%.4f\n",s_jump.accept_rate);
+                        return 1;
+                    }
+                    for(float v:rgb) {
+                        if(!std::isfinite(v)) {
+                            std::fprintf(stderr,"SVGF produced non-finite output after NaN/Inf/negative input\n");
+                            return 1;
+                        }
+                    }
+                }
             }
         }
     }

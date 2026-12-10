@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 #if defined(_MSC_VER) && !defined(__CUDACC__)
@@ -116,6 +117,30 @@ inline float32x4_t fast_exp_neg4(float32x4_t x) {
     return vbslq_f32(valid, res, zero);
 }
 
+// Evaluates 2^(Bias - 127) * 2^(-y) for y >= 0 (returns 0 for y >= 16 * log2(e) or NaN).
+// Folding kw = 0.125 (Bias=124) and kw = 0.0625 (Bias=123) into IEEE-754 exponent bits
+// eliminates both per-tap log2(e) scaling and per-tap kernel-weight multiplication.
+template<int Bias>
+inline float32x4_t fast_exp2_neg4_biased(float32x4_t y) {
+    const float32x4_t zero = vdupq_n_f32(0.f);
+    const uint32x4_t valid = vcltq_f32(y, vdupq_n_f32(23.08312065f));
+    const float32x4_t yc = vminnmq_f32(y, vdupq_n_f32(23.08f));
+    const int32x4_t k = vcvtq_s32_f32(yc);
+    const float32x4_t f = vsubq_f32(yc, vcvtq_f32_s32(k));
+    const float32x4_t f2 = vmulq_f32(f, f);
+    const float32x4_t p01 = vfmaq_f32(vdupq_n_f32(1.0f), f, vdupq_n_f32(-0.69314718f));
+    const float32x4_t p23 = vfmaq_f32(vdupq_n_f32(0.24022651f), f, vdupq_n_f32(-0.05550411f));
+    const float32x4_t p = vfmaq_f32(p01, f2, vfmaq_f32(p23, f2, vdupq_n_f32(0.00842478f)));
+    const uint32x4_t exp_bits = vshlq_n_u32(vreinterpretq_u32_s32(vsubq_s32(vdupq_n_s32(Bias), k)), 23);
+    const float32x4_t res = vmulq_f32(p, vreinterpretq_f32_u32(exp_bits));
+    return vbslq_f32(valid, res, zero);
+}
+
+inline float32x4_t safe_div4(float32x4_t v, float32x4_t a) {
+    const uint32x4_t ok = vcgtq_f32(a, vdupq_n_f32(1.e-4f));
+    return vbslq_f32(ok, vdivq_f32(v, vbslq_f32(ok, a, vdupq_n_f32(1.f))), v);
+}
+
 inline float32x4_t pow128_4(float32x4_t x) {
     float32x4_t v = vminnmq_f32(vmaxnmq_f32(x, vdupq_n_f32(0.f)), vdupq_n_f32(1.f));
     v = vmulq_f32(v, v);
@@ -141,7 +166,7 @@ public:
         has_prev_ = false;
         prev_flat_mask_ = 0u;
         for (int m = 0; m < 32; ++m) {
-            prev_flat_nx_[m] = prev_flat_ny_[m] = prev_flat_nz_[m] = 0.f;
+            prev_flat_z_[m] = prev_flat_nx_[m] = prev_flat_ny_[m] = prev_flat_nz_[m] = 0.f;
         }
         grad_z_.resize(n);
         irrad_.resize(n);
@@ -155,6 +180,8 @@ public:
         mesh_id_.resize(n);
         flags_.resize(n);
         next_hist_.resize(n);
+        row_p3_min_.resize(static_cast<size_t>(h));
+        row_p3_max_.resize(static_cast<size_t>(h));
     }
 
     // Filter one frame in place: `linear_rgb` holds raw linear HDR RGB (length 3*w*h) on entry
@@ -198,7 +225,100 @@ public:
 #endif
             for (int y = 0; y < h; ++y) {
                 const size_t row_off = static_cast<size_t>(y) * w;
-                for (int x = 0; x < w; ++x) {
+                int x = 0;
+#ifdef ACG_SVGF_NEON
+                const float32x4_t zero_v = vdupq_n_f32(0.f);
+                const float32x4_t inf_v = vdupq_n_f32(std::numeric_limits<float>::infinity());
+                for (; x + 3 < w; x += 4) {
+                    const size_t i = row_off + x;
+                    const GBufferPixel& g0 = gbuf[i + 0];
+                    const GBufferPixel& g1 = gbuf[i + 1];
+                    const GBufferPixel& g2 = gbuf[i + 2];
+                    const GBufferPixel& g3 = gbuf[i + 3];
+                    const float32x4x3_t rgb = vld3q_f32(linear_rgb + 3 * i);
+                    float32x4_t rv = vbslq_f32(vcltq_f32(vabsq_f32(rgb.val[0]), inf_v), vmaxnmq_f32(zero_v, rgb.val[0]), zero_v);
+                    float32x4_t gv = vbslq_f32(vcltq_f32(vabsq_f32(rgb.val[1]), inf_v), vmaxnmq_f32(zero_v, rgb.val[1]), zero_v);
+                    float32x4_t bv = vbslq_f32(vcltq_f32(vabsq_f32(rgb.val[2]), inf_v), vmaxnmq_f32(zero_v, rgb.val[2]), zero_v);
+                    const int dsum = g0.demodulate + g1.demodulate + g2.demodulate + g3.demodulate;
+                    if (dsum == 4) {
+                        const float32x4_t ar = {g0.ar, g1.ar, g2.ar, g3.ar};
+                        const float32x4_t ag = {g0.ag, g1.ag, g2.ag, g3.ag};
+                        const float32x4_t ab = {g0.ab, g1.ab, g2.ab, g3.ab};
+                        rv = safe_div4(rv, ar);
+                        gv = safe_div4(gv, ag);
+                        bv = safe_div4(bv, ab);
+                    } else if (dsum > 0) {
+                        const float32x4_t ar = {g0.demodulate ? g0.ar : 1.f, g1.demodulate ? g1.ar : 1.f,
+                                                g2.demodulate ? g2.ar : 1.f, g3.demodulate ? g3.ar : 1.f};
+                        const float32x4_t ag = {g0.demodulate ? g0.ag : 1.f, g1.demodulate ? g1.ag : 1.f,
+                                                g2.demodulate ? g2.ag : 1.f, g3.demodulate ? g3.ag : 1.f};
+                        const float32x4_t ab = {g0.demodulate ? g0.ab : 1.f, g1.demodulate ? g1.ab : 1.f,
+                                                g2.demodulate ? g2.ab : 1.f, g3.demodulate ? g3.ab : 1.f};
+                        rv = safe_div4(rv, ar);
+                        gv = safe_div4(gv, ag);
+                        bv = safe_div4(bv, ab);
+                    }
+                    const float32x4_t lv = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(rv, 0.2126f), gv, 0.7152f), bv, 0.0722f);
+                    const float32x4x4_t ir4 = {{rv, gv, bv, lv}};
+                    vst4q_f32(&irrad_[i].r, ir4);
+
+                    const float32x4_t gv0 = vld1q_f32(&g0.nx);
+                    const float32x4_t gv1 = vld1q_f32(&g1.nx);
+                    const float32x4_t gv2 = vld1q_f32(&g2.nx);
+                    const float32x4_t gv3 = vld1q_f32(&g3.nx);
+                    vst1q_f32(&geom_[i + 0].nx, gv0);
+                    vst1q_f32(&geom_[i + 1].nx, gv1);
+                    vst1q_f32(&geom_[i + 2].nx, gv2);
+                    vst1q_f32(&geom_[i + 3].nx, gv3);
+                    mesh_id_[i + 0] = g0.mesh_id;
+                    mesh_id_[i + 1] = g1.mesh_id;
+                    mesh_id_[i + 2] = g2.mesh_id;
+                    mesh_id_[i + 3] = g3.mesh_id;
+                    flags_[i + 0] = static_cast<std::uint8_t>((g0.demodulate ? 1u : 0u) | (g0.is_glass ? 2u : 0u));
+                    flags_[i + 1] = static_cast<std::uint8_t>((g1.demodulate ? 1u : 0u) | (g1.is_glass ? 2u : 0u));
+                    flags_[i + 2] = static_cast<std::uint8_t>((g2.demodulate ? 1u : 0u) | (g2.is_glass ? 2u : 0u));
+                    flags_[i + 3] = static_cast<std::uint8_t>((g3.demodulate ? 1u : 0u) | (g3.is_glass ? 2u : 0u));
+
+                    const std::int16_t m0 = g0.mesh_id;
+                    if (m0 >= 0 && m0 < 32 && g1.mesh_id == m0 && g2.mesh_id == m0 && g3.mesh_id == m0 &&
+                        (((l_seen & ~l_invalid) >> m0) & 1u) != 0u) {
+                        const float32x4_t ref_g = {l_nx[m0], l_ny[m0], l_nz[m0], l_z[m0]};
+                        const uint32x4_t eq = vandq_u32(
+                            vandq_u32(vceqq_f32(gv0, ref_g), vceqq_f32(gv1, ref_g)),
+                            vandq_u32(vceqq_f32(gv2, ref_g), vceqq_f32(gv3, ref_g)));
+                        if (vminvq_u32(eq) == 0u) l_invalid |= (1u << m0);
+                    } else {
+                        for (int k = 0; k < 4; ++k) {
+                            const GBufferPixel& g = gbuf[i + k];
+                            if (g.mesh_id >= 0 && g.mesh_id < 32) {
+                                const int m = g.mesh_id;
+                                const std::uint32_t bit = 1u << m;
+                                if (!(l_invalid & bit)) {
+                                    if (!std::isfinite(g.depth) || !std::isfinite(g.nx) ||
+                                        !std::isfinite(g.ny) || !std::isfinite(g.nz)) {
+                                        l_invalid |= bit;
+                                    } else if (!(l_seen & bit)) {
+                                        const float n2 = g.nx * g.nx + g.ny * g.ny + g.nz * g.nz;
+                                        if (n2 < 0.9999f || n2 > 1.0001f) {
+                                            l_invalid |= bit;
+                                        } else {
+                                            l_seen |= bit;
+                                            l_z[m] = g.depth;
+                                            l_nx[m] = g.nx;
+                                            l_ny[m] = g.ny;
+                                            l_nz[m] = g.nz;
+                                        }
+                                    } else if (g.depth != l_z[m] || g.nx != l_nx[m] ||
+                                               g.ny != l_ny[m] || g.nz != l_nz[m]) {
+                                        l_invalid |= bit;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
+                for (; x < w; ++x) {
                     const size_t i = row_off + x;
                     const GBufferPixel& g = gbuf[i];
                     const float r = std::isfinite(linear_rgb[3 * i + 0]) ? std::max(0.f, linear_rgb[3 * i + 0]) : 0.f;
@@ -269,7 +389,8 @@ public:
                 std::uint32_t same_n = 0u;
                 for (std::uint32_t bits = flat_mask & prev_flat_mask_; bits; bits &= bits - 1u) {
                     const int m = ctz32(bits);
-                    if (g_nx[m] == prev_flat_nx_[m] && g_ny[m] == prev_flat_ny_[m] &&
+                    if (g_z[m] == prev_flat_z_[m] &&
+                        g_nx[m] == prev_flat_nx_[m] && g_ny[m] == prev_flat_ny_[m] &&
                         g_nz[m] == prev_flat_nz_[m]) {
                         same_n |= (1u << m);
                     }
@@ -287,6 +408,7 @@ public:
             for (int y = 0; y < h; ++y) {
                 const bool inner_y = (y > 0 && y + 1 < h);
                 const size_t row_off = static_cast<size_t>(y) * w;
+                int p3_min = w, p3_max = -1;
 #ifdef ACG_SVGF_NEON
                 // Sliding 3-column running sums for uniform-3x3 variance clamp (3 loads/px instead of 9).
                 float32x4_t cs1_0 = vdupq_n_f32(0.f), cs1_1 = vdupq_n_f32(0.f), cs1_2 = vdupq_n_f32(0.f);
@@ -302,10 +424,170 @@ public:
                     o1 = vaddq_f32(vaddq_f32(a, b), c);
                     o2 = vfmaq_f32(vfmaq_f32(vmulq_f32(a, a), b, b), c, c);
                 };
+                // 4-column sliding vertical sums for 4-wide NEON Pass 2 fast path (0.75 vld4q/px).
+                float32x4_t vp1r = vdupq_n_f32(0.f), vp1g = vdupq_n_f32(0.f), vp1b = vdupq_n_f32(0.f);
+                float32x4_t vp2r = vdupq_n_f32(0.f), vp2g = vdupq_n_f32(0.f), vp2b = vdupq_n_f32(0.f);
+                float32x4_t vc1r = vdupq_n_f32(0.f), vc1g = vdupq_n_f32(0.f), vc1b = vdupq_n_f32(0.f);
+                float32x4_t vc2r = vdupq_n_f32(0.f), vc2g = vdupq_n_f32(0.f), vc2b = vdupq_n_f32(0.f);
+                float32x4_t vn1r = vdupq_n_f32(0.f), vn1g = vdupq_n_f32(0.f), vn1b = vdupq_n_f32(0.f);
+                float32x4_t vn2r = vdupq_n_f32(0.f), vn2g = vdupq_n_f32(0.f), vn2b = vdupq_n_f32(0.f);
+                float32x4x4_t cur_ir_c4{}, nxt_ir_c4{};
+                int vec_win_x = -10;
+                auto load_col4 = [&](int cx,
+                                     float32x4_t& s1r, float32x4_t& s1g, float32x4_t& s1b,
+                                     float32x4_t& s2r, float32x4_t& s2g, float32x4_t& s2b,
+                                     float32x4x4_t& mid_out) {
+                    const float32x4x4_t a = vld4q_f32(&ir_r0[cx].r);
+                    const float32x4x4_t b = vld4q_f32(&ir_r1[cx].r);
+                    const float32x4x4_t c = vld4q_f32(&ir_r2[cx].r);
+                    mid_out = b;
+                    s1r = vaddq_f32(vaddq_f32(a.val[0], b.val[0]), c.val[0]);
+                    s1g = vaddq_f32(vaddq_f32(a.val[1], b.val[1]), c.val[1]);
+                    s1b = vaddq_f32(vaddq_f32(a.val[2], b.val[2]), c.val[2]);
+                    s2r = vfmaq_f32(vfmaq_f32(vmulq_f32(a.val[0], a.val[0]), b.val[0], b.val[0]), c.val[0], c.val[0]);
+                    s2g = vfmaq_f32(vfmaq_f32(vmulq_f32(a.val[1], a.val[1]), b.val[1], b.val[1]), c.val[1], c.val[1]);
+                    s2b = vfmaq_f32(vfmaq_f32(vmulq_f32(a.val[2], a.val[2]), b.val[2], b.val[2]), c.val[2], c.val[2]);
+                };
 #endif
                 for (int x = 0; x < w; ++x) {
                     const size_t i = row_off + x;
                     const std::int16_t mid = mids_all[i];
+#ifdef ACG_SVGF_NEON
+                    // 4-wide NEON Pass 2 fast path: certified flat static uniform-3x3 non-glass with valid history.
+                    // Because fast_reproj_mask certifies constant depth+normal across both frames, prev_geoms is unread.
+                    if (inner_y && has_prev_ && clamp_history && x > 0 && x + 7 < w &&
+                        mid >= 0 && mid < 32 && (((fast_reproj_mask >> mid) & 1u) != 0u)) {
+                        std::uint32_t f4;
+                        std::memcpy(&f4, flags_.data() + i, sizeof(f4));
+                        if ((f4 & 0x02020202u) == 0u) {
+                            const std::uint64_t m4 =
+                                static_cast<std::uint64_t>(static_cast<std::uint16_t>(mid)) * 0x0001000100010001ull;
+                            auto eq4_cur = [&](size_t j) -> std::uint64_t {
+                                std::uint64_t v;
+                                std::memcpy(&v, mids_all + j, sizeof(v));
+                                return v ^ m4;
+                            };
+                            auto eq4_prev = [&](size_t j) -> std::uint64_t {
+                                std::uint64_t v;
+                                std::memcpy(&v, prev_mids + j, sizeof(v));
+                                return v ^ m4;
+                            };
+                            const std::uint64_t mdiff =
+                                eq4_prev(i) |
+                                eq4_cur(i - w - 1) | eq4_cur(i - w + 1) |
+                                eq4_cur(i - 1)     | eq4_cur(i + 1)     |
+                                eq4_cur(i + w - 1) | eq4_cur(i + w + 1);
+                            if (mdiff == 0ull) {
+                                const HistoryPixel& h0 = prev_hist_[i + 0];
+                                const HistoryPixel& h1 = prev_hist_[i + 1];
+                                const HistoryPixel& h2 = prev_hist_[i + 2];
+                                const HistoryPixel& h3 = prev_hist_[i + 3];
+                                if (h0.history_len > 0.f && h1.history_len > 0.f &&
+                                    h2.history_len > 0.f && h3.history_len > 0.f) {
+                                    const float32x4_t zero_v = vdupq_n_f32(0.f);
+                                    const float32x4_t one_v = vdupq_n_f32(1.f);
+                                    vst1q_f32(grad_z_.data() + i, zero_v);
+                                    const std::uint32_t f4_u = f4 | 0x08080808u;
+                                    std::memcpy(flags_.data() + i, &f4_u, sizeof(f4_u));
+
+                                    if (vec_win_x == x - 4) {
+                                        vp1r = vc1r; vp1g = vc1g; vp1b = vc1b;
+                                        vp2r = vc2r; vp2g = vc2g; vp2b = vc2b;
+                                        vc1r = vn1r; vc1g = vn1g; vc1b = vn1b;
+                                        vc2r = vn2r; vc2g = vn2g; vc2b = vn2b;
+                                        cur_ir_c4 = nxt_ir_c4;
+                                        load_col4(x + 4, vn1r, vn1g, vn1b, vn2r, vn2g, vn2b, nxt_ir_c4);
+                                    } else {
+                                        float32x4_t c1_m1, c2_m1;
+                                        load_col(x - 1, c1_m1, c2_m1);
+                                        vp1r = vdupq_n_f32(vgetq_lane_f32(c1_m1, 0));
+                                        vp1g = vdupq_n_f32(vgetq_lane_f32(c1_m1, 1));
+                                        vp1b = vdupq_n_f32(vgetq_lane_f32(c1_m1, 2));
+                                        vp2r = vdupq_n_f32(vgetq_lane_f32(c2_m1, 0));
+                                        vp2g = vdupq_n_f32(vgetq_lane_f32(c2_m1, 1));
+                                        vp2b = vdupq_n_f32(vgetq_lane_f32(c2_m1, 2));
+                                        load_col4(x, vc1r, vc1g, vc1b, vc2r, vc2g, vc2b, cur_ir_c4);
+                                        load_col4(x + 4, vn1r, vn1g, vn1b, vn2r, vn2g, vn2b, nxt_ir_c4);
+                                    }
+                                    vec_win_x = x;
+
+                                    const float32x4_t s1r = vaddq_f32(vaddq_f32(vextq_f32(vp1r, vc1r, 3), vc1r), vextq_f32(vc1r, vn1r, 1));
+                                    const float32x4_t s1g = vaddq_f32(vaddq_f32(vextq_f32(vp1g, vc1g, 3), vc1g), vextq_f32(vc1g, vn1g, 1));
+                                    const float32x4_t s1b = vaddq_f32(vaddq_f32(vextq_f32(vp1b, vc1b, 3), vc1b), vextq_f32(vc1b, vn1b, 1));
+                                    const float32x4_t s2r = vaddq_f32(vaddq_f32(vextq_f32(vp2r, vc2r, 3), vc2r), vextq_f32(vc2r, vn2r, 1));
+                                    const float32x4_t s2g = vaddq_f32(vaddq_f32(vextq_f32(vp2g, vc2g, 3), vc2g), vextq_f32(vc2g, vn2g, 1));
+                                    const float32x4_t s2b = vaddq_f32(vaddq_f32(vextq_f32(vp2b, vc2b, 3), vc2b), vextq_f32(vc2b, vn2b, 1));
+
+                                    const float32x4_t inv9 = vdupq_n_f32(1.f / 9.f);
+                                    const float32x4_t mr = vmulq_f32(s1r, inv9);
+                                    const float32x4_t mg = vmulq_f32(s1g, inv9);
+                                    const float32x4_t mb = vmulq_f32(s1b, inv9);
+                                    const float32x4_t sigr = vmulq_n_f32(vsqrtq_f32(vmaxnmq_f32(zero_v, vfmsq_f32(vmulq_f32(s2r, inv9), mr, mr))), 1.5f);
+                                    const float32x4_t sigg = vmulq_n_f32(vsqrtq_f32(vmaxnmq_f32(zero_v, vfmsq_f32(vmulq_f32(s2g, inv9), mg, mg))), 1.5f);
+                                    const float32x4_t sigb = vmulq_n_f32(vsqrtq_f32(vmaxnmq_f32(zero_v, vfmsq_f32(vmulq_f32(s2b, inv9), mb, mb))), 1.5f);
+
+                                    float32x4_t pr4 = {h0.r, h1.r, h2.r, h3.r};
+                                    float32x4_t pg4 = {h0.g, h1.g, h2.g, h3.g};
+                                    float32x4_t pb4 = {h0.b, h1.b, h2.b, h3.b};
+                                    float32x4_t pm1 = {h0.m1, h1.m1, h2.m1, h3.m1};
+                                    float32x4_t pm2 = {h0.m2, h1.m2, h2.m2, h3.m2};
+                                    const float32x4_t plen = {h0.history_len, h1.history_len, h2.history_len, h3.history_len};
+
+                                    const float32x4_t clr = vminnmq_f32(vmaxnmq_f32(pr4, vsubq_f32(mr, sigr)), vaddq_f32(mr, sigr));
+                                    const float32x4_t clg = vminnmq_f32(vmaxnmq_f32(pg4, vsubq_f32(mg, sigg)), vaddq_f32(mg, sigg));
+                                    const float32x4_t clb = vminnmq_f32(vmaxnmq_f32(pb4, vsubq_f32(mb, sigb)), vaddq_f32(mb, sigb));
+                                    const uint32x4_t cl_m = vmvnq_u32(vandq_u32(vandq_u32(vceqq_f32(clr, pr4), vceqq_f32(clg, pg4)), vceqq_f32(clb, pb4)));
+                                    float32x4_t hcap = vdupq_n_f32(32.f);
+                                    if (vmaxvq_u32(cl_m) != 0u) {
+                                        pr4 = clr; pg4 = clg; pb4 = clb;
+                                        const float32x4_t plum = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(pr4, 0.2126f), pg4, 0.7152f), pb4, 0.0722f);
+                                        pm1 = vbslq_f32(cl_m, plum, pm1);
+                                        pm2 = vbslq_f32(cl_m, vmulq_f32(plum, plum), pm2);
+                                        hcap = vbslq_f32(cl_m, vdupq_n_f32(4.f), hcap);
+                                        l_cl += static_cast<std::uint64_t>(vaddvq_u32(vshrq_n_u32(cl_m, 31)));
+                                    }
+
+                                    const float32x4_t new_len = vminnmq_f32(vaddq_f32(plen, one_v), hcap);
+                                    const float32x4_t alpha = vmaxnmq_f32(vdupq_n_f32(0.20f), vdivq_f32(one_v, new_len));
+                                    const float32x4_t inv_a = vsubq_f32(one_v, alpha);
+                                    const float32x4_t or4 = vfmaq_f32(vmulq_f32(inv_a, pr4), alpha, cur_ir_c4.val[0]);
+                                    const float32x4_t og4 = vfmaq_f32(vmulq_f32(inv_a, pg4), alpha, cur_ir_c4.val[1]);
+                                    const float32x4_t ob4 = vfmaq_f32(vmulq_f32(inv_a, pb4), alpha, cur_ir_c4.val[2]);
+                                    const float32x4_t clum4 = cur_ir_c4.val[3];
+                                    const float32x4_t om1 = vfmaq_f32(vmulq_f32(inv_a, pm1), alpha, clum4);
+                                    const float32x4_t om2 = vfmaq_f32(vmulq_f32(inv_a, pm2), alpha, vmulq_f32(clum4, clum4));
+                                    const float32x4_t olum = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(or4, 0.2126f), og4, 0.7152f), ob4, 0.0722f);
+                                    const float32x4_t ovar = vmaxnmq_f32(zero_v, vfmsq_f32(om2, om1, om1));
+
+                                    const float32x4x4_t pcol = {{or4, og4, ob4, olum}};
+                                    vst4q_f32(&ping_col_[i].r, pcol);
+                                    vst1q_f32(&ping_var_[i], ovar);
+
+                                    alignas(16) float ar[4], ag[4], ab[4], am1[4], am2[4], alen[4];
+                                    vst1q_f32(ar, or4); vst1q_f32(ag, og4); vst1q_f32(ab, ob4);
+                                    vst1q_f32(am1, om1); vst1q_f32(am2, om2); vst1q_f32(alen, new_len);
+                                    for (int k = 0; k < 4; ++k) {
+                                        accum_[i + k] = {ar[k], ag[k], ab[k], am1[k], am2[k], alen[k]};
+                                    }
+                                    const uint32x4_t sh_m = vcltq_f32(new_len, vdupq_n_f32(4.f));
+                                    if (vmaxvq_u32(sh_m) != 0u) {
+                                        for (int k = 0; k < 4; ++k) {
+                                            if (alen[k] < 4.f) {
+                                                flags_[i + k] |= 4u;
+                                                ++l_sh;
+                                                if (x + k < p3_min) p3_min = x + k;
+                                                if (x + k > p3_max) p3_max = x + k;
+                                            }
+                                        }
+                                    }
+                                    l_acc += 4;
+                                    x += 3;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+#endif
                     const std::uint8_t flg = flags_[i];
                     const bool is_glass = (flg & 2u) != 0u;
                     const bool is_flat = (mid >= 0 && mid < 32 && (((flat_mask >> mid) & 1u) != 0u));
@@ -347,12 +629,9 @@ public:
                         if (mid < 100) {
                             // Static geometry: zero screen-space motion (exact integer pixel lookup).
                             if (prev_mids[i] == mid) {
-                                const AtrousGeom& pgeom = prev_geoms[i];
-                                const bool fast_flat_ok = (mid < 32 &&
-                                                           ((fast_reproj_mask >> mid) & 1u) != 0u &&
-                                                           pgeom.depth == g_z[mid]);
-                                bool geom_ok = fast_flat_ok;
+                                bool geom_ok = (mid < 32 && ((fast_reproj_mask >> mid) & 1u) != 0u);
                                 if (!geom_ok) {
+                                    const AtrousGeom& pgeom = prev_geoms[i];
                                     const AtrousGeom& cur_g = geoms_all[i];
                                     const float z_tol = std::max(0.025f, 3.0f * gz);
                                     if (std::fabs(pgeom.depth - cur_g.depth) <= z_tol) {
@@ -540,11 +819,15 @@ public:
                     if (out.history_len < 4.f && mid >= 0 && !is_glass) {
                         flags_[i] |= 4u;
                         ++l_sh;
+                        if (x < p3_min) p3_min = x;
+                        if (x > p3_max) p3_max = x;
                     }
                     accum_[i] = out;
                     ping_col_[i] = {out.r, out.g, out.b, luma(out.r, out.g, out.b)};
                     ping_var_[i] = std::max(0.f, out.m2 - out.m1 * out.m1);
                 }
+                row_p3_min_[static_cast<size_t>(y)] = p3_min;
+                row_p3_max_[static_cast<size_t>(y)] = p3_max;
             }
 #if defined(_OPENMP) && !defined(__CUDACC__)
             #pragma omp critical(acg_svgf_stats_merge)
@@ -565,8 +848,11 @@ public:
                 #pragma omp for schedule(static)
 #endif
                 for (int y = 0; y < h; ++y) {
+                    const int x_start = row_p3_min_[static_cast<size_t>(y)];
+                    const int x_end = row_p3_max_[static_cast<size_t>(y)];
+                    if (x_start > x_end) continue;
                     const size_t row_off = static_cast<size_t>(y) * w;
-                    for (int x = 0; x < w; ++x) {
+                    for (int x = x_start; x <= x_end; ++x) {
                         const size_t i = row_off + x;
                         const std::uint8_t flg = flags_[i];
                         if (!(flg & 4u)) continue;
@@ -665,26 +951,40 @@ public:
                     const int y0 = y > 0 ? y - 1 : 0;
                     const int y1 = y + 1 < h ? y + 1 : h - 1;
                     const size_t row_off = static_cast<size_t>(y) * w;
+#ifdef ACG_SVGF_NEON
+                    const float* const vr0 = (y > 0) ? (src_var + row_off - w) : nullptr;
+                    const float* const vr1 = src_var + row_off;
+                    const float* const vr2 = (y + 1 < h) ? (src_var + row_off + w) : nullptr;
+                    float32x4_t vp = vdupq_n_f32(0.f), vc = vdupq_n_f32(0.f), vn = vdupq_n_f32(0.f);
+                    int p4_win_x = -10;
+                    auto load_vcol4 = [&](int cx) -> float32x4_t {
+                        const float32x4_t a = vld1q_f32(vr0 + cx);
+                        const float32x4_t b = vld1q_f32(vr1 + cx);
+                        const float32x4_t c = vld1q_f32(vr2 + cx);
+                        return vfmaq_n_f32(vmulq_n_f32(b, 0.5f), vaddq_f32(a, c), 0.25f);
+                    };
+#endif
                     for (int x = 0; x < w; ++x) {
                         const size_t i = row_off + x;
                         const std::uint8_t flg = flgs_all[i];
                         if (flg & 8u) {
 #ifdef ACG_SVGF_NEON
-                            if (x + 3 < w) {
+                            if (x + 7 < w) {
                                 std::uint32_t f4;
                                 std::memcpy(&f4, flgs_all + i, sizeof(f4));
                                 if ((f4 & 0x08080808u) == 0x08080808u) {
-                                    const float* const v0 = src_var + i - w;
-                                    const float* const v1 = src_var + i;
-                                    const float* const v2 = src_var + i + w;
-                                    const float32x4_t c0 = vld1q_f32(v0 - 1), c1 = vld1q_f32(v0), c2 = vld1q_f32(v0 + 1);
-                                    const float32x4_t m0 = vld1q_f32(v1 - 1), m1 = vld1q_f32(v1), m2v = vld1q_f32(v1 + 1);
-                                    const float32x4_t b0 = vld1q_f32(v2 - 1), b1 = vld1q_f32(v2), b2 = vld1q_f32(v2 + 1);
-                                    const float32x4_t card = vaddq_f32(vaddq_f32(c1, b1), vaddq_f32(m0, m2v));
-                                    const float32x4_t diag = vaddq_f32(vaddq_f32(c0, c2), vaddq_f32(b0, b2));
-                                    float32x4_t res = vmulq_n_f32(m1, 0.25f);
-                                    res = vfmaq_n_f32(res, card, 0.125f);
-                                    res = vfmaq_n_f32(res, diag, 0.0625f);
+                                    if (p4_win_x == x - 4) {
+                                        vp = vc; vc = vn;
+                                        vn = load_vcol4(x + 4);
+                                    } else {
+                                        vp = vdupq_n_f32(0.5f * vr1[x - 1] + 0.25f * (vr0[x - 1] + vr2[x - 1]));
+                                        vc = load_vcol4(x);
+                                        vn = load_vcol4(x + 4);
+                                    }
+                                    p4_win_x = x;
+                                    const float32x4_t vl = vextq_f32(vp, vc, 3);
+                                    const float32x4_t vr = vextq_f32(vc, vn, 1);
+                                    const float32x4_t res = vfmaq_n_f32(vmulq_n_f32(vc, 0.5f), vaddq_f32(vl, vr), 0.25f);
                                     vst1q_f32(smooth_var_.data() + i, res);
                                     x += 3;
                                     continue;
@@ -775,6 +1075,7 @@ public:
         has_prev_ = true;
         prev_flat_mask_ = flat_mask;
         for (int m = 0; m < 32; ++m) {
+            prev_flat_z_[m] = g_z[m];
             prev_flat_nx_[m] = g_nx[m];
             prev_flat_ny_[m] = g_ny[m];
             prev_flat_nz_[m] = g_nz[m];
@@ -871,7 +1172,8 @@ private:
                                     (d4 == 0u) ? vdupq_n_f32(2.f) :
                                     float32x4_t{(flgs[i] & 1u) ? 1.f : 2.f, (flgs[i + 1] & 1u) ? 1.f : 2.f,
                                                 (flgs[i + 2] & 1u) ? 1.f : 2.f, (flgs[i + 3] & 1u) ? 1.f : 2.f};
-                                const float32x4_t inv_l_v = vdivq_f32(phi_num, sig4);
+                                const float32x4_t log2e_v = vdupq_n_f32(1.4426950408889634f);
+                                const float32x4_t inv_l_v = vdivq_f32(vmulq_f32(phi_num, log2e_v), sig4);
 
                                 const float32x4x4_t cc4 = vld4q_f32(&src_col[i].r);
                                 float32x4_t sr = vmulq_n_f32(cc4.val[0], w0);
@@ -882,10 +1184,10 @@ private:
                                 if constexpr (WriteVar) sv_v = vmulq_n_f32(vld1q_f32(src_var + i), w0 * w0);
 
                                 if (is_flat) {
-                                    auto tap4_flat = [&](size_t j, float kw) {
+                                    auto tap4_flat_card = [&](size_t j) {
                                         const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
-                                        const float32x4_t expo = vmulq_f32(vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
-                                        const float32x4_t wt = vmulq_n_f32(fast_exp_neg4(expo), kw);
+                                        const float32x4_t y2 = vmulq_f32(vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
+                                        const float32x4_t wt = fast_exp2_neg4_biased<124>(y2);
                                         sr = vfmaq_f32(sr, wt, nc.val[0]);
                                         sg = vfmaq_f32(sg, wt, nc.val[1]);
                                         sb = vfmaq_f32(sb, wt, nc.val[2]);
@@ -894,18 +1196,30 @@ private:
                                             sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(src_var + j));
                                         }
                                     };
-                                    tap4_flat(i_l, 0.125f); tap4_flat(i_r, 0.125f);
-                                    tap4_flat(i_u, 0.125f); tap4_flat(i_d, 0.125f);
-                                    tap4_flat(i_ul, 0.0625f); tap4_flat(i_ur, 0.0625f);
-                                    tap4_flat(i_dl, 0.0625f); tap4_flat(i_dr, 0.0625f);
+                                    auto tap4_flat_diag = [&](size_t j) {
+                                        const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
+                                        const float32x4_t y2 = vmulq_f32(vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
+                                        const float32x4_t wt = fast_exp2_neg4_biased<123>(y2);
+                                        sr = vfmaq_f32(sr, wt, nc.val[0]);
+                                        sg = vfmaq_f32(sg, wt, nc.val[1]);
+                                        sb = vfmaq_f32(sb, wt, nc.val[2]);
+                                        sw_v = vaddq_f32(sw_v, wt);
+                                        if constexpr (WriteVar) {
+                                            sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(src_var + j));
+                                        }
+                                    };
+                                    tap4_flat_card(i_l); tap4_flat_card(i_r);
+                                    tap4_flat_card(i_u); tap4_flat_card(i_d);
+                                    tap4_flat_diag(i_ul); tap4_flat_diag(i_ur);
+                                    tap4_flat_diag(i_dl); tap4_flat_diag(i_dr);
                                 } else {
                                     const float32x4_t gz4 = vld1q_f32(gzs + i);
                                     const float32x4_t eps_v = vdupq_n_f32(1.e-4f);
-                                    const float32x4_t inv_z1 = vdivq_f32(one_v, vfmaq_n_f32(eps_v, gz4, float(step)));
-                                    const float32x4_t inv_z2 = vdivq_f32(one_v, vfmaq_n_f32(eps_v, gz4, float(2 * step)));
+                                    const float32x4_t inv_z1 = vdivq_f32(log2e_v, vfmaq_n_f32(eps_v, gz4, float(step)));
+                                    const float32x4_t inv_z2 = vdivq_f32(log2e_v, vfmaq_n_f32(eps_v, gz4, float(2 * step)));
                                     const float32x4x4_t cg4 = vld4q_f32(&geoms[i].nx);
                                     const float32x4_t thresh_n = vdupq_n_f32(0.80f);
-                                    auto tap4_gen = [&](size_t j, float kw, float32x4_t inv_zd) {
+                                    auto tap4_gen_card = [&](size_t j) {
                                         const float32x4x4_t ng4 = vld4q_f32(&geoms[j].nx);
                                         const float32x4_t ndot = vfmaq_f32(
                                             vfmaq_f32(vmulq_f32(cg4.val[0], ng4.val[0]), cg4.val[1], ng4.val[1]),
@@ -913,10 +1227,10 @@ private:
                                         const uint32x4_t n_ok = vcgeq_f32(ndot, thresh_n);
                                         const float32x4_t wn = vbslq_f32(n_ok, pow128_4(ndot), zero_v);
                                         const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
-                                        const float32x4_t expo = vfmaq_f32(
-                                            vmulq_f32(vabdq_f32(cg4.val[3], ng4.val[3]), inv_zd),
+                                        const float32x4_t y2 = vfmaq_f32(
+                                            vmulq_f32(vabdq_f32(cg4.val[3], ng4.val[3]), inv_z1),
                                             vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
-                                        const float32x4_t wt = vmulq_f32(vmulq_n_f32(wn, kw), fast_exp_neg4(expo));
+                                        const float32x4_t wt = vmulq_f32(wn, fast_exp2_neg4_biased<124>(y2));
                                         sr = vfmaq_f32(sr, wt, nc.val[0]);
                                         sg = vfmaq_f32(sg, wt, nc.val[1]);
                                         sb = vfmaq_f32(sb, wt, nc.val[2]);
@@ -925,10 +1239,30 @@ private:
                                             sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(src_var + j));
                                         }
                                     };
-                                    tap4_gen(i_l, 0.125f, inv_z1); tap4_gen(i_r, 0.125f, inv_z1);
-                                    tap4_gen(i_u, 0.125f, inv_z1); tap4_gen(i_d, 0.125f, inv_z1);
-                                    tap4_gen(i_ul, 0.0625f, inv_z2); tap4_gen(i_ur, 0.0625f, inv_z2);
-                                    tap4_gen(i_dl, 0.0625f, inv_z2); tap4_gen(i_dr, 0.0625f, inv_z2);
+                                    auto tap4_gen_diag = [&](size_t j) {
+                                        const float32x4x4_t ng4 = vld4q_f32(&geoms[j].nx);
+                                        const float32x4_t ndot = vfmaq_f32(
+                                            vfmaq_f32(vmulq_f32(cg4.val[0], ng4.val[0]), cg4.val[1], ng4.val[1]),
+                                            cg4.val[2], ng4.val[2]);
+                                        const uint32x4_t n_ok = vcgeq_f32(ndot, thresh_n);
+                                        const float32x4_t wn = vbslq_f32(n_ok, pow128_4(ndot), zero_v);
+                                        const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
+                                        const float32x4_t y2 = vfmaq_f32(
+                                            vmulq_f32(vabdq_f32(cg4.val[3], ng4.val[3]), inv_z2),
+                                            vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
+                                        const float32x4_t wt = vmulq_f32(wn, fast_exp2_neg4_biased<123>(y2));
+                                        sr = vfmaq_f32(sr, wt, nc.val[0]);
+                                        sg = vfmaq_f32(sg, wt, nc.val[1]);
+                                        sb = vfmaq_f32(sb, wt, nc.val[2]);
+                                        sw_v = vaddq_f32(sw_v, wt);
+                                        if constexpr (WriteVar) {
+                                            sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(src_var + j));
+                                        }
+                                    };
+                                    tap4_gen_card(i_l); tap4_gen_card(i_r);
+                                    tap4_gen_card(i_u); tap4_gen_card(i_d);
+                                    tap4_gen_diag(i_ul); tap4_gen_diag(i_ur);
+                                    tap4_gen_diag(i_dl); tap4_gen_diag(i_dr);
                                 }
 
                                 const float32x4_t inv_w = vdivq_f32(one_v, sw_v);
@@ -1112,13 +1446,14 @@ private:
     int w_ = 0, h_ = 0;
     bool has_prev_ = false;
     std::uint32_t prev_flat_mask_ = 0u;
-    float prev_flat_nx_[32]{}, prev_flat_ny_[32]{}, prev_flat_nz_[32]{};
+    float prev_flat_z_[32]{}, prev_flat_nx_[32]{}, prev_flat_ny_[32]{}, prev_flat_nz_[32]{};
     std::vector<AtrousGeom> geom_, prev_geom_;
     std::vector<std::int16_t> mesh_id_, prev_mesh_id_;
     std::vector<HistoryPixel> prev_hist_, next_hist_, accum_;
     std::vector<AtrousColor> irrad_, ping_col_, pong_col_;
     std::vector<std::uint8_t> flags_;
     std::vector<float> grad_z_, ping_var_, pong_var_, smooth_var_;
+    std::vector<int> row_p3_min_, row_p3_max_;
 };
 
 } // namespace acg_svgf
