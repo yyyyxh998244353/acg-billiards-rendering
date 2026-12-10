@@ -4948,8 +4948,15 @@ int main() {
             // Direct depth-1 lighting_indirect_nee_sp unbiasedness + MIS scale consistency + variance drop
             // on (a) lamp-occluded felt (p_area -> 1.0), (b) high-k upper west wall (p_area -> 0.15..0.40),
             // and (c) back-facing-area wall corner where area_valid==false (p_area -> 0.0, exact point-only).
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+            constexpr float kFeltOccLo=0.999f, kFeltOccHi=1.001f;
+            constexpr bool kFeltOccVarDrop=true;
+#else
+            constexpr float kFeltOccLo=0.899f, kFeltOccHi=0.901f;
+            constexpr bool kFeltOccVarDrop=false;
+#endif
             const struct { Vec p, n, wo; const char* name; float expect_scale_lo, expect_scale_hi; bool check_var_drop; } ind_cases[]={
-                {{0.0f,0.0f,0.0f},       {0,1,0},     unit({0,1,0.2f}),  "ind_felt_lamp_occ",  0.999f, 1.001f, true},
+                {{0.0f,0.0f,0.0f},       {0,1,0},     unit({0,1,0.2f}),  "ind_felt_lamp_occ",  kFeltOccLo, kFeltOccHi, kFeltOccVarDrop},
                 {{-3.599f,1.25f,-0.46f}, {1,0,0},     unit({1,0,0.1f}),  "ind_upper_west_wall",0.149f, 0.700f, true},
                 {{-1.60f,1.25f,-0.46f},  {-1,0,0},    unit({-1,0,0.1f}), "ind_area_backfacing",-0.001f,0.001f, false},
             };

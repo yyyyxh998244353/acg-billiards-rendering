@@ -747,7 +747,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                                 (rt_adaptive>=2 && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
                             if(low_var) px_spp=1;
                         }
-                        if(dis_flg) {
+                        if(dis_flg && !gb.is_glass) {
                             if((dis_flg & acg_svgf::kDisGeoUncover) && dis_uncover_spp>px_spp)
                                 px_spp=dis_uncover_spp;
                             else if((dis_flg & acg_svgf::kDisWakeMask) && dis_wake_spp>px_spp)
@@ -796,7 +796,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         (rt_adaptive>=2 && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
                     if(low_var) px_spp=1;
                 }
-                if(dis_flg) {
+                if(dis_flg && !gb.is_glass) {
                     if((dis_flg & acg_svgf::kDisGeoUncover) && dis_uncover_spp>px_spp)
                         px_spp=dis_uncover_spp;
                     else if((dis_flg & acg_svgf::kDisWakeMask) && dis_wake_spp>px_spp)
@@ -1307,8 +1307,8 @@ void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel
     BallStampRect old_prev_rects[16]{};
     if (out_uncover_count) *out_uncover_count = 0;
     if (dis && dis_dirty) {
-        dis_dirty->clear_mask(dis, w);
-        dis_dirty->count = 0;
+        dis_dirty->clear_mask(dis, w, h);
+        dis_dirty->reset();
     }
     if (!had_prev) {
 #if defined(_OPENMP) && !defined(__CUDACC__)

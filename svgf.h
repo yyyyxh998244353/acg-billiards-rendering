@@ -178,10 +178,15 @@ struct BallStampRect {
 };
 
 struct DisoccludeDirtyRects {
-    BallStampRect rects[48]{};
+    BallStampRect rects[64]{};
     int count = 0;
+    bool overflow = false;
 
-    void clear_mask(std::uint8_t* dis, int w) const {
+    void clear_mask(std::uint8_t* dis, int w, int h = 0) const {
+        if (overflow && h > 0) {
+            std::memset(dis, 0, static_cast<size_t>(w) * static_cast<size_t>(h));
+            return;
+        }
         for (int k = 0; k < count; ++k) {
             const BallStampRect& rc = rects[k];
             if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
@@ -192,8 +197,17 @@ struct DisoccludeDirtyRects {
         }
     }
 
+    void reset() {
+        count = 0;
+        overflow = false;
+    }
+
     void push(const BallStampRect& rc) {
-        if (rc.x0 > rc.x1 || rc.y0 > rc.y1 || count >= 48) return;
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
+        if (count >= 64) {
+            overflow = true;
+            return;
+        }
         rects[count++] = rc;
     }
 };

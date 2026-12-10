@@ -4160,7 +4160,7 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
                 const uint32_t base_v=first.stbn?stbn_shift_u32(first,EmitterZ):hash32(first.key^0x392fe91bu);
                 const uint32_t k=first.sample>>1;
                 uint32_t half=base_u>>31;
-                float jx=float(((base_u<<1)+0xc13fa9a9u*k)>>8)*0x1p-24f;
+                uint32_t j23=((base_u<<1)+0xc13fa9a9u*k)>>9;
                 v=float((base_v+0x91e10da5u*k)>>8)*0x1p-24f;
                 if(first.sample&1u) {
                     half^=1u;
@@ -4168,10 +4168,10 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
                     const float h_scale=.30f*(light_y-p.y);
                     const bool anti_x=fabsf(p.x+h_scale*n.x)>.58f*light_hx;
                     const bool anti_z=fabsf((p.z-light_z)+h_scale*n.z)>.53f*light_hz;
-                    if(anti_x) jx=kMaxU-jx;
+                    if(anti_x) j23=0x7fffffu-j23;
                     v=anti_z?(kMaxU-v):(v>=.5f?v-.5f:v+.5f);
                 }
-                u=(half+jx)*.5f;
+                u=float((half<<23)|j23)*0x1p-24f;
             } else {
                 const Vec stratum=first.sobol?Vec{primary_sobol(first,EmitterX),0,primary_sobol(first,EmitterZ)}
                                              :first_light_r2(first);
@@ -4319,7 +4319,7 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
 #ifdef ACG_STRATIFY_LIGHT_2D
             if(!eligible && !r2 && !strat_pair) v=((i^flip)+v)*.5f;
 #endif
-            const float u=eligible?jx:(i+jx)/area_samples;
+            const float u=eligible?jx:(ACG_UNLIKELY(strat_pair)?lo((i+jx)/area_samples,1.f-0x1p-24f):(i+jx)/area_samples);
             Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
             Vec contribution;
             if(eligible && analytic_area_sample(p,n,wo,q,m,view,balls,contribution,compete,blocker_mask)) {
