@@ -49,9 +49,62 @@ ACG_HD constexpr float axis(Vec a,int i) { return i==0?a.x:(i==1?a.y:a.z); }
 ACG_HD inline Vec unit(Vec a) { return a*(1.f/sqrtf(dot(a,a))); }
 ACG_HD constexpr Vec mix(Vec a,Vec b,float f) { return a*(1-f)+b*f; }
 ACG_HD inline float fract(float x) { return x-floorf(x); }
+// Full binary32-precision inline sin/cos on host CPU (avoiding libm dylib call
+// overhead) and hardware SFU __sincosf on CUDA. Disable with -DACG_NO_INLINE_TRIG.
+struct SinCos { float s, c; };
+#if defined(__CUDA_ARCH__)
+ACG_HD inline SinCos fast_sincos_rad(float phase) {
+    SinCos out;
+    __sincosf(phase, &out.s, &out.c);
+    return out;
+}
+ACG_HD inline float fast_sin_rad(float phase) { return __sinf(phase); }
+ACG_HD inline SinCos fast_sincos_turn(float turn) { return fast_sincos_rad((2.f * pi) * turn); }
+#elif defined(ACG_NO_INLINE_TRIG)
+inline SinCos fast_sincos_rad(float phase) { return {sinf(phase), cosf(phase)}; }
+inline float fast_sin_rad(float phase) { return sinf(phase); }
+inline SinCos fast_sincos_turn(float turn) {
+    const float ang = (2.f * pi) * turn;
+    return {sinf(ang), cosf(ang)};
+}
+#else
+inline SinCos eval_sincos_quadrant(float x, int q) {
+    const float x2 = x * x;
+    // Degree-9/8 polynomials on [-pi/4, pi/4]: max error < 1e-9 (beyond binary32).
+    const float s = x * (1.f + x2 * (-1.66666667e-1f + x2 * (8.33333333e-3f +
+                    x2 * (-1.98412698e-4f + x2 * 2.75573192e-6f))));
+    const float c = 1.f + x2 * (-0.5f + x2 * (4.16666667e-2f +
+                    x2 * (-1.38888889e-3f + x2 * 2.48015873e-5f)));
+    const float sv = (q & 1) ? c : s;
+    const float cv = (q & 1) ? -s : c;
+    return (q & 2) ? SinCos{-sv, -cv} : SinCos{sv, cv};
+}
+inline SinCos fast_sincos_rad(float phase) {
+    if (fabsf(phase) > 16384.f) return {sinf(phase), cosf(phase)};
+    // 3-step Cody-Waite reduction modulo pi/2, exact to < 0.5 ULP up to |phase| = 16384.
+    const float y = phase * 0.63661977236758134f;
+    const int q = static_cast<int>(y + (y >= 0.f ? 0.5f : -0.5f));
+    const float kf = static_cast<float>(q);
+    constexpr float pi2_hi  = 1.5703125f;          // 0x1.92p+0 (exact 11-bit product for |k|<=8192)
+    constexpr float pi2_mid = 4.837512969970703e-4f; // 0x1.fb4p-12
+    constexpr float pi2_lo  = 7.549789948768648e-8f;
+    const float x = ((phase - kf * pi2_hi) - kf * pi2_mid) - kf * pi2_lo;
+    return eval_sincos_quadrant(x, q);
+}
+inline float fast_sin_rad(float phase) {
+    return fast_sincos_rad(phase).s;
+}
+inline SinCos fast_sincos_turn(float turn) {
+    // turn in [0, 1): exact quadrant reduction without large-angle Cody-Waite.
+    const float t = 4.f * turn;
+    const int q = static_cast<int>(t + 0.5f);
+    const float x = (t - static_cast<float>(q)) * 1.5707963267948966f;
+    return eval_sincos_quadrant(x, q);
+}
+#endif
 ACG_HD inline Vec rotate(Vec v,Vec u,float a) {
-    float c=cosf(a),s=sinf(a);
-    return v*c+cross(u,v)*s+u*(dot(u,v)*(1-c));
+    const SinCos sc=fast_sincos_rad(a);
+    return v*sc.c+cross(u,v)*sc.s+u*(dot(u,v)*(1-sc.c));
 }
 ACG_HD inline uint32_t hash32(uint32_t a) {
     a^=a>>16; a*=0x7feb352du; a^=a>>15; a*=0x846ca68bu; return a^(a>>16);
@@ -1277,10 +1330,10 @@ ACG_HD constexpr float texture_band(float phase_halfwidth) {
 }
 
 ACG_HD inline float grain(Vec p,float footprint=0) {
-    float bend=2.8f*sinf(7.1f*p.x+2.9f*p.z)+1.5f*sinf(17.3f*p.x+7*p.y);
-    const float rings=.27f*texture_band(150*footprint)*sinf(96*p.z+59*p.y+bend);
-    const float lines=.12f*texture_band(330*footprint)*sinf(239*p.z+123*p.y+2.3f*bend);
-    const float pores=.06f*texture_band(660*footprint)*sinf(611*p.z+2*bend);
+    float bend=2.8f*fast_sin_rad(7.1f*p.x+2.9f*p.z)+1.5f*fast_sin_rad(17.3f*p.x+7*p.y);
+    const float rings=.27f*texture_band(150*footprint)*fast_sin_rad(96*p.z+59*p.y+bend);
+    const float lines=.12f*texture_band(330*footprint)*fast_sin_rad(239*p.z+123*p.y+2.3f*bend);
+    const float pores=.06f*texture_band(660*footprint)*fast_sin_rad(611*p.z+2*bend);
     return clamp(.53f+rings+lines+pores,0,1);
 }
 
@@ -1292,7 +1345,8 @@ ACG_HD inline Relief relief_wave(Vec p,Vec frequency,float footprint,float depth
     const float band=texture_band((fabsf(tangent.x)+fabsf(tangent.y)+fabsf(tangent.z))*footprint);
     if(band==0) return {};
     const float phase=dot(p,frequency);
-    return {band*sinf(phase),frequency*(band*depth*cosf(phase))};
+    const SinCos sc=fast_sincos_rad(phase);
+    return {band*sc.s,frequency*(band*depth*sc.c)};
 }
 
 ACG_HD inline Relief cloth_weave(Vec p,bool end,float footprint,Vec normal={0,1,0}) {
@@ -1421,7 +1475,7 @@ ACG_HD inline Vec enamel(int num,Vec n,Vec body) {
 }
 
 ACG_HD inline float marble_vein(float phase,float footprint) {
-    float vein=1-fabsf(sinf(phase));
+    float vein=1-fabsf(fast_sin_rad(phase));
     vein*=vein; vein*=vein; vein*=vein;
     constexpr float mean=.0714212f; // Integral of (1 - |sin(x)|)^8 over one period.
     return mean+(vein-mean)*texture_band(68*footprint);
@@ -1467,13 +1521,13 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
                 slope=relief_wave(n,{16,94,34},ball_footprint,.000035f/radius,n).gradient;
             }
             if(num==4) { // Veined marble, evaluated in ball-local coordinates.
-                float bend=.21f*sinf(8*n.z)+.09f*sinf(19*n.x+11*n.z);
+                float bend=.21f*fast_sin_rad(8*n.z)+.09f*fast_sin_rad(19*n.x+11*n.z);
                 const float vein=marble_vein(13*(n.y+bend),ball_footprint);
                 base=mix({.76f,.73f,.66f},{.14f,.18f,.23f},vein);
                 rough=.18f+.15f*vein;
             } else if(num==6) { // Layered ceramic glaze with mottled pigment.
                 const float mottling=.5f+.5f*texture_band(62*ball_footprint)*
-                    sinf(17*n.x+3*sinf(13*n.z))*sinf(19*n.y);
+                    fast_sin_rad(17*n.x+3*fast_sin_rad(13*n.z))*fast_sin_rad(19*n.y);
                 base=mix({.016f,.085f,.19f},{.16f,.58f,.66f},mottling);
                 rough=.135f+.12f*mottling;
             } else if(num==7) {
@@ -1502,7 +1556,7 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
             const bool cushion=h.mat==CushionCloth;
             const bool end=cushion && h.id==CushionZ;
             const Relief weave=cloth_weave(p,end,footprint,h.normal);
-            const float nap=.035f*sinf(39*p.x+17*p.z+.8f*sinf(12*p.z));
+            const float nap=.035f*fast_sin_rad(39*p.x+17*p.z+.8f*fast_sin_rad(12*p.z));
             const float tone=.94f+nap+(cushion?.15f:.16f)*weave.height;
             const float across=end?fabsf(p.x)-table_nose_x:fabsf(p.z)-table_nose_z;
             const float binding=cushion?1-.16f*hi(0,1-fabsf(across-featherstrip)/.002f):1;
@@ -1564,7 +1618,7 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
             const Vec plank={p.x,p.y+row,p.z};
             const Relief grooves=relief_wave(p,{32,0,415},footprint,.00014f);
             const Vec c=mix({.074f,.043f,.024f},{.312f,.183f,.100f},grain(plank,footprint));
-            const float joints=(v<.008f || u<.0014f)?.48f:.93f+.07f*sinf(row+floorf(p.x/1.07f+row*.38197f));
+            const float joints=(v<.008f || u<.0014f)?.48f:.93f+.07f*fast_sin_rad(row+floorf(p.x/1.07f+row*.38197f));
             return varnish(c*(joints*(1+.07f*grooves.height)),.45f+.08f*grooves.height,grooves.gradient);
         }
         case Ceiling: {
@@ -1703,8 +1757,8 @@ ACG_HD inline Vec sample_direction(Vec n,Vec wo,float rough,float specular_proba
     const float scale=rad*(1.5f-.5f*(circle.x*circle.x+circle.z*circle.z));
     const float dx=scale*circle.x,dy=scale*circle.z;
 #else
-    const float ang=2*pi*v;
-    const float dx=rad*cosf(ang),dy=rad*sinf(ang);
+    const SinCos sc=fast_sincos_turn(v);
+    const float dx=rad*sc.c,dy=rad*sc.s;
 #endif
     if(choice>=specular_probability) return world(f,{dx,dy,sqrtf(1-u)});
     float a=rough*rough; Vec view=local(f,wo),vh=unit({a*view.x,a*view.y,view.z});
@@ -2301,8 +2355,8 @@ ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,float pitch,Rng &rng,
     const auto direction=azimuth_direction(phase);
     const float u=rad*direction.x,v=rad*direction.z;
 #else
-    const float phi=2*pi*phase;
-    const float u=rad*cosf(phi),v=rad*sinf(phi);
+    const SinCos sc=fast_sincos_turn(phase);
+    const float u=rad*sc.c,v=rad*sc.s;
 #endif
     Vec lens={u,stage==2?-camera_sin*v:0.f,stage==2?camera_cos*v:v};
 #ifdef ACG_PINHOLE

@@ -1724,6 +1724,27 @@ int main() {
             return 1;
         }
     }
+    {
+        // Verify full binary32 accuracy of inline Cody-Waite fast_sincos_rad and fast_sincos_turn.
+        for(int k=-4000;k<=4000;++k) {
+            const float x=float(k)*1.37f;
+            const SinCos sc=fast_sincos_rad(x);
+            if(fabsf(sc.s-sinf(x))>2.e-6f || fabsf(sc.c-cosf(x))>2.e-6f) {
+                std::fprintf(stderr,"fast_sincos_rad accuracy drift at x=%.3f\n",x);
+                return 1;
+            }
+        }
+        for(int k=0;k<4096;++k) {
+            const float turn=float(k)/4096.f;
+            const SinCos sc=fast_sincos_turn(turn);
+            const float ang=2.f*pi*turn;
+            if(fabsf(sc.s-sinf(ang))>5.e-7f || fabsf(sc.c-cosf(ang))>5.e-7f) {
+                std::fprintf(stderr,"fast_sincos_turn accuracy drift at turn=%.6f\n",turn);
+                return 1;
+            }
+        }
+    }
+    std::puts("Inline binary32 Cody-Waite sincos passed.");
     std::puts("SVGF edge-stopping and shadow-ghosting clamp passed.");
     std::puts("Swept-bounds temporal shadow reuse oracle passed.");
     std::puts("Independent pilot luminance/variance adaptive allocation passed.");

@@ -20,7 +20,7 @@ ACG_HD inline Material optical_finish(int number,Vec n,float footprint) {
         }
         case 4: { // Veined lavender marble with weathered grooves.
             const Relief bands=relief_wave(n,{13,47,-24},footprint,.00015f/radius,n);
-            const float vein=marble_vein(13*(n.y+.21f*sinf(8*n.z)),footprint);
+            const float vein=marble_vein(13*(n.y+.21f*fast_sin_rad(8*n.z)),footprint);
             const Vec stone=mix({.64f,.53f,.78f},{.18f,.104f,.31f},vein);
             return varnish(stone,.41f+.11f*bands.height,bands.gradient);
         }
