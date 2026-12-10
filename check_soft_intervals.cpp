@@ -4088,6 +4088,294 @@ int main() {
         }
     }
     std::puts("STBN 32x32 Void-and-Cluster LUT, range/parity, and 16384-sample unbiasedness passed.");
+    {
+        // W2+W5 SVGF tests: static_safe clamp bypass, history_cap=64, alpha_min=0.05/0.08,
+        // no lvl-0 blur feedback on static_safe, amortized skipped pixels (-1 sentinel),
+        // NEON-vs-scalar parity, adversarial/null-mask safety, and W3 FP16+Separable composition.
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        const float pinf = std::numeric_limits<float>::infinity();
+        const float ninf = -std::numeric_limits<float>::infinity();
+        float bdx[16]{}, bdy[16]{};
+
+        // (1) Accessors + exact 0-byte parity between static_safe=nullptr and all-zero mask (non-multiple-of-4 dims).
+        {
+            const int sw = 25, sh = 17;
+            const size_t n = size_t(sw) * sh;
+            acg_svgf::FilterState st_null, st_zero;
+            st_null.reset(sw, sh);
+            st_zero.reset(sw, sh);
+            if (st_null.has_prev() || st_null.prev_history() != nullptr ||
+                st_null.prev_mesh_id() != nullptr || st_null.prev_history_len(0) != 0.f) {
+                std::fputs("SVGF initial accessor state invalid.\n", stderr);
+                return 1;
+            }
+            std::vector<acg_svgf::GBufferPixel> gb(n);
+            for (int y = 0; y < sh; ++y) {
+                for (int x = 0; x < sw; ++x) {
+                    auto& g = gb[size_t(y) * sw + x];
+                    g.ny = 1.f;
+                    g.depth = (y < 9) ? 2.0f : (2.0f + 1.e-4f * float(x));
+                    g.ar = 0.4f; g.ag = 0.6f; g.ab = 0.5f;
+                    g.mesh_id = (y < 9) ? int16_t(0) : int16_t(2);
+                    g.demodulate = 1u;
+                    if (x == 12 && y == 12) { g.mesh_id = 100; g.demodulate = 0u; }
+                    if (x == 14 && y == 12) { g.mesh_id = 106; g.demodulate = 0u; g.is_glass = 1u; }
+                }
+            }
+            std::vector<std::uint8_t> zeros(n, 0u);
+            for (int f = 0; f < 4; ++f) {
+                std::vector<float> rgb0(n * 3), rgb1(n * 3);
+                for (size_t i = 0; i < n; ++i) {
+                    const float v = 0.35f + 0.05f * float((i + size_t(f) * 7) % 5);
+                    rgb0[3 * i + 0] = v; rgb0[3 * i + 1] = v * 1.1f; rgb0[3 * i + 2] = v * 0.9f;
+                }
+                if (f == 1) { rgb0[0] = -1.f; rgb0[3] = qnan; rgb0[4] = pinf; rgb0[5] = ninf; }
+                rgb1 = rgb0;
+                const auto s0 = st_null.process(rgb0.data(), gb.data(), bdx, bdy, 2, 3, 3, nullptr);
+                const auto s1 = st_zero.process(rgb1.data(), gb.data(), bdx, bdy, 2, 3, 3, zeros.data());
+                if (rgb0 != rgb1 || s0.accept_rate != s1.accept_rate || s0.clamp_rate != s1.clamp_rate) {
+                    std::fprintf(stderr, "SVGF static_safe=all-zero deviated from nullptr on frame %d\n", f);
+                    return 1;
+                }
+            }
+            if (!st_null.has_prev() || st_null.prev_history() == nullptr ||
+                st_null.prev_mesh_id() == nullptr || st_null.prev_history_len(n + 5) != 0.f ||
+                st_null.prev_history_len(0) < 1.f) {
+                std::fputs("SVGF post-process accessor state invalid.\n", stderr);
+                return 1;
+            }
+        }
+
+        // (2) static_safe=1 clamp bypass, history_cap=64, alpha_min=0.05 vs 0.08, no lvl-0 blur feedback,
+        //     and simultaneous clamping on static_safe=0 + mixed 4-pixel boundary.
+        for (float amin : {0.05f, 0.08f}) {
+            const int sw = 28, sh = 18;
+            const size_t n = size_t(sw) * sh;
+            acg_svgf::FilterState st;
+            st.reset(sw, sh);
+            std::vector<acg_svgf::GBufferPixel> gb(n);
+            for (int y = 0; y < sh; ++y) {
+                for (int x = 0; x < sw; ++x) {
+                    auto& g = gb[size_t(y) * sw + x];
+                    g.ny = 1.f;
+                    g.depth = (y < 9) ? 2.0f : (2.0f + 1.e-4f * float(x));
+                    g.ar = 0.5f; g.ag = 0.5f; g.ab = 0.5f;
+                    g.mesh_id = (y < 9) ? int16_t(0) : int16_t(2);
+                    g.demodulate = 1u;
+                }
+            }
+            std::vector<std::uint8_t> ssafe(n, 1u);
+            for (int y = 4; y <= 6; ++y)
+                for (int x = 16; x <= 20; ++x) ssafe[size_t(y) * sw + x] = 0u;
+            ssafe[size_t(2) * sw + 9] = 0u;
+            ssafe[size_t(2) * sw + 11] = 0u;
+
+            std::vector<float> rgb(n * 3);
+            for (int f = 0; f < 70; ++f) {
+                for (int y = 0; y < sh; ++y) {
+                    for (int x = 0; x < sw; ++x) {
+                        const size_t i = size_t(y) * sw + x;
+                        float v = (x < 12) ? 0.125f : 0.50f;
+                        if (f == 69) v = 0.03125f;
+                        rgb[3 * i + 0] = v; rgb[3 * i + 1] = v; rgb[3 * i + 2] = v;
+                    }
+                }
+                const auto stats = st.process(rgb.data(), gb.data(), bdx, bdy, 2, 3, 3,
+                                              (f == 0) ? nullptr : ssafe.data(), amin);
+                if (f == 68) {
+                    const size_t idx_neon = size_t(3) * sw + 6;
+                    const size_t idx_scal = size_t(14) * sw + 6;
+                    const size_t idx_edge_l = size_t(3) * sw + 11;
+                    const size_t idx_edge_r = size_t(3) * sw + 12;
+                    const size_t idx_unprot = size_t(5) * sw + 18;
+                    if (st.prev_history_len(idx_neon) != 64.f || st.prev_history_len(idx_scal) != 64.f ||
+                        st.prev_history_len(idx_unprot) != 32.f) {
+                        std::fprintf(stderr, "SVGF static_safe history_cap mismatch: neon=%.1f scal=%.1f unprot=%.1f\n",
+                                     st.prev_history_len(idx_neon), st.prev_history_len(idx_scal),
+                                     st.prev_history_len(idx_unprot));
+                        return 1;
+                    }
+                    const auto& hl = st.prev_history()[idx_edge_l];
+                    const auto& hr = st.prev_history()[idx_edge_r];
+                    if (std::fabs(hl.r - 0.25f) > 2.e-3f || std::fabs(hr.r - 1.00f) > 2.e-3f) {
+                        std::fprintf(stderr, "SVGF static_safe history blurred across step edge: L=%.5f R=%.5f\n",
+                                     hl.r, hr.r);
+                        return 1;
+                    }
+                }
+                if (f == 69) {
+                    const float exp_r = (1.f - amin) * 0.25f + amin * 0.0625f;
+                    const size_t idx_neon = size_t(3) * sw + 6;
+                    const size_t idx_scal = size_t(14) * sw + 6;
+                    const size_t idx_unprot = size_t(5) * sw + 18;
+                    if (std::fabs(st.prev_history()[idx_neon].r - exp_r) > 1.e-4f ||
+                        std::fabs(st.prev_history()[idx_scal].r - exp_r) > 1.e-4f ||
+                        st.prev_history_len(idx_neon) != 64.f || st.prev_history_len(idx_scal) != 64.f ||
+                        st.prev_history_len(idx_unprot) != 4.f || stats.clamp_rate <= 0.0) {
+                        std::fprintf(stderr, "SVGF static_safe impulse test failed (amin=%.2f): neon=%.5f scal=%.5f exp=%.5f unprot_len=%.1f cl=%.4f\n",
+                                     amin, st.prev_history()[idx_neon].r, st.prev_history()[idx_scal].r,
+                                     exp_r, st.prev_history_len(idx_unprot), stats.clamp_rate);
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        // (3) Amortized skipped pixels (-1 sentinel) across BOTH 2D FP32 and Separable FP16 step_base=3!
+        for (int combo = 0; combo < 2; ++combo) {
+            const bool use_w3 = (combo == 1);
+            const int sw = 24, sh = 16;
+            const size_t n = size_t(sw) * sh;
+            acg_svgf::FilterState st;
+            st.reset(sw, sh);
+            std::vector<acg_svgf::GBufferPixel> gb(n);
+            for (int y = 0; y < sh; ++y) {
+                for (int x = 0; x < sw; ++x) {
+                    auto& g = gb[size_t(y) * sw + x];
+                    g.ny = 1.f;
+                    g.depth = (y < 8) ? 2.0f : (2.0f + 1.e-4f * float(x));
+                    g.ar = 0.5f; g.ag = 0.5f; g.ab = 0.5f;
+                    g.mesh_id = (y < 8) ? int16_t(0) : int16_t(2);
+                    g.demodulate = 1u;
+                }
+            }
+            std::vector<std::uint8_t> ssafe(n, 1u);
+            ssafe[size_t(3) * sw + 6] = 0u;
+            std::vector<float> rgb(n * 3, 0.25f);
+            for (int f = 0; f < 15; ++f) {
+                std::fill(rgb.begin(), rgb.end(), 0.25f);
+                const acg_svgf::Options o{use_w3, use_w3, use_w3 ? 3 : 2, (f == 0) ? nullptr : ssafe.data(), 0.05f};
+                st.process(rgb.data(), gb.data(), bdx, bdy, 2, use_w3 ? 2 : 3, 3, o);
+            }
+            std::vector<acg_svgf::HistoryPixel> before(st.prev_history(), st.prev_history() + n);
+            for (int y = 0; y < sh; ++y) {
+                for (int x = 0; x < sw; ++x) {
+                    const size_t i = size_t(y) * sw + x;
+                    if (ssafe[i] && (((x ^ y) & 1) == 0)) {
+                        rgb[3 * i + 0] = -1.f; rgb[3 * i + 1] = 0.f; rgb[3 * i + 2] = 0.f;
+                    } else {
+                        rgb[3 * i + 0] = 0.25f; rgb[3 * i + 1] = 0.25f; rgb[3 * i + 2] = 0.25f;
+                    }
+                }
+            }
+            const acg_svgf::Options o_am{use_w3, use_w3, use_w3 ? 3 : 2, ssafe.data(), 0.05f};
+            const auto s_am = st.process(rgb.data(), gb.data(), bdx, bdy, 2, use_w3 ? 2 : 3, 3, o_am);
+            if (s_am.clamp_rate != 0.0) {
+                std::fprintf(stderr, "SVGF amortized neighbor caused false clamp (combo=%d): clamp_rate=%.5f\n",
+                             combo, s_am.clamp_rate);
+                return 1;
+            }
+            const acg_svgf::HistoryPixel* after = st.prev_history();
+            for (int y = 0; y < sh; ++y) {
+                for (int x = 0; x < sw; ++x) {
+                    const size_t i = size_t(y) * sw + x;
+                    if (!std::isfinite(rgb[3 * i + 0]) || rgb[3 * i + 0] < 0.20f || rgb[3 * i + 0] > 0.30f) {
+                        std::fprintf(stderr, "SVGF amortized output corrupted (combo=%d) at (%d,%d): %.6f\n",
+                                     combo, x, y, rgb[3 * i + 0]);
+                        return 1;
+                    }
+                    if (ssafe[i] && (((x ^ y) & 1) == 0)) {
+                        if (after[i].r != before[i].r || after[i].g != before[i].g || after[i].b != before[i].b ||
+                            after[i].m1 != before[i].m1 || after[i].m2 != before[i].m2 ||
+                            after[i].history_len != before[i].history_len) {
+                            std::fprintf(stderr, "SVGF skipped pixel mutated history (combo=%d) at (%d,%d)\n", combo, x, y);
+                            return 1;
+                        }
+                    } else if (ssafe[i]) {
+                        if (after[i].history_len != before[i].history_len + 1.f) {
+                            std::fprintf(stderr, "SVGF sampled static_safe pixel failed to increment history (combo=%d) at (%d,%d)\n",
+                                         combo, x, y);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            if (combo == 0) {
+                acg_svgf::FilterState st_adv;
+                st_adv.reset(sw, sh);
+                std::vector<float> rgb_adv(n * 3, -1.f);
+                st_adv.process(rgb_adv.data(), gb.data(), bdx, bdy, 2, 0, 3, ssafe.data(), 0.05f);
+                for (float v : rgb_adv) {
+                    if (!std::isfinite(v) || v < 0.f) {
+                        std::fputs("SVGF frame-0 negative sentinel leaked into output.\n", stderr);
+                        return 1;
+                    }
+                }
+                auto gb_adv = gb;
+                gb_adv[size_t(3) * sw + 4].mesh_id = 100;
+                gb_adv[size_t(3) * sw + 5].is_glass = 1u;
+                gb_adv[size_t(3) * sw + 6].mesh_id = 5;
+                std::fill(rgb_adv.begin(), rgb_adv.end(), 0.25f);
+                rgb_adv[3 * (size_t(3) * sw + 4)] = -1.f;
+                rgb_adv[3 * (size_t(3) * sw + 5)] = -1.f;
+                rgb_adv[3 * (size_t(3) * sw + 6)] = -1.f;
+                rgb_adv[3 * (size_t(3) * sw + 7)] = ninf;
+                rgb_adv[3 * (size_t(3) * sw + 8)] = qnan;
+                std::vector<std::uint8_t> all_one(n, 1u);
+                st_adv.process(rgb_adv.data(), gb_adv.data(), bdx, bdy, 2, 3, 3, all_one.data(), 0.05f);
+                for (float v : rgb_adv) {
+                    if (!std::isfinite(v) || v < 0.f) {
+                        std::fputs("SVGF adversarial sentinel/NaN/-Inf leaked into output.\n", stderr);
+                        return 1;
+                    }
+                }
+                if (st_adv.prev_history_len(size_t(3) * sw + 6) != 1.f) {
+                    std::fprintf(stderr, "SVGF mesh-changed pixel wrongly reused history: len=%.1f\n",
+                                 st_adv.prev_history_len(size_t(3) * sw + 6));
+                    return 1;
+                }
+            }
+        }
+
+        // (4) Direct NEON 4-wide vs scalar parity on static_safe=1 + alternating checkerboard skips.
+        {
+            const int sw = 24, sh = 12;
+            const size_t n = size_t(sw) * sh;
+            acg_svgf::FilterState st_flat, st_nonflat;
+            st_flat.reset(sw, sh);
+            st_nonflat.reset(sw, sh);
+            std::vector<acg_svgf::GBufferPixel> gb_f(n), gb_nf(n);
+            for (int y = 0; y < sh; ++y) {
+                for (int x = 0; x < sw; ++x) {
+                    const size_t i = size_t(y) * sw + x;
+                    gb_f[i].ny = 1.f; gb_f[i].depth = 2.0f; gb_f[i].ar = gb_f[i].ag = gb_f[i].ab = 0.5f;
+                    gb_f[i].mesh_id = 0; gb_f[i].demodulate = 1u;
+                    gb_nf[i] = gb_f[i];
+                    gb_nf[i].depth = 2.0f + 1.e-6f * float(x);
+                }
+            }
+            std::vector<std::uint8_t> all_one(n, 1u);
+            for (int f = 0; f < 16; ++f) {
+                std::vector<float> rf(n * 3), rnf(n * 3);
+                for (int y = 0; y < sh; ++y) {
+                    for (int x = 0; x < sw; ++x) {
+                        const size_t i = size_t(y) * sw + x;
+                        if (f >= 12 && (((x ^ y ^ f) & 1) == 0)) {
+                            rf[3 * i + 0] = -1.f; rf[3 * i + 1] = 0.f; rf[3 * i + 2] = 0.f;
+                        } else {
+                            const float v = 0.25f + 0.08f * float(((x * 13 + y * 7 + f * 31) % 11)) / 10.f;
+                            rf[3 * i + 0] = v; rf[3 * i + 1] = v * 0.9f; rf[3 * i + 2] = v * 1.1f;
+                        }
+                    }
+                }
+                rnf = rf;
+                st_flat.process(rf.data(), gb_f.data(), bdx, bdy, 2, 0, 3, (f == 0) ? nullptr : all_one.data(), 0.05f);
+                st_nonflat.process(rnf.data(), gb_nf.data(), bdx, bdy, 2, 0, 3, (f == 0) ? nullptr : all_one.data(), 0.05f);
+                for (size_t i = 0; i < n; ++i) {
+                    const auto& hf = st_flat.prev_history()[i];
+                    const auto& hnf = st_nonflat.prev_history()[i];
+                    if (std::fabs(hf.r - hnf.r) > 1.e-5f || std::fabs(hf.g - hnf.g) > 1.e-5f ||
+                        std::fabs(hf.b - hnf.b) > 1.e-5f || std::fabs(hf.m1 - hnf.m1) > 1.e-5f ||
+                        std::fabs(hf.m2 - hnf.m2) > 1.e-5f || hf.history_len != hnf.history_len ||
+                        std::fabs(rf[3 * i] - rnf[3 * i]) > 1.e-5f) {
+                        std::fprintf(stderr, "SVGF NEON-vs-scalar static_safe/amortize mismatch at f=%d i=%zu\n", f, i);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    std::puts("SVGF static-certified clamp bypass and amortized sampling passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
     std::puts("Inline binary32 Cody-Waite sincos passed.");
