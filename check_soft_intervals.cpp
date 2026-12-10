@@ -2018,6 +2018,256 @@ int main() {
                     }
                 }
             }
+            // Verify W3 SVGF extensions: ACG_SVGF_FP16 (8B AtrousColor16 + Albedo16),
+            // ACG_SVGF_SEPARABLE (ring-buffer fused & 2-pass global fallback), and ACG_SVGF_STEP_BASE=3.
+            {
+#ifdef ACG_SVGF_HAS_FP16
+                {
+                    const float special[8] = {
+                        std::numeric_limits<float>::quiet_NaN(),
+                        -std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::infinity(),
+                        1.e6f, -5.f, 0.f, 0.5f, 65000.f
+                    };
+                    const float expect[8] = {0.f, 0.f, 65000.f, 65000.f, 0.f, 0.f, 0.5f, 65000.f};
+                    for(int i=0;i<8;++i) {
+                        const float got = static_cast<float>(acg_svgf::to_fp16_clamped(special[i]));
+                        if(!std::isfinite(got) || std::fabs(got - expect[i]) > 32.f) {
+                            std::fprintf(stderr,"SVGF to_fp16_clamped failed at i=%d: got=%.4f exp=%.4f\n",i,got,expect[i]);
+                            return 1;
+                        }
+                    }
+                    for(int blk=0;blk<8;blk+=4) {
+                        const float32x4_t v = vld1q_f32(special + blk);
+                        const float16x4_t h = acg_svgf::to_fp16x4_clamped(v);
+                        alignas(16) float out4[4];
+                        vst1q_f32(out4, vcvt_f32_f16(h));
+                        for(int lane=0;lane<4;++lane) {
+                            if(!std::isfinite(out4[lane]) || std::fabs(out4[lane] - expect[blk+lane]) > 32.f) {
+                                std::fprintf(stderr,"SVGF to_fp16x4_clamped failed at idx=%d: got=%.4f exp=%.4f\n",
+                                             blk+lane,out4[lane],expect[blk+lane]);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+#endif
+                // 1. FP16 vs FP32 parity across levels={0,1,2,3}, kernel={3,5}, mixed demodulate, glass,
+                //    background, bevel edge, and HDR overflow/NaN clamping on non-multiple-of-4 dimensions.
+                {
+                    const int fw = 19, fh = 17;
+                    std::vector<acg_svgf::GBufferPixel> gf(size_t(fw) * fh);
+                    std::vector<float> base_in(size_t(fw) * fh * 3, 0.f);
+                    for(int y=0;y<fh;++y) for(int x=0;x<fw;++x) {
+                        const size_t idx = size_t(y) * fw + x;
+                        auto& gp = gf[idx];
+                        gp.ny = 1.f; gp.depth = 1.6f;
+                        if(x == 0 && y == 0) {
+                            gp.mesh_id = -1; gp.demodulate = 0; // background miss
+                        } else if(x == 9 && y == 8) {
+                            gp.mesh_id = 106; gp.is_glass = 1; gp.demodulate = 0; // glass bypass
+                        } else if(y < 8) {
+                            gp.mesh_id = 0; gp.demodulate = (x & 1) ? 1 : 0; // mixed demodulate in 4-px block
+                            gp.ar = 0.25f; gp.ag = 0.50f; gp.ab = 0.75f;
+                        } else {
+                            gp.mesh_id = 2; gp.demodulate = 1;
+                            gp.ar = 0.30f; gp.ag = 0.40f; gp.ab = 0.50f;
+                            gp.depth = 1.3f + (x >= 10 ? 0.15f : 0.f) + 0.002f * float(y);
+                            if(x >= 10) { gp.nx = 0.70710678f; gp.ny = 0.70710678f; }
+                        }
+                        const float v = 0.35f + 0.05f * float((x * 5 + y * 3) % 7);
+                        base_in[3*idx+0] = v * (gp.demodulate ? gp.ar : 1.f);
+                        base_in[3*idx+1] = v * (gp.demodulate ? gp.ag : 1.f);
+                        base_in[3*idx+2] = v * (gp.demodulate ? gp.ab : 1.f);
+                    }
+                    // Glass pixel distinctive value; must stay exact (within FP16 precision when use_fp16).
+                    const size_t g_idx = size_t(8) * fw + 9;
+                    base_in[3*g_idx+0] = 2.5f; base_in[3*g_idx+1] = 1.25f; base_in[3*g_idx+2] = 0.75f;
+
+                    for(int lvl : {0, 1, 2, 3}) {
+                        for(int ksz : {3, 5}) {
+                            acg_svgf::FilterState st32, st16;
+                            st32.reset(fw, fh); st16.reset(fw, fh);
+                            std::vector<float> o32, o16;
+                            acg_svgf::Stats s16{};
+                            for(int f=0;f<3;++f) {
+                                o32 = base_in; o16 = base_in;
+                                st32.process(o32.data(), gf.data(), zero_d, zero_d, 2, lvl, ksz, {false, false, 2});
+                                s16 = st16.process(o16.data(), gf.data(), zero_d, zero_d, 2, lvl, ksz, {true, false, 2});
+                            }
+#ifdef ACG_SVGF_HAS_FP16
+                            if(!s16.used_fp16) {
+                                std::fputs("SVGF FP16 build did not set Stats::used_fp16=true.\n", stderr);
+                                return 1;
+                            }
+#else
+                            if(s16.used_fp16) {
+                                std::fputs("SVGF non-FP16 fallback unexpectedly set Stats::used_fp16=true.\n", stderr);
+                                return 1;
+                            }
+#endif
+                            float max_err = 0.f;
+                            for(size_t k=0;k<o32.size();++k) {
+                                if(!std::isfinite(o16[k])) {
+                                    std::fprintf(stderr,"SVGF FP16 non-finite output lvl=%d k=%d idx=%zu\n",lvl,ksz,k);
+                                    return 1;
+                                }
+                                max_err = std::max(max_err, std::fabs(o32[k] - o16[k]));
+                            }
+                            if(max_err > 5.e-3f) {
+                                std::fprintf(stderr,"SVGF FP16 vs FP32 drift too large lvl=%d k=%d: max_err=%.6f\n",lvl,ksz,max_err);
+                                return 1;
+                            }
+                            if(std::fabs(o16[3*g_idx+0] - 2.5f) > 5.e-3f || std::fabs(o16[3*g_idx+1] - 1.25f) > 5.e-3f) {
+                                std::fprintf(stderr,"SVGF FP16 glass pixel altered: %.5f %.5f\n",o16[3*g_idx+0],o16[3*g_idx+1]);
+                                return 1;
+                            }
+                        }
+                    }
+                    // Verify extreme HDR (1e6f) and NaN inputs stay finite and clamped safely under FP16.
+                    {
+                        acg_svgf::FilterState st_hi;
+                        st_hi.reset(fw, fh);
+                        std::vector<float> hi_in = base_in;
+                        hi_in[3 * (size_t(4) * fw + 6) + 0] = 1.e6f;
+                        hi_in[3 * (size_t(4) * fw + 7) + 1] = std::numeric_limits<float>::quiet_NaN();
+                        st_hi.process(hi_in.data(), gf.data(), zero_d, zero_d, 2, 3, 3, {true, false, 2});
+                        for(size_t k=0;k<hi_in.size();++k) {
+                            if(!std::isfinite(hi_in[k]) || hi_in[k] < 0.f) {
+                                std::fprintf(stderr,"SVGF FP16 HDR/NaN guard failed at k=%zu val=%.5f\n",k,hi_in[k]);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                // 2. Separable 1D-H + 1D-V tests: constant-field preservation across tiny/odd dims,
+                //    both ring-buffer fused (L=1..3, base=2) and 2-pass global fallback (L=5, base=2 & L=3, base=3),
+                //    bevel normal edge-stop, mesh isolation, glass preservation, and FP16 composition.
+                for(bool use_fp16 : {false, true}) {
+                    for(int dim : {3, 5, 13, 21}) {
+                        for(int ksz : {3, 5}) {
+                            for(int lvl : {1, 2, 5}) {
+                                std::vector<acg_svgf::GBufferPixel> gd(size_t(dim) * dim);
+                                std::vector<float> id(size_t(dim) * dim * 3, 0.4f);
+                                for(auto& gp : gd) {
+                                    gp.mesh_id = 0; gp.ny = 1.f; gp.depth = 1.5f;
+                                    gp.ar = 0.5f; gp.ag = 0.25f; gp.ab = 0.8f; gp.demodulate = 1;
+                                }
+                                acg_svgf::FilterState sd;
+                                sd.reset(dim, dim);
+                                const auto st1 = sd.process(id.data(), gd.data(), zero_d, zero_d, 2, lvl, ksz, {use_fp16, true, 2});
+                                const size_t ci = (size_t(dim / 2) * dim + dim / 2) * 3;
+                                if(!st1.separable || !(std::fabs(id[ci+0]-0.4f)<2e-3f && std::fabs(id[ci+1]-0.4f)<2e-3f &&
+                                                       std::fabs(id[ci+2]-0.4f)<2e-3f)) {
+                                    std::fprintf(stderr,"SVGF separable constant-field failed (fp16=%d dim=%d k=%d L=%d): %.5f\n",
+                                                 int(use_fp16),dim,ksz,lvl,id[ci+0]);
+                                    return 1;
+                                }
+                                // Frame 2 checks unremodulated history writeback on separable path.
+                                std::fill(id.begin(), id.end(), 0.4f);
+                                sd.process(id.data(), gd.data(), zero_d, zero_d, 2, lvl, ksz, {use_fp16, true, 2});
+                                if(!(std::fabs(id[ci+0]-0.4f)<2e-3f && std::fabs(id[ci+1]-0.4f)<2e-3f &&
+                                     std::fabs(id[ci+2]-0.4f)<2e-3f)) {
+                                    std::fprintf(stderr,"SVGF separable frame-2 history drift (fp16=%d dim=%d k=%d L=%d): %.5f\n",
+                                                 int(use_fp16),dim,ksz,lvl,id[ci+0]);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                    // Bevel normal edge-stopping & mesh/glass isolation on separable path.
+                    {
+                        acg_svgf::FilterState s_a, s_b;
+                        s_a.reset(bw, bh); s_b.reset(bw, bh);
+                        std::vector<float> ia = img_b, ib = img_extreme;
+                        s_a.process(ia.data(), gb_bevel.data(), zero_d, zero_d, 2, 2, 3, {use_fp16, true, 2});
+                        s_b.process(ib.data(), gb_bevel.data(), zero_d, zero_d, 2, 2, 3, {use_fp16, true, 2});
+                        const float va = ia[(size_t(16) * bw + 11) * 3 + 0];
+                        const float vb = ib[(size_t(16) * bw + 11) * 3 + 0];
+                        if(!(std::isfinite(va) && std::isfinite(vb) && std::fabs(va - vb) < 1.e-3f)) {
+                            std::fprintf(stderr,"SVGF separable bevel edge-stop leaked (fp16=%d): %.6f vs %.6f\n",
+                                         int(use_fp16), va, vb);
+                            return 1;
+                        }
+                    }
+                }
+                // 3. Wider-stride step_base=3 reach check: L=2 step=(1,2) reaches max radius 3,
+                //    while L=2 step=(1,3) reaches radius 4 (including 2-pass L=3 step=1,3,9 safety).
+                for(bool sep : {false, true}) {
+                    for(bool use_fp16 : {false, true}) {
+                        const int rw = 21, rh = 21;
+                        std::vector<acg_svgf::GBufferPixel> gr(size_t(rw) * rh);
+                        for(auto& gp : gr) { gp.mesh_id = 0; gp.ny = 1.f; gp.depth = 2.f; gp.demodulate = 0; }
+                        auto run_impulse_delta = [&](int step_base) -> float {
+                            acg_svgf::FilterState sr;
+                            sr.reset(rw, rh);
+                            // Build 4 alternating uniform frames so history_len == 4 (Pass 3 inactive!)
+                            // and variance is non-zero across the entire plane.
+                            for(int f=0;f<4;++f) {
+                                std::vector<float> im(size_t(rw) * rh * 3, (f & 1) ? 0.35f : 0.65f);
+                                sr.process(im.data(), gr.data(), zero_d, zero_d, 1, 2, 3, {use_fp16, sep, step_base});
+                            }
+                            // Frame 5: uniform 0.50f everywhere except a +0.25f impulse at (10, 10).
+                            std::vector<float> imp(size_t(rw) * rh * 3, 0.50f);
+                            const size_t c_idx = (size_t(10) * rw + 10) * 3;
+                            imp[c_idx] = imp[c_idx+1] = imp[c_idx+2] = 0.75f;
+                            const auto st = sr.process(imp.data(), gr.data(), zero_d, zero_d, 1, 2, 3, {use_fp16, sep, step_base});
+                            if(st.step_base != step_base) return -1.f;
+                            // Distance 4 from (10,10) is (14,10); compare against unaffected (0,10).
+                            // step=(1,2) max radius is 3 -> delta == 0; step=(1,3) max radius is 4 -> delta > 0.
+                            return imp[(size_t(10) * rw + 14) * 3] - imp[(size_t(10) * rw + 0) * 3];
+                        };
+                        const float d_base2 = run_impulse_delta(2);
+                        const float d_base3 = run_impulse_delta(3);
+                        if(!(std::fabs(d_base2) < 1.e-6f && d_base3 > 1.e-4f)) {
+                            std::fprintf(stderr,"SVGF step_base=3 reach check failed (sep=%d fp16=%d): d2=%.6f d3=%.6f\n",
+                                         int(sep), int(use_fp16), d_base2, d_base3);
+                            return 1;
+                        }
+                        // Also exercise L=3, step_base=3 (step=1,3,9 -> 2-pass global fallback for separable!)
+                        acg_svgf::FilterState s3;
+                        s3.reset(rw, rh);
+                        std::vector<float> im3(size_t(rw) * rh * 3, 0.3f);
+                        s3.process(im3.data(), gr.data(), zero_d, zero_d, 2, 3, 3, {use_fp16, sep, 3});
+                        if(std::fabs(im3[(size_t(10) * rw + 10) * 3] - 0.3f) > 2.e-3f) {
+                            std::fprintf(stderr,"SVGF L=3 step_base=3 constant drift (sep=%d fp16=%d)\n",int(sep),int(use_fp16));
+                            return 1;
+                        }
+                    }
+                }
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                // 4. OpenMP multi-thread ring-buffer halo seam bit-exactness check (1t vs 4t).
+                {
+                    const int sw2 = 37, sh2 = 29;
+                    std::vector<acg_svgf::GBufferPixel> gs(size_t(sw2) * sh2);
+                    std::vector<float> isrc(size_t(sw2) * sh2 * 3);
+                    for(int y=0;y<sh2;++y) for(int x=0;x<sw2;++x) {
+                        const size_t idx = size_t(y) * sw2 + x;
+                        auto& gp = gs[idx];
+                        gp.mesh_id = (y < 14) ? 0 : 2;
+                        gp.ny = 1.f; gp.depth = 1.5f + ((y >= 14) ? 0.01f * float(x) : 0.f);
+                        gp.demodulate = 1; gp.ar = 0.25f; gp.ag = 0.50f; gp.ab = 0.75f;
+                        const float v = 0.2f + 0.07f * float((x * 13 + y * 7) % 11);
+                        isrc[3*idx+0] = v * gp.ar; isrc[3*idx+1] = v * gp.ag; isrc[3*idx+2] = v * gp.ab;
+                    }
+                    const int prev_t = omp_get_max_threads();
+                    for(bool use_fp16 : {false, true}) {
+                        std::vector<float> o1, o4;
+                        acg_svgf::FilterState st1, st4;
+                        st1.reset(sw2, sh2); st4.reset(sw2, sh2);
+                        omp_set_num_threads(1);
+                        for(int f=0;f<3;++f) { o1 = isrc; st1.process(o1.data(), gs.data(), zero_d, zero_d, 2, 3, 3, {use_fp16, true, 2}); }
+                        omp_set_num_threads(4);
+                        for(int f=0;f<3;++f) { o4 = isrc; st4.process(o4.data(), gs.data(), zero_d, zero_d, 2, 3, 3, {use_fp16, true, 2}); }
+                        omp_set_num_threads(prev_t);
+                        if(std::memcmp(o1.data(), o4.data(), o1.size() * sizeof(float)) != 0) {
+                            std::fprintf(stderr,"SVGF separable OpenMP 1t vs 4t halo seam mismatch (fp16=%d)\n",int(use_fp16));
+                            return 1;
+                        }
+                    }
+                }
+#endif
+            }
         }
         // Verify intersect_primary_static + screen-AABB ball stamping matches intersect_primary
         // including balls tucked against rails/pockets and overlapping in 12-deg projection.

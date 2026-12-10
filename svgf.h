@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #if defined(_MSC_VER) && !defined(__CUDACC__)
@@ -23,6 +24,9 @@
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__CUDACC__) && !defined(__CUDA__)
 #include <arm_neon.h>
 #define ACG_SVGF_NEON 1
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#define ACG_SVGF_HAS_FP16 1
+#endif
 #endif
 
 namespace acg_svgf {
@@ -47,8 +51,27 @@ struct alignas(16) AtrousColor {
     float r, g, b, lum;
 };
 
+#ifdef ACG_SVGF_HAS_FP16
+// Compact 8-byte FP16 working structs (fits 8 pixels per 64B cache line, half DRAM footprint).
+struct alignas(8) AtrousColor16 {
+    float16_t r, g, b, lum;
+};
+static_assert(sizeof(AtrousColor16) == 8, "AtrousColor16 must be 8 bytes");
+
+struct alignas(8) Albedo16 {
+    float16_t r, g, b, demod;
+};
+static_assert(sizeof(Albedo16) == 8, "Albedo16 must be 8 bytes");
+#endif
+
 struct alignas(16) AtrousGeom {
     float nx, ny, nz, depth;
+};
+
+struct Options {
+    bool use_fp16 = false;
+    bool separable = false;
+    int step_base = 2; // 2 => steps 1, 2, 4, ...; 3 => steps 1, 3, 9, ...
 };
 
 struct Stats {
@@ -56,6 +79,9 @@ struct Stats {
     double clamp_rate = 0.0;
     int a_trous_levels = 4;
     int kernel_size = 5;
+    bool used_fp16 = false;
+    bool separable = false;
+    int step_base = 2;
 };
 
 inline float luma(float r, float g, float b) {
@@ -152,6 +178,83 @@ inline float32x4_t pow128_4(float32x4_t x) {
     v = vmulq_f32(v, v);
     return v;
 }
+
+inline float32x4x4_t load_col4_aos(const AtrousColor* p) {
+    return vld4q_f32(&p->r);
+}
+
+inline void store_col4_aos(AtrousColor* p, float32x4_t r, float32x4_t g, float32x4_t b, float32x4_t lum) {
+    const float32x4x4_t out4 = {{r, g, b, lum}};
+    vst4q_f32(&p->r, out4);
+}
+
+inline void store_col4_aos_atrous(AtrousColor* p, float32x4_t r, float32x4_t g, float32x4_t b, float32x4_t lum) {
+    store_col4_aos(p, r, g, b, lum);
+}
+
+#ifdef ACG_SVGF_HAS_FP16
+inline float16_t to_fp16_clamped(float v) {
+    const float c = (v > 0.f) ? ((v < 65000.f) ? v : 65000.f) : 0.f;
+    return static_cast<float16_t>(c);
+}
+
+inline float16x4_t to_fp16x4_clamped(float32x4_t v) {
+    const float32x4_t zero_v = vdupq_n_f32(0.f);
+    const float32x4_t max_v = vdupq_n_f32(65000.f);
+    return vcvt_f16_f32(vminnmq_f32(vmaxnmq_f32(zero_v, v), max_v));
+}
+
+inline float32x4x4_t load_col4_aos(const AtrousColor16* p) {
+    const float16x4x4_t h4 = vld4_f16(&p->r);
+    return {{vcvt_f32_f16(h4.val[0]), vcvt_f32_f16(h4.val[1]),
+             vcvt_f32_f16(h4.val[2]), vcvt_f32_f16(h4.val[3])}};
+}
+
+inline void store_col4_aos(AtrousColor16* p, float32x4_t r, float32x4_t g, float32x4_t b, float32x4_t lum) {
+    const float16x4x4_t out4 = {{to_fp16x4_clamped(r), to_fp16x4_clamped(g),
+                                 to_fp16x4_clamped(b), to_fp16x4_clamped(lum)}};
+    vst4_f16(&p->r, out4);
+}
+
+// Convex combination of already-[0, 65000] FP16 inputs is guaranteed finite in [0, 65000] (< 65504 max).
+inline void store_col4_aos_atrous(AtrousColor16* p, float32x4_t r, float32x4_t g, float32x4_t b, float32x4_t lum) {
+    const float16x4x4_t out4 = {{vcvt_f16_f32(r), vcvt_f16_f32(g),
+                                 vcvt_f16_f32(b), vcvt_f16_f32(lum)}};
+    vst4_f16(&p->r, out4);
+}
+
+inline void store_albedo16_4(Albedo16* p, float32x4_t ar, float32x4_t ag, float32x4_t ab, float32x4_t dm) {
+    const float16x4x4_t out4 = {{to_fp16x4_clamped(ar), to_fp16x4_clamped(ag),
+                                 to_fp16x4_clamped(ab), to_fp16x4_clamped(dm)}};
+    vst4_f16(&p->r, out4);
+}
+#endif
+#endif
+
+inline AtrousColor unpack_col_scalar(const AtrousColor& c) {
+    return c;
+}
+
+inline void pack_col_scalar(AtrousColor* dst, float r, float g, float b, float lum) {
+    *dst = {r, g, b, lum};
+}
+
+#ifdef ACG_SVGF_HAS_FP16
+inline AtrousColor unpack_col_scalar(const AtrousColor16& c) {
+    return {static_cast<float>(c.r), static_cast<float>(c.g),
+            static_cast<float>(c.b), static_cast<float>(c.lum)};
+}
+
+inline void pack_col_scalar(AtrousColor16* dst, float r, float g, float b, float lum) {
+    *dst = {to_fp16_clamped(r), to_fp16_clamped(g),
+            to_fp16_clamped(b), to_fp16_clamped(lum)};
+}
+
+template<bool UseFp16>
+using WorkingColor = std::conditional_t<UseFp16, AtrousColor16, AtrousColor>;
+#else
+template<bool UseFp16>
+using WorkingColor = AtrousColor;
 #endif
 
 class FilterState {
@@ -189,12 +292,106 @@ public:
     // `kernel_size` is 5 (default 5x5 B3-spline) or 3 (compact 3x3 tent).
     Stats process(float* linear_rgb, const GBufferPixel* gbuf,
                   const float ball_dx[16], const float ball_dy[16],
-                  int mode, int levels = 4, int kernel_size = 5) {
+                  int mode, int levels = 4, int kernel_size = 5,
+                  Options opts = {}) {
+#ifdef ACG_SVGF_HAS_FP16
+        if (opts.use_fp16) {
+            return process_impl<true>(linear_rgb, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
+        }
+#endif
+        return process_impl<false>(linear_rgb, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
+    }
+
+private:
+    static constexpr int kMaxSepRingRows = 17;
+
+    template<bool UseFp16>
+    WorkingColor<UseFp16>* ping_col_ptr() {
+#ifdef ACG_SVGF_HAS_FP16
+        if constexpr (UseFp16) return ping_col16_.data();
+        else
+#endif
+        return ping_col_.data();
+    }
+
+    template<bool UseFp16>
+    WorkingColor<UseFp16>* pong_col_ptr() {
+#ifdef ACG_SVGF_HAS_FP16
+        if constexpr (UseFp16) return pong_col16_.data();
+        else
+#endif
+        return pong_col_.data();
+    }
+
+    template<bool UseFp16>
+    WorkingColor<UseFp16>* sep_ring_col_ptr() {
+#ifdef ACG_SVGF_HAS_FP16
+        if constexpr (UseFp16) return sep_ring_col16_.data();
+        else
+#endif
+        return sep_ring_col_.data();
+    }
+
+    template<bool UseFp16>
+    Stats process_impl(float* linear_rgb, const GBufferPixel* gbuf,
+                       const float ball_dx[16], const float ball_dy[16],
+                       int mode, int levels, int kernel_size, Options opts) {
+        using ColT = WorkingColor<UseFp16>;
         Stats stats{};
         stats.a_trous_levels = levels;
         stats.kernel_size = (kernel_size == 3) ? 3 : 5;
+        stats.used_fp16 = UseFp16;
+        stats.separable = opts.separable;
+        stats.step_base = (opts.step_base == 3) ? 3 : 2;
         const int w = w_, h = h_;
         const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        const bool compact_3x3 = (stats.kernel_size == 3);
+        const bool separable = stats.separable;
+        const int step_base = stats.step_base;
+
+#ifdef ACG_SVGF_HAS_FP16
+        if constexpr (UseFp16) {
+            if (ping_col16_.size() != n) ping_col16_.resize(n);
+            if (pong_col16_.size() != n) pong_col16_.resize(n);
+            if (albedo16_.size() != n) albedo16_.resize(n);
+        }
+#endif
+        if (separable && levels > 0 && w > 0 && h > 0) {
+            const int radius = compact_3x3 ? 1 : 2;
+            int max_ring_rows = 0;
+            int st = 1;
+            for (int lvl = 0; lvl < levels; ++lvl) {
+                const int rr = 2 * radius * st + 1;
+                if (rr <= kMaxSepRingRows && rr > max_ring_rows) max_ring_rows = rr;
+                st *= step_base;
+            }
+            if (max_ring_rows > 0) {
+                int max_t = 1;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                max_t = std::max(1, omp_get_max_threads());
+#endif
+                sep_col_row_stride_ = (static_cast<size_t>(w) + 7u) & ~size_t(7u);
+                sep_var_row_stride_ = (static_cast<size_t>(w) + 15u) & ~size_t(15u);
+                sep_col_t_stride_ = static_cast<size_t>(max_ring_rows) * sep_col_row_stride_;
+                sep_var_t_stride_ = static_cast<size_t>(max_ring_rows) * sep_var_row_stride_;
+                sep_ring_threads_ = max_t;
+                const size_t need_col = static_cast<size_t>(max_t) * sep_col_t_stride_;
+#ifdef ACG_SVGF_HAS_FP16
+                if constexpr (UseFp16) {
+                    if (sep_ring_col16_.size() < need_col) sep_ring_col16_.resize(need_col);
+                } else
+#endif
+                {
+                    if (sep_ring_col_.size() < need_col) sep_ring_col_.resize(need_col);
+                }
+                if (levels > 1) {
+                    const size_t need_var = static_cast<size_t>(max_t) * sep_var_t_stride_;
+                    if (sep_ring_var_.size() < need_var) sep_ring_var_.resize(need_var);
+                }
+            } else {
+                sep_ring_threads_ = 0;
+            }
+        }
 
         // Shared state across all passes inside a single OpenMP parallel region.
         std::uint32_t g_seen = 0u, g_invalid = 0u;
@@ -203,12 +400,13 @@ public:
         std::uint32_t fast_reproj_mask = 0u;
         std::uint64_t accepted = 0, clamped = 0, short_hist = 0;
         const bool clamp_history = (mode >= 2);
-        const bool compact_3x3 = (stats.kernel_size == 3);
 
         const std::int16_t* const mids_all = mesh_id_.data();
         const AtrousColor* const irrad_all = irrad_.data();
         const std::int16_t* const prev_mids = prev_mesh_id_.data();
         const AtrousGeom* const prev_geoms = prev_geom_.data();
+        ColT* const ping_col_base = ping_col_ptr<UseFp16>();
+        ColT* const pong_col_base = pong_col_ptr<UseFp16>();
 
 #if defined(_OPENMP) && !defined(__CUDACC__)
         #pragma omp parallel
@@ -247,6 +445,11 @@ public:
                         rv = safe_div4(rv, ar);
                         gv = safe_div4(gv, ag);
                         bv = safe_div4(bv, ab);
+#ifdef ACG_SVGF_HAS_FP16
+                        if constexpr (UseFp16) {
+                            store_albedo16_4(&albedo16_[i], ar, ag, ab, vdupq_n_f32(1.f));
+                        }
+#endif
                     } else if (dsum > 0) {
                         const float32x4_t ar = {g0.demodulate ? g0.ar : 1.f, g1.demodulate ? g1.ar : 1.f,
                                                 g2.demodulate ? g2.ar : 1.f, g3.demodulate ? g3.ar : 1.f};
@@ -257,7 +460,20 @@ public:
                         rv = safe_div4(rv, ar);
                         gv = safe_div4(gv, ag);
                         bv = safe_div4(bv, ab);
+#ifdef ACG_SVGF_HAS_FP16
+                        if constexpr (UseFp16) {
+                            const float32x4_t dm = {g0.demodulate ? 1.f : 0.f, g1.demodulate ? 1.f : 0.f,
+                                                    g2.demodulate ? 1.f : 0.f, g3.demodulate ? 1.f : 0.f};
+                            store_albedo16_4(&albedo16_[i], ar, ag, ab, dm);
+                        }
+#endif
                     }
+#ifdef ACG_SVGF_HAS_FP16
+                    else if constexpr (UseFp16) {
+                        const float32x4_t one_v = vdupq_n_f32(1.f);
+                        store_albedo16_4(&albedo16_[i], one_v, one_v, one_v, zero_v);
+                    }
+#endif
                     const float32x4_t lv = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(rv, 0.2126f), gv, 0.7152f), bv, 0.0722f);
                     const float32x4x4_t ir4 = {{rv, gv, bv, lv}};
                     vst4q_f32(&irrad_[i].r, ir4);
@@ -329,7 +545,19 @@ public:
                         ir = safe_div(r, g.ar);
                         ig = safe_div(gr, g.ag);
                         ib = safe_div(b, g.ab);
+#ifdef ACG_SVGF_HAS_FP16
+                        if constexpr (UseFp16) {
+                            albedo16_[i] = {to_fp16_clamped(g.ar), to_fp16_clamped(g.ag),
+                                            to_fp16_clamped(g.ab), static_cast<float16_t>(1.f)};
+                        }
+#endif
                     }
+#ifdef ACG_SVGF_HAS_FP16
+                    else if constexpr (UseFp16) {
+                        albedo16_[i] = {static_cast<float16_t>(1.f), static_cast<float16_t>(1.f),
+                                        static_cast<float16_t>(1.f), static_cast<float16_t>(0.f)};
+                    }
+#endif
                     irrad_[i] = {ir, ig, ib, luma(ir, ig, ib)};
                     geom_[i] = {g.nx, g.ny, g.nz, g.depth};
                     mesh_id_[i] = g.mesh_id;
@@ -559,8 +787,7 @@ public:
                                     const float32x4_t olum = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(or4, 0.2126f), og4, 0.7152f), ob4, 0.0722f);
                                     const float32x4_t ovar = vmaxnmq_f32(zero_v, vfmsq_f32(om2, om1, om1));
 
-                                    const float32x4x4_t pcol = {{or4, og4, ob4, olum}};
-                                    vst4q_f32(&ping_col_[i].r, pcol);
+                                    store_col4_aos(&ping_col_base[i], or4, og4, ob4, olum);
                                     vst1q_f32(&ping_var_[i], ovar);
 
                                     alignas(16) float ar[4], ag[4], ab[4], am1[4], am2[4], alen[4];
@@ -823,7 +1050,7 @@ public:
                         if (x > p3_max) p3_max = x;
                     }
                     next_hist_[i] = out;
-                    ping_col_[i] = {out.r, out.g, out.b, luma(out.r, out.g, out.b)};
+                    pack_col_scalar(&ping_col_base[i], out.r, out.g, out.b, luma(out.r, out.g, out.b));
                     ping_var_[i] = std::max(0.f, out.m2 - out.m1 * out.m1);
                 }
                 row_p3_min_[static_cast<size_t>(y)] = p3_min;
@@ -889,7 +1116,7 @@ public:
                             const float mean1 = m1 * inv9;
                             const float var = std::max(0.f, m2 * inv9 - mean1 * mean1);
                             ping_var_[i] = var * (4.f / std::max(1.f, cur.history_len));
-                            ping_col_[i] = {rr, rg, rb, luma(rr, rg, rb)};
+                            pack_col_scalar(&ping_col_base[i], rr, rg, rb, luma(rr, rg, rb));
                             continue;
 #endif
                         }
@@ -926,7 +1153,7 @@ public:
                             const float var = std::max(0.f, m2 * inv - mean1 * mean1);
                             ping_var_[i] = var * (4.f / std::max(1.f, cur.history_len));
                             const float rr = sr * inv, rg = sg * inv, rb = sb * inv;
-                            ping_col_[i] = {rr, rg, rb, luma(rr, rg, rb)};
+                            pack_col_scalar(&ping_col_base[i], rr, rg, rb, luma(rr, rg, rb));
                         }
                     }
                 }
@@ -935,14 +1162,14 @@ public:
             // 4. Multi-level variance-guided a-trous wavelet filter (Schied 2017 Sec. 4.3),
             //    with Pass 5 albedo remodulation fused directly into the final level (lvl == levels - 1).
             static constexpr float g_var[3] = {1.f / 4.f, 1.f / 8.f, 1.f / 16.f};
-            AtrousColor* src_col = ping_col_.data();
-            AtrousColor* dst_col = pong_col_.data();
+            ColT* src_col = ping_col_base;
+            ColT* dst_col = pong_col_base;
             float* src_var = ping_var_.data();
             float* dst_var = pong_var_.data();
             const std::uint8_t* const flgs_all = flags_.data();
 
+            int step = 1;
             for (int lvl = 0; lvl < levels; ++lvl) {
-                const int step = 1 << lvl;
                 // Pre-filter 3x3 Gaussian variance using the precomputed uniform-3x3 flag bit (0x08u).
 #if defined(_OPENMP) && !defined(__CUDACC__)
                 #pragma omp for schedule(static)
@@ -985,7 +1212,21 @@ public:
                                     const float32x4_t vl = vextq_f32(vp, vc, 3);
                                     const float32x4_t vr = vextq_f32(vc, vn, 1);
                                     const float32x4_t res = vfmaq_n_f32(vmulq_n_f32(vc, 0.5f), vaddq_f32(vl, vr), 0.25f);
-                                    vst1q_f32(smooth_var_.data() + i, res);
+                                    if (separable) {
+                                        const float32x4_t sig4 = vfmaq_n_f32(
+                                            vdupq_n_f32(1.e-4f), vsqrtq_f32(vmaxnmq_f32(vdupq_n_f32(0.f), res)), 4.0f);
+                                        const std::uint32_t d4 = f4 & 0x01010101u;
+                                        const float32x4_t phi_l2 =
+                                            (d4 == 0x01010101u) ? vdupq_n_f32(1.4426950408889634f) :
+                                            (d4 == 0u) ? vdupq_n_f32(2.8853900817779268f) :
+                                            float32x4_t{(flgs_all[i] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
+                                                        (flgs_all[i + 1] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
+                                                        (flgs_all[i + 2] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
+                                                        (flgs_all[i + 3] & 1u) ? 1.4426950408889634f : 2.8853900817779268f};
+                                        vst1q_f32(smooth_var_.data() + i, vdivq_f32(phi_l2, sig4));
+                                    } else {
+                                        vst1q_f32(smooth_var_.data() + i, res);
+                                    }
                                     x += 3;
                                     continue;
                                 }
@@ -994,14 +1235,21 @@ public:
                             const float* const v0 = src_var + i - w;
                             const float* const v1 = src_var + i;
                             const float* const v2 = src_var + i + w;
-                            smooth_var_[i] = 0.25f * v1[0] +
-                                             0.125f * (v0[0] + v1[-1] + v1[1] + v2[0]) +
-                                             0.0625f * (v0[-1] + v0[1] + v2[-1] + v2[1]);
+                            const float sv_u = 0.25f * v1[0] +
+                                               0.125f * (v0[0] + v1[-1] + v1[1] + v2[0]) +
+                                               0.0625f * (v0[-1] + v0[1] + v2[-1] + v2[1]);
+                            smooth_var_[i] = separable
+                                ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
+                                   (4.0f * std::sqrt(std::max(0.f, sv_u)) + 1.e-4f))
+                                : sv_u;
                             continue;
                         }
                         const std::int16_t mid = mids_all[i];
                         if (mid < 0 || (flg & 2u)) {
-                            smooth_var_[i] = src_var[i];
+                            smooth_var_[i] = separable
+                                ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
+                                   (4.0f * std::sqrt(std::max(0.f, src_var[i])) + 1.e-4f))
+                                : src_var[i];
                             continue;
                         }
                         const int x0 = x > 0 ? x - 1 : 0;
@@ -1018,39 +1266,76 @@ public:
                                 vw += kw;
                             }
                         }
-                        smooth_var_[i] = vw > 0.f ? fv / vw : src_var[i];
+                        const float sv_g = vw > 0.f ? fv / vw : src_var[i];
+                        smooth_var_[i] = separable
+                            ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
+                               (4.0f * std::sqrt(std::max(0.f, sv_g)) + 1.e-4f))
+                            : sv_g;
                     }
                 }
 
                 const bool write_hist = (lvl == 0);
                 const bool write_var = (lvl + 1 < levels);
-                if (compact_3x3) {
-                    if (write_var) {
-                        run_atrous_level_omp<1, true, false>(src_col, dst_col, src_var, dst_var, step, write_hist,
-                                                             flat_mask, linear_rgb, gbuf);
+                bool swapped_to_dst = true;
+                if (separable) {
+                    if (compact_3x3) {
+                        if (write_var) {
+                            swapped_to_dst = run_atrous_separable_omp<1, true, false, UseFp16>(
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf);
+                        } else {
+                            swapped_to_dst = run_atrous_separable_omp<1, false, true, UseFp16>(
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf);
+                        }
                     } else {
-                        run_atrous_level_omp<1, false, true>(src_col, dst_col, src_var, dst_var, step, write_hist,
-                                                             flat_mask, linear_rgb, gbuf);
+                        if (write_var) {
+                            swapped_to_dst = run_atrous_separable_omp<2, true, false, UseFp16>(
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf);
+                        } else {
+                            swapped_to_dst = run_atrous_separable_omp<2, false, true, UseFp16>(
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf);
+                        }
                     }
                 } else {
-                    if (write_var) {
-                        run_atrous_level_omp<2, true, false>(src_col, dst_col, src_var, dst_var, step, write_hist,
-                                                             flat_mask, linear_rgb, gbuf);
+                    if (compact_3x3) {
+                        if (write_var) {
+                            run_atrous_level_omp<1, true, false, UseFp16>(
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf);
+                        } else {
+                            run_atrous_level_omp<1, false, true, UseFp16>(
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf);
+                        }
                     } else {
-                        run_atrous_level_omp<2, false, true>(src_col, dst_col, src_var, dst_var, step, write_hist,
-                                                             flat_mask, linear_rgb, gbuf);
+                        if (write_var) {
+                            run_atrous_level_omp<2, true, false, UseFp16>(
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf);
+                        } else {
+                            run_atrous_level_omp<2, false, true, UseFp16>(
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf);
+                        }
                     }
                 }
-                std::swap(src_col, dst_col);
-                std::swap(src_var, dst_var);
+                if (swapped_to_dst) {
+                    std::swap(src_col, dst_col);
+                    std::swap(src_var, dst_var);
+                }
+                step *= step_base;
             }
             if (levels <= 0) {
 #if defined(_OPENMP) && !defined(__CUDACC__)
                 #pragma omp for schedule(static)
 #endif
                 for (size_t i = 0; i < n; ++i) {
+                    const AtrousColor c = unpack_col_scalar(src_col[i]);
+#ifdef ACG_SVGF_HAS_FP16
+                    if constexpr (UseFp16) {
+                        const Albedo16& ab = albedo16_[i];
+                        linear_rgb[3 * i + 0] = c.r * static_cast<float>(ab.r);
+                        linear_rgb[3 * i + 1] = c.g * static_cast<float>(ab.g);
+                        linear_rgb[3 * i + 2] = c.b * static_cast<float>(ab.b);
+                        continue;
+                    }
+#endif
                     const GBufferPixel& g = gbuf[i];
-                    const AtrousColor& c = src_col[i];
                     if (g.demodulate) {
                         linear_rgb[3 * i + 0] = c.r * g.ar;
                         linear_rgb[3 * i + 1] = c.g * g.ag;
@@ -1083,8 +1368,8 @@ public:
     }
 
 private:
-    template<int Radius, bool WriteVar, bool FuseRemod>
-    void run_atrous_level_omp(const AtrousColor* src_col, AtrousColor* dst_col,
+    template<int Radius, bool WriteVar, bool FuseRemod, bool UseFp16>
+    void run_atrous_level_omp(const WorkingColor<UseFp16>* src_col, WorkingColor<UseFp16>* dst_col,
                               const float* src_var, float* dst_var,
                               int step, bool write_history, std::uint32_t flat_mask,
                               float* linear_rgb, const GBufferPixel* gbuf) {
@@ -1095,27 +1380,42 @@ private:
         constexpr float w0 = k1[0] * k1[0];
         const int w = w_, h = h_;
         const size_t sw = static_cast<size_t>(step) * static_cast<size_t>(w);
+        (void)sw;
         const std::int16_t* const mids = mesh_id_.data();
         const std::uint8_t* const flgs = flags_.data();
         const AtrousGeom* const geoms = geom_.data();
         const float* const gzs = grad_z_.data();
         const float* const svars = smooth_var_.data();
         HistoryPixel* const nhist = next_hist_.data();
+#ifdef ACG_SVGF_HAS_FP16
+        const Albedo16* const alb16 = UseFp16 ? albedo16_.data() : nullptr;
+        (void)alb16;
+#endif
 
         auto store_pixel = [&](size_t idx, float dr, float dg, float db) {
             if constexpr (FuseRemod) {
-                const GBufferPixel& gb = gbuf[idx];
-                if (gb.demodulate) {
-                    linear_rgb[3 * idx + 0] = dr * gb.ar;
-                    linear_rgb[3 * idx + 1] = dg * gb.ag;
-                    linear_rgb[3 * idx + 2] = db * gb.ab;
-                } else {
-                    linear_rgb[3 * idx + 0] = dr;
-                    linear_rgb[3 * idx + 1] = dg;
-                    linear_rgb[3 * idx + 2] = db;
+#ifdef ACG_SVGF_HAS_FP16
+                if constexpr (UseFp16) {
+                    const Albedo16& ab = alb16[idx];
+                    linear_rgb[3 * idx + 0] = dr * static_cast<float>(ab.r);
+                    linear_rgb[3 * idx + 1] = dg * static_cast<float>(ab.g);
+                    linear_rgb[3 * idx + 2] = db * static_cast<float>(ab.b);
+                } else
+#endif
+                {
+                    const GBufferPixel& gb = gbuf[idx];
+                    if (gb.demodulate) {
+                        linear_rgb[3 * idx + 0] = dr * gb.ar;
+                        linear_rgb[3 * idx + 1] = dg * gb.ag;
+                        linear_rgb[3 * idx + 2] = db * gb.ab;
+                    } else {
+                        linear_rgb[3 * idx + 0] = dr;
+                        linear_rgb[3 * idx + 1] = dg;
+                        linear_rgb[3 * idx + 2] = db;
+                    }
                 }
             } else {
-                dst_col[idx] = {dr, dg, db, luma(dr, dg, db)};
+                pack_col_scalar(&dst_col[idx], dr, dg, db, luma(dr, dg, db));
             }
             if (write_history) {
                 nhist[idx].r = dr; nhist[idx].g = dg; nhist[idx].b = db;
@@ -1133,7 +1433,7 @@ private:
                 const std::int16_t mid = mids[i];
                 const std::uint8_t flg = flgs[i];
                 if (mid < 0 || (flg & 2u)) {
-                    const AtrousColor cc = src_col[i];
+                    const AtrousColor cc = unpack_col_scalar(src_col[i]);
                     store_pixel(i, cc.r, cc.g, cc.b);
                     if constexpr (WriteVar) dst_var[i] = src_var[i];
                     continue;
@@ -1171,7 +1471,7 @@ private:
                                 const float32x4_t log2e_v = vdupq_n_f32(1.4426950408889634f);
                                 const float32x4_t inv_l_v = vdivq_f32(vmulq_f32(phi_num, log2e_v), sig4);
 
-                                const float32x4x4_t cc4 = vld4q_f32(&src_col[i].r);
+                                const float32x4x4_t cc4 = load_col4_aos(src_col + i);
                                 float32x4_t sr = vmulq_n_f32(cc4.val[0], w0);
                                 float32x4_t sg = vmulq_n_f32(cc4.val[1], w0);
                                 float32x4_t sb = vmulq_n_f32(cc4.val[2], w0);
@@ -1181,7 +1481,7 @@ private:
 
                                 if (is_flat) {
                                     auto tap4_flat_card = [&](size_t j) {
-                                        const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
+                                        const float32x4x4_t nc = load_col4_aos(src_col + j);
                                         const float32x4_t y2 = vmulq_f32(vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
                                         const float32x4_t wt = fast_exp2_neg4_biased<124>(y2);
                                         sr = vfmaq_f32(sr, wt, nc.val[0]);
@@ -1193,7 +1493,7 @@ private:
                                         }
                                     };
                                     auto tap4_flat_diag = [&](size_t j) {
-                                        const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
+                                        const float32x4x4_t nc = load_col4_aos(src_col + j);
                                         const float32x4_t y2 = vmulq_f32(vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
                                         const float32x4_t wt = fast_exp2_neg4_biased<123>(y2);
                                         sr = vfmaq_f32(sr, wt, nc.val[0]);
@@ -1222,7 +1522,7 @@ private:
                                             cg4.val[2], ng4.val[2]);
                                         const uint32x4_t n_ok = vcgeq_f32(ndot, thresh_n);
                                         const float32x4_t wn = vbslq_f32(n_ok, pow128_4(ndot), zero_v);
-                                        const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
+                                        const float32x4x4_t nc = load_col4_aos(src_col + j);
                                         const float32x4_t y2 = vfmaq_f32(
                                             vmulq_f32(vabdq_f32(cg4.val[3], ng4.val[3]), inv_z1),
                                             vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
@@ -1242,7 +1542,7 @@ private:
                                             cg4.val[2], ng4.val[2]);
                                         const uint32x4_t n_ok = vcgeq_f32(ndot, thresh_n);
                                         const float32x4_t wn = vbslq_f32(n_ok, pow128_4(ndot), zero_v);
-                                        const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
+                                        const float32x4x4_t nc = load_col4_aos(src_col + j);
                                         const float32x4_t y2 = vfmaq_f32(
                                             vmulq_f32(vabdq_f32(cg4.val[3], ng4.val[3]), inv_z2),
                                             vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
@@ -1266,36 +1566,53 @@ private:
                                 const float32x4_t dg = vmulq_f32(sg, inv_w);
                                 const float32x4_t db = vmulq_f32(sb, inv_w);
                                 if constexpr (FuseRemod) {
-                                    if (d4 == 0x01010101u) {
-                                        const float32x4_t ar_v = {gbuf[i].ar, gbuf[i + 1].ar, gbuf[i + 2].ar, gbuf[i + 3].ar};
-                                        const float32x4_t ag_v = {gbuf[i].ag, gbuf[i + 1].ag, gbuf[i + 2].ag, gbuf[i + 3].ag};
-                                        const float32x4_t ab_v = {gbuf[i].ab, gbuf[i + 1].ab, gbuf[i + 2].ab, gbuf[i + 3].ab};
-                                        const float32x4x3_t out3 = {{vmulq_f32(dr, ar_v), vmulq_f32(dg, ag_v), vmulq_f32(db, ab_v)}};
-                                        vst3q_f32(linear_rgb + 3 * i, out3);
-                                    } else if (d4 == 0u) {
-                                        const float32x4x3_t out3 = {{dr, dg, db}};
-                                        vst3q_f32(linear_rgb + 3 * i, out3);
-                                    } else {
-                                        alignas(16) float ar[4], ag[4], ab[4];
-                                        vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
-                                        for (int k = 0; k < 4; ++k) {
-                                            const GBufferPixel& gb = gbuf[i + k];
-                                            if (gb.demodulate) {
-                                                linear_rgb[3 * (i + k) + 0] = ar[k] * gb.ar;
-                                                linear_rgb[3 * (i + k) + 1] = ag[k] * gb.ag;
-                                                linear_rgb[3 * (i + k) + 2] = ab[k] * gb.ab;
-                                            } else {
-                                                linear_rgb[3 * (i + k) + 0] = ar[k];
-                                                linear_rgb[3 * (i + k) + 1] = ag[k];
-                                                linear_rgb[3 * (i + k) + 2] = ab[k];
+#ifdef ACG_SVGF_HAS_FP16
+                                    if constexpr (UseFp16) {
+                                        if (d4 == 0u) {
+                                            const float32x4x3_t out3 = {{dr, dg, db}};
+                                            vst3q_f32(linear_rgb + 3 * i, out3);
+                                        } else {
+                                            const float16x4x4_t alb4 = vld4_f16(&alb16[i].r);
+                                            const float32x4x3_t out3 = {{
+                                                vmulq_f32(dr, vcvt_f32_f16(alb4.val[0])),
+                                                vmulq_f32(dg, vcvt_f32_f16(alb4.val[1])),
+                                                vmulq_f32(db, vcvt_f32_f16(alb4.val[2]))
+                                            }};
+                                            vst3q_f32(linear_rgb + 3 * i, out3);
+                                        }
+                                    } else
+#endif
+                                    {
+                                        if (d4 == 0x01010101u) {
+                                            const float32x4_t ar_v = {gbuf[i].ar, gbuf[i + 1].ar, gbuf[i + 2].ar, gbuf[i + 3].ar};
+                                            const float32x4_t ag_v = {gbuf[i].ag, gbuf[i + 1].ag, gbuf[i + 2].ag, gbuf[i + 3].ag};
+                                            const float32x4_t ab_v = {gbuf[i].ab, gbuf[i + 1].ab, gbuf[i + 2].ab, gbuf[i + 3].ab};
+                                            const float32x4x3_t out3 = {{vmulq_f32(dr, ar_v), vmulq_f32(dg, ag_v), vmulq_f32(db, ab_v)}};
+                                            vst3q_f32(linear_rgb + 3 * i, out3);
+                                        } else if (d4 == 0u) {
+                                            const float32x4x3_t out3 = {{dr, dg, db}};
+                                            vst3q_f32(linear_rgb + 3 * i, out3);
+                                        } else {
+                                            alignas(16) float ar[4], ag[4], ab[4];
+                                            vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
+                                            for (int k = 0; k < 4; ++k) {
+                                                const GBufferPixel& gb = gbuf[i + k];
+                                                if (gb.demodulate) {
+                                                    linear_rgb[3 * (i + k) + 0] = ar[k] * gb.ar;
+                                                    linear_rgb[3 * (i + k) + 1] = ag[k] * gb.ag;
+                                                    linear_rgb[3 * (i + k) + 2] = ab[k] * gb.ab;
+                                                } else {
+                                                    linear_rgb[3 * (i + k) + 0] = ar[k];
+                                                    linear_rgb[3 * (i + k) + 1] = ag[k];
+                                                    linear_rgb[3 * (i + k) + 2] = ab[k];
+                                                }
                                             }
                                         }
                                     }
                                 } else {
                                     const float32x4_t dlum = vfmaq_n_f32(
                                         vfmaq_n_f32(vmulq_n_f32(dr, 0.2126f), dg, 0.7152f), db, 0.0722f);
-                                    const float32x4x4_t out4 = {{dr, dg, db, dlum}};
-                                    vst4q_f32(&dst_col[i].r, out4);
+                                    store_col4_aos_atrous(dst_col + i, dr, dg, db, dlum);
                                 }
                                 if constexpr (WriteVar) {
                                     vst1q_f32(dst_var + i, vmulq_f32(sv_v, vmulq_f32(inv_w, inv_w)));
@@ -1315,7 +1632,7 @@ private:
                 }
 #endif
 
-                const AtrousColor cc = src_col[i];
+                const AtrousColor cc = unpack_col_scalar(src_col[i]);
                 const float sigma_l = 4.0f * std::sqrt(std::max(0.f, svars[i])) + 1.e-4f;
                 const float inv_phi_l = ((flg & 1u) ? 1.f : 2.f) / sigma_l;
 
@@ -1332,7 +1649,7 @@ private:
                         if (is_flat) {
                             if (mdiff == 0) {
                                 auto tap_flat = [&](size_t ni, float kw) {
-                                    const AtrousColor nc = src_col[ni];
+                                    const AtrousColor nc = unpack_col_scalar(src_col[ni]);
                                     const float expo = std::fabs(cc.lum - nc.lum) * inv_phi_l;
                                     if (expo >= 16.f) return;
                                     const float w_tap = kw * fast_exp_neg(expo);
@@ -1347,7 +1664,7 @@ private:
                             } else {
                                 auto tap_flat_checked = [&](size_t ni, float kw) {
                                     if (mids[ni] != mid) return;
-                                    const AtrousColor nc = src_col[ni];
+                                    const AtrousColor nc = unpack_col_scalar(src_col[ni]);
                                     const float expo = std::fabs(cc.lum - nc.lum) * inv_phi_l;
                                     if (expo >= 16.f) return;
                                     const float w_tap = kw * fast_exp_neg(expo);
@@ -1389,7 +1706,7 @@ private:
                             if (nx < 0 || nx >= w) continue;
                             const size_t ni = n_row + nx;
                             if (mids[ni] != mid) continue;
-                            const AtrousColor nc = src_col[ni];
+                            const AtrousColor nc = unpack_col_scalar(src_col[ni]);
                             const float expo = std::fabs(cc.lum - nc.lum) * inv_phi_l;
                             if (expo >= 16.f) continue;
                             const float w_tap = (k1[std::abs(dx)] * ky) * fast_exp_neg(expo);
@@ -1417,7 +1734,7 @@ private:
                             const float ndot = g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz;
                             if (ndot < 0.80f) continue;
                             const float wn = pow128(ndot);
-                            const AtrousColor nc = src_col[ni];
+                            const AtrousColor nc = unpack_col_scalar(src_col[ni]);
                             const float expo = std::fabs(c_depth - ng.depth) * inv_z[std::abs(dx) + ady] +
                                                std::fabs(cc.lum - nc.lum) * inv_phi_l;
                             if (expo >= 16.f) continue;
@@ -1437,6 +1754,507 @@ private:
         }
     }
 
+    // Separable 1D-H + 1D-V a-trous level (6 taps instead of 9 for Radius=1; 10 instead of 25 for Radius=2).
+    // Uses a per-thread L1D/L2-resident ring buffer to fuse H and V with zero intermediate full-frame DRAM
+    // traffic whenever 2*Radius*step + 1 <= kMaxSepRingRows; falls back to 2-pass global H->V otherwise.
+    // Returns true if final output was written to dst_col/dst_var (caller swaps), false if written back to src.
+    template<int Radius, bool WriteVar, bool FuseRemod, bool UseFp16>
+    bool run_atrous_separable_omp(WorkingColor<UseFp16>* src_col, WorkingColor<UseFp16>* dst_col,
+                                  float* src_var, float* dst_var,
+                                  int step, bool write_history, std::uint32_t flat_mask,
+                                  float* linear_rgb, const GBufferPixel* gbuf) {
+        static_assert(Radius == 1 || Radius == 2);
+        using ColT = WorkingColor<UseFp16>;
+        constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
+                                 Radius == 1 ? 0.25f : 1.f / 4.f,
+                                 Radius == 1 ? 0.f : 1.f / 16.f};
+        constexpr float w0 = k1[0];
+        const int w = w_, h = h_;
+        const size_t sw = static_cast<size_t>(step) * static_cast<size_t>(w);
+        (void)sw;
+        const std::int16_t* const mids = mesh_id_.data();
+        const std::uint8_t* const flgs = flags_.data();
+        const AtrousGeom* const geoms = geom_.data();
+        const float* const gzs = grad_z_.data();
+        const float* const svars = smooth_var_.data();
+        HistoryPixel* const nhist = next_hist_.data();
+#ifdef ACG_SVGF_HAS_FP16
+        const Albedo16* const alb16 = UseFp16 ? albedo16_.data() : nullptr;
+        (void)alb16;
+#endif
+
+        auto run_h_row = [&](int hy, ColT* out_col, float* out_var) {
+            const size_t row_i = static_cast<size_t>(hy) * w;
+            for (int x = 0; x < w; ++x) {
+                const size_t i = row_i + x;
+                const std::int16_t mid = mids[i];
+                const std::uint8_t flg = flgs[i];
+                if (mid < 0 || (flg & 2u)) {
+                    out_col[x] = src_col[i];
+                    if constexpr (WriteVar) out_var[x] = src_var[i];
+                    continue;
+                }
+                const bool is_flat = (mid < 32) && (((flat_mask >> mid) & 1u) != 0u);
+#ifdef ACG_SVGF_NEON
+                if constexpr (Radius == 1) {
+                    if (x >= step && x + 3 + step < w) {
+                        std::uint32_t f4;
+                        std::memcpy(&f4, flgs + i, sizeof(f4));
+                        if ((f4 & 0x02020202u) == 0u) {
+                            const std::uint64_t m4 =
+                                static_cast<std::uint64_t>(static_cast<std::uint16_t>(mid)) * 0x0001000100010001ull;
+                            const size_t i_l = i - step, i_r = i + step;
+                            auto eq4 = [&](size_t j) -> std::uint64_t {
+                                std::uint64_t v;
+                                std::memcpy(&v, mids + j, sizeof(v));
+                                return v ^ m4;
+                            };
+                            if ((eq4(i) | eq4(i_l) | eq4(i_r)) == 0ull) {
+                                const float32x4_t zero_v = vdupq_n_f32(0.f);
+                                const float32x4_t one_v = vdupq_n_f32(1.f);
+                                const float32x4_t inv_l_v = vld1q_f32(svars + i);
+
+                                const float32x4x4_t cc4 = load_col4_aos(src_col + i);
+                                float32x4_t sr = vmulq_n_f32(cc4.val[0], w0);
+                                float32x4_t sg = vmulq_n_f32(cc4.val[1], w0);
+                                float32x4_t sb = vmulq_n_f32(cc4.val[2], w0);
+                                float32x4_t sw_v = vdupq_n_f32(w0);
+                                float32x4_t sv_v = zero_v;
+                                if constexpr (WriteVar) sv_v = vmulq_n_f32(vld1q_f32(src_var + i), w0 * w0);
+
+                                if (is_flat) {
+                                    auto tap4_h_flat = [&](size_t j) {
+                                        const float32x4x4_t nc = load_col4_aos(src_col + j);
+                                        const float32x4_t y2 = vmulq_f32(vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
+                                        const float32x4_t wt = fast_exp2_neg4_biased<125>(y2);
+                                        sr = vfmaq_f32(sr, wt, nc.val[0]);
+                                        sg = vfmaq_f32(sg, wt, nc.val[1]);
+                                        sb = vfmaq_f32(sb, wt, nc.val[2]);
+                                        sw_v = vaddq_f32(sw_v, wt);
+                                        if constexpr (WriteVar) {
+                                            sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(src_var + j));
+                                        }
+                                    };
+                                    tap4_h_flat(i_l);
+                                    tap4_h_flat(i_r);
+                                } else {
+                                    const float32x4_t log2e_v = vdupq_n_f32(1.4426950408889634f);
+                                    const float32x4_t gz4 = vld1q_f32(gzs + i);
+                                    const float32x4_t inv_z1 = vdivq_f32(log2e_v, vfmaq_n_f32(vdupq_n_f32(1.e-4f), gz4, float(step)));
+                                    const float32x4x4_t cg4 = vld4q_f32(&geoms[i].nx);
+                                    const float32x4_t thresh_n = vdupq_n_f32(0.80f);
+                                    auto tap4_h_gen = [&](size_t j) {
+                                        const float32x4x4_t ng4 = vld4q_f32(&geoms[j].nx);
+                                        const float32x4_t ndot = vfmaq_f32(
+                                            vfmaq_f32(vmulq_f32(cg4.val[0], ng4.val[0]), cg4.val[1], ng4.val[1]),
+                                            cg4.val[2], ng4.val[2]);
+                                        const uint32x4_t n_ok = vcgeq_f32(ndot, thresh_n);
+                                        const float32x4_t wn = vbslq_f32(n_ok, pow128_4(ndot), zero_v);
+                                        const float32x4x4_t nc = load_col4_aos(src_col + j);
+                                        const float32x4_t y2 = vfmaq_f32(
+                                            vmulq_f32(vabdq_f32(cg4.val[3], ng4.val[3]), inv_z1),
+                                            vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
+                                        const float32x4_t wt = vmulq_f32(wn, fast_exp2_neg4_biased<125>(y2));
+                                        sr = vfmaq_f32(sr, wt, nc.val[0]);
+                                        sg = vfmaq_f32(sg, wt, nc.val[1]);
+                                        sb = vfmaq_f32(sb, wt, nc.val[2]);
+                                        sw_v = vaddq_f32(sw_v, wt);
+                                        if constexpr (WriteVar) {
+                                            sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(src_var + j));
+                                        }
+                                    };
+                                    tap4_h_gen(i_l);
+                                    tap4_h_gen(i_r);
+                                }
+
+                                const float32x4_t inv_w = vdivq_f32(one_v, sw_v);
+                                const float32x4_t dr = vmulq_f32(sr, inv_w);
+                                const float32x4_t dg = vmulq_f32(sg, inv_w);
+                                const float32x4_t db = vmulq_f32(sb, inv_w);
+                                const float32x4_t dlum = vfmaq_n_f32(
+                                    vfmaq_n_f32(vmulq_n_f32(dr, 0.2126f), dg, 0.7152f), db, 0.0722f);
+                                store_col4_aos_atrous(out_col + x, dr, dg, db, dlum);
+                                if constexpr (WriteVar) {
+                                    vst1q_f32(out_var + x, vmulq_f32(sv_v, vmulq_f32(inv_w, inv_w)));
+                                }
+                                x += 3;
+                                continue;
+                            }
+                        }
+                    }
+                }
+#endif
+                const AtrousColor cc = unpack_col_scalar(src_col[i]);
+                const float inv_phi_l = svars[i] * 0.6931471805599453f;
+                float sum_r = w0 * cc.r, sum_g = w0 * cc.g, sum_b = w0 * cc.b;
+                float sum_v = WriteVar ? ((w0 * w0) * src_var[i]) : 0.f;
+                float sum_w = w0;
+                if (is_flat) {
+                    for (int dx = -Radius; dx <= Radius; ++dx) {
+                        if (dx == 0) continue;
+                        const int nx = x + dx * step;
+                        if (nx < 0 || nx >= w) continue;
+                        const size_t ni = row_i + nx;
+                        if (mids[ni] != mid) continue;
+                        const AtrousColor nc = unpack_col_scalar(src_col[ni]);
+                        const float expo = std::fabs(cc.lum - nc.lum) * inv_phi_l;
+                        if (expo >= 16.f) continue;
+                        const float w_tap = k1[std::abs(dx)] * fast_exp_neg(expo);
+                        sum_r += w_tap * nc.r; sum_g += w_tap * nc.g; sum_b += w_tap * nc.b;
+                        if constexpr (WriteVar) sum_v += (w_tap * w_tap) * src_var[ni];
+                        sum_w += w_tap;
+                    }
+                } else {
+                    const float gz = gzs[i];
+                    const AtrousGeom g = geoms[i];
+                    float inv_z[Radius + 1];
+                    inv_z[0] = 0.f;
+                    for (int dist = 1; dist <= Radius; ++dist)
+                        inv_z[dist] = 1.f / (gz * float(dist * step) + 1.e-4f);
+                    for (int dx = -Radius; dx <= Radius; ++dx) {
+                        if (dx == 0) continue;
+                        const int nx = x + dx * step;
+                        if (nx < 0 || nx >= w) continue;
+                        const size_t ni = row_i + nx;
+                        if (mids[ni] != mid) continue;
+                        const AtrousGeom ng = geoms[ni];
+                        const float ndot = g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz;
+                        if (ndot < 0.80f) continue;
+                        const float wn = pow128(ndot);
+                        const AtrousColor nc = unpack_col_scalar(src_col[ni]);
+                        const float expo = std::fabs(g.depth - ng.depth) * inv_z[std::abs(dx)] +
+                                           std::fabs(cc.lum - nc.lum) * inv_phi_l;
+                        if (expo >= 16.f) continue;
+                        const float w_tap = k1[std::abs(dx)] * wn * fast_exp_neg(expo);
+                        sum_r += w_tap * nc.r; sum_g += w_tap * nc.g; sum_b += w_tap * nc.b;
+                        if constexpr (WriteVar) sum_v += (w_tap * w_tap) * src_var[ni];
+                        sum_w += w_tap;
+                    }
+                }
+                const float inv_w = 1.f / sum_w;
+                const float dr = sum_r * inv_w, dg = sum_g * inv_w, db = sum_b * inv_w;
+                pack_col_scalar(&out_col[x], dr, dg, db, luma(dr, dg, db));
+                if constexpr (WriteVar) out_var[x] = sum_v * (inv_w * inv_w);
+            }
+        };
+
+        auto run_v_row = [&](int y, auto&& h_col_row, auto&& h_var_row,
+                             ColT* final_dst_col, float* final_dst_var) {
+            auto store_pixel = [&](size_t idx, float dr, float dg, float db) {
+                if constexpr (FuseRemod) {
+#ifdef ACG_SVGF_HAS_FP16
+                    if constexpr (UseFp16) {
+                        const Albedo16& ab = alb16[idx];
+                        linear_rgb[3 * idx + 0] = dr * static_cast<float>(ab.r);
+                        linear_rgb[3 * idx + 1] = dg * static_cast<float>(ab.g);
+                        linear_rgb[3 * idx + 2] = db * static_cast<float>(ab.b);
+                    } else
+#endif
+                    {
+                        const GBufferPixel& gb = gbuf[idx];
+                        if (gb.demodulate) {
+                            linear_rgb[3 * idx + 0] = dr * gb.ar;
+                            linear_rgb[3 * idx + 1] = dg * gb.ag;
+                            linear_rgb[3 * idx + 2] = db * gb.ab;
+                        } else {
+                            linear_rgb[3 * idx + 0] = dr;
+                            linear_rgb[3 * idx + 1] = dg;
+                            linear_rgb[3 * idx + 2] = db;
+                        }
+                    }
+                } else {
+                    pack_col_scalar(&final_dst_col[idx], dr, dg, db, luma(dr, dg, db));
+                }
+                if (write_history) {
+                    nhist[idx].r = dr; nhist[idx].g = dg; nhist[idx].b = db;
+                }
+            };
+
+            const size_t row_i = static_cast<size_t>(y) * w;
+            const bool inner_y = (y >= step && y + step < h);
+            const ColT* const hc_mid = h_col_row(y);
+            const float* const hv_mid = WriteVar ? h_var_row(y) : nullptr;
+            const ColT* const hc_up = (Radius == 1 && y >= step) ? h_col_row(y - step) : nullptr;
+            const ColT* const hc_dn = (Radius == 1 && y + step < h) ? h_col_row(y + step) : nullptr;
+            const float* const hv_up = (Radius == 1 && WriteVar && y >= step) ? h_var_row(y - step) : nullptr;
+            const float* const hv_dn = (Radius == 1 && WriteVar && y + step < h) ? h_var_row(y + step) : nullptr;
+
+            for (int x = 0; x < w; ++x) {
+                const size_t i = row_i + x;
+                const std::int16_t mid = mids[i];
+                const std::uint8_t flg = flgs[i];
+                if (mid < 0 || (flg & 2u)) {
+                    const AtrousColor cc = unpack_col_scalar(hc_mid[x]);
+                    store_pixel(i, cc.r, cc.g, cc.b);
+                    if constexpr (WriteVar) final_dst_var[i] = hv_mid[x];
+                    continue;
+                }
+                const bool is_flat = (mid < 32) && (((flat_mask >> mid) & 1u) != 0u);
+#ifdef ACG_SVGF_NEON
+                if constexpr (Radius == 1) {
+                    if (inner_y && x + 3 < w) {
+                        std::uint32_t f4;
+                        std::memcpy(&f4, flgs + i, sizeof(f4));
+                        if ((f4 & 0x02020202u) == 0u) {
+                            const std::uint64_t m4 =
+                                static_cast<std::uint64_t>(static_cast<std::uint16_t>(mid)) * 0x0001000100010001ull;
+                            const size_t i_u = i - sw, i_d = i + sw;
+                            auto eq4 = [&](size_t j) -> std::uint64_t {
+                                std::uint64_t v;
+                                std::memcpy(&v, mids + j, sizeof(v));
+                                return v ^ m4;
+                            };
+                            if ((eq4(i) | eq4(i_u) | eq4(i_d)) == 0ull) {
+                                const float32x4_t zero_v = vdupq_n_f32(0.f);
+                                const float32x4_t one_v = vdupq_n_f32(1.f);
+                                const std::uint32_t d4 = f4 & 0x01010101u;
+                                (void)d4;
+                                const float32x4_t inv_l_v = vld1q_f32(svars + i);
+
+                                const float32x4x4_t cc4 = load_col4_aos(hc_mid + x);
+                                float32x4_t sr = vmulq_n_f32(cc4.val[0], w0);
+                                float32x4_t sg = vmulq_n_f32(cc4.val[1], w0);
+                                float32x4_t sb = vmulq_n_f32(cc4.val[2], w0);
+                                float32x4_t sw_v = vdupq_n_f32(w0);
+                                float32x4_t sv_v = zero_v;
+                                if constexpr (WriteVar) sv_v = vmulq_n_f32(vld1q_f32(hv_mid + x), w0 * w0);
+
+                                if (is_flat) {
+                                    auto tap4_v_flat = [&](const ColT* hc_row, const float* hv_row) {
+                                        const float32x4x4_t nc = load_col4_aos(hc_row + x);
+                                        const float32x4_t y2 = vmulq_f32(vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
+                                        const float32x4_t wt = fast_exp2_neg4_biased<125>(y2);
+                                        sr = vfmaq_f32(sr, wt, nc.val[0]);
+                                        sg = vfmaq_f32(sg, wt, nc.val[1]);
+                                        sb = vfmaq_f32(sb, wt, nc.val[2]);
+                                        sw_v = vaddq_f32(sw_v, wt);
+                                        if constexpr (WriteVar) {
+                                            sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(hv_row + x));
+                                        }
+                                    };
+                                    tap4_v_flat(hc_up, hv_up);
+                                    tap4_v_flat(hc_dn, hv_dn);
+                                } else {
+                                    const float32x4_t log2e_v = vdupq_n_f32(1.4426950408889634f);
+                                    const float32x4_t gz4 = vld1q_f32(gzs + i);
+                                    const float32x4_t inv_z1 = vdivq_f32(log2e_v, vfmaq_n_f32(vdupq_n_f32(1.e-4f), gz4, float(step)));
+                                    const float32x4x4_t cg4 = vld4q_f32(&geoms[i].nx);
+                                    const float32x4_t thresh_n = vdupq_n_f32(0.80f);
+                                    auto tap4_v_gen = [&](size_t j, const ColT* hc_row, const float* hv_row) {
+                                        const float32x4x4_t ng4 = vld4q_f32(&geoms[j].nx);
+                                        const float32x4_t ndot = vfmaq_f32(
+                                            vfmaq_f32(vmulq_f32(cg4.val[0], ng4.val[0]), cg4.val[1], ng4.val[1]),
+                                            cg4.val[2], ng4.val[2]);
+                                        const uint32x4_t n_ok = vcgeq_f32(ndot, thresh_n);
+                                        const float32x4_t wn = vbslq_f32(n_ok, pow128_4(ndot), zero_v);
+                                        const float32x4x4_t nc = load_col4_aos(hc_row + x);
+                                        const float32x4_t y2 = vfmaq_f32(
+                                            vmulq_f32(vabdq_f32(cg4.val[3], ng4.val[3]), inv_z1),
+                                            vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
+                                        const float32x4_t wt = vmulq_f32(wn, fast_exp2_neg4_biased<125>(y2));
+                                        sr = vfmaq_f32(sr, wt, nc.val[0]);
+                                        sg = vfmaq_f32(sg, wt, nc.val[1]);
+                                        sb = vfmaq_f32(sb, wt, nc.val[2]);
+                                        sw_v = vaddq_f32(sw_v, wt);
+                                        if constexpr (WriteVar) {
+                                            sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(hv_row + x));
+                                        }
+                                    };
+                                    tap4_v_gen(i_u, hc_up, hv_up);
+                                    tap4_v_gen(i_d, hc_dn, hv_dn);
+                                }
+
+                                const float32x4_t inv_w = vdivq_f32(one_v, sw_v);
+                                const float32x4_t dr = vmulq_f32(sr, inv_w);
+                                const float32x4_t dg = vmulq_f32(sg, inv_w);
+                                const float32x4_t db = vmulq_f32(sb, inv_w);
+                                if constexpr (FuseRemod) {
+#ifdef ACG_SVGF_HAS_FP16
+                                    if constexpr (UseFp16) {
+                                        if (d4 == 0u) {
+                                            const float32x4x3_t out3 = {{dr, dg, db}};
+                                            vst3q_f32(linear_rgb + 3 * i, out3);
+                                        } else {
+                                            const float16x4x4_t alb4 = vld4_f16(&alb16[i].r);
+                                            const float32x4x3_t out3 = {{
+                                                vmulq_f32(dr, vcvt_f32_f16(alb4.val[0])),
+                                                vmulq_f32(dg, vcvt_f32_f16(alb4.val[1])),
+                                                vmulq_f32(db, vcvt_f32_f16(alb4.val[2]))
+                                            }};
+                                            vst3q_f32(linear_rgb + 3 * i, out3);
+                                        }
+                                    } else
+#endif
+                                    {
+                                        if (d4 == 0x01010101u) {
+                                            const float32x4_t ar_v = {gbuf[i].ar, gbuf[i + 1].ar, gbuf[i + 2].ar, gbuf[i + 3].ar};
+                                            const float32x4_t ag_v = {gbuf[i].ag, gbuf[i + 1].ag, gbuf[i + 2].ag, gbuf[i + 3].ag};
+                                            const float32x4_t ab_v = {gbuf[i].ab, gbuf[i + 1].ab, gbuf[i + 2].ab, gbuf[i + 3].ab};
+                                            const float32x4x3_t out3 = {{vmulq_f32(dr, ar_v), vmulq_f32(dg, ag_v), vmulq_f32(db, ab_v)}};
+                                            vst3q_f32(linear_rgb + 3 * i, out3);
+                                        } else if (d4 == 0u) {
+                                            const float32x4x3_t out3 = {{dr, dg, db}};
+                                            vst3q_f32(linear_rgb + 3 * i, out3);
+                                        } else {
+                                            alignas(16) float ar[4], ag[4], ab[4];
+                                            vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
+                                            for (int k = 0; k < 4; ++k) {
+                                                const GBufferPixel& gb = gbuf[i + k];
+                                                if (gb.demodulate) {
+                                                    linear_rgb[3 * (i + k) + 0] = ar[k] * gb.ar;
+                                                    linear_rgb[3 * (i + k) + 1] = ag[k] * gb.ag;
+                                                    linear_rgb[3 * (i + k) + 2] = ab[k] * gb.ab;
+                                                } else {
+                                                    linear_rgb[3 * (i + k) + 0] = ar[k];
+                                                    linear_rgb[3 * (i + k) + 1] = ag[k];
+                                                    linear_rgb[3 * (i + k) + 2] = ab[k];
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    const float32x4_t dlum = vfmaq_n_f32(
+                                        vfmaq_n_f32(vmulq_n_f32(dr, 0.2126f), dg, 0.7152f), db, 0.0722f);
+                                    store_col4_aos_atrous(final_dst_col + i, dr, dg, db, dlum);
+                                }
+                                if constexpr (WriteVar) {
+                                    vst1q_f32(final_dst_var + i, vmulq_f32(sv_v, vmulq_f32(inv_w, inv_w)));
+                                }
+                                if (write_history) {
+                                    alignas(16) float ar[4], ag[4], ab[4];
+                                    vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
+                                    for (int k = 0; k < 4; ++k) {
+                                        nhist[i + k].r = ar[k]; nhist[i + k].g = ag[k]; nhist[i + k].b = ab[k];
+                                    }
+                                }
+                                x += 3;
+                                continue;
+                            }
+                        }
+                    }
+                }
+#endif
+                const AtrousColor cc = unpack_col_scalar(hc_mid[x]);
+                const float inv_phi_l = svars[i] * 0.6931471805599453f;
+                float sum_r = w0 * cc.r, sum_g = w0 * cc.g, sum_b = w0 * cc.b;
+                float sum_v = WriteVar ? ((w0 * w0) * hv_mid[x]) : 0.f;
+                float sum_w = w0;
+                if (is_flat) {
+                    for (int dy = -Radius; dy <= Radius; ++dy) {
+                        if (dy == 0) continue;
+                        const int ny = y + dy * step;
+                        if (ny < 0 || ny >= h) continue;
+                        const size_t ni = static_cast<size_t>(ny) * w + x;
+                        if (mids[ni] != mid) continue;
+                        const AtrousColor nc = unpack_col_scalar(h_col_row(ny)[x]);
+                        const float expo = std::fabs(cc.lum - nc.lum) * inv_phi_l;
+                        if (expo >= 16.f) continue;
+                        const float w_tap = k1[std::abs(dy)] * fast_exp_neg(expo);
+                        sum_r += w_tap * nc.r; sum_g += w_tap * nc.g; sum_b += w_tap * nc.b;
+                        if constexpr (WriteVar) sum_v += (w_tap * w_tap) * h_var_row(ny)[x];
+                        sum_w += w_tap;
+                    }
+                } else {
+                    const float gz = gzs[i];
+                    const AtrousGeom g = geoms[i];
+                    float inv_z[Radius + 1];
+                    inv_z[0] = 0.f;
+                    for (int dist = 1; dist <= Radius; ++dist)
+                        inv_z[dist] = 1.f / (gz * float(dist * step) + 1.e-4f);
+                    for (int dy = -Radius; dy <= Radius; ++dy) {
+                        if (dy == 0) continue;
+                        const int ny = y + dy * step;
+                        if (ny < 0 || ny >= h) continue;
+                        const size_t ni = static_cast<size_t>(ny) * w + x;
+                        if (mids[ni] != mid) continue;
+                        const AtrousGeom ng = geoms[ni];
+                        const float ndot = g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz;
+                        if (ndot < 0.80f) continue;
+                        const float wn = pow128(ndot);
+                        const AtrousColor nc = unpack_col_scalar(h_col_row(ny)[x]);
+                        const float expo = std::fabs(g.depth - ng.depth) * inv_z[std::abs(dy)] +
+                                           std::fabs(cc.lum - nc.lum) * inv_phi_l;
+                        if (expo >= 16.f) continue;
+                        const float w_tap = k1[std::abs(dy)] * wn * fast_exp_neg(expo);
+                        sum_r += w_tap * nc.r; sum_g += w_tap * nc.g; sum_b += w_tap * nc.b;
+                        if constexpr (WriteVar) sum_v += (w_tap * w_tap) * h_var_row(ny)[x];
+                        sum_w += w_tap;
+                    }
+                }
+                const float inv_w = 1.f / sum_w;
+                store_pixel(i, sum_r * inv_w, sum_g * inv_w, sum_b * inv_w);
+                if constexpr (WriteVar) final_dst_var[i] = sum_v * (inv_w * inv_w);
+            }
+        };
+
+#if defined(_OPENMP) && !defined(__CUDACC__)
+        const int tid = omp_get_thread_num();
+        const int nthreads = omp_get_num_threads();
+#else
+        const int tid = 0;
+        const int nthreads = 1;
+#endif
+        const int rad_step = Radius * step;
+        const int ring_rows = 2 * rad_step + 1;
+        const bool use_ring = (ring_rows <= kMaxSepRingRows) && (nthreads <= sep_ring_threads_) && (w > 0 && h > 0);
+        if (use_ring) {
+            const int y0 = (h * tid) / nthreads;
+            const int y1 = (h * (tid + 1)) / nthreads;
+            if (y0 < y1) {
+                ColT* const ring_col = sep_ring_col_ptr<UseFp16>() + static_cast<size_t>(tid) * sep_col_t_stride_;
+                float* const ring_var = WriteVar ? (sep_ring_var_.data() + static_cast<size_t>(tid) * sep_var_t_stride_) : nullptr;
+                const size_t col_rs = sep_col_row_stride_;
+                const size_t var_rs = sep_var_row_stride_;
+                auto h_col_ring = [&](int ny) -> const ColT* {
+                    return ring_col + static_cast<size_t>(ny % ring_rows) * col_rs;
+                };
+                auto h_var_ring = [&](int ny) -> const float* {
+                    return ring_var + static_cast<size_t>(ny % ring_rows) * var_rs;
+                };
+                const int prime_lo = std::max(0, y0 - rad_step);
+                const int prime_hi = std::min(h - 1, y0 + rad_step - 1);
+                for (int hy = prime_lo; hy <= prime_hi; ++hy) {
+                    const size_t slot = static_cast<size_t>(hy % ring_rows);
+                    run_h_row(hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr);
+                }
+                for (int y = y0; y < y1; ++y) {
+                    const int new_hy = y + rad_step;
+                    if (new_hy < h) {
+                        const size_t slot = static_cast<size_t>(new_hy % ring_rows);
+                        run_h_row(new_hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr);
+                    }
+                    run_v_row(y, h_col_ring, h_var_ring, dst_col, dst_var);
+                }
+            }
+#if defined(_OPENMP) && !defined(__CUDACC__)
+            #pragma omp barrier
+#endif
+            return true;
+        }
+
+        // 2-pass global H -> V fallback for large steps (ring_rows > kMaxSepRingRows).
+#if defined(_OPENMP) && !defined(__CUDACC__)
+        #pragma omp for schedule(static)
+#endif
+        for (int hy = 0; hy < h; ++hy) {
+            const size_t off = static_cast<size_t>(hy) * w;
+            run_h_row(hy, dst_col + off, WriteVar ? (dst_var + off) : nullptr);
+        }
+        auto h_col_global = [&](int ny) -> const ColT* {
+            return dst_col + static_cast<size_t>(ny) * w;
+        };
+        auto h_var_global = [&](int ny) -> const float* {
+            return dst_var + static_cast<size_t>(ny) * w;
+        };
+#if defined(_OPENMP) && !defined(__CUDACC__)
+        #pragma omp for schedule(static)
+#endif
+        for (int y = 0; y < h; ++y) {
+            run_v_row(y, h_col_global, h_var_global, src_col, src_var);
+        }
+        return false;
+    }
+
     int w_ = 0, h_ = 0;
     bool has_prev_ = false;
     std::uint32_t prev_flat_mask_ = 0u;
@@ -1448,6 +2266,16 @@ private:
     std::vector<std::uint8_t> flags_;
     std::vector<float> grad_z_, ping_var_, pong_var_, smooth_var_;
     std::vector<int> row_p3_min_, row_p3_max_;
+#ifdef ACG_SVGF_HAS_FP16
+    std::vector<AtrousColor16> ping_col16_, pong_col16_;
+    std::vector<Albedo16> albedo16_;
+    std::vector<AtrousColor16> sep_ring_col16_;
+#endif
+    std::vector<AtrousColor> sep_ring_col_;
+    std::vector<float> sep_ring_var_;
+    size_t sep_col_row_stride_ = 0, sep_var_row_stride_ = 0;
+    size_t sep_col_t_stride_ = 0, sep_var_t_stride_ = 0;
+    int sep_ring_threads_ = 0;
 };
 
 } // namespace acg_svgf

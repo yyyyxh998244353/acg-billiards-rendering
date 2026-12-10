@@ -1235,6 +1235,9 @@ int main(int argc, char** argv) try {
     int svgf_mode=0;
     int svgf_levels=4;
     int svgf_kernel=5;
+    int svgf_fp16=0;
+    int svgf_separable=0;
+    int svgf_step_base=2;
     int rt_adaptive=0;
 #ifndef __CUDACC__
     int rt_glass_spp=0;
@@ -1251,6 +1254,18 @@ int main(int argc, char** argv) try {
         svgf_kernel=integer(sk,3,5,"SVGF a-trous kernel size");
         if(svgf_kernel!=3 && svgf_kernel!=5)
             throw std::runtime_error("ACG_SVGF_KERNEL must be 3 or 5");
+    }
+    if(const char* sf=std::getenv("ACG_SVGF_FP16")) {
+        if(!svgf_mode) throw std::runtime_error("ACG_SVGF_FP16 requires ACG_SVGF=1|2");
+        svgf_fp16=integer(sf,0,1,"SVGF FP16 a-trous buffers");
+    }
+    if(const char* ss=std::getenv("ACG_SVGF_SEPARABLE")) {
+        if(!svgf_mode) throw std::runtime_error("ACG_SVGF_SEPARABLE requires ACG_SVGF=1|2");
+        svgf_separable=integer(ss,0,1,"SVGF separable a-trous mode");
+    }
+    if(const char* sb=std::getenv("ACG_SVGF_STEP_BASE")) {
+        if(!svgf_mode) throw std::runtime_error("ACG_SVGF_STEP_BASE requires ACG_SVGF=1|2");
+        svgf_step_base=integer(sb,2,3,"SVGF a-trous step base");
     }
     if(const char* rta=std::getenv("ACG_RT_ADAPTIVE")) {
         rt_adaptive=integer(rta,0,2,"real-time G-buffer adaptive mode");
@@ -1975,8 +1990,9 @@ int main(int argc, char** argv) try {
             }
         }
         const auto sv_start=Clock::now();
+        const acg_svgf::Options sv_opts{svgf_fp16!=0, svgf_separable!=0, svgf_step_base};
         const acg_svgf::Stats sv_stats=svgf_state.process(svgf_linear.data(),svgf_gbuf.data(),
-                                                          ball_dx,ball_dy,svgf_mode,svgf_levels,svgf_kernel);
+                                                          ball_dx,ball_dy,svgf_mode,svgf_levels,svgf_kernel,sv_opts);
         RGB8* const out_px=image.get();
 #if defined(_OPENMP) && !defined(__CUDACC__)
         #pragma omp parallel for schedule(static)
@@ -1990,8 +2006,11 @@ int main(int argc, char** argv) try {
         svgf_prev_balls=prepared[0];
         svgf_have_prev=true;
         std::cerr << "svgf=" << svgf_mode << " levels=" << sv_stats.a_trous_levels
-                  << " kernel=" << sv_stats.kernel_size
-                  << " gbuffer_ms=" << std::fixed << std::setprecision(3) << gbuffer_ms
+                  << " kernel=" << sv_stats.kernel_size;
+        if(svgf_fp16) std::cerr << " fp16=" << (sv_stats.used_fp16?1:0);
+        if(svgf_separable) std::cerr << " separable=1";
+        if(svgf_step_base!=2) std::cerr << " step_base=" << sv_stats.step_base;
+        std::cerr << " gbuffer_ms=" << std::fixed << std::setprecision(3) << gbuffer_ms
                   << " svgf_ms=" << svgf_ms
                   << " accept_rate=" << std::setprecision(4) << sv_stats.accept_rate
                   << " clamp_rate=" << sv_stats.clamp_rate;
