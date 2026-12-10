@@ -3,6 +3,7 @@
 // Add -DACG_SOBOL_PREFIX to exercise the lookup across sample blocks.
 #include "felt_pyramid.h"
 #include "adaptive_sampling.h"
+#include "svgf.h"
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
@@ -1548,6 +1549,62 @@ int main() {
             return 1;
         }
     }
+    {
+        // Unit tests for SVGF temporal accumulation, mesh edge stopping, and shadow ghosting clamp.
+        constexpr int sw=32, sh=32;
+        std::vector<acg_svgf::GBufferPixel> gbuf(sw*sh);
+        for(int y=0;y<sh;++y) for(int x=0;x<sw;++x) {
+            auto& g=gbuf[size_t(y)*sw+x];
+            g.nx=0.f; g.ny=1.f; g.nz=0.f; g.depth=1.2f;
+            g.mesh_id=(x<16)?0:101;
+            g.ar=0.1f; g.ag=0.4f; g.ab=0.2f;
+            g.demodulate=(x<16)?1u:0u;
+        }
+        float zero_d[16]{};
+        acg_svgf::FilterState st_std, st_clamp;
+        st_std.reset(sw,sh);
+        st_clamp.reset(sw,sh);
+        std::vector<float> buf_std(sw*sh*3), buf_clamp(sw*sh*3);
+        // 1. Cross-mesh edge stopping: constant distinct values on left (felt) vs right (ball) must never bleed.
+        for(int y=0;y<sh;++y) for(int x=0;x<sw;++x) {
+            const size_t i=size_t(y)*sw+x;
+            buf_std[3*i+0]=(x<16)?0.2f:2.0f;
+            buf_std[3*i+1]=(x<16)?0.8f:0.1f;
+            buf_std[3*i+2]=(x<16)?0.4f:0.3f;
+        }
+        st_std.process(buf_std.data(),gbuf.data(),zero_d,zero_d,1,4);
+        for(int y=0;y<sh;++y) for(int x=0;x<sw;++x) {
+            const size_t i=size_t(y)*sw+x;
+            const float exp_r=(x<16)?0.2f:2.0f;
+            if(std::fabs(buf_std[3*i+0]-exp_r)>1.e-4f) {
+                std::fputs("SVGF leaked color across mesh_id boundary.\n",stderr);
+                return 1;
+            }
+        }
+        // 2. Moving shadow ghosting test on static felt (frames 0..4 lit=1.0, frame 5 sudden shadow=0.1).
+        st_std.reset(sw,sh);
+        st_clamp.reset(sw,sh);
+        for(int f=0;f<6;++f) {
+            const float val=(f<5)?1.0f:0.1f;
+            for(size_t i=0;i<size_t(sw)*sh;++i) {
+                const float c=(int(i%sw)<16)?val:0.5f;
+                buf_std[3*i+0]=buf_clamp[3*i+0]=c;
+                buf_std[3*i+1]=buf_clamp[3*i+1]=c;
+                buf_std[3*i+2]=buf_clamp[3*i+2]=c;
+            }
+            st_std.process(buf_std.data(),gbuf.data(),zero_d,zero_d,1,2);
+            st_clamp.process(buf_clamp.data(),gbuf.data(),zero_d,zero_d,2,2);
+        }
+        // At center of felt (x=8, y=16), frame 5 target is 0.1. Standard SVGF retains bright ghost (~0.82),
+        // while variance-clamped SVGF must snap cleanly to 0.1.
+        const size_t probe=16*sw+8;
+        if(!(buf_std[3*probe+0]>0.60f && std::fabs(buf_clamp[3*probe+0]-0.1f)<0.05f)) {
+            std::fprintf(stderr,"SVGF ghosting test unexpected: std=%.3f clamp=%.3f\n",
+                         buf_std[3*probe+0],buf_clamp[3*probe+0]);
+            return 1;
+        }
+    }
+    std::puts("SVGF edge-stopping and shadow-ghosting clamp passed.");
     std::puts("Swept-bounds temporal shadow reuse oracle passed.");
     std::puts("Independent pilot luminance/variance adaptive allocation passed.");
     std::puts("Penumbra grid oracle and relief-normal analytic CV passed.");
