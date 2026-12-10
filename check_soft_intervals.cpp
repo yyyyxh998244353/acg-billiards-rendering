@@ -1928,6 +1928,63 @@ int main() {
                 std::fputs("SVGF scalar fast_exp_neg(NaN) did not return 0.\n",stderr);
                 return 1;
             }
+            // Verify Round 13 fused Pass 5 remodulation (levels=1 with write_history, levels=2,
+            // mixed demodulate bits inside a 4-pixel vld4q_f32 block) and sliding-column Pass 2
+            // clamp across consecutive runs and 1-pixel mesh gaps.
+            {
+                const int mw=24, mh=12;
+                std::vector<acg_svgf::GBufferPixel> gm(mw*mh);
+                std::vector<float> im(mw*mh*3, 0.f);
+                for(int y=0;y<mh;++y) for(int x=0;x<mw;++x) {
+                    auto& gp=gm[size_t(y)*mw+x];
+                    gp.mesh_id=(y==6 && x==10)?1:0; // single-pixel mesh break forces col_win_x == x-2 path
+                    gp.ny=1.f; gp.depth=1.8f;
+                    gp.demodulate=(y<6)?((x&1)?1:0):1; // mixed demodulate in rows 0..5, uniform in rows 6..11
+                    gp.ar=0.25f; gp.ag=0.50f; gp.ab=0.75f;
+                    const float base=0.30f+0.04f*float((x*5+y*3)%7);
+                    const size_t idx=(size_t(y)*mw+x)*3;
+                    im[idx+0]=base*(gp.demodulate?gp.ar:1.f);
+                    im[idx+1]=base*(gp.demodulate?gp.ag:1.f);
+                    im[idx+2]=base*(gp.demodulate?gp.ab:1.f);
+                }
+                acg_svgf::FilterState st_m;
+                st_m.reset(mw,mh);
+                // Frame 1 with levels=1 tests FuseRemod + write_history + Pass 3 NEON flat simultaneously.
+                std::vector<float> im1=im;
+                st_m.process(im1.data(), gm.data(), zero_d, zero_d, 2, 1, 3);
+                // Check mixed-demodulate 4-pixel block at y=3, x=8..11:
+                // constant-albedo-scaled signal must remodulate cleanly back near original linear radiance.
+                for(int x=8;x<12;++x) {
+                    const size_t idx=(size_t(3)*mw+x)*3;
+                    const float expect_scale=gm[size_t(3)*mw+x].demodulate?0.25f:1.f;
+                    if(!(std::isfinite(im1[idx]) && im1[idx]>0.25f*expect_scale && im1[idx]<0.60f*expect_scale)) {
+                        std::fprintf(stderr,"SVGF mixed-demodulate FuseRemod failed at x=%d: %.6f\n",x,im1[idx]);
+                        return 1;
+                    }
+                }
+                // Frames 2..4 build history, then frame 5 injects low values around gap (10,6) to test
+                // sliding-column clamp parity at x=12 (right after the uniform gap) against scalar 3x3.
+                for(int f=0;f<3;++f) {
+                    std::vector<float> imf=im;
+                    st_m.process(imf.data(), gm.data(), zero_d, zero_d, 2, 2, 3);
+                }
+                std::vector<float> im5(mw*mh*3, 0.f);
+                for(int y=0;y<mh;++y) for(int x=0;x<mw;++x) {
+                    const float v=0.05f+0.02f*float((x*3+y)%4);
+                    const auto& gp=gm[size_t(y)*mw+x];
+                    const size_t idx=(size_t(y)*mw+x)*3;
+                    im5[idx+0]=v*(gp.demodulate?gp.ar:1.f);
+                    im5[idx+1]=v*(gp.demodulate?gp.ag:1.f);
+                    im5[idx+2]=v*(gp.demodulate?gp.ab:1.f);
+                }
+                const auto st_m5=st_m.process(im5.data(), gm.data(), zero_d, zero_d, 2, 0, 3);
+                const size_t t_idx=(size_t(6)*mw+13)*3;
+                if(!(st_m5.accept_rate>0.95 && st_m5.clamp_rate>0.80 && std::isfinite(im5[t_idx]) && im5[t_idx]<0.12f)) {
+                    std::fprintf(stderr,"SVGF sliding-column clamp across gap failed: acc=%.3f cl=%.3f val=%.6f\n",
+                                 st_m5.accept_rate, st_m5.clamp_rate, im5[t_idx]);
+                    return 1;
+                }
+            }
         }
         // Verify intersect_primary_static + screen-AABB ball stamping matches intersect_primary
         // including balls tucked against rails/pockets and overlapping in 12-deg projection.

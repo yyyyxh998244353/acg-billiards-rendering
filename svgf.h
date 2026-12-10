@@ -197,8 +197,9 @@ public:
             #pragma omp for schedule(static) nowait
 #endif
             for (int y = 0; y < h; ++y) {
+                const size_t row_off = static_cast<size_t>(y) * w;
                 for (int x = 0; x < w; ++x) {
-                    const size_t i = static_cast<size_t>(y) * w + x;
+                    const size_t i = row_off + x;
                     const GBufferPixel& g = gbuf[i];
                     const float r = std::isfinite(linear_rgb[3 * i + 0]) ? std::max(0.f, linear_rgb[3 * i + 0]) : 0.f;
                     const float gr = std::isfinite(linear_rgb[3 * i + 1]) ? std::max(0.f, linear_rgb[3 * i + 1]) : 0.f;
@@ -237,16 +238,6 @@ public:
                             }
                         }
                     }
-                    float gz = 0.f;
-                    if (x + 1 < w && gbuf[i + 1].mesh_id == g.mesh_id)
-                        gz = std::max(gz, std::fabs(gbuf[i + 1].depth - g.depth));
-                    if (x > 0 && gbuf[i - 1].mesh_id == g.mesh_id)
-                        gz = std::max(gz, std::fabs(gbuf[i - 1].depth - g.depth));
-                    if (y + 1 < h && gbuf[i + w].mesh_id == g.mesh_id)
-                        gz = std::max(gz, std::fabs(gbuf[i + w].depth - g.depth));
-                    if (y > 0 && gbuf[i - w].mesh_id == g.mesh_id)
-                        gz = std::max(gz, std::fabs(gbuf[i - w].depth - g.depth));
-                    grad_z_[i] = gz;
                 }
             }
 #if defined(_OPENMP) && !defined(__CUDACC__)
@@ -286,34 +277,86 @@ public:
                 fast_reproj_mask = same_n;
             }
 
-            // 2. Temporal reprojection and moment accumulation.
+            // 2. Depth gradient (exact 0 for certified flat meshes), 3x3 mesh uniformity flag (bit 3),
+            //    temporal reprojection, and moment accumulation (reads packed geom_/mids_all instead of gbuf).
+            const AtrousGeom* const geoms_all = geom_.data();
             std::uint64_t l_acc = 0, l_cl = 0, l_sh = 0;
 #if defined(_OPENMP) && !defined(__CUDACC__)
             #pragma omp for schedule(static) nowait
 #endif
             for (int y = 0; y < h; ++y) {
                 const bool inner_y = (y > 0 && y + 1 < h);
+                const size_t row_off = static_cast<size_t>(y) * w;
+#ifdef ACG_SVGF_NEON
+                // Sliding 3-column running sums for uniform-3x3 variance clamp (3 loads/px instead of 9).
+                float32x4_t cs1_0 = vdupq_n_f32(0.f), cs1_1 = vdupq_n_f32(0.f), cs1_2 = vdupq_n_f32(0.f);
+                float32x4_t cs2_0 = vdupq_n_f32(0.f), cs2_1 = vdupq_n_f32(0.f), cs2_2 = vdupq_n_f32(0.f);
+                int col_win_x = -10;
+                const AtrousColor* const ir_r0 = inner_y ? (irrad_all + row_off - w) : nullptr;
+                const AtrousColor* const ir_r1 = irrad_all + row_off;
+                const AtrousColor* const ir_r2 = inner_y ? (irrad_all + row_off + w) : nullptr;
+                auto load_col = [&](int cx, float32x4_t& o1, float32x4_t& o2) {
+                    const float32x4_t a = vld1q_f32(&ir_r0[cx].r);
+                    const float32x4_t b = vld1q_f32(&ir_r1[cx].r);
+                    const float32x4_t c = vld1q_f32(&ir_r2[cx].r);
+                    o1 = vaddq_f32(vaddq_f32(a, b), c);
+                    o2 = vfmaq_f32(vfmaq_f32(vmulq_f32(a, a), b, b), c, c);
+                };
+#endif
                 for (int x = 0; x < w; ++x) {
-                    const size_t i = static_cast<size_t>(y) * w + x;
-                    const GBufferPixel& g = gbuf[i];
+                    const size_t i = row_off + x;
+                    const std::int16_t mid = mids_all[i];
+                    const std::uint8_t flg = flags_[i];
+                    const bool is_glass = (flg & 2u) != 0u;
+                    const bool is_flat = (mid >= 0 && mid < 32 && (((flat_mask >> mid) & 1u) != 0u));
+
+                    float gz = 0.f;
+                    if (!is_flat && mid >= 0) {
+                        const float cd = geoms_all[i].depth;
+                        if (x + 1 < w && mids_all[i + 1] == mid)
+                            gz = std::max(gz, std::fabs(geoms_all[i + 1].depth - cd));
+                        if (x > 0 && mids_all[i - 1] == mid)
+                            gz = std::max(gz, std::fabs(geoms_all[i - 1].depth - cd));
+                        if (y + 1 < h && mids_all[i + w] == mid)
+                            gz = std::max(gz, std::fabs(geoms_all[i + w].depth - cd));
+                        if (y > 0 && mids_all[i - w] == mid)
+                            gz = std::max(gz, std::fabs(geoms_all[i - w].depth - cd));
+                    }
+                    grad_z_[i] = gz;
+
+                    bool uniform_3x3 = false;
+                    if (inner_y && x > 0 && x + 1 < w && mid >= 0 && !is_glass) {
+                        const std::int16_t* const r0 = mids_all + i - w;
+                        const std::int16_t* const r1 = mids_all + i;
+                        const std::int16_t* const r2 = mids_all + i + w;
+                        const int diff = (r0[-1] ^ mid) | (r0[0] ^ mid) | (r0[1] ^ mid) |
+                                         (r1[-1] ^ mid) |                 (r1[1] ^ mid) |
+                                         (r2[-1] ^ mid) | (r2[0] ^ mid) | (r2[1] ^ mid);
+                        if (diff == 0) {
+                            uniform_3x3 = true;
+                            flags_[i] = static_cast<std::uint8_t>(flg | 8u);
+                        }
+                    }
+
                     const AtrousColor cur_ir = irrad_all[i];
                     const float cr = cur_ir.r, cg = cur_ir.g, cb = cur_ir.b, clum = cur_ir.lum;
 
                     bool valid_hist = false;
                     float pr = 0.f, pg = 0.f, pb = 0.f, pm1 = 0.f, pm2 = 0.f, plen = 0.f;
-                    if (has_prev_ && g.mesh_id >= 0 && !g.is_glass) {
-                        if (g.mesh_id < 100) {
+                    if (has_prev_ && mid >= 0 && !is_glass) {
+                        if (mid < 100) {
                             // Static geometry: zero screen-space motion (exact integer pixel lookup).
-                            if (prev_mids[i] == g.mesh_id) {
+                            if (prev_mids[i] == mid) {
                                 const AtrousGeom& pgeom = prev_geoms[i];
-                                const bool fast_flat_ok = (g.mesh_id < 32 &&
-                                                           ((fast_reproj_mask >> g.mesh_id) & 1u) != 0u &&
-                                                           pgeom.depth == g.depth);
+                                const bool fast_flat_ok = (mid < 32 &&
+                                                           ((fast_reproj_mask >> mid) & 1u) != 0u &&
+                                                           pgeom.depth == g_z[mid]);
                                 bool geom_ok = fast_flat_ok;
                                 if (!geom_ok) {
-                                    const float z_tol = std::max(0.025f, 3.0f * grad_z_[i]);
-                                    if (std::fabs(pgeom.depth - g.depth) <= z_tol) {
-                                        const float ndot = g.nx * pgeom.nx + g.ny * pgeom.ny + g.nz * pgeom.nz;
+                                    const AtrousGeom& cur_g = geoms_all[i];
+                                    const float z_tol = std::max(0.025f, 3.0f * gz);
+                                    if (std::fabs(pgeom.depth - cur_g.depth) <= z_tol) {
+                                        const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
                                         geom_ok = (ndot >= 0.90f);
                                     }
                                 }
@@ -327,7 +370,8 @@ public:
                                 }
                             }
                         } else {
-                            const int slot = g.mesh_id - 100;
+                            const AtrousGeom& cur_g = geoms_all[i];
+                            const int slot = mid - 100;
                             float px = float(x), py = float(y);
                             if (slot < 16) {
                                 px -= ball_dx[slot];
@@ -339,15 +383,15 @@ public:
                                                  (1.f - fx) * fy, fx * fy};
                             const int ox[4] = {0, 1, 0, 1}, oy[4] = {0, 0, 1, 1};
                             float wsum = 0.f;
-                            const float z_tol = std::max(0.025f, 3.0f * grad_z_[i]);
+                            const float z_tol = std::max(0.025f, 3.0f * gz);
                             for (int k = 0; k < 4; ++k) {
                                 const int sx = x0 + ox[k], sy = y0 + oy[k];
                                 if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
                                 const size_t si = static_cast<size_t>(sy) * w + sx;
-                                if (prev_mids[si] != g.mesh_id) continue;
+                                if (prev_mids[si] != mid) continue;
                                 const AtrousGeom& pgeom = prev_geoms[si];
-                                if (std::fabs(pgeom.depth - g.depth) > z_tol) continue;
-                                const float ndot = g.nx * pgeom.nx + g.ny * pgeom.ny + g.nz * pgeom.nz;
+                                if (std::fabs(pgeom.depth - cur_g.depth) > z_tol) continue;
+                                const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
                                 if (ndot < 0.90f) continue;
                                 const float wk = ws[k];
                                 const HistoryPixel& hp = prev_hist_[si];
@@ -374,79 +418,73 @@ public:
                         ++l_acc;
                         float hist_cap = 32.f;
                         if (clamp_history) {
-                            const std::int16_t mid = g.mesh_id;
-                            bool uniform_3x3 = false;
-                            if (inner_y && x > 0 && x + 1 < w) {
-                                const std::int16_t* const r0 = mids_all + i - w;
-                                const std::int16_t* const r1 = mids_all + i;
-                                const std::int16_t* const r2 = mids_all + i + w;
-                                const int diff = (r0[-1] ^ mid) | (r0[0] ^ mid) | (r0[1] ^ mid) |
-                                                 (r1[-1] ^ mid) |                 (r1[1] ^ mid) |
-                                                 (r2[-1] ^ mid) | (r2[0] ^ mid) | (r2[1] ^ mid);
-                                if (diff == 0) {
-                                    uniform_3x3 = true;
-                                    const AtrousColor* const c0 = irrad_all + i - w;
-                                    const AtrousColor* const c1 = irrad_all + i;
-                                    const AtrousColor* const c2 = irrad_all + i + w;
+                            if (uniform_3x3) {
 #ifdef ACG_SVGF_NEON
-                                    const float32x4_t v0 = vld1q_f32(&c0[-1].r), v1 = vld1q_f32(&c0[0].r), v2 = vld1q_f32(&c0[1].r);
-                                    const float32x4_t v3 = vld1q_f32(&c1[-1].r), v4 = vld1q_f32(&c1[0].r), v5 = vld1q_f32(&c1[1].r);
-                                    const float32x4_t v6 = vld1q_f32(&c2[-1].r), v7 = vld1q_f32(&c2[0].r), v8 = vld1q_f32(&c2[1].r);
-                                    const float32x4_t s1 = vaddq_f32(vaddq_f32(vaddq_f32(v0, v1), vaddq_f32(v2, v3)),
-                                                                     vaddq_f32(vaddq_f32(v4, v5), vaddq_f32(vaddq_f32(v6, v7), v8)));
-                                    float32x4_t s2 = vmulq_f32(v0, v0);
-                                    s2 = vfmaq_f32(s2, v1, v1); s2 = vfmaq_f32(s2, v2, v2);
-                                    s2 = vfmaq_f32(s2, v3, v3); s2 = vfmaq_f32(s2, v4, v4);
-                                    s2 = vfmaq_f32(s2, v5, v5); s2 = vfmaq_f32(s2, v6, v6);
-                                    s2 = vfmaq_f32(s2, v7, v7); s2 = vfmaq_f32(s2, v8, v8);
-                                    const float32x4_t inv9 = vdupq_n_f32(1.f / 9.f);
-                                    const float32x4_t mean = vmulq_f32(s1, inv9);
-                                    const float32x4_t var = vmaxnmq_f32(vdupq_n_f32(0.f), vfmsq_f32(vmulq_f32(s2, inv9), mean, mean));
-                                    const float32x4_t sig = vmulq_n_f32(vsqrtq_f32(var), 1.5f);
-                                    const float32x4_t pv = {pr, pg, pb, 0.f};
-                                    const float32x4_t cl = vminnmq_f32(vmaxnmq_f32(pv, vsubq_f32(mean, sig)), vaddq_f32(mean, sig));
-                                    const float cr_cl = vgetq_lane_f32(cl, 0);
-                                    const float cg_cl = vgetq_lane_f32(cl, 1);
-                                    const float cb_cl = vgetq_lane_f32(cl, 2);
-                                    if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
-                                        ++l_cl;
-                                        pr = cr_cl; pg = cg_cl; pb = cb_cl;
-                                        const float plum = luma(pr, pg, pb);
-                                        pm1 = plum;
-                                        pm2 = plum * plum;
-                                        hist_cap = 4.f;
-                                    }
-#else
-                                    float sr = 0.f, sg = 0.f, sb = 0.f;
-                                    float s2r = 0.f, s2g = 0.f, s2b = 0.f;
-                                    auto acc = [&](const AtrousColor& v) {
-                                        sr += v.r; sg += v.g; sb += v.b;
-                                        s2r += v.r * v.r; s2g += v.g * v.g; s2b += v.b * v.b;
-                                    };
-                                    acc(c0[-1]); acc(c0[0]); acc(c0[1]);
-                                    acc(c1[-1]); acc(c1[0]); acc(c1[1]);
-                                    acc(c2[-1]); acc(c2[0]); acc(c2[1]);
-                                    constexpr float inv_c = 1.f / 9.f;
-                                    const float mr = sr * inv_c, mg = sg * inv_c, mb = sb * inv_c;
-                                    const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr * mr));
-                                    const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg * mg));
-                                    const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb * mb));
-                                    constexpr float gamma = 1.5f;
-                                    const float cr_cl = std::clamp(pr, mr - gamma * vr, mr + gamma * vr);
-                                    const float cg_cl = std::clamp(pg, mg - gamma * vg, mg + gamma * vg);
-                                    const float cb_cl = std::clamp(pb, mb - gamma * vb, mb + gamma * vb);
-                                    if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
-                                        ++l_cl;
-                                        pr = cr_cl; pg = cg_cl; pb = cb_cl;
-                                        const float plum = luma(pr, pg, pb);
-                                        pm1 = plum;
-                                        pm2 = plum * plum;
-                                        hist_cap = 4.f;
-                                    }
-#endif
+                                if (col_win_x == x - 1) {
+                                    cs1_0 = cs1_1; cs1_1 = cs1_2;
+                                    cs2_0 = cs2_1; cs2_1 = cs2_2;
+                                    load_col(x + 1, cs1_2, cs2_2);
+                                } else if (col_win_x == x - 2) {
+                                    cs1_0 = cs1_2; cs2_0 = cs2_2;
+                                    load_col(x, cs1_1, cs2_1);
+                                    load_col(x + 1, cs1_2, cs2_2);
+                                } else {
+                                    load_col(x - 1, cs1_0, cs2_0);
+                                    load_col(x, cs1_1, cs2_1);
+                                    load_col(x + 1, cs1_2, cs2_2);
                                 }
-                            }
-                            if (!uniform_3x3) {
+                                col_win_x = x;
+                                const float32x4_t s1 = vaddq_f32(vaddq_f32(cs1_0, cs1_1), cs1_2);
+                                const float32x4_t s2 = vaddq_f32(vaddq_f32(cs2_0, cs2_1), cs2_2);
+                                const float32x4_t inv9 = vdupq_n_f32(1.f / 9.f);
+                                const float32x4_t mean = vmulq_f32(s1, inv9);
+                                const float32x4_t var = vmaxnmq_f32(vdupq_n_f32(0.f), vfmsq_f32(vmulq_f32(s2, inv9), mean, mean));
+                                const float32x4_t sig = vmulq_n_f32(vsqrtq_f32(var), 1.5f);
+                                const float32x4_t pv = {pr, pg, pb, 0.f};
+                                const float32x4_t cl = vminnmq_f32(vmaxnmq_f32(pv, vsubq_f32(mean, sig)), vaddq_f32(mean, sig));
+                                const float cr_cl = vgetq_lane_f32(cl, 0);
+                                const float cg_cl = vgetq_lane_f32(cl, 1);
+                                const float cb_cl = vgetq_lane_f32(cl, 2);
+                                if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
+                                    ++l_cl;
+                                    pr = cr_cl; pg = cg_cl; pb = cb_cl;
+                                    const float plum = luma(pr, pg, pb);
+                                    pm1 = plum;
+                                    pm2 = plum * plum;
+                                    hist_cap = 4.f;
+                                }
+#else
+                                const AtrousColor* const c0 = irrad_all + i - w;
+                                const AtrousColor* const c1 = irrad_all + i;
+                                const AtrousColor* const c2 = irrad_all + i + w;
+                                float sr = 0.f, sg = 0.f, sb = 0.f;
+                                float s2r = 0.f, s2g = 0.f, s2b = 0.f;
+                                auto acc = [&](const AtrousColor& v) {
+                                    sr += v.r; sg += v.g; sb += v.b;
+                                    s2r += v.r * v.r; s2g += v.g * v.g; s2b += v.b * v.b;
+                                };
+                                acc(c0[-1]); acc(c0[0]); acc(c0[1]);
+                                acc(c1[-1]); acc(c1[0]); acc(c1[1]);
+                                acc(c2[-1]); acc(c2[0]); acc(c2[1]);
+                                constexpr float inv_c = 1.f / 9.f;
+                                const float mr = sr * inv_c, mg = sg * inv_c, mb = sb * inv_c;
+                                const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr * mr));
+                                const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg * mg));
+                                const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb * mb));
+                                constexpr float gamma = 1.5f;
+                                const float cr_cl = std::clamp(pr, mr - gamma * vr, mr + gamma * vr);
+                                const float cg_cl = std::clamp(pg, mg - gamma * vg, mg + gamma * vg);
+                                const float cb_cl = std::clamp(pb, mb - gamma * vb, mb + gamma * vb);
+                                if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
+                                    ++l_cl;
+                                    pr = cr_cl; pg = cg_cl; pb = cb_cl;
+                                    const float plum = luma(pr, pg, pb);
+                                    pm1 = plum;
+                                    pm2 = plum * plum;
+                                    hist_cap = 4.f;
+                                }
+#endif
+                            } else {
                                 float sr = 0.f, sg = 0.f, sb = 0.f;
                                 float s2r = 0.f, s2g = 0.f, s2b = 0.f;
                                 int cnt = 0;
@@ -455,9 +493,9 @@ public:
                                 const int x0_n = x > 0 ? x - 1 : 0;
                                 const int x1_n = x + 1 < w ? x + 1 : w - 1;
                                 for (int ny = y0_n; ny <= y1_n; ++ny) {
-                                    const size_t row_off = static_cast<size_t>(ny) * w;
+                                    const size_t n_row_off = static_cast<size_t>(ny) * w;
                                     for (int nx = x0_n; nx <= x1_n; ++nx) {
-                                        const size_t ni = row_off + nx;
+                                        const size_t ni = n_row_off + nx;
                                         if (mids_all[ni] != mid) continue;
                                         const AtrousColor& v = irrad_all[ni];
                                         sr += v.r; sg += v.g; sb += v.b;
@@ -499,7 +537,7 @@ public:
                         out.m1 = clum; out.m2 = clum * clum;
                         out.history_len = 1.f;
                     }
-                    if (out.history_len < 4.f && g.mesh_id >= 0 && !g.is_glass) {
+                    if (out.history_len < 4.f && mid >= 0 && !is_glass) {
                         flags_[i] |= 4u;
                         ++l_sh;
                     }
@@ -522,17 +560,54 @@ public:
 
             // 3. Spatial 3x3 moment estimation for short history (history_len < 4, Schied 2017 Sec. 4.2).
             if (short_hist > 0) {
+                const HistoryPixel* const acc_all = accum_.data();
 #if defined(_OPENMP) && !defined(__CUDACC__)
                 #pragma omp for schedule(static)
 #endif
                 for (int y = 0; y < h; ++y) {
+                    const size_t row_off = static_cast<size_t>(y) * w;
                     for (int x = 0; x < w; ++x) {
-                        const size_t i = static_cast<size_t>(y) * w + x;
-                        if (!(flags_[i] & 4u)) continue;
-                        const HistoryPixel& cur = accum_[i];
+                        const size_t i = row_off + x;
+                        const std::uint8_t flg = flags_[i];
+                        if (!(flg & 4u)) continue;
+                        const HistoryPixel& cur = acc_all[i];
                         const std::int16_t mid = mids_all[i];
-                        const AtrousGeom& g = geom_[i];
                         const bool is_flat = (mid >= 0 && mid < 32 && (((flat_mask >> mid) & 1u) != 0u));
+                        if (is_flat && (flg & 8u)) {
+                            // Uniform 3x3 on certified flat plane: all 9 weights == 1.0f.
+#ifdef ACG_SVGF_NEON
+                            const HistoryPixel* const r0 = acc_all + i - w;
+                            const HistoryPixel* const r1 = acc_all + i;
+                            const HistoryPixel* const r2 = acc_all + i + w;
+                            const float32x4_t v0 = vld1q_f32(&r0[-1].r), v1 = vld1q_f32(&r0[0].r), v2 = vld1q_f32(&r0[1].r);
+                            const float32x4_t v3 = vld1q_f32(&r1[-1].r), v4 = vld1q_f32(&r1[0].r), v5 = vld1q_f32(&r1[1].r);
+                            const float32x4_t v6 = vld1q_f32(&r2[-1].r), v7 = vld1q_f32(&r2[0].r), v8 = vld1q_f32(&r2[1].r);
+                            const float32x4_t rgb_sum = vaddq_f32(vaddq_f32(vaddq_f32(v0, v1), vaddq_f32(v2, v3)),
+                                                                  vaddq_f32(vaddq_f32(v4, v5), vaddq_f32(vaddq_f32(v6, v7), v8)));
+                            constexpr float inv9 = 1.f / 9.f;
+                            const float rr = vgetq_lane_f32(rgb_sum, 0) * inv9;
+                            const float rg = vgetq_lane_f32(rgb_sum, 1) * inv9;
+                            const float rb = vgetq_lane_f32(rgb_sum, 2) * inv9;
+                            const float l0 = luma(r0[-1].r, r0[-1].g, r0[-1].b);
+                            const float l1 = luma(r0[0].r, r0[0].g, r0[0].b);
+                            const float l2 = luma(r0[1].r, r0[1].g, r0[1].b);
+                            const float l3 = luma(r1[-1].r, r1[-1].g, r1[-1].b);
+                            const float l4 = luma(r1[0].r, r1[0].g, r1[0].b);
+                            const float l5 = luma(r1[1].r, r1[1].g, r1[1].b);
+                            const float l6 = luma(r2[-1].r, r2[-1].g, r2[-1].b);
+                            const float l7 = luma(r2[0].r, r2[0].g, r2[0].b);
+                            const float l8 = luma(r2[1].r, r2[1].g, r2[1].b);
+                            const float32x4_t la = {l0, l1, l2, l3}, lb = {l4, l5, l6, l7};
+                            const float m1 = vaddvq_f32(vaddq_f32(la, lb)) + l8;
+                            const float m2 = vaddvq_f32(vfmaq_f32(vmulq_f32(la, la), lb, lb)) + l8 * l8;
+                            const float mean1 = m1 * inv9;
+                            const float var = std::max(0.f, m2 * inv9 - mean1 * mean1);
+                            ping_var_[i] = var * (4.f / std::max(1.f, cur.history_len));
+                            ping_col_[i] = {rr, rg, rb, luma(rr, rg, rb)};
+                            continue;
+#endif
+                        }
+                        const AtrousGeom& g = geom_[i];
                         float wsum = 0.f, m1 = 0.f, m2 = 0.f;
                         float sr = 0.f, sg = 0.f, sb = 0.f;
                         const float inv_z_tol = 1.f / std::max(0.02f, 3.0f * grad_z_[i]);
@@ -541,9 +616,9 @@ public:
                         const int x0 = x > 0 ? x - 1 : 0;
                         const int x1 = x + 1 < w ? x + 1 : w - 1;
                         for (int ny = y0; ny <= y1; ++ny) {
-                            const size_t row_off = static_cast<size_t>(ny) * w;
+                            const size_t n_row = static_cast<size_t>(ny) * w;
                             for (int nx = x0; nx <= x1; ++nx) {
-                                const size_t ni = row_off + nx;
+                                const size_t ni = n_row + nx;
                                 if (mids_all[ni] != mid) continue;
                                 float w_ij = 1.f;
                                 if (!is_flat) {
@@ -552,7 +627,7 @@ public:
                                     const float wn = pow128(std::max(0.f, g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz));
                                     w_ij = wz * wn;
                                 }
-                                const HistoryPixel& nh = accum_[ni];
+                                const HistoryPixel& nh = acc_all[ni];
                                 const float nl = luma(nh.r, nh.g, nh.b);
                                 sr += w_ij * nh.r; sg += w_ij * nh.g; sb += w_ij * nh.b;
                                 m1 += w_ij * nl; m2 += w_ij * nl * nl;
@@ -571,47 +646,34 @@ public:
                 }
             }
 
-            // 4. Multi-level variance-guided a-trous wavelet filter (Schied 2017 Sec. 4.3).
+            // 4. Multi-level variance-guided a-trous wavelet filter (Schied 2017 Sec. 4.3),
+            //    with Pass 5 albedo remodulation fused directly into the final level (lvl == levels - 1).
             static constexpr float g_var[3] = {1.f / 4.f, 1.f / 8.f, 1.f / 16.f};
             AtrousColor* src_col = ping_col_.data();
             AtrousColor* dst_col = pong_col_.data();
             float* src_var = ping_var_.data();
             float* dst_var = pong_var_.data();
+            const std::uint8_t* const flgs_all = flags_.data();
 
             for (int lvl = 0; lvl < levels; ++lvl) {
                 const int step = 1 << lvl;
-                // Pre-filter 3x3 Gaussian variance in one cache-coherent sequential pass.
+                // Pre-filter 3x3 Gaussian variance using the precomputed uniform-3x3 flag bit (0x08u).
 #if defined(_OPENMP) && !defined(__CUDACC__)
                 #pragma omp for schedule(static)
 #endif
                 for (int y = 0; y < h; ++y) {
-                    const bool inner_y = (y > 0 && y + 1 < h);
                     const int y0 = y > 0 ? y - 1 : 0;
                     const int y1 = y + 1 < h ? y + 1 : h - 1;
                     const size_t row_off = static_cast<size_t>(y) * w;
                     for (int x = 0; x < w; ++x) {
                         const size_t i = row_off + x;
-                        const std::int16_t mid = mids_all[i];
-                        if (mid < 0 || (flags_[i] & 2u)) {
-                            smooth_var_[i] = src_var[i];
-                            continue;
-                        }
-                        if (inner_y && x > 0) {
+                        const std::uint8_t flg = flgs_all[i];
+                        if (flg & 8u) {
 #ifdef ACG_SVGF_NEON
-                            if (x + 4 < w && ((flags_[i] | flags_[i + 1] | flags_[i + 2] | flags_[i + 3]) & 2u) == 0u) {
-                                const std::uint64_t m4 =
-                                    static_cast<std::uint64_t>(static_cast<std::uint16_t>(mid)) * 0x0001000100010001ull;
-                                const std::uint32_t m2 = static_cast<std::uint32_t>(m4);
-                                auto row_same6 = [&](const std::int16_t* p) -> std::uint64_t {
-                                    std::uint64_t a;
-                                    std::uint32_t b;
-                                    std::memcpy(&a, p, sizeof(a));
-                                    std::memcpy(&b, p + 4, sizeof(b));
-                                    return (a ^ m4) | static_cast<std::uint64_t>(b ^ m2);
-                                };
-                                if ((row_same6(mids_all + i - w - 1) |
-                                     row_same6(mids_all + i - 1) |
-                                     row_same6(mids_all + i + w - 1)) == 0ull) {
+                            if (x + 3 < w) {
+                                std::uint32_t f4;
+                                std::memcpy(&f4, flgs_all + i, sizeof(f4));
+                                if ((f4 & 0x08080808u) == 0x08080808u) {
                                     const float* const v0 = src_var + i - w;
                                     const float* const v1 = src_var + i;
                                     const float* const v2 = src_var + i + w;
@@ -629,23 +691,18 @@ public:
                                 }
                             }
 #endif
-                            if (x + 1 < w) {
-                                const std::int16_t* const r0 = mids_all + i - w;
-                                const std::int16_t* const r1 = mids_all + i;
-                                const std::int16_t* const r2 = mids_all + i + w;
-                                const int diff = (r0[-1] ^ mid) | (r0[0] ^ mid) | (r0[1] ^ mid) |
-                                                 (r1[-1] ^ mid) |                 (r1[1] ^ mid) |
-                                                 (r2[-1] ^ mid) | (r2[0] ^ mid) | (r2[1] ^ mid);
-                                if (diff == 0) {
-                                    const float* const v0 = src_var + i - w;
-                                    const float* const v1 = src_var + i;
-                                    const float* const v2 = src_var + i + w;
-                                    smooth_var_[i] = 0.25f * v1[0] +
-                                                     0.125f * (v0[0] + v1[-1] + v1[1] + v2[0]) +
-                                                     0.0625f * (v0[-1] + v0[1] + v2[-1] + v2[1]);
-                                    continue;
-                                }
-                            }
+                            const float* const v0 = src_var + i - w;
+                            const float* const v1 = src_var + i;
+                            const float* const v2 = src_var + i + w;
+                            smooth_var_[i] = 0.25f * v1[0] +
+                                             0.125f * (v0[0] + v1[-1] + v1[1] + v2[0]) +
+                                             0.0625f * (v0[-1] + v0[1] + v2[-1] + v2[1]);
+                            continue;
+                        }
+                        const std::int16_t mid = mids_all[i];
+                        if (mid < 0 || (flg & 2u)) {
+                            smooth_var_[i] = src_var[i];
+                            continue;
                         }
                         const int x0 = x > 0 ? x - 1 : 0;
                         const int x1 = x + 1 < w ? x + 1 : w - 1;
@@ -669,15 +726,19 @@ public:
                 const bool write_var = (lvl + 1 < levels);
                 if (compact_3x3) {
                     if (write_var) {
-                        run_atrous_level_omp<1, true>(src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask);
+                        run_atrous_level_omp<1, true, false>(src_col, dst_col, src_var, dst_var, step, write_hist,
+                                                             flat_mask, linear_rgb, gbuf);
                     } else {
-                        run_atrous_level_omp<1, false>(src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask);
+                        run_atrous_level_omp<1, false, true>(src_col, dst_col, src_var, dst_var, step, write_hist,
+                                                             flat_mask, linear_rgb, gbuf);
                     }
                 } else {
                     if (write_var) {
-                        run_atrous_level_omp<2, true>(src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask);
+                        run_atrous_level_omp<2, true, false>(src_col, dst_col, src_var, dst_var, step, write_hist,
+                                                             flat_mask, linear_rgb, gbuf);
                     } else {
-                        run_atrous_level_omp<2, false>(src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask);
+                        run_atrous_level_omp<2, false, true>(src_col, dst_col, src_var, dst_var, step, write_hist,
+                                                             flat_mask, linear_rgb, gbuf);
                     }
                 }
                 std::swap(src_col, dst_col);
@@ -689,24 +750,17 @@ public:
 #endif
                 for (size_t i = 0; i < n; ++i) {
                     next_hist_[i] = accum_[i];
-                }
-            }
-
-            // 5. Remodulate by albedo back into `linear_rgb`.
-#if defined(_OPENMP) && !defined(__CUDACC__)
-            #pragma omp for schedule(static)
-#endif
-            for (size_t i = 0; i < n; ++i) {
-                const GBufferPixel& g = gbuf[i];
-                const AtrousColor& c = src_col[i];
-                if (g.demodulate) {
-                    linear_rgb[3 * i + 0] = c.r * g.ar;
-                    linear_rgb[3 * i + 1] = c.g * g.ag;
-                    linear_rgb[3 * i + 2] = c.b * g.ab;
-                } else {
-                    linear_rgb[3 * i + 0] = c.r;
-                    linear_rgb[3 * i + 1] = c.g;
-                    linear_rgb[3 * i + 2] = c.b;
+                    const GBufferPixel& g = gbuf[i];
+                    const AtrousColor& c = src_col[i];
+                    if (g.demodulate) {
+                        linear_rgb[3 * i + 0] = c.r * g.ar;
+                        linear_rgb[3 * i + 1] = c.g * g.ag;
+                        linear_rgb[3 * i + 2] = c.b * g.ab;
+                    } else {
+                        linear_rgb[3 * i + 0] = c.r;
+                        linear_rgb[3 * i + 1] = c.g;
+                        linear_rgb[3 * i + 2] = c.b;
+                    }
                 }
             }
         }
@@ -729,10 +783,11 @@ public:
     }
 
 private:
-    template<int Radius, bool WriteVar>
+    template<int Radius, bool WriteVar, bool FuseRemod>
     void run_atrous_level_omp(const AtrousColor* src_col, AtrousColor* dst_col,
                               const float* src_var, float* dst_var,
-                              int step, bool write_history, std::uint32_t flat_mask) {
+                              int step, bool write_history, std::uint32_t flat_mask,
+                              float* linear_rgb, const GBufferPixel* gbuf) {
         static_assert(Radius == 1 || Radius == 2);
         constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
                                  Radius == 1 ? 0.25f : 1.f / 4.f,
@@ -748,6 +803,28 @@ private:
         const HistoryPixel* const acc = accum_.data();
         HistoryPixel* const nhist = next_hist_.data();
 
+        auto store_pixel = [&](size_t idx, float dr, float dg, float db) {
+            if constexpr (FuseRemod) {
+                const GBufferPixel& gb = gbuf[idx];
+                if (gb.demodulate) {
+                    linear_rgb[3 * idx + 0] = dr * gb.ar;
+                    linear_rgb[3 * idx + 1] = dg * gb.ag;
+                    linear_rgb[3 * idx + 2] = db * gb.ab;
+                } else {
+                    linear_rgb[3 * idx + 0] = dr;
+                    linear_rgb[3 * idx + 1] = dg;
+                    linear_rgb[3 * idx + 2] = db;
+                }
+            } else {
+                dst_col[idx] = {dr, dg, db, luma(dr, dg, db)};
+            }
+            if (write_history) {
+                HistoryPixel hp = acc[idx];
+                hp.r = dr; hp.g = dg; hp.b = db;
+                nhist[idx] = hp;
+            }
+        };
+
 #if defined(_OPENMP) && !defined(__CUDACC__)
         #pragma omp for schedule(static)
 #endif
@@ -757,20 +834,162 @@ private:
             for (int x = 0; x < w; ++x) {
                 const size_t i = row_i + x;
                 const std::int16_t mid = mids[i];
-                const AtrousColor cc = src_col[i];
-                if (mid < 0 || (flgs[i] & 2u)) {
-                    dst_col[i] = cc;
+                const std::uint8_t flg = flgs[i];
+                if (mid < 0 || (flg & 2u)) {
+                    const AtrousColor cc = src_col[i];
+                    store_pixel(i, cc.r, cc.g, cc.b);
                     if constexpr (WriteVar) dst_var[i] = src_var[i];
-                    if (write_history) {
-                        HistoryPixel hp = acc[i];
-                        hp.r = cc.r; hp.g = cc.g; hp.b = cc.b;
-                        nhist[i] = hp;
-                    }
                     continue;
                 }
-                const float sigma_l = 4.0f * std::sqrt(std::max(0.f, svars[i])) + 1.e-4f;
-                const float inv_phi_l = ((flgs[i] & 1u) ? 1.f : 2.f) / sigma_l;
+
                 const bool is_flat = (mid < 32) && (((flat_mask >> mid) & 1u) != 0u);
+
+#ifdef ACG_SVGF_NEON
+                if constexpr (Radius == 1) {
+                    if (inner_y && x >= step && x + 3 + step < w) {
+                        std::uint32_t f4;
+                        std::memcpy(&f4, flgs + i, sizeof(f4));
+                        if ((f4 & 0x02020202u) == 0u) {
+                            const std::uint64_t m4 =
+                                static_cast<std::uint64_t>(static_cast<std::uint16_t>(mid)) * 0x0001000100010001ull;
+                            const size_t i_l = i - step, i_r = i + step, i_u = i - sw, i_d = i + sw;
+                            const size_t i_ul = i_u - step, i_ur = i_u + step, i_dl = i_d - step, i_dr = i_d + step;
+                            auto eq4 = [&](size_t j) -> std::uint64_t {
+                                std::uint64_t v;
+                                std::memcpy(&v, mids + j, sizeof(v));
+                                return v ^ m4;
+                            };
+                            if ((eq4(i) | eq4(i_l) | eq4(i_r) | eq4(i_u) | eq4(i_d) |
+                                 eq4(i_ul) | eq4(i_ur) | eq4(i_dl) | eq4(i_dr)) == 0ull) {
+                                const float32x4_t zero_v = vdupq_n_f32(0.f);
+                                const float32x4_t one_v = vdupq_n_f32(1.f);
+                                const float32x4_t sv4 = vmaxnmq_f32(zero_v, vld1q_f32(svars + i));
+                                const float32x4_t sig4 = vfmaq_n_f32(vdupq_n_f32(1.e-4f), vsqrtq_f32(sv4), 4.0f);
+                                const std::uint32_t d4 = f4 & 0x01010101u;
+                                const float32x4_t phi_num =
+                                    (d4 == 0x01010101u) ? one_v :
+                                    (d4 == 0u) ? vdupq_n_f32(2.f) :
+                                    float32x4_t{(flgs[i] & 1u) ? 1.f : 2.f, (flgs[i + 1] & 1u) ? 1.f : 2.f,
+                                                (flgs[i + 2] & 1u) ? 1.f : 2.f, (flgs[i + 3] & 1u) ? 1.f : 2.f};
+                                const float32x4_t inv_l_v = vdivq_f32(phi_num, sig4);
+
+                                const float32x4x4_t cc4 = vld4q_f32(&src_col[i].r);
+                                float32x4_t sr = vmulq_n_f32(cc4.val[0], w0);
+                                float32x4_t sg = vmulq_n_f32(cc4.val[1], w0);
+                                float32x4_t sb = vmulq_n_f32(cc4.val[2], w0);
+                                float32x4_t sw_v = vdupq_n_f32(w0);
+                                float32x4_t sv_v = zero_v;
+                                if constexpr (WriteVar) sv_v = vmulq_n_f32(vld1q_f32(src_var + i), w0 * w0);
+
+                                if (is_flat) {
+                                    auto tap4_flat = [&](size_t j, float kw) {
+                                        const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
+                                        const float32x4_t expo = vmulq_f32(vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
+                                        const float32x4_t wt = vmulq_n_f32(fast_exp_neg4(expo), kw);
+                                        sr = vfmaq_f32(sr, wt, nc.val[0]);
+                                        sg = vfmaq_f32(sg, wt, nc.val[1]);
+                                        sb = vfmaq_f32(sb, wt, nc.val[2]);
+                                        sw_v = vaddq_f32(sw_v, wt);
+                                        if constexpr (WriteVar) {
+                                            sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(src_var + j));
+                                        }
+                                    };
+                                    tap4_flat(i_l, 0.125f); tap4_flat(i_r, 0.125f);
+                                    tap4_flat(i_u, 0.125f); tap4_flat(i_d, 0.125f);
+                                    tap4_flat(i_ul, 0.0625f); tap4_flat(i_ur, 0.0625f);
+                                    tap4_flat(i_dl, 0.0625f); tap4_flat(i_dr, 0.0625f);
+                                } else {
+                                    const float32x4_t gz4 = vld1q_f32(gzs + i);
+                                    const float32x4_t eps_v = vdupq_n_f32(1.e-4f);
+                                    const float32x4_t inv_z1 = vdivq_f32(one_v, vfmaq_n_f32(eps_v, gz4, float(step)));
+                                    const float32x4_t inv_z2 = vdivq_f32(one_v, vfmaq_n_f32(eps_v, gz4, float(2 * step)));
+                                    const float32x4x4_t cg4 = vld4q_f32(&geoms[i].nx);
+                                    const float32x4_t thresh_n = vdupq_n_f32(0.80f);
+                                    auto tap4_gen = [&](size_t j, float kw, float32x4_t inv_zd) {
+                                        const float32x4x4_t ng4 = vld4q_f32(&geoms[j].nx);
+                                        const float32x4_t ndot = vfmaq_f32(
+                                            vfmaq_f32(vmulq_f32(cg4.val[0], ng4.val[0]), cg4.val[1], ng4.val[1]),
+                                            cg4.val[2], ng4.val[2]);
+                                        const uint32x4_t n_ok = vcgeq_f32(ndot, thresh_n);
+                                        const float32x4_t wn = vbslq_f32(n_ok, pow128_4(ndot), zero_v);
+                                        const float32x4x4_t nc = vld4q_f32(&src_col[j].r);
+                                        const float32x4_t expo = vfmaq_f32(
+                                            vmulq_f32(vabdq_f32(cg4.val[3], ng4.val[3]), inv_zd),
+                                            vabdq_f32(cc4.val[3], nc.val[3]), inv_l_v);
+                                        const float32x4_t wt = vmulq_f32(vmulq_n_f32(wn, kw), fast_exp_neg4(expo));
+                                        sr = vfmaq_f32(sr, wt, nc.val[0]);
+                                        sg = vfmaq_f32(sg, wt, nc.val[1]);
+                                        sb = vfmaq_f32(sb, wt, nc.val[2]);
+                                        sw_v = vaddq_f32(sw_v, wt);
+                                        if constexpr (WriteVar) {
+                                            sv_v = vfmaq_f32(sv_v, vmulq_f32(wt, wt), vld1q_f32(src_var + j));
+                                        }
+                                    };
+                                    tap4_gen(i_l, 0.125f, inv_z1); tap4_gen(i_r, 0.125f, inv_z1);
+                                    tap4_gen(i_u, 0.125f, inv_z1); tap4_gen(i_d, 0.125f, inv_z1);
+                                    tap4_gen(i_ul, 0.0625f, inv_z2); tap4_gen(i_ur, 0.0625f, inv_z2);
+                                    tap4_gen(i_dl, 0.0625f, inv_z2); tap4_gen(i_dr, 0.0625f, inv_z2);
+                                }
+
+                                const float32x4_t inv_w = vdivq_f32(one_v, sw_v);
+                                const float32x4_t dr = vmulq_f32(sr, inv_w);
+                                const float32x4_t dg = vmulq_f32(sg, inv_w);
+                                const float32x4_t db = vmulq_f32(sb, inv_w);
+                                if constexpr (FuseRemod) {
+                                    if (d4 == 0x01010101u) {
+                                        const float32x4_t ar_v = {gbuf[i].ar, gbuf[i + 1].ar, gbuf[i + 2].ar, gbuf[i + 3].ar};
+                                        const float32x4_t ag_v = {gbuf[i].ag, gbuf[i + 1].ag, gbuf[i + 2].ag, gbuf[i + 3].ag};
+                                        const float32x4_t ab_v = {gbuf[i].ab, gbuf[i + 1].ab, gbuf[i + 2].ab, gbuf[i + 3].ab};
+                                        const float32x4x3_t out3 = {{vmulq_f32(dr, ar_v), vmulq_f32(dg, ag_v), vmulq_f32(db, ab_v)}};
+                                        vst3q_f32(linear_rgb + 3 * i, out3);
+                                    } else if (d4 == 0u) {
+                                        const float32x4x3_t out3 = {{dr, dg, db}};
+                                        vst3q_f32(linear_rgb + 3 * i, out3);
+                                    } else {
+                                        alignas(16) float ar[4], ag[4], ab[4];
+                                        vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
+                                        for (int k = 0; k < 4; ++k) {
+                                            const GBufferPixel& gb = gbuf[i + k];
+                                            if (gb.demodulate) {
+                                                linear_rgb[3 * (i + k) + 0] = ar[k] * gb.ar;
+                                                linear_rgb[3 * (i + k) + 1] = ag[k] * gb.ag;
+                                                linear_rgb[3 * (i + k) + 2] = ab[k] * gb.ab;
+                                            } else {
+                                                linear_rgb[3 * (i + k) + 0] = ar[k];
+                                                linear_rgb[3 * (i + k) + 1] = ag[k];
+                                                linear_rgb[3 * (i + k) + 2] = ab[k];
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    const float32x4_t dlum = vfmaq_n_f32(
+                                        vfmaq_n_f32(vmulq_n_f32(dr, 0.2126f), dg, 0.7152f), db, 0.0722f);
+                                    const float32x4x4_t out4 = {{dr, dg, db, dlum}};
+                                    vst4q_f32(&dst_col[i].r, out4);
+                                }
+                                if constexpr (WriteVar) {
+                                    vst1q_f32(dst_var + i, vmulq_f32(sv_v, vmulq_f32(inv_w, inv_w)));
+                                }
+                                if (write_history) {
+                                    alignas(16) float ar[4], ag[4], ab[4];
+                                    vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
+                                    for (int k = 0; k < 4; ++k) {
+                                        HistoryPixel hp = acc[i + k];
+                                        hp.r = ar[k]; hp.g = ag[k]; hp.b = ab[k];
+                                        nhist[i + k] = hp;
+                                    }
+                                }
+                                x += 3;
+                                continue;
+                            }
+                        }
+                    }
+                }
+#endif
+
+                const AtrousColor cc = src_col[i];
+                const float sigma_l = 4.0f * std::sqrt(std::max(0.f, svars[i])) + 1.e-4f;
+                const float inv_phi_l = ((flg & 1u) ? 1.f : 2.f) / sigma_l;
 
                 float sum_r = w0 * cc.r, sum_g = w0 * cc.g, sum_b = w0 * cc.b;
                 float sum_v = WriteVar ? ((w0 * w0) * src_var[i]) : 0.f;
@@ -784,58 +1003,6 @@ private:
                                           (mids[i_ul] ^ mid) | (mids[i_ur] ^ mid) | (mids[i_dl] ^ mid) | (mids[i_dr] ^ mid);
                         if (is_flat) {
                             if (mdiff == 0) {
-#ifdef ACG_SVGF_NEON
-                                const float32x4_t c_col = vld1q_f32(&cc.r);
-                                const float32x4_t c0 = vld1q_f32(&src_col[i_l].r);
-                                const float32x4_t c1 = vld1q_f32(&src_col[i_r].r);
-                                const float32x4_t c2 = vld1q_f32(&src_col[i_u].r);
-                                const float32x4_t c3 = vld1q_f32(&src_col[i_d].r);
-                                const float32x4_t clum_v = vdupq_n_f32(cc.lum);
-                                const float32x4_t inv_l_v = vdupq_n_f32(inv_phi_l);
-                                const float32x4_t nlum_c = {src_col[i_l].lum, src_col[i_r].lum,
-                                                            src_col[i_u].lum, src_col[i_d].lum};
-                                const float32x4_t wc = vmulq_n_f32(
-                                    fast_exp_neg4(vmulq_f32(vabdq_f32(clum_v, nlum_c), inv_l_v)), 0.125f);
-                                const float32x4_t d0 = vld1q_f32(&src_col[i_ul].r);
-                                const float32x4_t d1 = vld1q_f32(&src_col[i_ur].r);
-                                const float32x4_t d2 = vld1q_f32(&src_col[i_dl].r);
-                                const float32x4_t d3 = vld1q_f32(&src_col[i_dr].r);
-                                const float32x4_t nlum_d = {src_col[i_ul].lum, src_col[i_ur].lum,
-                                                            src_col[i_dl].lum, src_col[i_dr].lum};
-                                const float32x4_t wd = vmulq_n_f32(
-                                    fast_exp_neg4(vmulq_f32(vabdq_f32(clum_v, nlum_d), inv_l_v)), 0.0625f);
-
-                                float32x4_t acc_col = vmulq_n_f32(c_col, w0);
-                                acc_col = vfmaq_laneq_f32(acc_col, c0, wc, 0);
-                                acc_col = vfmaq_laneq_f32(acc_col, c1, wc, 1);
-                                acc_col = vfmaq_laneq_f32(acc_col, c2, wc, 2);
-                                acc_col = vfmaq_laneq_f32(acc_col, c3, wc, 3);
-                                acc_col = vfmaq_laneq_f32(acc_col, d0, wd, 0);
-                                acc_col = vfmaq_laneq_f32(acc_col, d1, wd, 1);
-                                acc_col = vfmaq_laneq_f32(acc_col, d2, wd, 2);
-                                acc_col = vfmaq_laneq_f32(acc_col, d3, wd, 3);
-
-                                if constexpr (WriteVar) {
-                                    const float32x4_t vc = {src_var[i_l], src_var[i_r], src_var[i_u], src_var[i_d]};
-                                    const float32x4_t vd = {src_var[i_ul], src_var[i_ur], src_var[i_dl], src_var[i_dr]};
-                                    const float32x4_t sv_v = vfmaq_f32(vmulq_f32(vmulq_f32(wc, wc), vc),
-                                                                       vmulq_f32(wd, wd), vd);
-                                    sum_v += vaddvq_f32(sv_v);
-                                }
-                                sum_w += vaddvq_f32(vaddq_f32(wc, wd));
-                                const float inv_w = 1.f / sum_w;
-                                const float dr = vgetq_lane_f32(acc_col, 0) * inv_w;
-                                const float dg = vgetq_lane_f32(acc_col, 1) * inv_w;
-                                const float db = vgetq_lane_f32(acc_col, 2) * inv_w;
-                                dst_col[i] = {dr, dg, db, luma(dr, dg, db)};
-                                if constexpr (WriteVar) dst_var[i] = sum_v * (inv_w * inv_w);
-                                if (write_history) {
-                                    HistoryPixel hp = acc[i];
-                                    hp.r = dr; hp.g = dg; hp.b = db;
-                                    nhist[i] = hp;
-                                }
-                                continue;
-#else
                                 auto tap_flat = [&](size_t ni, float kw) {
                                     const AtrousColor nc = src_col[ni];
                                     const float expo = std::fabs(cc.lum - nc.lum) * inv_phi_l;
@@ -849,7 +1016,6 @@ private:
                                 tap_flat(i_u, 0.125f); tap_flat(i_d, 0.125f);
                                 tap_flat(i_ul, 0.0625f); tap_flat(i_ur, 0.0625f);
                                 tap_flat(i_dl, 0.0625f); tap_flat(i_dr, 0.0625f);
-#endif
                             } else {
                                 auto tap_flat_checked = [&](size_t ni, float kw) {
                                     if (mids[ni] != mid) return;
@@ -867,100 +1033,10 @@ private:
                                 tap_flat_checked(i_dl, 0.0625f); tap_flat_checked(i_dr, 0.0625f);
                             }
                             const float inv_w = 1.f / sum_w;
-                            const float dr = sum_r * inv_w, dg = sum_g * inv_w, db = sum_b * inv_w;
-                            dst_col[i] = {dr, dg, db, luma(dr, dg, db)};
+                            store_pixel(i, sum_r * inv_w, sum_g * inv_w, sum_b * inv_w);
                             if constexpr (WriteVar) dst_var[i] = sum_v * (inv_w * inv_w);
-                            if (write_history) {
-                                HistoryPixel hp = acc[i];
-                                hp.r = dr; hp.g = dg; hp.b = db;
-                                nhist[i] = hp;
-                            }
                             continue;
                         }
-#ifdef ACG_SVGF_NEON
-                        else if (mdiff == 0) {
-                            // 4-wide NEON general 3x3 a-trous for interior uniform-mesh surfaces
-                            // (rails, cushions, balls): zero bounds checks, SIMD normal+depth+luma weights.
-                            const float gz = gzs[i];
-                            const AtrousGeom g = geoms[i];
-                            const float inv_z1 = 1.f / (gz * float(step) + 1.e-4f);
-                            const float inv_z2 = 1.f / (gz * float(2 * step) + 1.e-4f);
-                            const float32x4_t gnx_v = vdupq_n_f32(g.nx);
-                            const float32x4_t gny_v = vdupq_n_f32(g.ny);
-                            const float32x4_t gnz_v = vdupq_n_f32(g.nz);
-                            const float32x4_t gd_v = vdupq_n_f32(g.depth);
-                            const float32x4_t clum_v = vdupq_n_f32(cc.lum);
-                            const float32x4_t inv_l_v = vdupq_n_f32(inv_phi_l);
-                            const float32x4_t thresh_n = vdupq_n_f32(0.80f);
-                            const float32x4_t zero_v = vdupq_n_f32(0.f);
-
-                            auto eval4 = [&](size_t j0, size_t j1, size_t j2, size_t j3,
-                                             float kw, float inv_zd,
-                                             float32x4_t& o0, float32x4_t& o1,
-                                             float32x4_t& o2, float32x4_t& o3) -> float32x4_t {
-                                const float32x4_t g0 = vld1q_f32(&geoms[j0].nx);
-                                const float32x4_t g1 = vld1q_f32(&geoms[j1].nx);
-                                const float32x4_t g2 = vld1q_f32(&geoms[j2].nx);
-                                const float32x4_t g3 = vld1q_f32(&geoms[j3].nx);
-                                const float32x4_t t0 = vtrn1q_f32(g0, g1);
-                                const float32x4_t t1 = vtrn2q_f32(g0, g1);
-                                const float32x4_t t2 = vtrn1q_f32(g2, g3);
-                                const float32x4_t t3 = vtrn2q_f32(g2, g3);
-                                const float32x4_t ngx = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
-                                const float32x4_t ngy = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
-                                const float32x4_t ngz = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
-                                const float32x4_t ngd = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
-                                const float32x4_t ndot = vfmaq_f32(vfmaq_f32(vmulq_f32(gnx_v, ngx), gny_v, ngy), gnz_v, ngz);
-                                const uint32x4_t n_ok = vcgeq_f32(ndot, thresh_n);
-                                const float32x4_t wn = vbslq_f32(n_ok, pow128_4(ndot), zero_v);
-                                o0 = vld1q_f32(&src_col[j0].r);
-                                o1 = vld1q_f32(&src_col[j1].r);
-                                o2 = vld1q_f32(&src_col[j2].r);
-                                o3 = vld1q_f32(&src_col[j3].r);
-                                const float32x4_t nlum = {src_col[j0].lum, src_col[j1].lum,
-                                                          src_col[j2].lum, src_col[j3].lum};
-                                const float32x4_t expo = vfmaq_f32(
-                                    vmulq_n_f32(vabdq_f32(gd_v, ngd), inv_zd),
-                                    vabdq_f32(clum_v, nlum), inv_l_v);
-                                return vmulq_f32(vmulq_n_f32(wn, kw), fast_exp_neg4(expo));
-                            };
-
-                            float32x4_t c0, c1, c2, c3, d0, d1, d2, d3;
-                            const float32x4_t wc = eval4(i_l, i_r, i_u, i_d, 0.125f, inv_z1, c0, c1, c2, c3);
-                            const float32x4_t wd = eval4(i_ul, i_ur, i_dl, i_dr, 0.0625f, inv_z2, d0, d1, d2, d3);
-
-                            float32x4_t acc_col = vmulq_n_f32(vld1q_f32(&cc.r), w0);
-                            acc_col = vfmaq_laneq_f32(acc_col, c0, wc, 0);
-                            acc_col = vfmaq_laneq_f32(acc_col, c1, wc, 1);
-                            acc_col = vfmaq_laneq_f32(acc_col, c2, wc, 2);
-                            acc_col = vfmaq_laneq_f32(acc_col, c3, wc, 3);
-                            acc_col = vfmaq_laneq_f32(acc_col, d0, wd, 0);
-                            acc_col = vfmaq_laneq_f32(acc_col, d1, wd, 1);
-                            acc_col = vfmaq_laneq_f32(acc_col, d2, wd, 2);
-                            acc_col = vfmaq_laneq_f32(acc_col, d3, wd, 3);
-
-                            if constexpr (WriteVar) {
-                                const float32x4_t vc = {src_var[i_l], src_var[i_r], src_var[i_u], src_var[i_d]};
-                                const float32x4_t vd = {src_var[i_ul], src_var[i_ur], src_var[i_dl], src_var[i_dr]};
-                                const float32x4_t sv_v = vfmaq_f32(vmulq_f32(vmulq_f32(wc, wc), vc),
-                                                                   vmulq_f32(wd, wd), vd);
-                                sum_v += vaddvq_f32(sv_v);
-                            }
-                            sum_w += vaddvq_f32(vaddq_f32(wc, wd));
-                            const float inv_w = 1.f / sum_w;
-                            const float dr = vgetq_lane_f32(acc_col, 0) * inv_w;
-                            const float dg = vgetq_lane_f32(acc_col, 1) * inv_w;
-                            const float db = vgetq_lane_f32(acc_col, 2) * inv_w;
-                            dst_col[i] = {dr, dg, db, luma(dr, dg, db)};
-                            if constexpr (WriteVar) dst_var[i] = sum_v * (inv_w * inv_w);
-                            if (write_history) {
-                                HistoryPixel hp = acc[i];
-                                hp.r = dr; hp.g = dg; hp.b = db;
-                                nhist[i] = hp;
-                            }
-                            continue;
-                        }
-#endif
                     }
                 }
 
@@ -973,7 +1049,6 @@ private:
                     inv_z[dist] = 1.f / (gz * float(dist * step) + 1.e-4f);
 
                 if (is_flat) {
-                    // Fast path for constant-depth constant-normal planes (wn == 1, dz == 0).
                     for (int dy = -Radius; dy <= Radius; ++dy) {
                         const int ny = y + dy * step;
                         if (ny < 0 || ny >= h) continue;
@@ -1028,14 +1103,8 @@ private:
                     }
                 }
                 const float inv_w = 1.f / sum_w;
-                const float dr = sum_r * inv_w, dg = sum_g * inv_w, db = sum_b * inv_w;
-                dst_col[i] = {dr, dg, db, luma(dr, dg, db)};
+                store_pixel(i, sum_r * inv_w, sum_g * inv_w, sum_b * inv_w);
                 if constexpr (WriteVar) dst_var[i] = sum_v * (inv_w * inv_w);
-                if (write_history) {
-                    HistoryPixel hp = acc[i];
-                    hp.r = dr; hp.g = dg; hp.b = db;
-                    nhist[i] = hp;
-                }
             }
         }
     }
