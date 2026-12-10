@@ -2879,6 +2879,15 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
             if(!continue_path) break;
+            // Pre-sample directional-reflectance Russian roulette when early RR is active (rr_start < 3):
+            // terminates low-throughput paths BEFORE calling sample_direction() + brdf(), strictly unbiased.
+            if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
+                const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+                const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+                const float q=clamp(peak(beta)*refl*eta_scale,.08f,.95f);
+                if(rng.next()>=q) break;
+                beta=beta*(1.f/q);
+            }
             wi=sample_direction(n,wo,m.rough,view.specular_probability,rng,depth==0?first:FirstSample{});
             const float c=dot(n,wi);
             if(c<=0 || dot(wi,geometric)<=0) break;
@@ -2888,7 +2897,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             if(felt) f=area_brdf<Pass>(f,m);
             beta=beta*f*(c/prev_pdf); prev=p; prev_area_scale=next_area_scale; delta=false;
         }
-        if(depth>=3 || (depth>=control.rr_start && !delta && medium<0)) {
+        if(depth>=3) {
             float q=clamp(peak(beta)*eta_scale,.08f,.95f); if(rng.next()>=q) break; beta=beta*(1/q);
         }
         ray={next_origin,wi};

@@ -1789,6 +1789,50 @@ int main() {
             std::fprintf(stderr,"SVGF varying-depth felt edge-stop failed (left=%.4f right=%.4f)\n",left_v,right_v);
             return 1;
         }
+        // Verify multi-frame zero-copy geometry swap, Pass 3 short_hist==0 skip (frames >= 4),
+        // and NEON uniform-3x3 variance clamping parity against scalar formula.
+        {
+            const int cw=16, ch=16;
+            std::vector<acg_svgf::GBufferPixel> gc(cw*ch);
+            for(int i=0;i<cw*ch;++i) {
+                gc[i].ny=1.f; gc[i].depth=1.9f; gc[i].mesh_id=0; gc[i].demodulate=0;
+                gc[i].ar=1.f; gc[i].ag=1.f; gc[i].ab=1.f;
+            }
+            acg_svgf::FilterState st_cl;
+            st_cl.reset(cw,ch);
+            std::vector<float> img_c(cw*ch*3, 1.0f);
+            // Frames 1..4 accumulate uniform history=1.0 -> history_len reaches 4 (short_hist == 0 on frame 4).
+            for(int f=0;f<4;++f) {
+                std::fill(img_c.begin(), img_c.end(), 1.0f);
+                st_cl.process(img_c.data(), gc.data(), zero_d, zero_d, 2, 0, 3);
+            }
+            // Frame 5: inject non-uniform 3x3 patch around (8,8) with low values [0.1..0.3],
+            // forcing uniform-3x3 variance clamp on prev=1.0 (exact scalar formula check with levels=0).
+            for(int y=0;y<ch;++y) for(int x=0;x<cw;++x) {
+                const float v = 0.10f + 0.05f * float((x + 2*y) % 5);
+                const size_t idx = (size_t(y)*cw + x)*3;
+                img_c[idx+0]=v; img_c[idx+1]=v*0.8f; img_c[idx+2]=v*0.6f;
+            }
+            // Compute expected clamped output at center (8,8) via scalar formula.
+            float sr=0.f, s2r=0.f;
+            for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx) {
+                const float v = img_c[(size_t(8+dy)*cw + (8+dx))*3+0];
+                sr += v; s2r += v*v;
+            }
+            const float mr = sr / 9.f;
+            const float vr = std::sqrt(std::max(0.f, s2r / 9.f - mr * mr));
+            const float clamped_prev = std::clamp(1.0f, mr - 1.5f * vr, mr + 1.5f * vr);
+            const float cur_r = img_c[(size_t(8)*cw + 8)*3+0];
+            // When clamped, hist_cap=4, new_len=min(4+1,4)=4, alpha=max(0.20, 1/4)=0.25.
+            const float exp_r = 0.75f * clamped_prev + 0.25f * cur_r;
+            const auto st5 = st_cl.process(img_c.data(), gc.data(), zero_d, zero_d, 2, 0, 3);
+            const float got_r = img_c[(size_t(8)*cw + 8)*3+0];
+            if(!(st5.accept_rate > 0.99 && st5.clamp_rate > 0.99 && std::fabs(got_r - exp_r) < 1e-5f)) {
+                std::fprintf(stderr,"SVGF uniform-3x3 clamp/swap parity failed: got=%.6f exp=%.6f acc=%.3f cl=%.3f\n",
+                             got_r, exp_r, st5.accept_rate, st5.clamp_rate);
+                return 1;
+            }
+        }
         // Verify intersect_primary_static + screen-AABB ball stamping matches intersect_primary
         // including balls tucked against rails/pockets and overlapping in 12-deg projection.
         Balls b_gb;

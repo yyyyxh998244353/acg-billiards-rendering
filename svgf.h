@@ -113,7 +113,8 @@ public:
         w_ = w;
         h_ = h;
         const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
-        prev_gbuf_.clear();
+        prev_geom_.assign(n, AtrousGeom{0.f, 0.f, 0.f, 0.f});
+        prev_mesh_id_.assign(n, -1);
         prev_hist_.assign(n, HistoryPixel{});
         has_prev_ = false;
         prev_flat_felt_ = false;
@@ -192,12 +193,14 @@ public:
         const bool flat_felt = (!felt_invalid && felt_z_min == felt_z_max);
         const std::int16_t* const mids_all = mesh_id_.data();
         const AtrousColor* const irrad_all = irrad_.data();
+        const std::int16_t* const prev_mids = prev_mesh_id_.data();
+        const AtrousGeom* const prev_geoms = prev_geom_.data();
 
         // 2. Temporal reprojection and moment accumulation.
-        std::uint64_t accepted = 0, clamped = 0;
+        std::uint64_t accepted = 0, clamped = 0, short_hist = 0;
         const bool clamp_history = (mode >= 2);
 #if defined(_OPENMP) && !defined(__CUDACC__)
-        #pragma omp parallel for schedule(static) reduction(+:accepted,clamped)
+        #pragma omp parallel for schedule(static) reduction(+:accepted,clamped,short_hist)
 #endif
         for (int y = 0; y < h; ++y) {
             const bool inner_y = (y > 0 && y + 1 < h);
@@ -212,15 +215,15 @@ public:
                 if (has_prev_ && g.mesh_id >= 0 && !g.is_glass) {
                     if (g.mesh_id < 100) {
                         // Static geometry: zero screen-space motion (exact integer pixel lookup).
-                        const GBufferPixel& pg_buf = prev_gbuf_[i];
-                        if (pg_buf.mesh_id == g.mesh_id) {
+                        if (prev_mids[i] == g.mesh_id) {
+                            const AtrousGeom& pgeom = prev_geoms[i];
                             const bool fast_felt_ok = (g.mesh_id == 0 && flat_felt && prev_flat_felt_ &&
-                                                       pg_buf.depth == g.depth);
+                                                       pgeom.depth == g.depth);
                             bool geom_ok = fast_felt_ok;
                             if (!geom_ok) {
                                 const float z_tol = std::max(0.025f, 3.0f * grad_z_[i]);
-                                if (std::fabs(pg_buf.depth - g.depth) <= z_tol) {
-                                    const float ndot = g.nx * pg_buf.nx + g.ny * pg_buf.ny + g.nz * pg_buf.nz;
+                                if (std::fabs(pgeom.depth - g.depth) <= z_tol) {
+                                    const float ndot = g.nx * pgeom.nx + g.ny * pgeom.ny + g.nz * pgeom.nz;
                                     geom_ok = (ndot >= 0.90f);
                                 }
                             }
@@ -251,10 +254,10 @@ public:
                             const int sx = x0 + ox[k], sy = y0 + oy[k];
                             if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
                             const size_t si = static_cast<size_t>(sy) * w + sx;
-                            const GBufferPixel& pg_buf = prev_gbuf_[si];
-                            if (pg_buf.mesh_id != g.mesh_id) continue;
-                            if (std::fabs(pg_buf.depth - g.depth) > z_tol) continue;
-                            const float ndot = g.nx * pg_buf.nx + g.ny * pg_buf.ny + g.nz * pg_buf.nz;
+                            if (prev_mids[si] != g.mesh_id) continue;
+                            const AtrousGeom& pgeom = prev_geoms[si];
+                            if (std::fabs(pgeom.depth - g.depth) > z_tol) continue;
+                            const float ndot = g.nx * pgeom.nx + g.ny * pgeom.ny + g.nz * pgeom.nz;
                             if (ndot < 0.90f) continue;
                             const float wk = ws[k];
                             const HistoryPixel& hp = prev_hist_[si];
@@ -281,9 +284,6 @@ public:
                     ++accepted;
                     float hist_cap = 32.f;
                     if (clamp_history) {
-                        float sr = 0.f, sg = 0.f, sb = 0.f;
-                        float s2r = 0.f, s2g = 0.f, s2b = 0.f;
-                        int cnt = 0;
                         const std::int16_t mid = g.mesh_id;
                         bool uniform_3x3 = false;
                         if (inner_y && x > 0 && x + 1 < w) {
@@ -298,6 +298,37 @@ public:
                                 const AtrousColor* const c0 = irrad_all + i - w;
                                 const AtrousColor* const c1 = irrad_all + i;
                                 const AtrousColor* const c2 = irrad_all + i + w;
+#ifdef ACG_SVGF_NEON
+                                const float32x4_t v0 = vld1q_f32(&c0[-1].r), v1 = vld1q_f32(&c0[0].r), v2 = vld1q_f32(&c0[1].r);
+                                const float32x4_t v3 = vld1q_f32(&c1[-1].r), v4 = vld1q_f32(&c1[0].r), v5 = vld1q_f32(&c1[1].r);
+                                const float32x4_t v6 = vld1q_f32(&c2[-1].r), v7 = vld1q_f32(&c2[0].r), v8 = vld1q_f32(&c2[1].r);
+                                const float32x4_t s1 = vaddq_f32(vaddq_f32(vaddq_f32(v0, v1), vaddq_f32(v2, v3)),
+                                                                 vaddq_f32(vaddq_f32(v4, v5), vaddq_f32(vaddq_f32(v6, v7), v8)));
+                                float32x4_t s2 = vmulq_f32(v0, v0);
+                                s2 = vfmaq_f32(s2, v1, v1); s2 = vfmaq_f32(s2, v2, v2);
+                                s2 = vfmaq_f32(s2, v3, v3); s2 = vfmaq_f32(s2, v4, v4);
+                                s2 = vfmaq_f32(s2, v5, v5); s2 = vfmaq_f32(s2, v6, v6);
+                                s2 = vfmaq_f32(s2, v7, v7); s2 = vfmaq_f32(s2, v8, v8);
+                                const float32x4_t inv9 = vdupq_n_f32(1.f / 9.f);
+                                const float32x4_t mean = vmulq_f32(s1, inv9);
+                                const float32x4_t var = vmaxnmq_f32(vdupq_n_f32(0.f), vfmsq_f32(vmulq_f32(s2, inv9), mean, mean));
+                                const float32x4_t sig = vmulq_n_f32(vsqrtq_f32(var), 1.5f);
+                                const float32x4_t pv = {pr, pg, pb, 0.f};
+                                const float32x4_t cl = vminnmq_f32(vmaxnmq_f32(pv, vsubq_f32(mean, sig)), vaddq_f32(mean, sig));
+                                const float cr_cl = vgetq_lane_f32(cl, 0);
+                                const float cg_cl = vgetq_lane_f32(cl, 1);
+                                const float cb_cl = vgetq_lane_f32(cl, 2);
+                                if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
+                                    ++clamped;
+                                    pr = cr_cl; pg = cg_cl; pb = cb_cl;
+                                    const float plum = luma(pr, pg, pb);
+                                    pm1 = plum;
+                                    pm2 = plum * plum;
+                                    hist_cap = 4.f;
+                                }
+#else
+                                float sr = 0.f, sg = 0.f, sb = 0.f;
+                                float s2r = 0.f, s2g = 0.f, s2b = 0.f;
                                 auto acc = [&](const AtrousColor& v) {
                                     sr += v.r; sg += v.g; sb += v.b;
                                     s2r += v.r * v.r; s2g += v.g * v.g; s2b += v.b * v.b;
@@ -305,10 +336,30 @@ public:
                                 acc(c0[-1]); acc(c0[0]); acc(c0[1]);
                                 acc(c1[-1]); acc(c1[0]); acc(c1[1]);
                                 acc(c2[-1]); acc(c2[0]); acc(c2[1]);
-                                cnt = 9;
+                                constexpr float inv_c = 1.f / 9.f;
+                                const float mr = sr * inv_c, mg = sg * inv_c, mb = sb * inv_c;
+                                const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr * mr));
+                                const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg * mg));
+                                const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb * mb));
+                                constexpr float gamma = 1.5f;
+                                const float cr_cl = std::clamp(pr, mr - gamma * vr, mr + gamma * vr);
+                                const float cg_cl = std::clamp(pg, mg - gamma * vg, mg + gamma * vg);
+                                const float cb_cl = std::clamp(pb, mb - gamma * vb, mb + gamma * vb);
+                                if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
+                                    ++clamped;
+                                    pr = cr_cl; pg = cg_cl; pb = cb_cl;
+                                    const float plum = luma(pr, pg, pb);
+                                    pm1 = plum;
+                                    pm2 = plum * plum;
+                                    hist_cap = 4.f;
+                                }
+#endif
                             }
                         }
                         if (!uniform_3x3) {
+                            float sr = 0.f, sg = 0.f, sb = 0.f;
+                            float s2r = 0.f, s2g = 0.f, s2b = 0.f;
+                            int cnt = 0;
                             const int y0_n = y > 0 ? y - 1 : 0;
                             const int y1_n = y + 1 < h ? y + 1 : h - 1;
                             const int x0_n = x > 0 ? x - 1 : 0;
@@ -324,24 +375,24 @@ public:
                                     ++cnt;
                                 }
                             }
-                        }
-                        if (cnt >= 3) {
-                            const float inv_c = uniform_3x3 ? (1.f / 9.f) : (1.f / float(cnt));
-                            const float mr = sr * inv_c, mg = sg * inv_c, mb = sb * inv_c;
-                            const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr * mr));
-                            const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg * mg));
-                            const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb * mb));
-                            constexpr float gamma = 1.5f;
-                            const float cr_cl = std::clamp(pr, mr - gamma * vr, mr + gamma * vr);
-                            const float cg_cl = std::clamp(pg, mg - gamma * vg, mg + gamma * vg);
-                            const float cb_cl = std::clamp(pb, mb - gamma * vb, mb + gamma * vb);
-                            if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
-                                ++clamped;
-                                pr = cr_cl; pg = cg_cl; pb = cb_cl;
-                                const float plum = luma(pr, pg, pb);
-                                pm1 = plum;
-                                pm2 = plum * plum;
-                                hist_cap = 4.f;
+                            if (cnt >= 3) {
+                                const float inv_c = 1.f / float(cnt);
+                                const float mr = sr * inv_c, mg = sg * inv_c, mb = sb * inv_c;
+                                const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr * mr));
+                                const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg * mg));
+                                const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb * mb));
+                                constexpr float gamma = 1.5f;
+                                const float cr_cl = std::clamp(pr, mr - gamma * vr, mr + gamma * vr);
+                                const float cg_cl = std::clamp(pg, mg - gamma * vg, mg + gamma * vg);
+                                const float cb_cl = std::clamp(pb, mb - gamma * vb, mb + gamma * vb);
+                                if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
+                                    ++clamped;
+                                    pr = cr_cl; pg = cg_cl; pb = cb_cl;
+                                    const float plum = luma(pr, pg, pb);
+                                    pm1 = plum;
+                                    pm2 = plum * plum;
+                                    hist_cap = 4.f;
+                                }
                             }
                         }
                     }
@@ -358,6 +409,10 @@ public:
                     out.m1 = clum; out.m2 = clum * clum;
                     out.history_len = 1.f;
                 }
+                if (out.history_len < 4.f && g.mesh_id >= 0 && !g.is_glass) {
+                    flags_[i] |= 4u;
+                    ++short_hist;
+                }
                 accum_[i] = out;
                 ping_col_[i] = {out.r, out.g, out.b, luma(out.r, out.g, out.b)};
                 ping_var_[i] = std::max(0.f, out.m2 - out.m1 * out.m1);
@@ -367,15 +422,16 @@ public:
         stats.clamp_rate = accepted ? double(clamped) / double(accepted) : 0.0;
 
         // 3. Spatial 3x3 moment estimation for short history (history_len < 4, Schied 2017 Sec. 4.2).
+        if (short_hist > 0) {
 #if defined(_OPENMP) && !defined(__CUDACC__)
         #pragma omp parallel for schedule(static)
 #endif
         for (int y = 0; y < h; ++y) {
             for (int x = 0; x < w; ++x) {
                 const size_t i = static_cast<size_t>(y) * w + x;
+                if (!(flags_[i] & 4u)) continue;
                 const HistoryPixel& cur = accum_[i];
                 const std::int16_t mid = mesh_id_[i];
-                if (cur.history_len >= 4.f || mid < 0 || (flags_[i] & 2u)) continue;
                 const AtrousGeom& g = geom_[i];
                 float wsum = 0.f, m1 = 0.f, m2 = 0.f;
                 float sr = 0.f, sg = 0.f, sb = 0.f;
@@ -412,6 +468,7 @@ public:
                     ping_col_[i] = {rr, rg, rb, luma(rr, rg, rb)};
                 }
             }
+        }
         }
 
         // 4. Multi-level variance-guided a-trous wavelet filter (Schied 2017 Sec. 4.3).
@@ -504,8 +561,9 @@ public:
             }
         }
 
-        // Save history & G-buffer for next frame.
-        prev_gbuf_.assign(gbuf, gbuf + n);
+        // Save history & geometry/mesh tables for next frame via O(1) pointer swap (zero 29.5 MB copy).
+        prev_geom_.swap(geom_);
+        prev_mesh_id_.swap(mesh_id_);
         prev_hist_.swap(next_hist_);
         has_prev_ = true;
         prev_flat_felt_ = flat_felt;
@@ -741,11 +799,10 @@ private:
     int w_ = 0, h_ = 0;
     bool has_prev_ = false;
     bool prev_flat_felt_ = false;
-    std::vector<GBufferPixel> prev_gbuf_;
+    std::vector<AtrousGeom> geom_, prev_geom_;
+    std::vector<std::int16_t> mesh_id_, prev_mesh_id_;
     std::vector<HistoryPixel> prev_hist_, next_hist_, accum_;
     std::vector<AtrousColor> irrad_, ping_col_, pong_col_;
-    std::vector<AtrousGeom> geom_;
-    std::vector<std::int16_t> mesh_id_;
     std::vector<std::uint8_t> flags_;
     std::vector<float> grad_z_, ping_var_, pong_var_, smooth_var_;
 };

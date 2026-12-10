@@ -566,6 +566,7 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         linear_out[0] = r * inv;
         linear_out[1] = g * inv;
         linear_out[2] = b * inv;
+        return {};
     }
     return {display_byte(r * inv), display_byte(g * inv), display_byte(b * inv)};
 }
