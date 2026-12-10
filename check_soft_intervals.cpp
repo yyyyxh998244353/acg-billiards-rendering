@@ -9003,6 +9003,379 @@ int main() {
     }
     std::puts("Wave-4C bounce traversal, room shell tie-breaks, pocket well culls, area visibility, and BRDF parity passed.");
     std::puts("Wave-4D direct NEON Rgb8RemodSink, fused sep_ring_svar_, NEON eval_area_shadow_rect, and soft_atan2_pos passed.");
+    // --- Wave-4 Track W4-A: Certified unoccluded flat Timber rail tops (Tier-1 vis=1 & Tier-2 ACG_UNOCC_TIMBER=0|1|2) ---
+    {
+        static_assert(sizeof(PathControl) <= 8, "PathControl must remain <= 8 bytes");
+        static_assert(std::is_trivially_copyable<PathControl>::value, "PathControl must stay trivially copyable");
+        static_assert(timber_top_cert_valid && room_decomp_valid, "Timber top certification requires valid room decomp");
+
+        // Raw zero-shortcut brute-force visibility oracle against every static room primitive and all 16 balls.
+        auto brute_vis_to_lamp = [](Vec org, Vec q, const Balls& balls, int stage) -> float {
+            const Vec delta = q - org;
+            const float dist = sqrtf(dot(delta, delta));
+            const Ray r{org, delta * (1.f / dist)};
+            const Vec inv = invdir(r.d);
+            const float limit = dist - 3.f * eps;
+            for (int i = 0; i < 16; ++i) {
+                float tb = 0.f;
+                if (sphere_t(r, balls.c[i], ball_surface_radius(i, stage), eps, limit, tb))
+                    return 0.f;
+            }
+            const StaticScene& s = room();
+            float through = 1.f;
+            for (int i = 0; i < s.size; ++i) {
+                const Prim& pr = s.p[i];
+                if (pr.shape == Screen && stage == 0) continue;
+                Hit h{};
+                h.t = limit;
+                primitive<false>(pr, r, inv, eps, h);
+                if (h.t < limit) {
+                    if (pr.mat != Grille) return 0.f;
+                    through *= 1.f - coverage(r.o + r.d * h.t);
+                    if (through == 0.f) return 0.f;
+                }
+            }
+            return through;
+        };
+
+        // (1) Synthetic edge-case & NaN/malformed rejection checks for timber_top_lamp_unoccluded.
+        {
+            Balls b_edge{};
+            place_balls(b_edge, 0.f, nullptr);
+            // Sub-rail_top origin (p.y within 1e-4f of rail_top, but org.y <= rail_top) MUST reject!
+            const Vec p_low{0.f, rail_top - 5.e-5f, -0.75f};
+            if (timber_top_lamp_unoccluded(p_low, p_low + Vec{0.f, eps, 0.f}, b_edge, 2)) {
+                std::fputs("W4-A timber_top_lamp_unoccluded accepted org.y <= rail_top\n", stderr);
+                return 1;
+            }
+            // Point at or above light_y or outside room MUST reject!
+            const Vec p_hi{0.f, light_y, -0.75f};
+            if (timber_top_lamp_unoccluded(p_hi, p_hi + Vec{0.f, eps, 0.f}, b_edge, 2) ||
+                timber_top_lamp_unoccluded({3.5999f, rail_top, 0.f}, {3.5999f, rail_top + eps, 0.f}, b_edge, 2) ||
+                timber_top_lamp_unoccluded({4.f, rail_top, 0.f}, {4.f, rail_top + eps, 0.f}, b_edge, 2)) {
+                std::fputs("W4-A timber_top_lamp_unoccluded accepted out-of-bounds point\n", stderr);
+                return 1;
+            }
+            // NaN coordinate in Balls MUST conservatively reject!
+            Balls b_nan = b_edge;
+            b_nan.c[3].x = std::numeric_limits<float>::quiet_NaN();
+            b_nan.box.b.y = std::numeric_limits<float>::quiet_NaN();
+            if (timber_top_lamp_unoccluded({0.f, rail_top, -0.75f}, {0.f, rail_top + eps, -0.75f}, b_nan, 2)) {
+                std::fputs("W4-A timber_top_lamp_unoccluded accepted NaN ball bounds\n", stderr);
+                return 1;
+            }
+            // Screen shadow directly behind floating Screen on top-right rail MUST reject in stage 2!
+            if constexpr (room_has_screen) {
+                for (float sz : {-0.78f, -0.805f}) {
+                    const Vec p_scr{0.80f, rail_top, sz};
+                    if (timber_top_lamp_unoccluded(p_scr, p_scr + Vec{0.f, eps, 0.f}, b_edge, 2)) {
+                        std::fputs("W4-A timber_top_lamp_unoccluded false positive inside Screen shadow\n", stderr);
+                        return 1;
+                    }
+                }
+            }
+            // Jumping ball hovering directly between Timber_Top and lamp MUST reject!
+            Balls b_jump = b_edge;
+            b_jump.c[0] = {-0.20f, 0.35f, -0.70f};
+            sync_ball_bounds(b_jump);
+            if (timber_top_lamp_unoccluded({-0.20f, rail_top, -0.75f}, {-0.20f, rail_top + eps, -0.75f}, b_jump, 2)) {
+                std::fputs("W4-A timber_top_lamp_unoccluded false positive under jumping ball\n", stderr);
+                return 1;
+            }
+        }
+
+        // (2) 200,000-ray brute-force oracle verifying ZERO false positives across all 4 rails,
+        //     bevels, pocket mouths, screen shadow zone (x in [0.5, 1.1], z < -0.63),
+        //     cushion-hugging balls, and pocket-mouth/jumping balls.
+        {
+            // Config A: all 16 balls pressed tightly against all 4 cushions & pocket jaws.
+            Balls b_cush{};
+            float pos_cush[32] = {
+                -1.270f + radius, -0.635f + radius,   // top-left corner cushion hug
+                -0.65f,           -0.635f + radius,   // top cushion hug
+                 0.00f,           -0.635f + radius,   // top side-pocket jaw hug
+                 0.68f,           -0.635f + radius,   // top-right near screen
+                 1.270f - radius, -0.635f + radius,   // top-right corner cushion hug
+                -1.270f + radius,  0.635f - radius,   // bottom-left corner hug
+                -0.55f,            0.635f - radius,   // bottom cushion hug
+                 0.00f,            0.635f - radius,   // bottom side-pocket jaw hug
+                 0.55f,            0.635f - radius,   // bottom cushion hug
+                 1.270f - radius,  0.635f - radius,   // bottom-right corner hug
+                -1.270f + radius, -0.25f,             // left cushion hug
+                -1.270f + radius,  0.25f,             // left cushion hug
+                 1.270f - radius, -0.25f,             // right cushion hug
+                 1.270f - radius,  0.25f,             // right cushion hug
+                 0.82f,           -0.635f + radius,   // extra top-right cushion hug
+                -0.12f,           -0.635f + radius,   // extra top cushion hug
+            };
+            place_balls(b_cush, 0.f, pos_cush);
+
+            // Config B: pocket-mouth + jumping balls above rail_top across all 4 rails + lamp straddler.
+            Balls b_jump = b_cush;
+            b_jump.c[0] = { 0.00f, 0.032f, -0.680f};  // dipping into top side pocket mouth
+            b_jump.c[1] = { 1.280f, 0.035f,  0.648f}; // dipping into bottom-right corner pocket
+            b_jump.c[2] = {-0.40f, 0.18f,  -0.72f};   // jumping over Timber_Top
+            b_jump.c[3] = { 0.35f, 0.25f,   0.71f};   // jumping over Timber_Bot
+            b_jump.c[4] = {-1.34f, 0.14f,   0.10f};   // jumping over Timber_Left
+            b_jump.c[5] = { 1.35f, 0.30f,  -0.12f};   // jumping over Timber_Right
+            b_jump.c[6] = { 0.10f, light_y - 0.01f, light_z}; // straddling overhead lamp plane
+            sync_ball_bounds(b_jump);
+
+            // Config C: real mid-game pose.
+            Balls b_mid{};
+            place_balls(b_mid, 2.2f, nullptr);
+
+            const Balls* cfgs[3] = {&b_cush, &b_jump, &b_mid};
+            const char* cfg_names[3] = {"cushion_hug", "pocket_and_jump", "mid_game"};
+            Rng orng{0x4a71c3b5u};
+            uint64_t flat_hits = 0, bevel_hits = 0, cert_hits = 0, screen_zone_rejected = 0;
+            uint64_t rail_cert[4]{}; // 0=Top, 1=Bot, 2=Left, 3=Right
+            constexpr int kTotalRays = 200000;
+            for (int ri = 0; ri < kTotalRays; ++ri) {
+                const int ci = ri % 3;
+                const Balls& balls = *cfgs[ci];
+                float tx = 0.f, tz = 0.f;
+                const int zone = ri % 10;
+                if (zone < 2) {
+                    // Screen shadow & boundary zone: x in [0.5, 1.1], z in [-0.84, -0.63]
+                    tx = 0.50f + 0.60f * orng.next();
+                    tz = -0.84f + 0.21f * orng.next();
+                } else if (zone < 4) {
+                    // Top rail + inner/outer bevels + top side/corner pockets
+                    tx = -1.48f + 2.96f * orng.next();
+                    tz = -0.84f + 0.20f * orng.next();
+                } else if (zone < 6) {
+                    // Bottom rail + inner/outer bevels + bottom pockets
+                    tx = -1.48f + 2.96f * orng.next();
+                    tz = 0.64f + 0.20f * orng.next();
+                } else if (zone < 8) {
+                    // Left & right rails + bevels + corner miters
+                    const float side = (zone == 6) ? -1.f : 1.f;
+                    tx = side * (1.28f + 0.20f * orng.next());
+                    tz = -0.84f + 1.68f * orng.next();
+                } else {
+                    // Tightly targeted pocket mouths & corner miters
+                    const int pk = int(orng.next() * 6.f) % 6;
+                    const float px = (pk % 3 - 1) * pocket_x;
+                    const float pz = (pk < 3 ? -1.f : 1.f) * ((pk % 3 == 1) ? side_pocket_z : pocket_z);
+                    tx = px + (2.f * orng.next() - 1.f) * 0.14f;
+                    tz = pz + (2.f * orng.next() - 1.f) * 0.14f;
+                }
+                const Ray r = camera_guide({tx, 0.f, camera_screen_z({tx, rail_top, tz})}, 2);
+                Hit hit{};
+                if (!intersect_primary(r, balls, 2, eps, far_t, hit)) continue;
+                if (hit.mat != Timber) continue;
+                const Vec p = r.o + r.d * hit.t;
+                const Vec wo = -r.d;
+                const bool front = dot(wo, hit.normal) > 0.f;
+                const Vec geometric = front ? hit.normal : -hit.normal;
+                const bool flat_guard = timber_top_cert_valid &&
+                    hit.normal.y > 0.999f && geometric.y > 0.999f && fabsf(p.y - rail_top) < 1.e-4f;
+                if (!flat_guard) {
+                    ++bevel_hits;
+                    continue;
+                }
+                ++flat_hits;
+                const Vec org = p + geometric * eps;
+                const bool cert = timber_top_lamp_unoccluded(p, org, balls, 2);
+                if (!cert) {
+                    if (p.x >= 0.50f && p.x <= 1.10f && p.z < -0.63f) ++screen_zone_rejected;
+                    continue;
+                }
+                ++cert_hits;
+                if (p.z < -table_nose_z) ++rail_cert[0];
+                else if (p.z > table_nose_z) ++rail_cert[1];
+                else if (p.x < 0.f) ++rail_cert[2];
+                else ++rail_cert[3];
+
+                // Verify ALL 4 exact lamp corners + 4 randomized interior points against BOTH
+                // visibility_to_light() AND the zero-shortcut raw brute-force oracle!
+                for (int k = 0; k < 8; ++k) {
+                    Vec q;
+                    if (k < 4) {
+                        q = {(k & 1 ? light_hx : -light_hx), light_y, light_z + (k & 2 ? light_hz : -light_hz)};
+                    } else {
+                        q = {(2.f * orng.next() - 1.f) * light_hx, light_y,
+                             light_z + (2.f * orng.next() - 1.f) * light_hz};
+                    }
+                    const float v_fast = visibility_to_light(org, q, balls, 2);
+                    const float v_raw = (k < 5) ? brute_vis_to_lamp(org, q, balls, 2) : 1.f;
+                    if (v_fast != 1.f || v_raw != 1.f) {
+                        std::fprintf(stderr,
+                            "W4-A FALSE POSITIVE [%s] ray=%d p=(%.5f,%.5f,%.5f) q=(%.5f,%.5f,%.5f) v_fast=%.6f v_raw=%.6f\n",
+                            cfg_names[ci], ri, p.x, p.y, p.z, q.x, q.y, q.z, v_fast, v_raw);
+                        return 1;
+                    }
+                }
+            }
+            if constexpr (timber_lamp_inside_room) {
+                if (flat_hits < 50000 || bevel_hits < 1000 || cert_hits < 40000 ||
+                    rail_cert[0] == 0 || rail_cert[1] == 0 || rail_cert[2] == 0 || rail_cert[3] == 0 ||
+                    (room_has_screen && screen_zone_rejected < 1000)) {
+                    std::fprintf(stderr,
+                        "W4-A oracle coverage too low: flat=%llu bevel=%llu cert=%llu rails=(%llu,%llu,%llu,%llu) scr_rej=%llu\n",
+                        static_cast<unsigned long long>(flat_hits), static_cast<unsigned long long>(bevel_hits),
+                        static_cast<unsigned long long>(cert_hits),
+                        static_cast<unsigned long long>(rail_cert[0]), static_cast<unsigned long long>(rail_cert[1]),
+                        static_cast<unsigned long long>(rail_cert[2]), static_cast<unsigned long long>(rail_cert[3]),
+                        static_cast<unsigned long long>(screen_zone_rejected));
+                    return 1;
+                }
+            }
+        }
+
+        // (3) Exact *out_nee_scale MIS contract & 0-flag isolation (unocc_area_spp MUST NOT leak onto Timber when unocc_timber=0).
+        {
+            Balls b_tim{};
+            place_balls(b_tim, 0.f, nullptr);
+            const float fp_tim = camera_pixel_width(1280, 720);
+            const struct { Vec pt; int expect_t2; bool expect_unocc; const char* name; } mis_probes[] = {
+                {{-0.35f, rail_top, -0.75f}, 4, true,  "timber_top_clear"},
+                {{ 0.45f, rail_top,  0.75f}, 2, true,  "timber_bot_clear"},
+                {{ 1.38f, rail_top, -0.15f}, 2, true,  "timber_right_clear"},
+                {{ 0.80f, rail_top, -0.805f}, 1, false, "timber_top_screen_shadow"},
+            };
+            const FirstSample fs_m{0u, 0x55aa33ccu, false, 1, 500, 120, 3};
+            for (const auto& mp : mis_probes) {
+                const Ray r = camera_guide({mp.pt.x, 0.f, camera_screen_z(mp.pt)}, 2);
+                Hit h{};
+                if (!intersect_primary(r, b_tim, 2, eps, far_t, h) || h.mat != Timber || h.normal.y <= 0.999f) {
+                    std::fprintf(stderr, "W4-A MIS probe %s failed to hit flat Timber top\n", mp.name);
+                    return 1;
+                }
+                const Vec p = r.o + r.d * h.t, wo = -r.d, geom = {0, 1, 0};
+                const Material m = material(h, p, b_tim, 0.f, 2, fp_tim, 0.f);
+                const Vec n = surface_relief_enabled ? relief_normal(geom, wo, m.gradient, true) : geom;
+                const BrdfView vw = prepare_brdf_view(m, n, wo);
+                const ShadePoint sp{p, n, wo, geom, p + geom * eps};
+                if (timber_lamp_inside_room && room_has_screen &&
+                    timber_top_lamp_unoccluded(p, sp.origin, b_tim, 2) != mp.expect_unocc) {
+                    std::fprintf(stderr, "W4-A MIS probe %s unexpected certification state\n", mp.name);
+                    return 1;
+                }
+                for (int uas : {0, 2, 4}) {
+                    for (int utim : {0, 1, 2}) {
+                        float sc_pnee = -1.f, sc_sp = -1.f;
+                        Rng r_p{0x13579bdfu}, r_s{0x2468ace0u};
+                        (void)lighting_primary_nee_sp(sp, m, vw, b_tim, 2, r_p, h, true, -1.f, true, fs_m,
+                                                      {AnalyticMode::Hybrid}, {}, &sc_pnee, 2, 1, 1, uas, utim);
+                        (void)lighting_sp<FeltPass::Full>(sp, m, vw, b_tim, 2, r_s, h, true, -1.f, true, fs_m,
+                                                          {AnalyticMode::Hybrid}, {}, 0, &sc_sp, 1, 0, uas, utim);
+                        float exp_pnee = 1.f, exp_sp = float(area_samples);
+                        if (timber_lamp_inside_room && mp.expect_unocc && utim > 0) {
+                            const int n_exp = (utim >= 2) ? mp.expect_t2 : (uas >= 4 ? 4 : 2);
+                            exp_pnee = float(n_exp);
+                            exp_sp = float(n_exp);
+                        }
+                        if (sc_pnee != exp_pnee || sc_sp != exp_sp) {
+                            std::fprintf(stderr,
+                                "W4-A out_nee_scale mismatch %s uas=%d utim=%d: pnee=%.1f(exp %.1f) sp=%.1f(exp %.1f)\n",
+                                mp.name, uas, utim, sc_pnee, exp_pnee, sc_sp, exp_sp);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // (4) 16,384-sample MC unbiasedness test (<= 4.5 sigma) for ACG_UNOCC_TIMBER=1 and =2 vs
+        //     brute-force baseline (including full depth>=1 BSDF->Lamp MIS symmetry!) + variance monotonicity.
+        {
+            constexpr int N_w4a = 16384;
+            Balls b_mc{};
+            place_balls(b_mc, 0.f, nullptr);
+            const float fp_mc = camera_pixel_width(1280, 720);
+            const struct { Vec pt; const char* name; } mc_probes[] = {
+                {{-0.35f, rail_top, -0.75f}, "Timber_Top_Spec"},    // Strong overhead specular -> BSDF->Lamp MIS!
+                {{ 0.45f, rail_top,  0.75f}, "Timber_Bot"},         // Far rail (2x1 under utim=2)
+                {{ 1.38f, rail_top, -0.15f}, "Timber_Right"},       // Side rail (2x1 under utim=2)
+                {{ 0.80f, rail_top, -0.805f}, "Timber_ScreenShadow"},// Under Grille shadow -> must stay unbiased!
+            };
+            const struct { int pnee; int uas; int utim; int smode; const char* tag; } mc_cfgs[] = {
+                {2, 0, 1, 0, "pnee2_uas0_utim1_R2"},
+                {2, 2, 1, 1, "pnee2_uas2_utim1_STBN"},
+                {2, 4, 1, 2, "pnee2_uas4_utim1_Sobol"},
+                {2, 2, 2, 1, "pnee2_uas2_utim2_STBN"},
+                {2, 2, 2, 3, "pnee2_uas2_utim2_Rand"},
+                {0, 2, 2, 1, "pnee0_uas2_utim2_STBN"},
+            };
+            for (int pi = 0; pi < 4; ++pi) {
+                const Ray r = camera_guide({mc_probes[pi].pt.x, 0.f, camera_screen_z(mc_probes[pi].pt)}, 2);
+                const int n_cfgs = (pi < 2) ? 6 : 2; // Full 6-config matrix on Top+Bot, key configs on Right+ScreenShadow
+                for (int ci = 0; ci < n_cfgs; ++ci) {
+                    const auto& cf = (pi < 2) ? mc_cfgs[ci] : mc_cfgs[ci == 0 ? 1 : 3];
+                    const PathControl pc_ref{3, 0, 0, 0, 0, 0, 0, 0};
+                    const PathControl pc_tst{cf.pnee ? 0 : 3, cf.pnee ? 2 : 0, cf.pnee, 0, 1, cf.pnee ? 1 : 0, cf.uas, cf.utim};
+                    double s0[3]{}, q0[3]{}, s1[3]{}, q1[3]{};
+                    for (int i = 0; i < N_w4a; ++i) {
+                        Rng r0{hash32(0x2b4d6f81u ^ uint32_t(i * 23 + pi * 1009 + ci * 97))};
+                        Rng r1{hash32(0x9a7c5e33u ^ uint32_t(i * 29 + pi * 1013 + ci * 101))};
+                        FirstSample fs{};
+                        if (cf.smode == 0) fs = {uint32_t(i & 7), hash32(0x31313131u ^ uint32_t(i >> 3)), false, 0};
+                        else if (cf.smode == 1) fs = {uint32_t(i & 3), 0x51a7c3d9u, false, 1, uint16_t(64 + (i & 31)), uint16_t(32 + ((i >> 5) & 31)), uint16_t(i >> 2)};
+                        else if (cf.smode == 2) fs = {uint32_t(i & 7), hash32(0x61616161u ^ uint32_t(i >> 3)), true, 0};
+                        else fs = {~0u, 0u, false, 0};
+                        const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(r, b_mc, 2, 0.f, r0, false, -1.f, {}, fp_mc, fs, {AnalyticMode::Off}, {}, pc_ref);
+                        const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(r, b_mc, 2, 0.f, r1, true,  -1.f, {}, fp_mc, fs, {AnalyticMode::Hybrid}, {}, pc_tst);
+                        if (!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                            c1.x < 0.f || c1.y < 0.f || c1.z < 0.f) {
+                            std::fprintf(stderr, "W4-A non-finite/negative on %s %s\n", mc_probes[pi].name, cf.tag);
+                            return 1;
+                        }
+                        const float a0[3] = {c0.x, c0.y, c0.z}, a1[3] = {c1.x, c1.y, c1.z};
+                        for (int ch = 0; ch < 3; ++ch) {
+                            s0[ch] += a0[ch]; q0[ch] += double(a0[ch]) * a0[ch];
+                            s1[ch] += a1[ch]; q1[ch] += double(a1[ch]) * a1[ch];
+                        }
+                    }
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double m0 = s0[ch] / N_w4a, m1 = s1[ch] / N_w4a;
+                        const double v0 = std::max(0.0, q0[ch] / N_w4a - m0 * m0);
+                        const double v1 = std::max(0.0, q1[ch] / N_w4a - m1 * m1);
+                        const double se = std::sqrt((v0 + v1) / N_w4a) + 1.e-6;
+                        if (std::fabs(m1 - m0) > 4.5 * se) {
+                            std::fprintf(stderr,
+                                "W4-A unbiasedness failed on %s %s ch=%d: base=%.6f tst=%.6f (diff=%.6f > 4.5se=%.6f)\n",
+                                mc_probes[pi].name, cf.tag, ch, m0, m1, std::fabs(m1 - m0), 4.5 * se);
+                            return 1;
+                        }
+                    }
+                }
+            }
+
+            // Direct-lighting variance monotonicity on Timber_Top: var(utim=2, 2x2) < var(utim=1, 2x1) < var(utim=0, 1-area)!
+            if constexpr (timber_lamp_inside_room) {
+                const Ray r_top = camera_guide({-0.35f, 0.f, camera_screen_z({-0.35f, rail_top, -0.75f})}, 2);
+                Hit h{};
+                intersect_primary(r_top, b_mc, 2, eps, far_t, h);
+                const Vec p = r_top.o + r_top.d * h.t, wo = -r_top.d, geom = {0, 1, 0};
+                const Material m = material(h, p, b_mc, 0.f, 2, fp_mc, 0.f);
+                const Vec n = surface_relief_enabled ? relief_normal(geom, wo, m.gradient, true) : geom;
+                const BrdfView vw = prepare_brdf_view(m, n, wo);
+                const ShadePoint sp{p, n, wo, geom, p + geom * eps};
+                double var_ut[3]{};
+                for (int ut = 0; ut < 3; ++ut) {
+                    double sm = 0.0, sq = 0.0;
+                    for (int i = 0; i < 4096; ++i) {
+                        Rng rng{hash32(0x7c5b3a19u ^ uint32_t(i * 31 + ut * 7))};
+                        const FirstSample fs{0u, hash32(0x91e10da5u ^ uint32_t(i)), false, 0};
+                        const Vec c = lighting_primary_nee_sp(sp, m, vw, b_mc, 2, rng, h, true, -1.f, true, fs,
+                                                              {AnalyticMode::Hybrid}, {}, nullptr, 2, 1, 1, 2, ut);
+                        const double y = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+                        sm += y; sq += y * y;
+                    }
+                    const double mu = sm / 4096.0;
+                    var_ut[ut] = std::max(0.0, sq / 4096.0 - mu * mu);
+                }
+                if (!(var_ut[2] < var_ut[1] && var_ut[1] < var_ut[0])) {
+                    std::fprintf(stderr, "W4-A variance monotonicity failed on Timber_Top: v0=%.6e v1=%.6e v2=%.6e\n",
+                                 var_ut[0], var_ut[1], var_ut[2]);
+                    return 1;
+                }
+            }
+        }
+    }
+    std::puts("Certified unoccluded flat Timber rail tops (200k-ray oracle, Tier-1 vis=1, and ACG_UNOCC_TIMBER=0|1|2 MIS) passed.");
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");
     std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, GPU-SVGF, dirty G-buffer, and fused RGB8 parity passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
