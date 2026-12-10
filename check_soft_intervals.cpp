@@ -2282,6 +2282,37 @@ int main() {
                              i,stage,vf,vr);
                 return 1;
             }
+            // Whenever occluded_by_lamp_fast claims occlusion toward point_light_position in stage 2,
+            // exact brute_visibility MUST be 0 (never a false positive, even near lamp edges).
+            if(stage==2 && (i&1) && occluded_by_lamp_fast({ox,oy,oz},point_light_position) && vr!=0.f) {
+                std::fprintf(stderr,"occluded_by_lamp_fast false positive at i=%d org=(%.4f,%.4f,%.4f) vr=%.6f\n",
+                             i,ox,oy,oz,vr);
+                return 1;
+            }
+        }
+        // Verify fast-mode update_penumbra_balls(need_full_mask=false) certifies the exact same unoccluded cells.
+        {
+            const int pw=320, ph=180, cell_px=8;
+            const int gx=(pw+cell_px-1)/cell_px, gy=(ph+cell_px-1)/cell_px;
+            const float ppitch=camera_pixel_width(pw,ph);
+            std::vector<PenumbraCell> c_full(size_t(gx)*gy), c_fast(size_t(gx)*gy);
+            init_penumbra_static(c_full.data(),pw,ph,cell_px,ppitch);
+            init_penumbra_static(c_fast.data(),pw,ph,cell_px,ppitch);
+            const auto sf=update_penumbra_balls(c_full.data(),gx,gy,balls,soft_lamp,true);
+            const auto sq=update_penumbra_balls(c_fast.data(),gx,gy,balls,soft_lamp,false);
+            if(sf.unoccluded_cells!=sq.unoccluded_cells || sf.penumbra_cells!=sq.penumbra_cells ||
+               sf.fallback_cells!=sq.fallback_cells) {
+                std::fputs("update_penumbra_balls fast vs full cell counts mismatch.\n",stderr);
+                return 1;
+            }
+            for(size_t ci=0;ci<c_full.size();++ci) {
+                const bool u1=(c_full[ci].static_clear && c_full[ci].blocker_mask==0 && c_full[ci].contact_mask==0);
+                const bool u2=(c_fast[ci].static_clear && c_fast[ci].blocker_mask==0 && c_fast[ci].contact_mask==0);
+                if(u1!=u2) {
+                    std::fprintf(stderr,"update_penumbra_balls fast vs full unoccluded mismatch at cell %zu\n",ci);
+                    return 1;
+                }
+            }
         }
     }
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");

@@ -535,7 +535,7 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
     }
     const u32 light_key=mix_bits(first^0x9e764389u);
     PenumbraHint penumbra_hint{};
-    if constexpr (FixedAnalytic != 0) {
+    if (sampling.penumbra.cells) {
         penumbra_hint=lookup_penumbra_hint(sampling.penumbra,x,y);
         if constexpr (FixedAnalytic > 0)
             penumbra_hint.mode=static_cast<AnalyticMode>(FixedAnalytic);
@@ -1020,7 +1020,14 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_PENUMBRA_GRID requires ACG_ANALYTIC_MODE!=off");
         penumbra_cell_px=integer(pg,2,64,"penumbra grid cell size");
     }
-    const bool use_penumbra_grid=stage==2 && poses==1 && analytic_mode!=acg_scene_detail::AnalyticMode::Off;
+    const bool log_penumbra_grid=stage==2 && poses==1 && analytic_mode!=acg_scene_detail::AnalyticMode::Off;
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+    const bool use_penumbra_grid=stage==2 && poses==1 &&
+        (analytic_mode!=acg_scene_detail::AnalyticMode::Off ||
+         (w>=64 && h>=64 && !std::getenv("ACG_FELT_CACHE") && !std::getenv("ACG_TEMPORAL_SHADOW_WINDOW")));
+#else
+    const bool use_penumbra_grid=log_penumbra_grid;
+#endif
     if((analytic_mode==acg_scene_detail::AnalyticMode::Penumbra ||
         analytic_mode==acg_scene_detail::AnalyticMode::Hybrid) && (stage!=2 || poses!=1))
         throw std::runtime_error("ACG_ANALYTIC_MODE=penumbra|hybrid requires single-pose stage 2");
@@ -1316,7 +1323,8 @@ int main(int argc, char** argv) try {
     if(use_penumbra_grid) {
         const auto pen_start=Clock::now();
         penumbra_stats=acg_scene_detail::update_penumbra_balls(
-            penumbra_cells.data(),sampling.penumbra.gx,sampling.penumbra.gy,prepared[0]);
+            penumbra_cells.data(),sampling.penumbra.gx,sampling.penumbra.gy,prepared[0],
+            acg_scene_detail::soft_lamp,analytic_mode!=acg_scene_detail::AnalyticMode::Off);
         penumbra_ms=elapsed_ms(pen_start);
     }
     double batch_prep_ms=0.0;
@@ -1358,7 +1366,7 @@ int main(int argc, char** argv) try {
                   << " bvh_overlap_after=" << bvh_overlap_after
                   << " bvh_rebuilds=" << bvh_rebuilds;
     }
-    if(use_penumbra_grid) {
+    if(log_penumbra_grid) {
         std::cerr << " penumbra_ms=" << penumbra_ms
                   << " penumbra_cells=" << penumbra_stats.penumbra_cells
                   << " unoccluded_cells=" << penumbra_stats.unoccluded_cells

@@ -2454,6 +2454,15 @@ constexpr float shadow_column_margin=.001f;
 constexpr bool shadow_column_clear=clear_slate_column(point_light_position.y+shadow_column_margin);
 #endif
 
+ACG_HD inline bool occluded_by_lamp_fast(Vec org,Vec source) {
+    if(!(source.y>light_y+4.f*eps && org.y<light_y-2.f*eps)) return false;
+    const float dy=source.y-org.y;
+    const float t_lamp=light_y-org.y;
+    constexpr float hx=light_hx-.001f, hz=light_hz-.001f;
+    return fabsf(org.x*dy+t_lamp*(source.x-org.x))<hx*dy &&
+           fabsf((org.z-light_z)*dy+t_lamp*(source.z-org.z))<hz*dy;
+}
+
 ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls,int stage) {
     bool known_interior=false;
     bool skip_balls=false;
@@ -2677,6 +2686,9 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& 
                         return direct_sample_typed<Pass,true>(p,n,wo,origin,q,emission(),m,view,balls,stage,
                                                               -1.f,compete,geometric,nullptr,1,p_area);
                     }
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+                    if(cached<0.f && occluded_by_lamp_fast(origin,point_light_position)) return grey(0);
+#endif
                     return direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I*(1.f/(1.f-p_area)),
                                                            m,view,balls,stage,cached,false,geometric,nullptr,0);
                 }
@@ -2685,7 +2697,11 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& 
                                                        cached,false,geometric,nullptr,0);
             }
             // indirect_nee == 1: point light + single unbiased area-light sample.
-            Vec out_ind=direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I,m,view,balls,stage,
+            Vec out_ind{};
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+            if(!(cached<0.f && occluded_by_lamp_fast(origin,point_light_position)))
+#endif
+                out_ind=direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I,m,view,balls,stage,
                                                         cached,false,geometric,nullptr,0);
             if(p.y<light_y) {
                 if(out_nee_scale) *out_nee_scale=1.f;
@@ -2701,30 +2717,35 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& 
         temporal.state->active && stage==2 && hit.mat==Felt && hit.normal.y==1 &&
         geometric.x==0 && geometric.y==1 && geometric.z==0 && fabsf(p.y)<=.25f*eps) ? &temporal : nullptr;
     Vec out{};
-    if constexpr (Pass!=FeltPass::Basis)
-        out=direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I,m,view,balls,stage,
-                                            cached,false,geometric,tptr,0);
+    if constexpr (Pass!=FeltPass::Basis) {
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+        if(!(stage==2 && cached<0.f && !tptr && occluded_by_lamp_fast(origin,point_light_position)))
+#endif
+            out=direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I,m,view,balls,stage,
+                                                cached,false,geometric,tptr,0);
+    }
     if(stage==2 && p.y<light_y) {
         bool eligible=false;
         bool certified_unoccluded=false;
         uint32_t blocker_mask=0xffffu;
         if constexpr (Pass==FeltPass::Full) {
-            if(mode!=AnalyticMode::Off && hit.mat==Felt && hit.normal.y==1 &&
+            if(hit.mat==Felt && hit.normal.y==1 &&
                geometric.x==0 && geometric.y==1 && geometric.z==0 &&
-               fabsf(p.y)<=.25f*eps && n.y>=0.7f) {
+               fabsf(p.y)<=.25f*eps) {
                 const bool in_cell=penumbra.certified_cell &&
                     p.x>=penumbra.rx0 && p.x<=penumbra.rx1 &&
                     p.z>=penumbra.rz0 && p.z<=penumbra.rz1;
                 if(in_cell) {
                     if(penumbra.blocker_mask==0 && penumbra.contact_mask==0) {
-                        if(mode==AnalyticMode::Hybrid) {
-                            certified_unoccluded=true;
-                        } else if(mode==AnalyticMode::All) {
+                        if(mode==AnalyticMode::All && n.y>=0.7f) {
                             eligible=true;
                             blocker_mask=0u;
+                        } else if(mode!=AnalyticMode::Penumbra && !tptr) {
+                            // Certified unoccluded felt cell: exact vis=1.f for both default Off and Hybrid modes.
+                            certified_unoccluded=true;
                         }
                         // AnalyticMode::Penumbra leaves unoccluded cells on standard shadow rays.
-                    } else {
+                    } else if(mode!=AnalyticMode::Off && n.y>=0.7f) {
                         const bool contact_ok=penumbra.contact_mask==0 ||
                             soft_contact_clear(origin,balls.c,penumbra.contact_mask);
                         if(contact_ok) {
@@ -2732,7 +2753,7 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& 
                             blocker_mask=penumbra.blocker_mask;
                         }
                     }
-                } else if(mode==AnalyticMode::All) {
+                } else if(mode==AnalyticMode::All && n.y>=0.7f) {
                     eligible=soft_eligible_relief(stage,hit,p,geometric,n,balls.c);
                 }
             }

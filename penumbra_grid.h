@@ -79,6 +79,9 @@ inline void init_penumbra_static(PenumbraCell* cells, int w, int h, int cell_px,
     const int gy = (h + cell_px - 1) / cell_px;
     // Conservative aperture margin at y=0 (focus plane is y=radius, camera tilt 12 deg).
     const float aperture_pad = camera_aperture / camera_cos + 0.002f;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+    #pragma omp parallel for schedule(static) if(gx * gy >= 2048)
+#endif
     for (int cy = 0; cy < gy; ++cy) {
         const int y0 = cy * cell_px;
         const int y1 = (cy + 1) * cell_px < h ? (cy + 1) * cell_px : h;
@@ -104,14 +107,17 @@ inline void init_penumbra_static(PenumbraCell* cells, int w, int h, int cell_px,
                 cell.static_clear = 0;
                 continue;
             }
-            cell.static_clear = rect_static_clear(rx0, rx1, rz0, rz1, lamp) ? 1 : 0;
+            // Extra 1*eps XZ guard covers |p.y| <= 0.25*eps variation in origin.y.
+            cell.static_clear = rect_static_clear(double(rx0) - double(eps), double(rx1) + double(eps),
+                                                  double(rz0) - double(eps), double(rz1) + double(eps), lamp) ? 1 : 0;
         }
     }
 }
 
 // Per-frame ball classification: computes exact conservative blocker_mask & contact_mask per cell.
 inline PenumbraStats update_penumbra_balls(PenumbraCell* cells, int gx, int gy,
-                                           const Balls& balls, SoftEmitter lamp = soft_lamp) {
+                                           const Balls& balls, SoftEmitter lamp = soft_lamp,
+                                           bool need_full_mask = true) {
     static_assert(BallBVH::slot_count <= 16, "Penumbra masks fit in 16 bits");
     PenumbraStats stats{};
     stats.total_cells = gx * gy;
@@ -125,15 +131,19 @@ inline PenumbraStats update_penumbra_balls(PenumbraCell* cells, int gx, int gy,
         ball_safe[i] = double(pad_i);
         ball_boxes[i] = {balls.c[i] - grey(pad_i), balls.c[i] + grey(pad_i)};
     }
+    int sc = 0, pc = 0, uc = 0, fc = 0;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+    #pragma omp parallel for schedule(static) reduction(+:sc,pc,uc,fc) if(stats.total_cells >= 2048)
+#endif
     for (int idx = 0; idx < stats.total_cells; ++idx) {
         PenumbraCell& cell = cells[idx];
         cell.blocker_mask = 0;
         cell.contact_mask = 0;
         if (!cell.static_clear) {
-            ++stats.fallback_cells;
+            ++fc;
             continue;
         }
-        ++stats.static_clear_cells;
+        ++sc;
         const double rx0 = double(cell.rx0), rx1 = double(cell.rx1);
         const double rz0 = double(cell.rz0), rz1 = double(cell.rz1);
         uint16_t blockers = 0, contacts = 0;
@@ -146,23 +156,30 @@ inline PenumbraStats update_penumbra_balls(PenumbraCell* cells, int gx, int gy,
             if (dx * dx + dy * dy + dz * dz <= safe * safe || dy + safe >= h) {
                 contacts |= uint16_t(1u << i);
                 blockers |= uint16_t(1u << i);
+                if (!need_full_mask) break;
                 continue;
             }
-            if (rect_beam_overlaps(rx0, rx1, rz0, rz1, ball_boxes[i], lamp))
+            if (rect_beam_overlaps(rx0, rx1, rz0, rz1, ball_boxes[i], lamp)) {
                 blockers |= uint16_t(1u << i);
+                if (!need_full_mask) break;
+            }
         }
         cell.blocker_mask = blockers;
         cell.contact_mask = contacts;
-        if (blockers) ++stats.penumbra_cells;
-        else ++stats.unoccluded_cells;
+        if (blockers) ++pc;
+        else ++uc;
     }
+    stats.static_clear_cells = sc;
+    stats.penumbra_cells = pc;
+    stats.unoccluded_cells = uc;
+    stats.fallback_cells = fc;
     return stats;
 }
 
 ACG_HD inline PenumbraHint lookup_penumbra_hint(const PenumbraGridView& grid, int x, int y) {
     PenumbraHint hint{};
     hint.mode = grid.mode;
-    if (grid.mode == AnalyticMode::Off || !grid.cells || grid.cell_px <= 0) return hint;
+    if (!grid.cells || grid.cell_px <= 0) return hint;
     const int cx = x / grid.cell_px, cy = y / grid.cell_px;
     if (cx < 0 || cx >= grid.gx || cy < 0 || cy >= grid.gy) return hint;
     const PenumbraCell& cell = grid.cells[cy * grid.gx + cx];
