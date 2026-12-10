@@ -3010,7 +3010,7 @@ ACG_HD inline AzimuthTable::Direction azimuth_direction(float phase) {
 ACG_HD inline Vec sample_direction(Vec n,Vec wo,float rough,float specular_probability,Rng &rng,FirstSample first={}) {
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
     float choice,u,v;
-    if(first.sobol) {
+    if(first.sobol || (first.stbn && first.sample!=~0u)) {
         rng.advance_triple();
         choice=primary_sobol(first,Lobe);
         u=primary_sobol(first,DirectionU);
@@ -3073,7 +3073,7 @@ ACG_HD inline Vec sample_direction(Vec n,Vec wo,float rough,float specular_proba
 #else
     const Frame f=frame(n);
     float choice,u,v;
-    if(first.sobol) {
+    if(first.sobol || (first.stbn && first.sample!=~0u)) {
         rng.advance_triple();
         choice=primary_sobol(first,Lobe);
         u=primary_sobol(first,DirectionU);
@@ -3632,6 +3632,11 @@ bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,const Material& m,const BrdfV
 }
 
 ACG_HD inline Vec first_light_r2(FirstSample first) {
+    if(ACG_UNLIKELY(first.stbn)) {
+        const uint32_t u=stbn_shift_u32(first,EmitterX)+0xc13fa9a9u*first.sample;
+        const uint32_t v=stbn_shift_u32(first,EmitterZ)+0x91e10da5u*first.sample;
+        return {float(u>>8)*0x1p-24f,0,float(v>>8)*0x1p-24f};
+    }
     // Shift the R2 sequence independently per pixel in integer coordinates.
     // Unlike s/spp strata, prefixes remain nested when the budget changes.
     const uint32_t u=hash32(first.key^0xa4aba1c3u)+0xc13fa9a9u*first.sample;
@@ -3728,7 +3733,14 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
         Vec pt_I=I;
         if(eval_pt && primary_nee>=2 && p.y<light_y && cached<0.f && !tptr) {
             constexpr float p_pt=.25f;
-            if(rng.next()<p_pt) pt_I=I*(1.f/p_pt);
+            float u_pt;
+            if(ACG_UNLIKELY(first.stbn && first.sample!=~0u)) {
+                rng.advance();
+                u_pt=primary_stbn_sample(first,StbnPtRR);
+            } else {
+                u_pt=rng.next();
+            }
+            if(u_pt<p_pt) pt_I=I*(1.f/p_pt);
             else eval_pt=false;
         }
         if(eval_pt) {
@@ -4108,7 +4120,7 @@ ACG_HD ACG_NOINLINE inline bool trace_bounce_glass_step(
 #endif
     {
         float choice;
-        if(first.sobol && depth==1 && medium==hit_id) {
+        if((first.sobol || (first.stbn && first.sample!=~0u)) && depth==1 && medium==hit_id) {
             rng.advance();
             choice=primary_sobol(first,DirectionU);
         } else choice=rng.next();
@@ -4349,7 +4361,7 @@ ACG_HD ACG_NOINLINE inline Vec trace_primary_glass(Ray ray,Vec p,Vec geometric,b
         }
     } else {
         float choice;
-        if(first.sobol) {
+        if(first.sobol || (first.stbn && first.sample!=~0u)) {
             rng.advance();
             choice=primary_sobol(first,Lobe);
         } else choice=rng.next();
@@ -4440,7 +4452,14 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
         const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
         const float q=clamp(refl,.08f,.95f);
-        if(rng.next()>=q) return out;
+        float u_rr;
+        if(ACG_UNLIKELY(first.stbn && first.sample!=~0u)) {
+            rng.advance();
+            u_rr=primary_stbn_sample(first,StbnRR);
+        } else {
+            u_rr=rng.next();
+        }
+        if(u_rr>=q) return out;
         beta_scale=1.f/q;
     }
 #if defined(ACG_FELT_GLASS_HITS) && !defined(ACG_NO_REFRACTION)
@@ -4577,7 +4596,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             } else {
                 float choice;
                 // These dimensions are unused before direct camera glass interfaces.
-                if(first.sobol && (depth==0 || (depth==1 && medium==hit.id))) {
+                if((first.sobol || (first.stbn && first.sample!=~0u)) && (depth==0 || (depth==1 && medium==hit.id))) {
                     rng.advance();
                     choice=primary_sobol(first,depth==0?Lobe:DirectionU);
                 } else choice=rng.next();
@@ -4634,7 +4653,14 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                 const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
                 const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
                 const float q=clamp(peak(beta)*refl*eta_scale,.08f,.95f);
-                if(rng.next()>=q) break;
+                float u_rr;
+                if(ACG_UNLIKELY(depth==0 && first.stbn && first.sample!=~0u)) {
+                    rng.advance();
+                    u_rr=primary_stbn_sample(first,StbnRR);
+                } else {
+                    u_rr=rng.next();
+                }
+                if(u_rr>=q) break;
                 beta=beta*(1.f/q);
             }
             wi=sample_direction(n,wo,m.rough,view.specular_probability,rng,depth==0?first:FirstSample{});
@@ -4699,7 +4725,7 @@ ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,float pitch,Rng &rng,
     rng.advance_pair();
     jx=jy=.5f;
 #else
-    if(first.sobol) {
+    if(first.sobol || (first.stbn && first.sample!=~0u)) {
         rng.advance_pair();
         jx=primary_sobol(first,RasterX);
         jy=primary_sobol(first,RasterY);

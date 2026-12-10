@@ -85,7 +85,22 @@ struct Sampling {
     const int* adaptive_tile_spp=nullptr;
     int adaptive_tile_px=16, adaptive_tx=0;
     acg_scene_detail::PathControl path_control{};
+    std::uint8_t stbn=0;
+    u32 stbn_seed=base_seed;
+    std::uint16_t stbn_frame=0;
 };
+
+RENDER_HD inline acg_scene_detail::FirstSample make_first_sample(
+    bool random_light,int s,u32 light_key,bool sobol,const Sampling& sampling,int x,int y,
+    u32 stbn_seed_override=0u,bool use_seed_override=false) {
+    const u32 sample_id=random_light?~0u:static_cast<u32>(s);
+    if(sampling.stbn && !random_light) {
+        return {sample_id,use_seed_override?stbn_seed_override:sampling.stbn_seed,sobol,
+                sampling.stbn,static_cast<std::uint16_t>(x&0xffff),static_cast<std::uint16_t>(y&0xffff),
+                sampling.stbn_frame};
+    }
+    return {sample_id,light_key,sobol};
+}
 
 RENDER_HD constexpr bool in_rail_budget_band(float abs_x,float abs_z) {
     using namespace acg_scene_detail;
@@ -550,7 +565,7 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         const unsigned pose = SinglePose ? 0u :
             (static_cast<std::uint64_t>(mix_bits(seed ^ 0xba7c19u)) * poses) >> 32;
         Rng rng={hash32((seed?seed:base_seed)^path_key)};
-        const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sobol};
+        const FirstSample light=make_first_sample(sampling.random_light,s,light_key,sobol,sampling,x,y);
         const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
         TemporalShadowAccess temporal_access{};
         const TemporalShadowAccess& t_ref=(temporal_active && s < temporal_state->cached_spp)
@@ -630,7 +645,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             for(int s=0;s<px_spp;++s) {
                 const u32 sseed=mix_bits(first + static_cast<u32>(s));
                 Rng rng={hash32((sseed?sseed:base_seed) ^ path_key)};
-                const FirstSample light={random_light?~0u:static_cast<u32>(s), light_key, px_sobol};
+                const FirstSample light=make_first_sample(random_light,s,light_key,px_sobol,sampling,x,y);
                 const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
                 const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
                     ray,b0,stage,0.f,rng,use_analytic,cached,{},footprint,light,ph,
@@ -679,7 +694,8 @@ __global__ void pilot_pixel_stats(float2* out_stats,size_t count,int w,int h,flo
         for(int s=0;s<pilot_spp;++s) {
             const u32 seed=mix_bits(first+static_cast<u32>(s));
             Rng rng={hash32((seed?seed:base_seed)^path_key)};
-            const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sampling.primary_sobol};
+            const FirstSample light=make_first_sample(sampling.random_light,s,light_key,sampling.primary_sobol,
+                                                      sampling,x,y,mix_bits(sampling.stbn_seed^0x51a7c3d9u),true);
             const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
             const Vec v=trace_felt_pass<FeltPass::Full,2>(
                 ray,device_balls[0],stage,0.f,rng,sampling.penumbra.mode!=AnalyticMode::Off,cache?cache[i]:-1.f,{},
@@ -1300,6 +1316,12 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_GLASS_SPLIT requires refraction");
 #endif
     }
+    if(const char* st=std::getenv("ACG_STBN")) {
+        sampling.stbn=static_cast<std::uint8_t>(integer(st,0,1,"spatiotemporal blue-noise dithering"));
+        if(sampling.stbn && (sampling.random_light || std::getenv("ACG_FELT_CACHE")))
+            throw std::runtime_error("ACG_STBN cannot be combined with ACG_RANDOM_LIGHT or ACG_FELT_CACHE");
+    }
+    sampling.stbn_seed=mix_bits(sample_seed);
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
     if(felt_local && !felt_setting) throw std::runtime_error("ACG_FELT_LOCAL_SPP requires ACG_FELT_CACHE");
@@ -1456,6 +1478,9 @@ int main(int argc, char** argv) try {
     const u32 frame_seed=temporal_seed_rotate
         ? mix_bits(sample_seed ^ static_cast<u32>((temporal_window>1 ? (frame/static_cast<size_t>(temporal_window)) : frame) * 0x9e3779b9u))
         : sample_seed;
+    sampling.stbn_frame=temporal_seed_rotate
+        ? static_cast<std::uint16_t>((temporal_window>1 ? (frame/static_cast<size_t>(temporal_window)) : frame)&0xffffu)
+        : 0u;
     for(unsigned i=0;i<poses;++i) {
         const auto data=sequence::load_snapshot(sequence_mode?frames[frame].snapshot_path:std::filesystem::path(argv[7+i]));
         std::copy(data.begin(),data.end(),balls+32*i);
@@ -1752,7 +1777,8 @@ int main(int argc, char** argv) try {
                     for(int s=0;s<adaptive_pilot_spp;++s) {
                         const u32 seed=mix_bits(first+static_cast<u32>(s));
                         Rng rng={hash32((seed?seed:base_seed)^path_key)};
-                        const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sampling.primary_sobol};
+                        const FirstSample light=make_first_sample(sampling.random_light,s,light_key,sampling.primary_sobol,
+                                                                  sampling,x,y,mix_bits(sampling.stbn_seed^0x51a7c3d9u),true);
                         const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
                         const Vec v=trace_felt_pass<FeltPass::Full,2>(
                             ray,prepared[0],stage,0.f,rng,analytic_mode!=AnalyticMode::Off,cached_v,{},footprint,

@@ -3673,6 +3673,171 @@ int main() {
         }
     }
     std::puts("Glass deterministic Fresnel split and SVGF glass-halo bypass passed.");
+    // STBN (32x32 Void-and-Cluster blue-noise LUT + Q-independent temporal Cranley-Patterson shift)
+    // histogram/spectrum, range/parity, and 16,384-sample MC unbiasedness on felt, ball, and glass.
+    {
+        int hist[256]{};
+        for(int i=0;i<1024;++i) ++hist[stbn_32x32_host.v[i]];
+        for(int v=0;v<256;++v) {
+            if(hist[v]!=4) {
+                std::fprintf(stderr,"STBN 32x32 LUT histogram error at value %d: count=%d\n",v,hist[v]);
+                return 1;
+            }
+        }
+        const double w3[3]={0.25,0.5,0.25};
+        double blur_var=0.0;
+        for(int y=0;y<32;++y) {
+            for(int x=0;x<32;++x) {
+                double s=0.0;
+                for(int dy=-1;dy<=1;++dy) {
+                    const int yy=(y+dy<0)?31:((y+dy>=32)?0:(y+dy));
+                    for(int dx=-1;dx<=1;++dx) {
+                        const int xx=(x+dx<0)?31:((x+dx>=32)?0:(x+dx));
+                        s+=w3[dy+1]*w3[dx+1]*((stbn_32x32_host.v[yy*32+xx]+0.5)/256.0-0.5);
+                    }
+                }
+                blur_var+=s*s;
+            }
+        }
+        blur_var/=1024.0;
+        constexpr double white_blur_var=(1.0/12.0)*(9.0/64.0);
+        if(!(blur_var<0.30*white_blur_var)) {
+            std::fprintf(stderr,"STBN 32x32 LUT failed blue-noise 3x3 check: %.6f vs %.6f\n",blur_var,white_blur_var);
+            return 1;
+        }
+        double ch_vals[StbnChannels][1024]{};
+        for(int ch=0;ch<StbnChannels;++ch) {
+            for(int y=0;y<32;++y) for(int x=0;x<32;++x) {
+                const uint32_t bx=(ch&1)?uint32_t(y):uint32_t(x);
+                const uint32_t by=(ch&1)?uint32_t(x):uint32_t(y);
+                const uint32_t tx=(bx+stbn_params_host.vac_ox[ch])&31u;
+                const uint32_t ty=(by+stbn_params_host.vac_oy[ch])&31u;
+                ch_vals[ch][(y<<5)|x]=(stbn_32x32_host.v[(ty<<5)|tx]+0.5)/256.0-0.5;
+            }
+        }
+        for(int a=0;a<StbnChannels;++a) {
+            for(int b=a+1;b<StbnChannels;++b) {
+                double cov=0.0;
+                for(int i=0;i<1024;++i) cov+=ch_vals[a][i]*ch_vals[b][i];
+                const double corr=std::fabs((cov/1024.0)/(1.0/12.0));
+                if(!(corr<0.05)) {
+                    std::fprintf(stderr,"STBN channels (%d,%d) correlation too high: %.4f\n",a,b,corr);
+                    return 1;
+                }
+            }
+        }
+        const uint32_t test_samples[]={0u,1u,2u,15u,255u,256u,16383u};
+        const uint16_t test_coords[]={0u,1u,31u,1279u,65535u};
+        for(uint32_t s:test_samples) {
+            for(uint16_t c:test_coords) {
+                const FirstSample fs{s,0x63d83595u,true,1,c,uint16_t(c^0x1234u),uint16_t(s&0xffffu)};
+                for(int d=0;d<PrimaryDimensions;++d) {
+                    const float u=primary_sobol(fs,PrimaryDimension(d));
+                    if(!(u>=0.f && u<1.f)) {
+                        std::fprintf(stderr,"STBN primary_sobol out of [0,1): %.9f\n",u);
+                        return 1;
+                    }
+                }
+                const Vec r2=first_light_r2(fs);
+                const float rr=primary_stbn_sample(fs,StbnRR);
+                const float pr=primary_stbn_sample(fs,StbnPtRR);
+                if(!(r2.x>=0.f && r2.x<1.f && r2.z>=0.f && r2.z<1.f && rr>=0.f && rr<1.f && pr>=0.f && pr<1.f)) {
+                    std::fputs("STBN R2/RR sample out of [0,1).\n",stderr);
+                    return 1;
+                }
+                const FirstSample f0_a{s,0x12345678u,true};
+                const FirstSample f0_b{s,0x12345678u,true,0,c,uint16_t(c^0x55u),7u};
+                if(primary_sobol(f0_a,EmitterX)!=primary_sobol(f0_b,EmitterX) ||
+                   first_light_r2(f0_a).x!=first_light_r2(f0_b).x) {
+                    std::fputs("STBN stbn==0 parity mismatch.\n",stderr);
+                    return 1;
+                }
+            }
+        }
+        Balls b_stbn{};
+        place_balls(b_stbn,0.45f,nullptr);
+        const int sw=1280, sh=720;
+        const float sfp=camera_pixel_width(sw,sh);
+        auto find_pixel=[&](int target_kind,int& out_x,int& out_y) -> bool {
+            if(target_kind==1 || target_kind==2) {
+                const int slot=(target_kind==2)?glass_ball_slot:0;
+                const Vec c=b_stbn.c[slot];
+                const int cx=int(std::lround(c.x/sfp+0.5f*sw-0.5f));
+                const int cy=int(std::lround(camera_screen_z(c)/sfp+0.5f*sh-0.5f));
+                const Ray r=camera_guide(camera_plane(cx+0.5f,cy+0.5f,sw,sh,sfp),2);
+                Hit h{};
+                if(intersect_primary(r,b_stbn,2,eps,far_t,h) && h.mat==Ball &&
+                   ((target_kind==2)==is_glass_ball(h.id))) {
+                    out_x=cx; out_y=cy; return true;
+                }
+                return false;
+            }
+            const Vec c=b_stbn.c[0];
+            const int bx=int(std::lround(c.x/sfp+0.5f*sw-0.5f));
+            const int by=int(std::lround(camera_screen_z(c)/sfp+0.5f*sh-0.5f));
+            for(int r_off=20;r_off<=120;r_off+=6) {
+                const int cand[4][2]={{bx+r_off,by},{bx-r_off,by},{bx,by+r_off},{bx,by-r_off}};
+                for(const auto& pt:cand) {
+                    const int px=pt[0], py=pt[1];
+                    if(px<8 || px>=sw-8 || py<8 || py>=sh-8) continue;
+                    const Ray r=camera_guide(camera_plane(px+0.5f,py+0.5f,sw,sh,sfp),2);
+                    Hit h{};
+                    if(intersect_primary(r,b_stbn,2,eps,far_t,h) && h.mat==Felt && h.normal.y==1) {
+                        out_x=px; out_y=py; return true;
+                    }
+                }
+            }
+            return false;
+        };
+        int sx[3]{}, sy[3]{};
+        for(int k=0;k<3;++k) {
+            if(!find_pixel(k,sx[k],sy[k])) {
+                std::fprintf(stderr,"STBN unbiasedness test failed to locate surface kind=%d.\n",k);
+                return 1;
+            }
+        }
+        constexpr int N_stbn=16384;
+        const char* kind_names[3]={"felt","ball","glass"};
+        for(int mode=0;mode<2;++mode) {
+            for(int k=0;k<3;++k) {
+                const int px=sx[k], py=sy[k];
+                const bool is_glass=(k==2);
+                const bool use_sobol=(is_glass && mode==0);
+                const PathControl pc=is_glass?PathControl{3,0,0}:PathControl{0,2,(k==0 && mode==1)?2:1};
+                double s0[3]={}, s1[3]={}, q0[3]={}, q1[3]={};
+                for(int i=0;i<N_stbn;++i) {
+                    const uint32_t sample_id=(mode==0)?uint32_t(i):0u;
+                    const uint16_t frame_id=(mode==0)?uint16_t(5u):uint16_t(i);
+                    const uint32_t base_k=hash32(0x63d83595u^uint32_t((mode*7+k)*65537+i));
+                    Rng r0{hash32(base_k^0x13579bdfu)};
+                    Rng r1{hash32(base_k^0x2468ace1u)};
+                    const FirstSample f0{sample_id,(mode==0)?0x51a7c3d9u:hash32(0x51a7c3d9u^uint32_t(i)),use_sobol,0};
+                    const FirstSample f1{sample_id,0x51a7c3d9u,use_sobol,1,uint16_t(px),uint16_t(py),frame_id};
+                    const Ray ray0=camera(px,py,sw,sh,2,sfp,r0,f0);
+                    const Ray ray1=camera(px,py,sw,sh,2,sfp,r1,f1);
+                    const Vec c0=trace_felt_pass<FeltPass::Full,2>(ray0,b_stbn,2,0.45f,r0,false,-1.f,{},sfp,f0,{},{},pc);
+                    const Vec c1=trace_felt_pass<FeltPass::Full,2>(ray1,b_stbn,2,0.45f,r1,false,-1.f,{},sfp,f1,{},{},pc);
+                    const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
+                    for(int ch=0;ch<3;++ch) {
+                        s0[ch]+=a0[ch]; q0[ch]+=double(a0[ch])*a0[ch];
+                        s1[ch]+=a1[ch]; q1[ch]+=double(a1[ch])*a1[ch];
+                    }
+                }
+                for(int ch=0;ch<3;++ch) {
+                    const double m0=s0[ch]/N_stbn, m1=s1[ch]/N_stbn;
+                    const double v0=std::max(0.0,q0[ch]/N_stbn-m0*m0);
+                    const double v1=std::max(0.0,q1[ch]/N_stbn-m1*m1);
+                    const double se=std::sqrt((v0+v1)/N_stbn)+1.e-5;
+                    if(std::fabs(m0-m1)>4.5*se) {
+                        std::fprintf(stderr,"STBN 16384-sample unbiasedness failed (mode=%d %s ch=%d): stbn0=%.6f stbn1=%.6f diff=%.6f > 4.5*se=%.6f\n",
+                                     mode,kind_names[k],ch,m0,m1,std::fabs(m0-m1),4.5*se);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    std::puts("STBN 32x32 Void-and-Cluster LUT, range/parity, and 16384-sample unbiasedness passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
     std::puts("Inline binary32 Cody-Waite sincos passed.");
