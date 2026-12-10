@@ -614,10 +614,10 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 const bool low_var=(mid==svgf_mesh_floor) || (mid==svgf_mesh_felt && unocc_cell) ||
                     (rt_adaptive>=2 && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
                 if(low_var) px_spp=1;
-                if(gb.is_glass && rt_glass_spp>px_spp) {
-                    px_spp=rt_glass_spp;
+                if(gb.is_glass && rt_glass_spp>0) {
+                    if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
                     px_sobol=!random_light;
-                    px_pc=PathControl{3,0,0};
+                    px_pc=PathControl{3,0,0,path_control.glass_split};
                 }
                 samples_total+=static_cast<std::uint64_t>(px_spp);
             }
@@ -941,7 +941,8 @@ struct BallStampRect { int x0, x1, y0, y1; };
 
 void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel* static_gbuf,
                       int w, int h, float footprint, const Balls& balls, int stage,
-                      BallStampRect prev_rects[16], bool& has_prev_rects) {
+                      BallStampRect prev_rects[16], bool& has_prev_rects,
+                      int glass_halo = 0) {
     using namespace acg_scene_detail;
     if (!has_prev_rects) {
 #if defined(_OPENMP) && !defined(__CUDACC__)
@@ -963,6 +964,7 @@ void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel
         }
     }
     const float inv_fp = 1.f / footprint;
+    bool glass_stamped[2] = {false, false};
     for (int slot = 0; slot < 16; ++slot) {
         const Vec c = balls.c[slot];
         const float r_surf = ball_surface_radius(slot, stage);
@@ -993,6 +995,43 @@ void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel
                 gp.mesh_id = static_cast<std::int16_t>(100 + slot);
                 gp.demodulate = 0u;
                 gp.is_glass = glass;
+                if (glass) glass_stamped[slot == amber_ball_slot ? 1 : 0] = true;
+            }
+        }
+    }
+    if (stage == 2 && glass_halo > 0) {
+        constexpr int glass_slots[2] = {glass_ball_slot, amber_ball_slot};
+        for (int k = 0; k < 2; ++k) {
+            if (!glass_stamped[k]) continue;
+            const int slot = glass_slots[k];
+            const Vec c = balls.c[slot];
+            const float r_surf = ball_surface_radius(slot, stage);
+            const float cx_px = c.x * inv_fp + 0.5f * float(w);
+            const float cy_px = camera_screen_z(c) * inv_fp + 0.5f * float(h);
+            const float r_halo = r_surf * inv_fp + float(glass_halo);
+            const float r_halo2 = r_halo * r_halo;
+            const int hx0 = std::max(0, int(std::floor(cx_px - r_halo - 1.f)));
+            const int hx1 = std::min(w - 1, int(std::ceil(cx_px + r_halo + 1.f)));
+            const int hy0 = std::max(0, int(std::floor(cy_px - r_halo - 1.f)));
+            const int hy1 = std::min(h - 1, int(std::ceil(cy_px + r_halo + 1.f)));
+            if (hx0 > hx1 || hy0 > hy1) continue;
+            if (prev_rects[slot].x0 > prev_rects[slot].x1 || prev_rects[slot].y0 > prev_rects[slot].y1) {
+                prev_rects[slot] = {hx0, hx1, hy0, hy1};
+            } else {
+                prev_rects[slot].x0 = std::min(prev_rects[slot].x0, hx0);
+                prev_rects[slot].x1 = std::max(prev_rects[slot].x1, hx1);
+                prev_rects[slot].y0 = std::min(prev_rects[slot].y0, hy0);
+                prev_rects[slot].y1 = std::max(prev_rects[slot].y1, hy1);
+            }
+            for (int y = hy0; y <= hy1; ++y) {
+                const float dy = (y + 0.5f) - cy_px;
+                const float dy2 = dy * dy;
+                if (dy2 > r_halo2) continue;
+                const size_t row = static_cast<size_t>(y) * w;
+                for (int x = hx0; x <= hx1; ++x) {
+                    const float dx = (x + 0.5f) - cx_px;
+                    if (dx * dx + dy2 <= r_halo2) gbuf[row + x].is_glass = 1u;
+                }
             }
         }
     }
@@ -1183,6 +1222,7 @@ int main(int argc, char** argv) try {
     int rt_adaptive=0;
 #ifndef __CUDACC__
     int rt_glass_spp=0;
+    int rt_glass_halo=0;
 #endif
     if(const char* sv=std::getenv("ACG_SVGF"))
         svgf_mode=integer(sv,0,2,"SVGF denoising mode");
@@ -1224,6 +1264,17 @@ int main(int argc, char** argv) try {
         rt_glass_spp=16;
     }
 #endif
+    if(const char* rtgh=std::getenv("ACG_RT_GLASS_HALO")) {
+        if(!rt_adaptive) throw std::runtime_error("ACG_RT_GLASS_HALO requires ACG_RT_ADAPTIVE=1|2");
+        const int parsed=integer(rtgh,0,2,"real-time glass halo pixels");
+#ifndef __CUDACC__
+        if(parsed>0 && rt_glass_spp<=0)
+            throw std::runtime_error("ACG_RT_GLASS_HALO requires ACG_RT_GLASS_SPP > 0");
+        rt_glass_halo=parsed;
+#else
+        (void)parsed;
+#endif
+    }
     if(svgf_mode) {
         if(stage!=2 || poses!=1 || filter_preview || sampling.far_rail_filter || std::getenv("ACG_FELT_CACHE"))
             throw std::runtime_error("ACG_SVGF requires single-pose stage 2 without preview/rail filters or felt cache");
@@ -1239,6 +1290,15 @@ int main(int argc, char** argv) try {
         sampling.path_control.primary_nee=integer(pnee,0,2,"primary NEE mode");
         if(sampling.path_control.primary_nee && stage!=2)
             throw std::runtime_error("ACG_PRIMARY_NEE requires stage 2");
+    }
+    if(const char* gsplit=std::getenv("ACG_GLASS_SPLIT")) {
+        sampling.path_control.glass_split=integer(gsplit,0,2,"glass Fresnel split mode");
+        if(sampling.path_control.glass_split && stage!=2)
+            throw std::runtime_error("ACG_GLASS_SPLIT requires stage 2");
+#ifdef ACG_NO_REFRACTION
+        if(sampling.path_control.glass_split)
+            throw std::runtime_error("ACG_GLASS_SPLIT requires refraction");
+#endif
     }
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
@@ -1644,6 +1704,8 @@ int main(int argc, char** argv) try {
     constexpr const char* backend = "cuda";
 #else
     constexpr double upload_ms=0;
+    const bool use_rt_adaptive = rt_adaptive && (spp > 1 || rt_glass_spp > 0);
+    const int active_glass_halo = (use_rt_adaptive && rt_glass_spp > 0) ? rt_glass_halo : 0;
     double gbuffer_ms=0.0;
     if(svgf_mode) {
         const auto gb_start=Clock::now();
@@ -1652,7 +1714,7 @@ int main(int argc, char** argv) try {
             svgf_have_static_gbuf=true;
         }
         stamp_svgf_balls(svgf_gbuf.data(),svgf_static_gbuf.data(),w,h,footprint,prepared[0],stage,
-                         svgf_prev_ball_rects,svgf_have_prev_ball_rects);
+                         svgf_prev_ball_rects,svgf_have_prev_ball_rects,active_glass_halo);
         gbuffer_ms=elapsed_ms(gb_start);
     }
     const auto render_start = Clock::now();
@@ -1729,7 +1791,6 @@ int main(int argc, char** argv) try {
     const bool simple_budget = !sampling.adaptive_tile_spp && !sampling.felt_preview_feather &&
         !sampling.local_spp && !sampling.background_spp && !sampling.rail_sobol &&
         !sampling.glass_spp && !sampling.bed_spp && !sampling.rail_spp;
-    const bool use_rt_adaptive = rt_adaptive && (spp > 1 || rt_glass_spp > spp);
     std::uint64_t t_hits=0, t_misses=0, t_stores=0;
     std::uint64_t rt_adapt_samples=0;
     const auto render_rows = [&](auto single_pose,auto fixed_stage,auto fixed_analytic) {
@@ -1912,7 +1973,8 @@ int main(int argc, char** argv) try {
         if(use_rt_adaptive && count>0)
             std::cerr << " rt_adaptive=" << rt_adaptive
                       << " avg_spp=" << std::setprecision(3) << (double(rt_adapt_samples)/double(count))
-                      << " rt_glass_spp=" << rt_glass_spp;
+                      << " rt_glass_spp=" << rt_glass_spp
+                      << " rt_glass_halo=" << active_glass_halo;
 #endif
         std::cerr << '\n';
     }

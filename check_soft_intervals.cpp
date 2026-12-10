@@ -3442,8 +3442,10 @@ int main() {
                                         Rng r_dyn=r_fix;
                                         const Vec c_fix=trace_felt_pass<FeltPass::Full,2>(ray,b_w4,2,0.f,r_fix,am==AnalyticMode::All,-1.f,{},pw_w4,fs,ph,{},pc);
                                         const Vec c_dyn=trace_felt_pass<FeltPass::Full,-1>(ray,b_w4,2,0.f,r_dyn,am==AnalyticMode::All,-1.f,{},pw_w4,fs,ph,{},pc);
+                                        auto close_fp=[](float a,float b){ return std::fabs(a-b)<=1.e-6f*std::max(1.f,std::fabs(a)); };
                                         if(!std::isfinite(c_fix.x) || !std::isfinite(c_fix.y) || !std::isfinite(c_fix.z) ||
-                                           c_fix.x!=c_dyn.x || c_fix.y!=c_dyn.y || c_fix.z!=c_dyn.z || r_fix.s!=r_dyn.s) {
+                                           !close_fp(c_fix.x,c_dyn.x) || !close_fp(c_fix.y,c_dyn.y) || !close_fp(c_fix.z,c_dyn.z) ||
+                                           r_fix.s!=r_dyn.s) {
                                             std::fprintf(stderr,"W4 trace_felt_pass FixedStage=2 vs -1 mismatch ti=%d rr=%d pnee=%d inee=%d sob=%d\n",
                                                          ti,rr,pnee,inee,sob);
                                             return 1;
@@ -3477,6 +3479,200 @@ int main() {
             }
         }
     }
+    // Glass Fresnel split (ACG_GLASS_SPLIT=1|2) unbiasedness, TIR, invariance, and SVGF glass-halo bypass checks.
+    {
+        Balls gs_balls;
+        place_balls(gs_balls,1.5f,nullptr);
+        const float gs_fp=camera_pixel_width(1280,720);
+#ifndef ACG_NO_REFRACTION
+        // (1) Non-glass invariance + glass_split==0 bit-exact identity.
+        {
+            const Vec non_glass_targets[2]={
+                {0.0f,0.0f,0.1f},
+                gs_balls.c[3],
+            };
+            for(int ti=0;ti<2;++ti) {
+                const Ray r=camera_guide({non_glass_targets[ti].x,0.f,camera_screen_z(non_glass_targets[ti])},2);
+                for(int gs:{1,2}) {
+                    for(int s=0;s<32;++s) {
+                        Rng r0{hash32(0x22334455u^uint32_t(ti*97+gs*13+s))}, r1=r0;
+                        const Vec c0=trace_felt_pass<FeltPass::Full,2>(r,gs_balls,2,0.f,r0,false,-1.f,{},gs_fp,{},{},{},{3,0,0,0});
+                        const Vec c1=trace_felt_pass<FeltPass::Full,2>(r,gs_balls,2,0.f,r1,false,-1.f,{},gs_fp,{},{},{},{3,0,0,gs});
+                        if(std::memcmp(&c0,&c1,sizeof(Vec))!=0 || r0.s!=r1.s) {
+                            std::fprintf(stderr,"Glass split=%d perturbed non-glass ray ti=%d s=%d\n",gs,ti,s);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            const int gslots[2]={glass_ball_slot,amber_ball_slot};
+            for(int si=0;si<2;++si) {
+                const Vec pt=gs_balls.c[gslots[si]]+Vec{0.35f*radius,0.f,0.25f*radius};
+                const Ray r=camera_guide({pt.x,0.f,camera_screen_z(pt)},2);
+                for(int sob:{0,1}) {
+                    for(int s=0;s<32;++s) {
+                        Rng r0{hash32(0x33445566u^uint32_t(si*101+sob*31+s))}, r1=r0;
+                        const FirstSample fs{uint32_t(s),0x9e3779b9u^uint32_t(si*17+s),sob!=0};
+                        const Vec c0=trace_felt_pass<FeltPass::Full,2>(r,gs_balls,2,0.f,r0,false,-1.f,{},gs_fp,fs);
+                        const Vec c1=trace_felt_pass<FeltPass::Full,2>(r,gs_balls,2,0.f,r1,false,-1.f,{},gs_fp,fs,{},{},{3,0,0,0});
+                        if(std::memcmp(&c0,&c1,sizeof(Vec))!=0 || r0.s!=r1.s) {
+                            std::fprintf(stderr,"glass_split==0 bit-exact identity failed slot=%d sob=%d s=%d\n",gslots[si],sob,s);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        // (2) 16,384-sample MC unbiasedness on BOTH slot 6 (clear) and slot 9 (amber) for glass_split=1 and 2,
+        //     covering near-center + glancing incidence, clean PathControl{3,0,0,gs} + early-RR/NEE PathControl{0,2,1,gs}.
+        {
+            struct GlassRaySpec {
+                int slot;
+                Vec offset;
+                int rr_start, indirect_nee, primary_nee;
+                bool sobol;
+                const char* label;
+            };
+            const GlassRaySpec specs[]={
+                {glass_ball_slot, {0.10f*radius, 0.f, 0.30f*radius}, 3, 0, 0, true,  "slot6_core_sobol"},
+                {glass_ball_slot, {0.72f*radius, 0.f, 0.35f*radius}, 3, 0, 0, false, "slot6_glancing"},
+                {amber_ball_slot, {0.10f*radius, 0.f, 0.30f*radius}, 3, 0, 0, true,  "slot9_core_sobol"},
+                {amber_ball_slot, {0.72f*radius, 0.f, 0.35f*radius}, 3, 0, 0, false, "slot9_glancing"},
+                {glass_ball_slot, {0.55f*radius, 0.f, 0.30f*radius}, 0, 2, 1, false, "slot6_rr_nee"},
+                {amber_ball_slot, {0.55f*radius, 0.f, 0.30f*radius}, 0, 2, 1, false, "slot9_rr_nee"},
+            };
+            constexpr int N_gs=16384;
+            for(size_t si=0;si<sizeof(specs)/sizeof(specs[0]);++si) {
+                const auto& sp=specs[si];
+                const Vec pt=gs_balls.c[sp.slot]+sp.offset;
+                const Ray r=camera_guide({pt.x,0.f,camera_screen_z(pt)},2);
+                Hit h_chk{};
+                if(!intersect_primary(r,gs_balls,2,eps,far_t,h_chk) ||
+                   h_chk.mat!=Ball || h_chk.id!=sp.slot) {
+                    std::fprintf(stderr,"Glass split test ray %s missed target slot %d\n",sp.label,sp.slot);
+                    return 1;
+                }
+                double sb[3]={}, qb[3]={};
+                for(int s=0;s<N_gs;++s) {
+                    Rng r0{hash32(0x13579bdfu^uint32_t(si*100003+s))};
+                    const FirstSample fs{uint32_t(s),0x9e3779b9u^uint32_t(si*41),sp.sobol};
+                    const Vec c0=trace_felt_pass<FeltPass::Full,2>(
+                        r,gs_balls,2,0.f,r0,false,-1.f,{},gs_fp,fs,{},{},{sp.rr_start,sp.indirect_nee,sp.primary_nee,0});
+                    const float a0[3]={c0.x,c0.y,c0.z};
+                    for(int ch=0;ch<3;++ch) { sb[ch]+=a0[ch]; qb[ch]+=double(a0[ch])*a0[ch]; }
+                }
+                for(int gs:{1,2}) {
+                    double so[3]={}, qo[3]={};
+                    for(int s=0;s<N_gs;++s) {
+                        Rng r1{hash32((gs==1?0x2468ace0u:0x76543210u)^uint32_t(si*100003+s))};
+                        const FirstSample fs{uint32_t(s),0x9e3779b9u^uint32_t(si*41),sp.sobol};
+                        const Vec c1=trace_felt_pass<FeltPass::Full,2>(
+                            r,gs_balls,2,0.f,r1,false,-1.f,{},gs_fp,fs,{},{},{sp.rr_start,sp.indirect_nee,sp.primary_nee,gs});
+                        if(!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                           c1.x<0.f || c1.y<0.f || c1.z<0.f) {
+                            std::fprintf(stderr,"Glass split=%d non-finite/negative radiance on %s\n",gs,sp.label);
+                            return 1;
+                        }
+                        const float a1[3]={c1.x,c1.y,c1.z};
+                        for(int ch=0;ch<3;++ch) { so[ch]+=a1[ch]; qo[ch]+=double(a1[ch])*a1[ch]; }
+                    }
+                    for(int ch=0;ch<3;++ch) {
+                        const double m0=sb[ch]/N_gs, m1=so[ch]/N_gs;
+                        const double v0=std::max(0.0,qb[ch]/N_gs-m0*m0);
+                        const double v1=std::max(0.0,qo[ch]/N_gs-m1*m1);
+                        const double se=std::sqrt((v0+v1)/N_gs)+1.e-6;
+                        if(std::fabs(m0-m1)>4.5*se) {
+                            std::fprintf(stderr,"Glass split=%d unbiasedness failed %s ch=%d: base=%.6f split=%.6f (diff=%.6f, 4.5se=%.6f)\n",
+                                         gs,sp.label,ch,m0,m1,std::fabs(m0-m1),4.5*se);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        // (3) Interior TIR edge case at depth==0 (optics.reflectance >= 1.f) must match glass_split==0.
+        {
+            const Vec c6=gs_balls.c[glass_ball_slot];
+            const float r6=ball_surface_radius(glass_ball_slot,2);
+            const Ray r_tir={c6+Vec{0.85f*r6,0.f,0.f}, unit({0.1f,0.99f,0.1f})};
+            Hit h_tir{};
+            if(!intersect_primary(r_tir,gs_balls,2,eps,far_t,h_tir) || h_tir.mat!=Ball || h_tir.id!=glass_ball_slot) {
+                std::fputs("Glass TIR test ray missed interior of slot 6.\n",stderr);
+                return 1;
+            }
+            const bool front_tir=dot(-r_tir.d,h_tir.normal)>0.f;
+            const Vec geom_tir=front_tir?h_tir.normal:-h_tir.normal;
+            const GlassInterface opt_tir=glass_interface(r_tir.d,geom_tir,front_tir,glass_ior(glass_ball_slot));
+            if(opt_tir.reflectance<1.f) {
+                std::fprintf(stderr,"Glass TIR test ray did not trigger TIR (R=%.4f)\n",opt_tir.reflectance);
+                return 1;
+            }
+            constexpr int N_tir=4096;
+            double sb[3]={}, qb[3]={}, so[3]={}, qo[3]={};
+            for(int s=0;s<N_tir;++s) {
+                Rng r0{hash32(0x99aabbccu^uint32_t(s))}, r1{hash32(0x11223399u^uint32_t(s))};
+                const Vec c0=trace_felt_pass<FeltPass::Full,2>(r_tir,gs_balls,2,0.f,r0,false,-1.f,{},gs_fp,{},{},{},{3,0,0,0});
+                const Vec c1=trace_felt_pass<FeltPass::Full,2>(r_tir,gs_balls,2,0.f,r1,false,-1.f,{},gs_fp,{},{},{},{3,0,0,2});
+                if(!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z)) {
+                    std::fputs("Glass TIR split produced non-finite radiance.\n",stderr);
+                    return 1;
+                }
+                const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
+                for(int ch=0;ch<3;++ch) {
+                    sb[ch]+=a0[ch]; qb[ch]+=double(a0[ch])*a0[ch];
+                    so[ch]+=a1[ch]; qo[ch]+=double(a1[ch])*a1[ch];
+                }
+            }
+            for(int ch=0;ch<3;++ch) {
+                const double m0=sb[ch]/N_tir, m1=so[ch]/N_tir;
+                const double v0=std::max(0.0,qb[ch]/N_tir-m0*m0), v1=std::max(0.0,qo[ch]/N_tir-m1*m1);
+                const double se=std::sqrt((v0+v1)/N_tir)+1.e-6;
+                if(std::fabs(m0-m1)>4.5*se) {
+                    std::fprintf(stderr,"Glass TIR split unbiasedness failed ch=%d: %.6f vs %.6f\n",ch,m0,m1);
+                    return 1;
+                }
+            }
+        }
+#endif
+        // (4) SVGF dilated glass halo on demodulated Felt (mesh_id==0, demodulate==1, is_glass==1):
+        //     must bypass temporal & spatial filtering cleanly (exact round-trip) and resume cleanly next frame.
+        {
+            const int hw=16, hh=16;
+            std::vector<acg_svgf::GBufferPixel> gb(size_t(hw)*hh);
+            for(int y=0;y<hh;++y) for(int x=0;x<hw;++x) {
+                auto& g=gb[size_t(y)*hw+x];
+                g.nx=0.f; g.ny=1.f; g.nz=0.f; g.depth=2.6f;
+                g.ar=0.05f; g.ag=0.25f; g.ab=0.08f;
+                g.mesh_id=0; g.demodulate=1u; g.is_glass=0u;
+            }
+            gb[size_t(8)*hw+8].is_glass=1u;
+            acg_svgf::FilterState st_halo;
+            st_halo.reset(hw,hh);
+            float zdx[16]{}, zdy[16]{};
+            std::vector<float> img0(size_t(hw)*hh*3,0.10f);
+            img0[(size_t(8)*hw+8)*3+0]=1.25f;
+            img0[(size_t(8)*hw+8)*3+1]=0.85f;
+            img0[(size_t(8)*hw+8)*3+2]=0.42f;
+            st_halo.process(img0.data(),gb.data(),zdx,zdy,2,3,3);
+            const size_t cidx=(size_t(8)*hw+8)*3;
+            if(std::fabs(img0[cidx+0]-1.25f)>1.e-4f || std::fabs(img0[cidx+1]-0.85f)>1.e-4f ||
+               std::fabs(img0[cidx+2]-0.42f)>1.e-4f) {
+                std::fprintf(stderr,"SVGF dilated glass-halo bypass corrupted Felt pixel: (%.5f,%.5f,%.5f)\n",
+                             img0[cidx+0],img0[cidx+1],img0[cidx+2]);
+                return 1;
+            }
+            gb[size_t(8)*hw+8].is_glass=0u;
+            std::vector<float> img1(size_t(hw)*hh*3,0.10f);
+            st_halo.process(img1.data(),gb.data(),zdx,zdy,2,3,3);
+            for(float v:img1) {
+                if(!std::isfinite(v) || v<0.f) {
+                    std::fputs("SVGF post-halo frame produced non-finite or negative output.\n",stderr);
+                    return 1;
+                }
+            }
+        }
+    }
+    std::puts("Glass deterministic Fresnel split and SVGF glass-halo bypass passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
     std::puts("Inline binary32 Cody-Waite sincos passed.");

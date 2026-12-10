@@ -3462,6 +3462,7 @@ struct PathControl {
     int rr_start=3;      // Depth where non-delta RR activates (0..3; default 3 = baseline).
     int indirect_nee=0;  // 0=full, 1=1-area+1-pt on depth>=1, 2=stochastic 1-light MIS on depth>=1.
     int primary_nee=0;   // 0=full (2 area + 1 pt), 1=1-area+1-pt on depth==0, 2=1-area + RR fill light (p=0.25).
+    int glass_split=0;   // 0=stochastic Fresnel, 1=depth==0 split, 2=depth==0 + depth==1 exit split on glass balls.
 };
 
 // Packed shading geometry passed by const& across trace -> lighting -> direct_sample
@@ -3954,6 +3955,103 @@ ACG_HD ACG_NOINLINE inline bool glass_bounce(Vec d,Vec n,bool entering,float ior
     weight=optics.eta*optics.eta;
     return true;
 }
+#ifndef ACG_NO_REFRACTION
+// Cold continuation for deterministic Fresnel reflection split on stage-2 glass balls
+// (depth==0 air->glass entry and optionally depth==1 glass->air exit).
+// Kept out-of-line so non-glass pixels in trace_felt_pass pay zero register spill.
+ACG_HD ACG_NOINLINE inline Vec trace_glass_reflection_branch(
+    Ray ray,Vec beta,float eta_scale,int start_depth,int max_hits,int init_medium,
+    const Balls &balls,float t,Rng rng,
+    bool analytic,float half_pixel,const PenumbraHint& secondary_penumbra,
+    const PathControl& control) {
+    constexpr int stage=2;
+    Vec out={},prev={};
+    float prev_pdf=0,prev_area_scale=float(area_samples);
+    bool delta=true;
+    int medium=init_medium;
+    const TemporalShadowAccess empty_temporal{};
+    for(int depth=start_depth;depth<max_hits;++depth) {
+        Hit hit; float t0=eps;
+        for(;;) {
+#if defined(ACG_GLASS_EXIT)
+            if(medium>=0 && intersect_glass_exit(ray,balls,medium,hit)) break;
+#endif
+            if(!intersect(ray,balls,stage,t0,far_t,hit)) return out;
+            if(hit.mat!=Grille || rng.next()<coverage(ray.o+ray.d*hit.t)) break;
+            t0=hit.t+eps;
+        }
+        const Vec p=ray.o+ray.d*hit.t,wo=-ray.d;
+        const float normal_cosine=dot(wo,hit.normal);
+        const bool front=normal_cosine>0;
+        const Vec geometric=front?hit.normal:-hit.normal;
+        if(medium>=0) beta=beta*glass_attenuation(medium,hit.t);
+        if(hit.mat==Lamp) {
+            if(front) {
+                float w=1;
+                if(!delta) {
+                    Vec d=p-prev; float d2=dot(d,d),lp=d2*sqrtf(d2)/(light_area*d.y);
+                    w=power_weight(prev_pdf,prev_area_scale*lp);
+                }
+                out=out+beta*emission()*w;
+            }
+            break;
+        }
+        Vec wi,next_origin;
+        if(hit.mat==Ball && is_glass_ball(hit.id)) {
+#ifdef ACG_SKIP_TERMINAL_GLASS
+            if(depth+1==max_hits) break;
+#endif
+            float w;
+            const float ior=glass_ior(hit.id);
+            const bool transmit=glass_bounce(ray.d,geometric,front,ior,rng.next(),wi,w);
+            if(transmit) {
+                medium=front?hit.id:-1;
+                beta=beta*w;
+                eta_scale/=w;
+            }
+            delta=true;
+            next_origin=p+geometric*(dot(wi,geometric)>0?eps:-eps);
+        } else {
+            const float footprint=half_pixel/hi(.20f,fabsf(normal_cosine));
+            const float ball_footprint=hit.mat==Ball?lo(.30f,footprint/radius):0.f;
+            Material m=material(hit,p,balls,t,stage,footprint,ball_footprint);
+            const Vec n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
+            const bool continue_path=depth+1<max_hits;
+            next_origin=p+geometric*eps;
+            const BrdfView view=prepare_brdf_view(m,n,wo);
+            float next_area_scale=float(area_samples);
+            const ShadePoint sp{p,n,wo,geometric,next_origin};
+            out=out+beta*lighting_sp(sp,m,view,balls,stage,rng,hit,
+                                     analytic,-1.f,continue_path,FirstSample{},
+                                     secondary_penumbra,empty_temporal,
+                                     control.indirect_nee,&next_area_scale);
+            if(!continue_path) break;
+            if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
+                const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+                const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+                const float q=clamp(peak(beta)*refl*eta_scale,.08f,.95f);
+                if(rng.next()>=q) break;
+                beta=beta*(1.f/q);
+            }
+            wi=sample_direction(n,wo,m.rough,view.specular_probability,rng,FirstSample{});
+            const float c=dot(n,wi);
+            if(c<=0 || dot(wi,geometric)<=0) break;
+#ifndef ACG_NO_FAST_HOTPATH
+            const BrdfEval ev=brdf_eval<true>(m,n,wo,wi,c,view);
+            Vec f=ev.f; prev_pdf=ev.pdf; if(prev_pdf<=0) break;
+#else
+            Vec f=brdf(m,n,wo,wi,c,view,prev_pdf); if(prev_pdf<=0) break;
+#endif
+            beta=beta*f*(c/prev_pdf); prev=p; prev_area_scale=next_area_scale; delta=false;
+        }
+        if(depth>=3) {
+            float q=clamp(peak(beta)*eta_scale,.08f,.95f); if(rng.next()>=q) break; beta=beta*(1/q);
+        }
+        ray={next_origin,wi};
+    }
+    return out;
+}
+#endif
 #ifndef ACG_MAX_HITS
 #define ACG_MAX_HITS 14
 #endif
@@ -4073,6 +4171,49 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
         }
         Vec wi,next_origin;
         if(ACG_UNLIKELY(stage==2 && hit.mat==Ball && is_glass_ball(hit.id))) {
+#ifndef ACG_NO_REFRACTION
+            if constexpr(HasGlassFirst) {
+                if(ACG_UNLIKELY(control.glass_split>=2 && depth==1 && medium==hit.id)) {
+#ifdef ACG_SKIP_TERMINAL_GLASS
+                    if(depth+1==max_hits) {
+                        rng.advance();
+                        break;
+                    }
+#endif
+                    const float ior=glass_ior(hit.id);
+                    const GlassInterface optics=glass_interface(ray.d,geometric,front,ior);
+                    float w=1.f;
+                    bool transmit=false;
+                    if(optics.reflectance>0.f && optics.reflectance<1.f && depth+1<max_hits) {
+                        const Vec wi_r=unit(ray.d+geometric*(2.f*optics.incident_cosine));
+                        const Vec orig_r=p+geometric*(dot(wi_r,geometric)>0.f?eps:-eps);
+                        const Rng rng_r={hash32(rng.s^0x85ebca6bu)};
+                        out=out+trace_glass_reflection_branch(
+                            {orig_r,wi_r},beta*optics.reflectance,eta_scale,depth+1,max_hits,medium,
+                            balls,t,rng_r,analytic,half_pixel,secondary_penumbra,control);
+                        wi=glass_transmission_direction(ray.d,geometric,optics);
+                        w=optics.eta*optics.eta;
+                        beta=beta*(1.f-optics.reflectance);
+                        transmit=true;
+                    } else if(optics.reflectance>=1.f) {
+                        wi=unit(ray.d+geometric*(2.f*optics.incident_cosine));
+                    } else {
+                        wi=glass_transmission_direction(ray.d,geometric,optics);
+                        w=optics.eta*optics.eta;
+                        transmit=true;
+                    }
+                    if(transmit) {
+                        medium=front?hit.id:-1;
+                        beta=beta*w;
+                        eta_scale/=w;
+                    }
+                    next_origin=p+geometric*(dot(wi,geometric)>0?eps:-eps);
+                    delta=true;
+                    ray={next_origin,wi};
+                    continue;
+                }
+            }
+#endif
             if(!trace_bounce_glass_step(ray,p,geometric,front,hit.id,depth,max_hits,
                                         primary_felt,HasGlassFirst?glass_first:FirstSample{},
                                         rng,beta,eta_scale,medium,wi,next_origin))
@@ -4171,20 +4312,50 @@ ACG_HD ACG_NOINLINE inline Vec trace_primary_glass(Ray ray,Vec p,Vec geometric,b
         return {};
     }
 #endif
-    Vec wi, beta=grey(1);
+    Vec init_out={}, wi, beta=grey(1);
     float eta_scale=1.f;
     int medium=-1;
+    const float half_pixel=hi(.5f*pixel_width,.0015f);
 #ifdef ACG_NO_REFRACTION
     wi=ray.d-geometric*(2*dot(ray.d,geometric));
 #else
-    float w;
+    float w=1.f;
     const float ior=glass_ior(hit_id);
-    float choice;
-    if(first.sobol) {
-        rng.advance();
-        choice=primary_sobol(first,Lobe);
-    } else choice=rng.next();
-    if(glass_bounce(ray.d,geometric,front,ior,choice,wi,w)) {
+    bool transmit=false;
+    if(ACG_UNLIKELY(control.glass_split>0)) {
+        const GlassInterface optics=glass_interface(ray.d,geometric,front,ior);
+        if(optics.reflectance>0.f && optics.reflectance<1.f && 1<max_hits) {
+            const Vec wi_r=unit(ray.d+geometric*(2.f*optics.incident_cosine));
+            const Vec orig_r=p+geometric*(dot(wi_r,geometric)>0.f?eps:-eps);
+            const Rng rng_r={hash32(rng.s^0x9e3779b9u)};
+#if !defined(__CUDACC__) && !defined(__CUDA__)
+            const PenumbraHint& sec_pen=k_secondary_penumbra[static_cast<int>(penumbra_mode)&3];
+#else
+            const PenumbraHint sec_pen{penumbra_mode};
+#endif
+            init_out=trace_glass_reflection_branch(
+                {orig_r,wi_r},beta*optics.reflectance,eta_scale,1,max_hits,medium,
+                balls,t,rng_r,analytic,half_pixel,sec_pen,control);
+            wi=glass_transmission_direction(ray.d,geometric,optics);
+            w=optics.eta*optics.eta;
+            beta=beta*(1.f-optics.reflectance);
+            transmit=true;
+        } else if(optics.reflectance>=1.f) {
+            wi=unit(ray.d+geometric*(2.f*optics.incident_cosine));
+        } else {
+            wi=glass_transmission_direction(ray.d,geometric,optics);
+            w=optics.eta*optics.eta;
+            transmit=true;
+        }
+    } else {
+        float choice;
+        if(first.sobol) {
+            rng.advance();
+            choice=primary_sobol(first,Lobe);
+        } else choice=rng.next();
+        transmit=glass_bounce(ray.d,geometric,front,ior,choice,wi,w);
+    }
+    if(transmit) {
         medium=front?hit_id:-1;
         beta=beta*w;
         eta_scale/=w;
@@ -4192,9 +4363,9 @@ ACG_HD ACG_NOINLINE inline Vec trace_primary_glass(Ray ray,Vec p,Vec geometric,b
 #endif
     const Vec next_origin=p+geometric*(dot(wi,geometric)>0?eps:-eps);
     return trace_bounce_loop<FixedStage,true>(
-        {next_origin,wi},{},beta,{},0.f,float(area_samples),eta_scale,
+        {next_origin,wi},init_out,beta,{},0.f,float(area_samples),eta_scale,
         medium,max_hits,true,false,first,
-        balls,stage,t,rng,analytic,hi(.5f*pixel_width,.0015f),penumbra_mode,control);
+        balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control);
 }
 #endif
 
@@ -4379,7 +4550,31 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                 transmit=true;
             } else
 #endif
-            {
+            if(Pass==FeltPass::Full &&
+               ACG_UNLIKELY(control.glass_split>0 &&
+                            (depth==0 || (control.glass_split>=2 && depth==1 && medium==hit.id)))) {
+                const GlassInterface optics=glass_interface(ray.d,geometric,front,ior);
+                if(optics.reflectance>0.f && optics.reflectance<1.f && depth+1<max_hits) {
+                    const Vec wi_r=unit(ray.d+geometric*(2.f*optics.incident_cosine));
+                    const Vec orig_r=p+geometric*(dot(wi_r,geometric)>0.f?eps:-eps);
+                    const Rng rng_r={hash32(rng.s^(depth==0?0x9e3779b9u:0x85ebca6bu))};
+                    out=out+trace_glass_reflection_branch(
+                        {orig_r,wi_r},beta*optics.reflectance,eta_scale,depth+1,max_hits,medium,
+                        balls,t,rng_r,analytic,hi(.5f*pixel_width,.0015f),secondary_penumbra,control);
+                    wi=glass_transmission_direction(ray.d,geometric,optics);
+                    w=optics.eta*optics.eta;
+                    beta=beta*(1.f-optics.reflectance);
+                    transmit=true;
+                } else if(optics.reflectance>=1.f) {
+                    wi=unit(ray.d+geometric*(2.f*optics.incident_cosine));
+                    w=1.f;
+                    transmit=false;
+                } else {
+                    wi=glass_transmission_direction(ray.d,geometric,optics);
+                    w=optics.eta*optics.eta;
+                    transmit=true;
+                }
+            } else {
                 float choice;
                 // These dimensions are unused before direct camera glass interfaces.
                 if(first.sobol && (depth==0 || (depth==1 && medium==hit.id))) {
