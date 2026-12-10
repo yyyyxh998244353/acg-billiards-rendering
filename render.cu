@@ -84,6 +84,7 @@ struct Sampling {
     acg_scene_detail::PenumbraGridView penumbra{};
     const int* adaptive_tile_spp=nullptr;
     int adaptive_tile_px=16, adaptive_tx=0;
+    acg_scene_detail::PathControl path_control{};
 };
 
 RENDER_HD constexpr bool in_rail_budget_band(float abs_x,float abs_z) {
@@ -556,7 +557,8 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         }
         const bool use_analytic=(FixedAnalytic==0)?false:(sampling.penumbra.mode!=AnalyticMode::Off);
         const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
-            ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,temporal_access);
+            ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,temporal_access,
+            sampling.path_control);
         r += v.x; g += v.y; b += v.z;
     }
     const float inv = 1.0f / spp;
@@ -598,7 +600,8 @@ __global__ void pilot_pixel_stats(float2* out_stats,size_t count,int w,int h,flo
             const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sampling.primary_sobol};
             const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
             const Vec v=trace_felt_pass<FeltPass::Full,2>(
-                ray,device_balls[0],stage,0.f,rng,sampling.penumbra.mode!=AnalyticMode::Off,cache?cache[i]:-1.f,{},footprint,light,penumbra_hint);
+                ray,device_balls[0],stage,0.f,rng,sampling.penumbra.mode!=AnalyticMode::Off,cache?cache[i]:-1.f,{},
+                footprint,light,penumbra_hint,{},sampling.path_control);
             const float dr=cuda_linear_to_display_unit(v.x);
             const float dg=cuda_linear_to_display_unit(v.y);
             const float db=cuda_linear_to_display_unit(v.z);
@@ -1095,6 +1098,13 @@ int main(int argc, char** argv) try {
         if(stage!=2 || poses!=1 || filter_preview || sampling.far_rail_filter || std::getenv("ACG_FELT_CACHE"))
             throw std::runtime_error("ACG_SVGF requires single-pose stage 2 without preview/rail filters or felt cache");
     }
+    if(const char* rr=std::getenv("ACG_RR_START"))
+        sampling.path_control.rr_start=integer(rr,0,3,"Russian roulette start depth");
+    if(const char* inee=std::getenv("ACG_INDIRECT_NEE")) {
+        sampling.path_control.indirect_nee=integer(inee,0,2,"indirect NEE mode");
+        if(sampling.path_control.indirect_nee && stage!=2)
+            throw std::runtime_error("ACG_INDIRECT_NEE requires stage 2");
+    }
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
     if(felt_local && !felt_setting) throw std::runtime_error("ACG_FELT_LOCAL_SPP requires ACG_FELT_CACHE");
@@ -1534,7 +1544,8 @@ int main(int argc, char** argv) try {
                         const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sampling.primary_sobol};
                         const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
                         const Vec v=trace_felt_pass<FeltPass::Full,2>(
-                            ray,prepared[0],stage,0.f,rng,analytic_mode!=AnalyticMode::Off,cached_v,{},footprint,light,penumbra_hint);
+                            ray,prepared[0],stage,0.f,rng,analytic_mode!=AnalyticMode::Off,cached_v,{},footprint,
+                            light,penumbra_hint,{},sampling.path_control);
                         const float dr=acg_adaptive::linear_to_display_unit(v.x);
                         const float dg=acg_adaptive::linear_to_display_unit(v.y);
                         const float db=acg_adaptive::linear_to_display_unit(v.z);

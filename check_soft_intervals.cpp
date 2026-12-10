@@ -2004,6 +2004,50 @@ int main() {
                 return 1;
             }
         }
+        // Monte Carlo unbiasedness test for early Russian roulette (ACG_RR_START=1)
+        // and indirect single-light MIS (ACG_INDIRECT_NEE=2) across diffuse felt, glossy ball, and glass ball.
+        {
+            Balls mc_balls;
+            place_balls(mc_balls,1.5f,nullptr);
+            const float mc_fp=camera_pixel_width(640,360);
+            const Vec targets[3]={
+                {0.0f,0.0f,0.1f},                             // diffuse felt
+                mc_balls.c[3],                                // glossy ball
+                mc_balls.c[glass_ball_slot],                  // refractive glass ball
+            };
+            constexpr int N_mc=16384;
+            for(int ti=0;ti<3;++ti) {
+                const Vec pt=targets[ti];
+                const float sx=pt.x;
+                const float sz=camera_screen_z(pt);
+                const Ray r=camera_guide({sx,0.f,sz},2);
+                double sum_base[3]={}, sum_opt[3]={}, sq_base[3]={}, sq_opt[3]={};
+                for(int s=0;s<N_mc;++s) {
+                    Rng r0{hash32(0x1234567u^uint32_t(ti*100003+s))};
+                    Rng r1{hash32(0x89abcdeu^uint32_t(ti*100003+s))};
+                    const Vec c0=trace_felt_pass<FeltPass::Full,2>(
+                        r,mc_balls,2,0.f,r0,false,-1.f,{},mc_fp,{},{},{},{3,0});
+                    const Vec c1=trace_felt_pass<FeltPass::Full,2>(
+                        r,mc_balls,2,0.f,r1,false,-1.f,{},mc_fp,{},{},{},{1,2});
+                    const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
+                    for(int ch=0;ch<3;++ch) {
+                        sum_base[ch]+=a0[ch]; sq_base[ch]+=double(a0[ch])*a0[ch];
+                        sum_opt[ch]+=a1[ch];  sq_opt[ch]+=double(a1[ch])*a1[ch];
+                    }
+                }
+                for(int ch=0;ch<3;++ch) {
+                    const double m0=sum_base[ch]/N_mc, m1=sum_opt[ch]/N_mc;
+                    const double v0=std::max(0.0,sq_base[ch]/N_mc-m0*m0);
+                    const double v1=std::max(0.0,sq_opt[ch]/N_mc-m1*m1);
+                    const double se=std::sqrt((v0+v1)/N_mc)+1.e-6;
+                    if(std::fabs(m0-m1)>4.5*se) {
+                        std::fprintf(stderr,"Unbiasedness check failed target=%d ch=%d: base=%.6f opt=%.6f (diff=%.6f, 4.5se=%.6f)\n",
+                                     ti,ch,m0,m1,std::fabs(m0-m1),4.5*se);
+                        return 1;
+                    }
+                }
+            }
+        }
         for(const Ray& r:corner_rays) {
             for(int stage=0;stage<=2;++stage) {
                 for(float t0:{eps, 0.5f, 15.f}) {

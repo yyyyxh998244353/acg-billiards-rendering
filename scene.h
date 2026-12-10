@@ -2448,11 +2448,17 @@ ACG_HD ACG_NOINLINE inline float temporal_light_visibility(Vec p,Vec org,Vec sou
     return vis;
 }
 
+struct PathControl {
+    int rr_start=3;      // Depth where non-delta RR activates (0..3; default 3 = baseline).
+    int indirect_nee=0;  // 0=full, 1=1-area+1-pt on depth>=1, 2=stochastic 1-light MIS on depth>=1.
+};
+
 template<FeltPass Pass=FeltPass::Full,bool Area=false>
 ACG_HD inline Vec direct_sample_typed(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intensity,
                                       const Material& m,const BrdfView& view,const Balls &balls,int stage,
                                       float cached,bool compete,Vec geometric={},
-                                      const TemporalShadowAccess* temporal=nullptr,int temporal_light_idx=0) {
+                                      const TemporalShadowAccess* temporal=nullptr,int temporal_light_idx=0,
+                                      float nee_pdf_scale=float(area_samples)) {
 #ifndef ACG_NO_FAST_HOTPATH
     const Vec delta=source-p;
     const float nd=dot(n,delta);
@@ -2478,8 +2484,7 @@ ACG_HD inline Vec direct_sample_typed(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec 
 #ifndef ACG_NO_FAST_HOTPATH
     const float inv_d2=inv_dist*inv_dist;
     if constexpr (!Area) return f*intensity*(vis*c*inv_d2); // radiant intensity, inverse square
-    constexpr float area_over_samples=light_area/float(area_samples);
-    const float inv_lp_scaled=wi.y*inv_d2*area_over_samples;
+    const float inv_lp_scaled=wi.y*inv_d2*(light_area/nee_pdf_scale);
     float weight=1.f;
     if(compete) {
         const float u=pdf*inv_lp_scaled;
@@ -2489,7 +2494,7 @@ ACG_HD inline Vec direct_sample_typed(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec 
 #else
     if constexpr (!Area) return f*intensity*(vis*c/d2); // radiant intensity, inverse square
     float lp=d2/(wi.y*light_area);
-    return area_brdf<Pass>(f,m)*intensity*(vis*c*(compete?power_weight(area_samples*lp,pdf):1.f)/(lp*area_samples));
+    return area_brdf<Pass>(f,m)*intensity*(vis*c*(compete?power_weight(nee_pdf_scale*lp,pdf):1.f)/(lp*nee_pdf_scale));
 #endif
 }
 
@@ -2549,10 +2554,45 @@ ACG_HD inline Vec first_light_r2(FirstSample first) {
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& view,const Balls &balls,int stage,
                            Rng &rng,const Hit& hit,Vec geometric,Vec origin,bool analytic,float cached,bool compete,
-                           FirstSample first={},const PenumbraHint& penumbra={},const TemporalShadowAccess& temporal={}) {
+                           FirstSample first={},const PenumbraHint& penumbra={},const TemporalShadowAccess& temporal={},
+                           int indirect_nee=0,float* out_nee_scale=nullptr) {
     // Stage 2 uses a large key over the table and a weak fill. Stage 0/1
     // retain the unmodified point-light diagnostic.
     Vec I=stage==2?Vec{.36f,.326f,.304f}:Vec{8.05f,7.35f,6.37f};
+    if(out_nee_scale) *out_nee_scale=float(area_samples);
+    if constexpr (Pass==FeltPass::Full) {
+        if(indirect_nee>0 && stage==2 && first.sample==~0u && !analytic &&
+           penumbra.mode!=AnalyticMode::All && !temporal.packed_sample) {
+            if(indirect_nee>=2) {
+                if(p.y<light_y) {
+                    constexpr float p_area=.80f;
+                    if(out_nee_scale) *out_nee_scale=p_area;
+                    if(rng.next()<p_area) {
+                        const float u=rng.next(), v=rng.next();
+                        const Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
+                        return direct_sample_typed<Pass,true>(p,n,wo,origin,q,emission(),m,view,balls,stage,
+                                                              -1.f,compete,geometric,nullptr,1,p_area);
+                    }
+                    return direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I*(1.f/(1.f-p_area)),
+                                                           m,view,balls,stage,cached,false,geometric,nullptr,0);
+                }
+                // Above the downward-facing area lamp, only the point fill light is reachable.
+                return direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I,m,view,balls,stage,
+                                                       cached,false,geometric,nullptr,0);
+            }
+            // indirect_nee == 1: point light + single unbiased area-light sample.
+            Vec out_ind=direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I,m,view,balls,stage,
+                                                        cached,false,geometric,nullptr,0);
+            if(p.y<light_y) {
+                if(out_nee_scale) *out_nee_scale=1.f;
+                const float u=rng.next(), v=rng.next();
+                const Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
+                out_ind=out_ind+direct_sample_typed<Pass,true>(p,n,wo,origin,q,emission(),m,view,balls,stage,
+                                                               -1.f,compete,geometric,nullptr,1,1.f);
+            }
+            return out_ind;
+        }
+    }
     const TemporalShadowAccess* const tptr=(Pass==FeltPass::Full && temporal.packed_sample && temporal.state &&
         temporal.state->active && stage==2 && hit.mat==Felt && hit.normal.y==1 &&
         geometric.x==0 && geometric.y==1 && geometric.z==0 && fabsf(p.y)<=.25f*eps) ? &temporal : nullptr;
@@ -2672,10 +2712,12 @@ ACG_HD inline bool glass_bounce(Vec d,Vec n,bool entering,float ior,float choice
 template<FeltPass Pass,int FixedStage=-1>
 ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage,float t,Rng &rng,
                                   bool analytic=false,float cached=-1,Vec irradiance={},float pixel_width=0,
-                                  FirstSample first={},PenumbraHint penumbra={},TemporalShadowAccess temporal={}) {
+                                  FirstSample first={},PenumbraHint penumbra={},TemporalShadowAccess temporal={},
+                                  PathControl control={}) {
     const int stage=FixedStage<0?requested_stage:FixedStage;
     Vec out={},beta=grey(1),prev={};
     float prev_pdf=0,eta_scale=1;
+    float prev_area_scale=float(area_samples);
     bool delta=true;
     int medium=-1;
 #ifndef ACG_MAX_HITS
@@ -2733,7 +2775,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                 float w=1;
                 if(!delta) {
                     Vec d=p-prev; float d2=dot(d,d),lp=d2*sqrtf(d2)/(light_area*d.y);
-                    w=power_weight(prev_pdf,area_samples*lp);
+                    w=power_weight(prev_pdf,prev_area_scale*lp);
                 }
                 out=out+beta*emission()*w;
             }
@@ -2821,6 +2863,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             // Until the first non-delta bounce, the emitter dimensions are unused.
             use_emitter_sample=use_emitter_sample || (first.sobol && prev_pdf==0.f);
 #endif
+            float next_area_scale=float(area_samples);
             if(felt)
                 out=out+lighting<Pass>(p,n,wo,m,view,balls,stage,rng,hit,geometric,next_origin,
                                        false,-1.f,continue_path,first);
@@ -2830,7 +2873,8 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                 out=out+beta*lighting(p,n,wo,m,view,balls,stage,rng,hit,geometric,next_origin,
                                       analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
                                       depth==0?penumbra:secondary_penumbra,
-                                      depth==0?temporal:empty_temporal);
+                                      depth==0?temporal:empty_temporal,
+                                      depth>0?control.indirect_nee:0,&next_area_scale);
             }
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
@@ -2842,9 +2886,9 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             // Keep the same sampling PDF and both sides of the emitter MIS
             // partition for the basis and signed residual.
             if(felt) f=area_brdf<Pass>(f,m);
-            beta=beta*f*(c/prev_pdf); prev=p; delta=false;
+            beta=beta*f*(c/prev_pdf); prev=p; prev_area_scale=next_area_scale; delta=false;
         }
-        if(depth>=3) {
+        if(depth>=3 || (depth>=control.rr_start && !delta && medium<0)) {
             float q=clamp(peak(beta)*eta_scale,.08f,.95f); if(rng.next()>=q) break; beta=beta*(1/q);
         }
         ray={next_origin,wi};
