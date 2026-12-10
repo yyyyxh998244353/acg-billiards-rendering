@@ -103,8 +103,7 @@ inline SinCos eval_sincos_quadrant(float x, int q) {
     const float cv = (q & 1) ? -s : c;
     return (q & 2) ? SinCos{-sv, -cv} : SinCos{sv, cv};
 }
-inline SinCos fast_sincos_rad(float phase) {
-    if (fabsf(phase) > 16384.f) return {sinf(phase), cosf(phase)};
+inline SinCos fast_sincos_rad_bounded(float phase) {
     // 3-step Cody-Waite reduction modulo pi/2, exact to < 0.5 ULP up to |phase| = 16384.
     const float y = phase * 0.63661977236758134f;
     const int q = static_cast<int>(y + (y >= 0.f ? 0.5f : -0.5f));
@@ -114,6 +113,13 @@ inline SinCos fast_sincos_rad(float phase) {
     constexpr float pi2_lo  = 7.549789948768648e-8f;
     const float x = ((phase - kf * pi2_hi) - kf * pi2_mid) - kf * pi2_lo;
     return eval_sincos_quadrant(x, q);
+}
+inline float fast_sin_rad_bounded(float phase) {
+    return fast_sincos_rad_bounded(phase).s;
+}
+inline SinCos fast_sincos_rad(float phase) {
+    if (fabsf(phase) > 16384.f) return {sinf(phase), cosf(phase)};
+    return fast_sincos_rad_bounded(phase);
 }
 inline float fast_sin_rad(float phase) {
     return fast_sincos_rad(phase).s;
@@ -793,25 +799,31 @@ inline bool packed_ball_ray(Ray r) {
            fabsf(r.d.x)<=1.001f && fabsf(r.d.y)<=1.001f && fabsf(r.d.z)<=1.001f;
 }
 
-inline uint32_t packed_ball_candidates(const PackedBalls& packed,Ray r) {
-    const float32x4_t dy=vdupq_n_f32(radius-r.o.y);
+inline uint32_t packed_ball_candidates(const PackedBalls& packed,Ray r,float t0,float t1) {
+    const float dy_s=radius-r.o.y;
+    const float32x4_t dy=vdupq_n_f32(dy_s);
+    const float32x4_t dy_rdy=vdupq_n_f32(dy_s*r.d.y);
     const float32x4_t ox=vdupq_n_f32(r.o.x), oz=vdupq_n_f32(r.o.z);
     // Each center-to-origin component is at most 12 m, and direction components
     // are at most 1.001. The 1 mm margin covers FMA round-off in the filter.
     // The original sphere test resolves hits and their distances.
     constexpr float padded=radius+.001f;
     const float32x4_t limit=vdupq_n_f32(padded*padded);
+    const float32x4_t min_proj=vdupq_n_f32(t0-padded);
+    const float32x4_t max_proj=vdupq_n_f32(t1+padded);
     const uint32x4_t lane_bits={1,2,4,8};
     uint32_t slots=0;
     for(int i=0;i<16;i+=4) {
         const float32x4_t dx=vsubq_f32(vld1q_f32(packed.x+i),ox);
         const float32x4_t dz=vsubq_f32(vld1q_f32(packed.z+i),oz);
-        const float32x4_t proj=vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(dx,r.d.x),dy,r.d.y),dz,r.d.z);
+        const float32x4_t proj=vfmaq_n_f32(vfmaq_n_f32(dy_rdy,dx,r.d.x),dz,r.d.z);
         const float32x4_t px=vfmsq_n_f32(dx,proj,r.d.x);
         const float32x4_t py=vfmsq_n_f32(dy,proj,r.d.y);
         const float32x4_t pz=vfmsq_n_f32(dz,proj,r.d.z);
         const float32x4_t dist2=vfmaq_f32(vfmaq_f32(vmulq_f32(px,px),py,py),pz,pz);
-        slots|=vaddvq_u32(vandq_u32(vcleq_f32(dist2,limit),lane_bits))<<i;
+        const uint32x4_t in_range=vandq_u32(vcgeq_f32(proj,min_proj),vcleq_f32(proj,max_proj));
+        const uint32x4_t hit=vandq_u32(vcleq_f32(dist2,limit),in_range);
+        slots|=vaddvq_u32(vandq_u32(hit,lane_bits))<<i;
     }
     return slots;
 }
@@ -1272,9 +1284,9 @@ ACG_HD inline void intersect_balls(Ray r,Vec inv,const Balls &balls,int stage,fl
                                        );
     } else if(overlaps(balls.box,r,inv,t0,h.t)) {
 #ifdef ACG_PACKED_ROOM
-        if(balls.packed && (Overhead || packed_ball_ray(r))) {
+        if(balls.packed && (Overhead || (packed_ball_ray(r) && !isnan(t0) && !isnan(h.t)))) {
             const uint32_t candidates=Overhead?packed_overhead_candidates(*balls.packed,r,inv.y):
-                                               packed_ball_candidates(*balls.packed,r);
+                                               packed_ball_candidates(*balls.packed,r,t0,h.t);
             for(uint32_t slots=candidates;slots;slots&=slots-1)
                 intersect_ball_slot<NeedNormal>(balls,r,__builtin_ctz(slots),stage,t0,h);
         } else
@@ -1301,8 +1313,8 @@ ACG_HD inline bool any_hit_balls(Ray r,Vec inv,const Balls &balls,int stage,floa
     }
     if(!overlaps(balls.box,r,inv,t0,limit)) return false;
 #ifdef ACG_PACKED_ROOM
-    if(balls.packed && packed_ball_ray(r)) {
-        for(uint32_t slots=packed_ball_candidates(*balls.packed,r);slots;slots&=slots-1) {
+    if(balls.packed && packed_ball_ray(r) && !isnan(t0) && !isnan(limit)) {
+        for(uint32_t slots=packed_ball_candidates(*balls.packed,r,t0,limit);slots;slots&=slots-1) {
             const int i=__builtin_ctz(slots);
 #ifdef ACG_COUNT_TRAVERSAL
             ++ball_counters.spheres;
@@ -1670,11 +1682,24 @@ ACG_HD inline Relief relief_wave(Vec p,Vec frequency,float footprint,float depth
     return {band*sc.s,frequency*(band*depth*sc.c)};
 }
 
+ACG_HD inline Relief relief_wave_bounded(Vec p,Vec frequency,float footprint,float depth,Vec normal={}) {
+    const Vec tangent=frequency-normal*dot(frequency,normal);
+    const float band=texture_band((fabsf(tangent.x)+fabsf(tangent.y)+fabsf(tangent.z))*footprint);
+    if(band==0) return {};
+    const float phase=dot(p,frequency);
+#if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
+    const SinCos sc=fast_sincos_rad_bounded(phase);
+#else
+    const SinCos sc=fast_sincos_rad(phase);
+#endif
+    return {band*sc.s,frequency*(band*depth*sc.c)};
+}
+
 ACG_HD inline Relief cloth_weave(Vec p,bool end,float footprint,Vec normal={0,1,0}) {
     const Vec yarn=end?Vec{p.z,p.y,p.x}:p;
     const Vec yarn_normal=end?Vec{normal.z,normal.y,normal.x}:normal;
-    const Relief warp=relief_wave(yarn,{495,240,188},footprint,.00032f,yarn_normal);
-    const Relief weft=relief_wave(yarn,{171,260,-540},footprint,.00024f,yarn_normal);
+    const Relief warp=relief_wave_bounded(yarn,{495,240,188},footprint,.00032f,yarn_normal);
+    const Relief weft=relief_wave_bounded(yarn,{171,260,-540},footprint,.00024f,yarn_normal);
     const Vec slope=warp.gradient+weft.gradient;
     return {.62f*warp.height+.38f*weft.height,end?Vec{slope.z,slope.y,slope.x}:slope};
 }
@@ -1931,7 +1956,11 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
             const bool cushion=h.mat==CushionCloth;
             const bool end=cushion && h.id==CushionZ;
             const Relief weave=cloth_weave(p,end,footprint,h.normal);
+#if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
+            const float nap=.035f*fast_sin_rad_bounded(39*p.x+17*p.z+.8f*fast_sin_rad_bounded(12*p.z));
+#else
             const float nap=.035f*fast_sin_rad(39*p.x+17*p.z+.8f*fast_sin_rad(12*p.z));
+#endif
             const float tone=.94f+nap+(cushion?.15f:.16f)*weave.height;
             const float across=end?fabsf(p.x)-table_nose_x:fabsf(p.z)-table_nose_z;
             const float binding=cushion?1-.16f*hi(0,1-fabsf(across-featherstrip)/.002f):1;
@@ -1942,11 +1971,11 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
             float z=fabsf(h.normal.x)>.5f?p.z:p.x;
             bool molding=fabsf(p.y-.12f)<.022f || (p.y<.12f && fract(z/.46f)<.048f);
             Vec c=p.y>.142f?Vec{.32f,.364f,.351f}:(molding?Vec{.081f,.105f,.094f}:Vec{.124f,.151f,.137f});
-            const Relief paint=relief_wave(p,{485,450,310},footprint,.00010f);
+            const Relief paint=relief_wave_bounded(p,{485,450,310},footprint,.00010f);
             return varnish(c*(.99f+.05f*paint.height),.74f+.075f*paint.height,paint.gradient);
         }
         case Ceiling: {
-            const Relief plaster=relief_wave(p,{390,0,575},footprint,.00007f);
+            const Relief plaster=relief_wave_bounded(p,{390,0,575},footprint,.00007f);
             return varnish(Vec{.67f,.65f,.594f}*(.99f+.025f*plaster.height),.83f,plaster.gradient);
         }
         case Ball:
@@ -1975,8 +2004,16 @@ struct Frame { Vec x,y,z; };
 ACG_HD inline Frame frame(Vec z) {
     // Expand both cross products using the zero component of the tangent.
     if(fabsf(z.y)<.92f) {
+        if(z.y==0.f) {
+            const Vec x={z.z,0,-z.x};
+            return {x,{0,z.z*x.x-z.x*x.z,0},z};
+        }
         const Vec x=unit({z.z,0,-z.x});
         return {x,{z.y*x.z,z.z*x.x-z.x*x.z,-z.y*x.x},z};
+    }
+    if(z.z==0.f) {
+        const Vec x={-z.y,z.x,0};
+        return {x,{0,0,z.x*x.y-z.y*x.x},z};
     }
     const Vec x=unit({-z.y,z.x,0});
     return {x,{-z.z*x.y,z.z*x.x,z.x*x.y-z.y*x.x},z};
@@ -2387,54 +2424,55 @@ ACG_HD inline Vec area_brdf(Vec f,const Material& m) {
     return f;
 }
 
-template<FeltPass Pass=FeltPass::Full>
-ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intensity,bool area,
-                                const Material& m,const BrdfView& view,const Balls &balls,int stage,float cached,bool compete,
-                                Vec geometric={},uint8_t* temporal_packed=nullptr,int temporal_light_idx=0,
-                                const TemporalShadowState* temporal_state=nullptr,
-                                const TemporalCellMask* temporal_cell=nullptr,
-                                uint64_t* temporal_hits=nullptr,uint64_t* temporal_misses=nullptr,
-                                uint64_t* temporal_stores=nullptr) {
+ACG_HD ACG_NOINLINE float temporal_light_visibility(Vec p,Vec org,Vec source,bool area,const Balls& balls,
+                                                    int stage,const TemporalShadowAccess& temporal,int light_idx) {
+    if(temporal.state->store_frame) {
+        const float vis=visibility_to_light(org,source,balls,stage);
+        temporal_vis_store(*temporal.packed_sample,light_idx,vis);
+        if(temporal.stores) ++(*temporal.stores);
+        return vis;
+    }
+    float saved=0.f;
+    if(temporal_vis_decode(*temporal.packed_sample,light_idx,saved) &&
+       temporal_shadow_ray_clear_fast(p,org,source,area,*temporal.state,temporal.cell)) {
+        if(temporal.hits) ++(*temporal.hits);
+        return saved;
+    }
+    const float vis=visibility_to_light(org,source,balls,stage);
+    if(temporal.misses) ++(*temporal.misses);
+    return vis;
+}
+
+template<FeltPass Pass=FeltPass::Full,bool Area=false>
+ACG_HD inline Vec direct_sample_typed(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intensity,
+                                      const Material& m,const BrdfView& view,const Balls &balls,int stage,
+                                      float cached,bool compete,Vec geometric={},
+                                      const TemporalShadowAccess* temporal=nullptr,int temporal_light_idx=0) {
 #ifndef ACG_NO_FAST_HOTPATH
     const Vec delta=source-p;
     const float nd=dot(n,delta);
-    if(nd<=0.f || dot(geometric,delta)<0.f || (area && delta.y<=0.f)) return grey(0);
+    if(nd<=0.f || dot(geometric,delta)<0.f || (Area && delta.y<=0.f)) return grey(0);
     const float d2=dot(delta,delta);
     const float inv_dist=1.f/sqrtf(d2);
     const Vec wi=delta*inv_dist;
     const float c=nd*inv_dist;
 #else
     Vec delta=source-p; float d2=dot(delta,delta),dist=sqrtf(d2); Vec wi=delta*(1/dist);
-    float c=dot(n,wi); if(c<=0 || dot(geometric,wi)<0 || (area && wi.y<=0)) return grey(0);
+    float c=dot(n,wi); if(c<=0 || dot(geometric,wi)<0 || (Area && wi.y<=0)) return grey(0);
 #endif
     // Aim from the offset origin to the actual sample (including near grazing).
     float vis=cached;
     if(vis<0.f) {
-        if(temporal_packed && temporal_state && temporal_state->active) {
-            if(temporal_state->store_frame) {
-                vis=visibility_to_light(org,source,balls,stage);
-                temporal_vis_store(*temporal_packed,temporal_light_idx,vis);
-                if(temporal_stores) ++(*temporal_stores);
-            } else {
-                float saved=0.f;
-                if(temporal_vis_decode(*temporal_packed,temporal_light_idx,saved) &&
-                   temporal_shadow_ray_clear_fast(p,org,source,area,*temporal_state,temporal_cell)) {
-                    vis=saved;
-                    if(temporal_hits) ++(*temporal_hits);
-                } else {
-                    vis=visibility_to_light(org,source,balls,stage);
-                    if(temporal_misses) ++(*temporal_misses);
-                }
-            }
-        } else {
+        if(temporal)
+            vis=temporal_light_visibility(p,org,source,Area,balls,stage,*temporal,temporal_light_idx);
+        else
             vis=visibility_to_light(org,source,balls,stage);
-        }
     }
     if(vis==0) return grey(0);
     float pdf; const Vec f=brdf(m,n,wo,wi,c,view,pdf);
 #ifndef ACG_NO_FAST_HOTPATH
     const float inv_d2=inv_dist*inv_dist;
-    if(!area) return f*intensity*(vis*c*inv_d2); // radiant intensity, inverse square
+    if constexpr (!Area) return f*intensity*(vis*c*inv_d2); // radiant intensity, inverse square
     constexpr float area_over_samples=light_area/float(area_samples);
     const float inv_lp_scaled=wi.y*inv_d2*area_over_samples;
     float weight=1.f;
@@ -2444,10 +2482,28 @@ ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intens
     }
     return area_brdf<Pass>(f,m)*intensity*(vis*c*weight*inv_lp_scaled);
 #else
-    if(!area) return f*intensity*(vis*c/d2); // radiant intensity, inverse square
+    if constexpr (!Area) return f*intensity*(vis*c/d2); // radiant intensity, inverse square
     float lp=d2/(wi.y*light_area);
     return area_brdf<Pass>(f,m)*intensity*(vis*c*(compete?power_weight(area_samples*lp,pdf):1.f)/(lp*area_samples));
 #endif
+}
+
+template<FeltPass Pass=FeltPass::Full>
+ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intensity,bool area,
+                                const Material& m,const BrdfView& view,const Balls &balls,int stage,float cached,bool compete,
+                                Vec geometric={},uint8_t* temporal_packed=nullptr,int temporal_light_idx=0,
+                                const TemporalShadowState* temporal_state=nullptr,
+                                const TemporalCellMask* temporal_cell=nullptr,
+                                uint64_t* temporal_hits=nullptr,uint64_t* temporal_misses=nullptr,
+                                uint64_t* temporal_stores=nullptr) {
+    TemporalShadowAccess access{temporal_packed,temporal_state,temporal_cell,
+                                temporal_hits,temporal_misses,temporal_stores};
+    const TemporalShadowAccess* tptr=(temporal_packed && temporal_state && temporal_state->active)?&access:nullptr;
+    if(area)
+        return direct_sample_typed<Pass,true>(p,n,wo,org,source,intensity,m,view,balls,stage,
+                                              cached,compete,geometric,tptr,temporal_light_idx);
+    return direct_sample_typed<Pass,false>(p,n,wo,org,source,intensity,m,view,balls,stage,
+                                           cached,compete,geometric,tptr,temporal_light_idx);
 }
 #ifdef __CUDACC__
 ACG_HD __noinline__
@@ -2488,18 +2544,17 @@ ACG_HD inline Vec first_light_r2(FirstSample first) {
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& view,const Balls &balls,int stage,
                            Rng &rng,const Hit& hit,Vec geometric,Vec origin,bool analytic,float cached,bool compete,
-                           FirstSample first={},PenumbraHint penumbra={},TemporalShadowAccess temporal={}) {
+                           FirstSample first={},const PenumbraHint& penumbra={},const TemporalShadowAccess& temporal={}) {
     // Stage 2 uses a large key over the table and a weak fill. Stage 0/1
     // retain the unmodified point-light diagnostic.
     Vec I=stage==2?Vec{.36f,.326f,.304f}:Vec{8.05f,7.35f,6.37f};
-    const bool temporal_felt=Pass==FeltPass::Full && temporal.packed_sample && temporal.state && temporal.state->active &&
-        stage==2 && hit.mat==Felt && hit.normal.y==1 &&
-        geometric.x==0 && geometric.y==1 && geometric.z==0 && fabsf(p.y)<=.25f*eps;
+    const TemporalShadowAccess* const tptr=(Pass==FeltPass::Full && temporal.packed_sample && temporal.state &&
+        temporal.state->active && stage==2 && hit.mat==Felt && hit.normal.y==1 &&
+        geometric.x==0 && geometric.y==1 && geometric.z==0 && fabsf(p.y)<=.25f*eps) ? &temporal : nullptr;
     Vec out{};
     if constexpr (Pass!=FeltPass::Basis)
-        out=direct_sample(p,n,wo,origin,point_light_position,I,false,m,view,balls,stage,cached,false,geometric,
-                          temporal_felt?temporal.packed_sample:nullptr,0,temporal.state,temporal.cell,
-                          temporal.hits,temporal.misses,temporal.stores);
+        out=direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I,m,view,balls,stage,
+                                            cached,false,geometric,tptr,0);
     if(stage==2 && p.y<light_y) {
         const AnalyticMode mode=penumbra.mode!=AnalyticMode::Off?penumbra.mode:
             (analytic?AnalyticMode::All:AnalyticMode::Off);
@@ -2575,9 +2630,8 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& 
             }
             // Only the certified felt passes or certified unoccluded cells may reuse full lamp visibility.
             const float vis=(Pass!=FeltPass::Full || certified_unoccluded)?1.f:-1.f;
-            out=out+direct_sample<Pass>(p,n,wo,origin,q,emission(),true,m,view,balls,stage,vis,compete,geometric,
-                                        temporal_felt?temporal.packed_sample:nullptr,1+i,temporal.state,temporal.cell,
-                                        temporal.hits,temporal.misses,temporal.stores);
+            out=out+direct_sample_typed<Pass,true>(p,n,wo,origin,q,emission(),m,view,balls,stage,
+                                                   vis,compete,geometric,tptr,1+i);
         }
     }
     return out;
@@ -2765,11 +2819,14 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             if(felt)
                 out=out+lighting<Pass>(p,n,wo,m,view,balls,stage,rng,hit,geometric,next_origin,
                                        false,-1.f,continue_path,first);
-            else
+            else {
+                const PenumbraHint secondary_penumbra{penumbra.mode};
+                const TemporalShadowAccess empty_temporal{};
                 out=out+beta*lighting(p,n,wo,m,view,balls,stage,rng,hit,geometric,next_origin,
                                       analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
-                                      depth==0?penumbra:PenumbraHint{penumbra.mode},
-                                      depth==0?temporal:TemporalShadowAccess{});
+                                      depth==0?penumbra:secondary_penumbra,
+                                      depth==0?temporal:empty_temporal);
+            }
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
             if(!continue_path) break;
