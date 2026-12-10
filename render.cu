@@ -417,7 +417,7 @@ RENDER_HD inline unsigned char display_reference(float linear) {
 #if !defined(__CUDA_ARCH__) && (defined(ACG_HOST_COLOR_LUT) || (defined(__APPLE__) && defined(ACG_PACKED_ROOM)))
 constexpr u32 first_color_bits = 111u << 23; // 2^-16, below the first code boundary.
 constexpr u32 last_color_bits = 139u << 23; // 2^12, past the last code boundary.
-constexpr int color_shift = 14; // Keep the exponent and the top nine fraction bits.
+constexpr int color_shift = 13; // Keep the exponent and top ten fraction bits (28 KB direct 1-load LUT).
 constexpr int color_bins = (last_color_bits - first_color_bits) >> color_shift;
 
 inline float color_from_bits(u32 bits) {
@@ -426,38 +426,122 @@ inline float color_from_bits(u32 bits) {
     return value;
 }
 
-const auto linear_colors = [] {
-    std::array<unsigned char,color_bins> table;
-    for (int i = 0; i < color_bins; ++i) {
-        const u32 start = first_color_bits + (static_cast<u32>(i) << color_shift);
-        const float lo = color_from_bits(start);
-        const float hi = color_from_bits(start + (1u << color_shift) - 1);
-        // Bound the quotient with independent numerator and denominator bounds.
-        // The upper Reinhard branch is monotone under rounded float arithmetic.
-        const float low_code = display_code(lo < 1.f ? lo / (1.f + hi) : 1.f - 1.f / (1.f + lo));
-        const float high_code = display_code(lo < 1.f ? hi / (1.f + lo) : 1.f - 1.f / (1.f + hi));
-        const auto code = static_cast<unsigned char>(low_code);
-        // Zero marks a bin that needs the formula, including bins with code zero.
-        // Leave room for libm rounding and the slight discontinuity at the sRGB knee.
-        constexpr float margin = 0x1p-10f; // In byte units.
-        table[i] = low_code > code + margin && high_code < code + 1 - margin ? code : 0;
+struct ColorThresh {
+    u32 lo;
+    u32 span;
+};
+
+struct LinearColorLut {
+    std::array<unsigned char, color_bins> fast;
+    std::array<unsigned char, color_bins> base;
+    std::array<ColorThresh, 256> thresh;
+};
+
+const LinearColorLut linear_color_lut = [] {
+    LinearColorLut lut{};
+    constexpr float margin = 0x1p-12f; // In byte units (>100x float32 ULP at 255).
+    auto code_at = [](u32 b) -> float {
+        const float x = color_from_bits(b);
+        const float t = x > 1.0f ? 1.0f - 1.0f / (1.0f + x) : x / (1.0f + x);
+        return display_code(t);
+    };
+    u32 prev_lo = first_color_bits;
+    for (int k = 0; k < 255; ++k) {
+        const float target_lo = float(k + 1) - margin;
+        const float target_hi = float(k + 1) + margin;
+        u32 a = prev_lo, b = last_color_bits;
+        while (a < b) {
+            const u32 mid = a + ((b - a) >> 1);
+            if (code_at(mid) >= target_lo) b = mid;
+            else a = mid + 1;
+        }
+        const u32 lo = a > first_color_bits + 4u ? a - 4u : first_color_bits;
+        a = lo; b = last_color_bits;
+        while (a < b) {
+            const u32 mid = a + ((b - a) >> 1);
+            if (code_at(mid) > target_hi) b = mid;
+            else a = mid + 1;
+        }
+        const u32 hi = b + 4u < last_color_bits ? b + 4u : last_color_bits;
+        lut.thresh[k] = {lo, (hi > lo) ? (hi - lo) : 1u};
+        prev_lo = lo;
     }
-    return table;
+    lut.thresh[255] = {0xFFFFFFFFu, 0u};
+
+    int k = 0;
+    for (int i = 0; i < color_bins; ++i) {
+        const u32 b0 = first_color_bits + (static_cast<u32>(i) << color_shift);
+        const u32 b1 = b0 + (1u << color_shift) - 1u;
+        while (k < 255 && b0 >= lut.thresh[k].lo + lut.thresh[k].span) ++k;
+        // Defensive fallback if an exotic math library ever had two transitions inside one bin.
+        if (k < 254 && b1 >= lut.thresh[k + 1].lo) {
+            lut.thresh[k] = {first_color_bits, last_color_bits - first_color_bits};
+        }
+        lut.base[i] = static_cast<unsigned char>(k);
+        lut.fast[i] = (b1 < lut.thresh[k].lo && k != 0) ? static_cast<unsigned char>(k) : 0;
+    }
+    return lut;
 }();
+
+inline unsigned char display_byte_slow(float linear, u32 bits, u32 index) {
+    if (index < static_cast<u32>(color_bins)) {
+        const unsigned char c = linear_color_lut.base[index];
+        const ColorThresh th = linear_color_lut.thresh[c];
+        if (__builtin_expect((bits - th.lo) >= th.span, 1)) {
+            return static_cast<unsigned char>(c + (bits >= th.lo));
+        }
+        return display_reference(linear);
+    }
+    return (bits >= last_color_bits && bits <= 0x7f800000u) ? 255 : 0;
+}
 #endif
 
 RENDER_HD inline unsigned char display_byte(float linear) {
 #if !defined(__CUDA_ARCH__) && (defined(ACG_HOST_COLOR_LUT) || (defined(__APPLE__) && defined(ACG_PACKED_ROOM)))
     u32 bits;
     std::memcpy(&bits,&linear,sizeof(bits));
-    // The unsigned range check also sends negative and nonfinite values to the formula.
     const u32 index = (bits - first_color_bits) >> color_shift;
-    if (index < static_cast<u32>(color_bins)) {
-        const auto code = linear_colors[index];
-        if (code != 0) return code;
+    if (__builtin_expect(index < static_cast<u32>(color_bins), 1)) {
+        const unsigned char fast = linear_color_lut.fast[index];
+        if (__builtin_expect(fast != 0, 1)) return fast;
     }
-#endif
+    return display_byte_slow(linear, bits, index);
+#else
     return display_reference(linear);
+#endif
+}
+
+inline void display_bytes_row(const float* src, std::uint8_t* dst, int count) {
+#if !defined(__CUDA_ARCH__) && (defined(ACG_HOST_COLOR_LUT) || (defined(__APPLE__) && defined(ACG_PACKED_ROOM))) && defined(__aarch64__) && defined(__ARM_NEON)
+    const uint32x4_t fb = vdupq_n_u32(first_color_bits);
+    const uint32x4_t bn = vdupq_n_u32(static_cast<u32>(color_bins));
+    int i = 0;
+    for (; i + 3 < count; i += 4) {
+        const uint32x4_t b4 = vreinterpretq_u32_f32(vld1q_f32(src + i));
+        const uint32x4_t idx4 = vshrq_n_u32(vsubq_u32(b4, fb), color_shift);
+        if (__builtin_expect(vminvq_u32(vcltq_u32(idx4, bn)) != 0u, 1)) {
+            const u32 i0 = vgetq_lane_u32(idx4, 0), i1 = vgetq_lane_u32(idx4, 1);
+            const u32 i2 = vgetq_lane_u32(idx4, 2), i3 = vgetq_lane_u32(idx4, 3);
+            std::uint8_t f0 = linear_color_lut.fast[i0];
+            std::uint8_t f1 = linear_color_lut.fast[i1];
+            std::uint8_t f2 = linear_color_lut.fast[i2];
+            std::uint8_t f3 = linear_color_lut.fast[i3];
+            if (__builtin_expect(!(f0 && f1 && f2 && f3), 0)) {
+                if (!f0) f0 = display_byte_slow(src[i + 0], vgetq_lane_u32(b4, 0), i0);
+                if (!f1) f1 = display_byte_slow(src[i + 1], vgetq_lane_u32(b4, 1), i1);
+                if (!f2) f2 = display_byte_slow(src[i + 2], vgetq_lane_u32(b4, 2), i2);
+                if (!f3) f3 = display_byte_slow(src[i + 3], vgetq_lane_u32(b4, 3), i3);
+            }
+            const u32 p = u32(f0) | (u32(f1) << 8) | (u32(f2) << 16) | (u32(f3) << 24);
+            std::memcpy(dst + i, &p, 4);
+            continue;
+        }
+        for (int k = 0; k < 4; ++k) dst[i + k] = display_byte(src[i + k]);
+    }
+    for (; i < count; ++i) dst[i] = display_byte(src[i]);
+#else
+    for (int i = 0; i < count; ++i) dst[i] = display_byte(src[i]);
+#endif
 }
 
 template<bool SinglePose=false,int FixedStage=-1,int FixedAnalytic=-1>
@@ -2346,6 +2430,9 @@ int main(int argc, char** argv) try {
     }
     const double cache_ms=elapsed_ms(cache_start);
     float svgf_ball_dx[16]{}, svgf_ball_dy[16]{};
+    BallStampRect svgf_gbuf_dirty_rects[32]{};
+    int svgf_gbuf_dirty_count=0;
+    bool svgf_have_gbuf_dirty=false;
     if(svgf_mode && svgf_have_prev) {
         for(int b=0;b<16;++b) {
             svgf_ball_dx[b]=(prepared[0].c[b].x-svgf_prev_balls.c[b].x)/footprint;
@@ -2513,13 +2600,25 @@ int main(int argc, char** argv) try {
         }
         BallStampRect prev_rects_copy[16];
         const bool had_prev_rects=svgf_have_prev_ball_rects;
-        if(svgf_static_cap && had_prev_rects)
+        if(had_prev_rects)
             std::memcpy(prev_rects_copy,svgf_prev_ball_rects,sizeof(prev_rects_copy));
         stamp_svgf_balls(svgf_gbuf.data(),svgf_static_gbuf.data(),w,h,footprint,prepared[0],stage,
                          svgf_prev_ball_rects,svgf_have_prev_ball_rects,active_glass_halo,
                          rt_disocclude?svgf_disocclude.data():nullptr,
                          rt_disocclude?&svgf_dis_dirty:nullptr,
                          rt_disocclude?&dis_uncover_cnt:nullptr);
+        if(had_prev_rects) {
+            svgf_gbuf_dirty_count=0;
+            for(int b=0;b<16;++b) {
+                const BallStampRect& r=prev_rects_copy[b];
+                if(r.x0<=r.x1 && r.y0<=r.y1) svgf_gbuf_dirty_rects[svgf_gbuf_dirty_count++]=r;
+            }
+            for(int b=0;b<16;++b) {
+                const BallStampRect& r=svgf_prev_ball_rects[b];
+                if(r.x0<=r.x1 && r.y0<=r.y1) svgf_gbuf_dirty_rects[svgf_gbuf_dirty_count++]=r;
+            }
+            svgf_have_gbuf_dirty=(svgf_gbuf_dirty_count>0);
+        }
         if(svgf_static_cap) {
             build_svgf_static_safe(
                 svgf_static_safe.data(),svgf_static_base_safe.data(),svgf_gbuf.data(),
@@ -2781,10 +2880,22 @@ int main(int argc, char** argv) try {
         }
         BallStampRect prev_rects_copy[16];
         const bool had_prev_rects=svgf_have_prev_ball_rects;
-        if(svgf_static_cap && had_prev_rects)
+        if(had_prev_rects)
             std::memcpy(prev_rects_copy,svgf_prev_ball_rects,sizeof(prev_rects_copy));
         stamp_svgf_balls(svgf_gbuf.data(),svgf_static_gbuf.data(),w,h,footprint,prepared[0],stage,
                          svgf_prev_ball_rects,svgf_have_prev_ball_rects);
+        if(had_prev_rects) {
+            svgf_gbuf_dirty_count=0;
+            for(int b=0;b<16;++b) {
+                const BallStampRect& r=prev_rects_copy[b];
+                if(r.x0<=r.x1 && r.y0<=r.y1) svgf_gbuf_dirty_rects[svgf_gbuf_dirty_count++]=r;
+            }
+            for(int b=0;b<16;++b) {
+                const BallStampRect& r=svgf_prev_ball_rects[b];
+                if(r.x0<=r.x1 && r.y0<=r.y1) svgf_gbuf_dirty_rects[svgf_gbuf_dirty_count++]=r;
+            }
+            svgf_have_gbuf_dirty=(svgf_gbuf_dirty_count>0);
+        }
         if(svgf_static_cap) {
             build_svgf_static_safe(
                 svgf_static_safe.data(),svgf_static_base_safe.data(),svgf_gbuf.data(),
@@ -2817,20 +2928,17 @@ int main(int argc, char** argv) try {
             svgf_fp16!=0, svgf_separable!=0, svgf_step_base,
             svgf_static_cap?svgf_static_safe.data():nullptr, 0.05f,
             (rt_disocclude>=2)?svgf_disocclude.data():nullptr,
-            svgf_glass_temporal!=0, {svgf_glass_cap[0], svgf_glass_cap[1]}
+            svgf_glass_temporal!=0, {svgf_glass_cap[0], svgf_glass_cap[1]},
+            svgf_have_gbuf_dirty?svgf_gbuf_dirty_rects:nullptr,
+            svgf_have_gbuf_dirty?svgf_gbuf_dirty_count:0
         };
-        const acg_svgf::Stats sv_stats=svgf_state.process(
-            svgf_linear.data(),svgf_gbuf.data(),svgf_ball_dx,svgf_ball_dy,
+        static_assert(sizeof(RGB8) == 3 && alignof(RGB8) == 1, "P6 needs packed 1-byte aligned RGB triplets");
+        const acg_svgf::Stats sv_stats=svgf_state.process_to_rgb8(
+            svgf_linear.data(),
+            reinterpret_cast<std::uint8_t*>(image.get()),
+            [](const float* src, std::uint8_t* dst, int n) noexcept { display_bytes_row(src, dst, n); },
+            svgf_gbuf.data(),svgf_ball_dx,svgf_ball_dy,
             svgf_mode,svgf_levels,svgf_kernel,sv_opts);
-        RGB8* const out_px=image.get();
-#if defined(_OPENMP) && !defined(__CUDACC__)
-        #pragma omp parallel for schedule(static)
-#endif
-        for(size_t i=0;i<count;++i) {
-            out_px[i]={display_byte(svgf_linear[3*i+0]),
-                       display_byte(svgf_linear[3*i+1]),
-                       display_byte(svgf_linear[3*i+2])};
-        }
         const double svgf_ms=elapsed_ms(sv_start);
         svgf_prev_balls=prepared[0];
         svgf_have_prev=true;

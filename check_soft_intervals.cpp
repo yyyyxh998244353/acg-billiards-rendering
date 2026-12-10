@@ -2269,6 +2269,347 @@ int main() {
                     }
                 }
 #endif
+                // 5. Wave-3 Track A: Incremental static G-buffer cache, fused inline Pass 1+2
+                //    demodulation, in-place history update, dynamic contiguous-reuse ring, and
+                //    process_to_rgb8 row tonemapper — 0-byte bit-exactness across all edge cases.
+                {
+                    // 5a. Overlapping moving balls + glass halo + odd dims 191x107 + static_safe +
+                    //     checkerboard & all-4 -1.f amortization + disocclude + glass_temporal +
+                    //     NaN/Inf robustness: 0-byte exact vs uncached (gbuf_dirty_rects=nullptr).
+                    const int ow = 191, oh = 107;
+                    const size_t on = size_t(ow) * size_t(oh);
+                    std::vector<acg_svgf::GBufferPixel> static_gb(on);
+                    for(int y=0;y<oh;++y) for(int x=0;x<ow;++x) {
+                        const size_t idx = size_t(y) * ow + x;
+                        auto& g = static_gb[idx];
+                        if(y < 5 || x < 4) {
+                            g.mesh_id = -1; g.demodulate = 0; g.depth = 0.f;
+                        } else if(y < 24) {
+                            // Non-flat Timber mesh 2 (varying depth & curved normal)
+                            g.mesh_id = 2; g.demodulate = 1;
+                            const float ang = 0.004f * float(x - 90);
+                            g.nx = std::sin(ang); g.ny = std::cos(ang); g.nz = 0.f;
+                            g.depth = 1.6f + 0.005f * float(y) + 0.002f * float(x);
+                            g.ar = 0.35f; g.ag = 0.22f; g.ab = 0.14f;
+                        } else if(y < 78) {
+                            // Certified flat Felt mesh 0
+                            g.mesh_id = 0; g.demodulate = 1;
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 2.0f;
+                            g.ar = 0.12f; g.ag = 0.48f; g.ab = 0.20f;
+                        } else if(y < 92) {
+                            // Non-flat Cushion mesh 12
+                            g.mesh_id = 12; g.demodulate = 1;
+                            g.nx = 0.f; g.ny = 0.8f; g.nz = 0.6f;
+                            g.depth = 1.85f + 0.004f * float(y - 78);
+                            g.ar = 0.15f; g.ag = 0.50f; g.ab = 0.22f;
+                        } else {
+                            // Certified flat Floor mesh 6
+                            g.mesh_id = 6; g.demodulate = 1;
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 2.6f;
+                            g.ar = 0.28f; g.ag = 0.28f; g.ab = 0.30f;
+                        }
+                    }
+
+                    struct BallCfg { int cx, cy, rad, slot; bool glass; };
+                    auto make_frame = [&](int f,
+                                          std::vector<acg_svgf::GBufferPixel>& gb,
+                                          acg_svgf::BallStampRect prev_rects[3],
+                                          acg_svgf::BallStampRect dirty_rects[6],
+                                          int& dirty_cnt,
+                                          float bdx[16], float bdy[16],
+                                          std::vector<std::uint8_t>& ssafe,
+                                          std::vector<std::uint8_t>& dis,
+                                          std::vector<float>& rgb) {
+                        const BallCfg curr[3] = {
+                            {52 + 4 * f, 44 + 2 * f, 9, 0, false},
+                            {60 + 3 * f, 48 + 2 * f, 9, 1, false}, // overlaps ball 0!
+                            {118 - 3 * f, 58 - f, 8, 6, true},     // glass ball (slot 6 -> mid 106) + halo!
+                        };
+                        std::memset(bdx, 0, 16 * sizeof(float));
+                        std::memset(bdy, 0, 16 * sizeof(float));
+                        bdx[0] = 4.f; bdy[0] = 2.f;
+                        bdx[1] = 3.f; bdy[1] = 2.f;
+                        bdx[6] = -3.f; bdy[6] = -1.f;
+                        dirty_cnt = 0;
+                        if(f == 0) {
+                            gb = static_gb;
+                        } else {
+                            for(int b = 0; b < 3; ++b) {
+                                const auto& pr = prev_rects[b];
+                                dirty_rects[dirty_cnt++] = pr;
+                                for(int y = pr.y0; y <= pr.y1; ++y)
+                                    for(int x = pr.x0; x <= pr.x1; ++x)
+                                        gb[size_t(y) * ow + x] = static_gb[size_t(y) * ow + x];
+                            }
+                        }
+                        for(int b = 0; b < 3; ++b) {
+                            const int pad = curr[b].glass ? 2 : 0;
+                            const int r = curr[b].rad + pad;
+                            const acg_svgf::BallStampRect cr{
+                                std::max(0, curr[b].cx - r - 1), std::min(ow - 1, curr[b].cx + r + 1),
+                                std::max(0, curr[b].cy - r - 1), std::min(oh - 1, curr[b].cy + r + 1)
+                            };
+                            prev_rects[b] = cr;
+                            if(f > 0) dirty_rects[dirty_cnt++] = cr;
+                            for(int y = cr.y0; y <= cr.y1; ++y) {
+                                for(int x = cr.x0; x <= cr.x1; ++x) {
+                                    const int dx = x - curr[b].cx, dy = y - curr[b].cy;
+                                    const int d2 = dx * dx + dy * dy;
+                                    const int r0 = curr[b].rad;
+                                    auto& gp = gb[size_t(y) * ow + x];
+                                    if(d2 <= r0 * r0) {
+                                        const float inv_r = 1.f / float(r0);
+                                        const float nx = float(dx) * inv_r;
+                                        const float nz = float(dy) * inv_r;
+                                        const float ny = std::sqrt(std::max(0.01f, 1.f - nx * nx - nz * nz));
+                                        const float inv_n = 1.f / std::sqrt(nx * nx + ny * ny + nz * nz);
+                                        gp.nx = nx * inv_n; gp.ny = ny * inv_n; gp.nz = nz * inv_n;
+                                        gp.depth = 1.5f - 0.1f * ny;
+                                        gp.mesh_id = static_cast<std::int16_t>(100 + curr[b].slot);
+                                        gp.demodulate = 0;
+                                        gp.is_glass = curr[b].glass ? 1u : 0u;
+                                        gp.ar = gp.ag = gp.ab = 1.f;
+                                    } else if(curr[b].glass && d2 <= r * r) {
+                                        gp.is_glass = 1u; // glass halo on underlying static surface!
+                                    }
+                                }
+                            }
+                        }
+                        ssafe.assign(on, 1u);
+                        dis.assign(on, 0u);
+                        for(int y = 0; y < oh; ++y) for(int x = 0; x < ow; ++x) {
+                            const size_t idx = size_t(y) * ow + x;
+                            const auto& gp = gb[idx];
+                            if(gp.mesh_id < 0 || gp.mesh_id >= 100 || gp.is_glass) ssafe[idx] = 0u;
+                            // Carve a shadow/wake strip around the balls with disocclude flags.
+                            if(x >= 38 && x <= 135 && y >= 32 && y <= 72) {
+                                if(x < 48) { ssafe[idx] = 0u; dis[idx] = acg_svgf::kDisWakeMask | acg_svgf::kDisLighten; }
+                                else if(x > 125) { ssafe[idx] = 0u; dis[idx] = acg_svgf::kDisWakeMask | acg_svgf::kDisDarken; }
+                                else if(y >= 66) { ssafe[idx] = 0u; dis[idx] = acg_svgf::kDisWakeMask; }
+                            }
+                            const float base_v = 0.18f + 0.03f * float((x * 7 + y * 11 + f * 5) % 13);
+                            rgb[3*idx+0] = base_v * (gp.demodulate ? gp.ar : 1.f);
+                            rgb[3*idx+1] = (base_v * 0.9f) * (gp.demodulate ? gp.ag : 1.f);
+                            rgb[3*idx+2] = (base_v * 1.1f) * (gp.demodulate ? gp.ab : 1.f);
+                            // Amortize -1.f in checkerboard + all-4 blocks after frame 1.
+                            if(f >= 2 && ssafe[idx]) {
+                                const bool all4_band = (y >= 94 && y <= 100 && x >= 16 && x < 160);
+                                if(all4_band || (((x ^ y ^ f) & 1) == 0)) {
+                                    rgb[3*idx+0] = -1.f; rgb[3*idx+1] = 0.f; rgb[3*idx+2] = 0.f;
+                                }
+                            }
+                        }
+                        // Inject NaN / +Inf / -Inf on non-amortized pixels to test sanitization parity.
+                        rgb[3 * (size_t(12) * ow + 20) + 0] = std::numeric_limits<float>::quiet_NaN();
+                        rgb[3 * (size_t(12) * ow + 21) + 1] = std::numeric_limits<float>::infinity();
+                        rgb[3 * (size_t(30) * ow + 22) + 2] = -std::numeric_limits<float>::infinity();
+                    };
+
+                    for(bool use_fp16 : {false, true}) {
+                        for(bool sep : {false, true}) {
+                            for(int lvls : {0, 2}) {
+                                acg_svgf::FilterState st_ref, st_inc;
+                                st_ref.reset(ow, oh);
+                                st_inc.reset(ow, oh);
+                                std::vector<acg_svgf::GBufferPixel> gb(on);
+                                acg_svgf::BallStampRect prev_r[3]{}, dirty_r[6]{};
+                                int dirty_cnt = 0;
+                                float bdx[16]{}, bdy[16]{};
+                                std::vector<std::uint8_t> ssafe(on), dis(on);
+                                std::vector<float> rgb_in(on * 3), rgb_ref, rgb_inc;
+                                for(int f = 0; f < 8; ++f) {
+                                    make_frame(f, gb, prev_r, dirty_r, dirty_cnt, bdx, bdy, ssafe, dis, rgb_in);
+                                    rgb_ref = rgb_in;
+                                    rgb_inc = rgb_in;
+                                    acg_svgf::Options o_ref{use_fp16, sep, 3, ssafe.data(), 0.05f, dis.data(), true, {8, 8}, nullptr, 0};
+                                    acg_svgf::Options o_inc = o_ref;
+                                    if(dirty_cnt > 0) { o_inc.gbuf_dirty_rects = dirty_r; o_inc.gbuf_dirty_count = dirty_cnt; }
+                                    const auto s_ref = st_ref.process(rgb_ref.data(), gb.data(), bdx, bdy, 2, lvls, 3, o_ref);
+                                    const auto s_inc = st_inc.process(rgb_inc.data(), gb.data(), bdx, bdy, 2, lvls, 3, o_inc);
+                                    if(std::memcmp(rgb_ref.data(), rgb_inc.data(), rgb_ref.size() * sizeof(float)) != 0 ||
+                                       s_ref.accept_rate != s_inc.accept_rate || s_ref.clamp_rate != s_inc.clamp_rate) {
+                                        std::fprintf(stderr,"SVGF incremental cache mismatch (fp16=%d sep=%d lvls=%d f=%d)\n",
+                                                     int(use_fp16), int(sep), lvls, f);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 5b. process_to_rgb8 (scalar & row-batch tonemapper) 0-byte exact vs process() + tonemap.
+                    auto scalar_tm = [](float v) noexcept -> std::uint8_t {
+                        if(!(v > 0.f)) return 0u;
+                        const float t = v / (1.f + v);
+                        const int b = int(255.f * t + 0.5f);
+                        return static_cast<std::uint8_t>(b < 0 ? 0 : (b > 255 ? 255 : b));
+                    };
+                    auto batch_tm = [&](const float* src, std::uint8_t* dst, int cnt) noexcept {
+                        for(int i = 0; i < cnt; ++i) dst[i] = scalar_tm(src[i]);
+                    };
+                    for(bool use_fp16 : {false, true}) {
+                        for(bool sep : {false, true}) {
+                            for(int lvls : {0, 2, 3}) {
+                                acg_svgf::FilterState st_lin, st_sc, st_bt;
+                                st_lin.reset(ow, oh); st_sc.reset(ow, oh); st_bt.reset(ow, oh);
+                                std::vector<acg_svgf::GBufferPixel> gb(on);
+                                acg_svgf::BallStampRect prev_r[3]{}, dirty_r[6]{};
+                                int dirty_cnt = 0;
+                                float bdx[16]{}, bdy[16]{};
+                                std::vector<std::uint8_t> ssafe(on), dis(on);
+                                std::vector<float> rgb_in(on * 3), rgb_lin;
+                                std::vector<std::uint8_t> out_ref(on * 3), out_sc(on * 3), out_bt(on * 3);
+                                for(int f = 0; f < 5; ++f) {
+                                    make_frame(f, gb, prev_r, dirty_r, dirty_cnt, bdx, bdy, ssafe, dis, rgb_in);
+                                    rgb_lin = rgb_in;
+                                    acg_svgf::Options opt{use_fp16, sep, 3, ssafe.data(), 0.05f, dis.data(), true, {8, 8},
+                                                          dirty_cnt > 0 ? dirty_r : nullptr, dirty_cnt};
+                                    st_lin.process(rgb_lin.data(), gb.data(), bdx, bdy, 2, lvls, 3, opt);
+                                    for(size_t i = 0; i < on * 3; ++i) out_ref[i] = scalar_tm(rgb_lin[i]);
+                                    st_sc.process_to_rgb8(rgb_in.data(), out_sc.data(), scalar_tm, gb.data(), bdx, bdy, 2, lvls, 3, opt);
+                                    st_bt.process_to_rgb8(rgb_in.data(), out_bt.data(), batch_tm, gb.data(), bdx, bdy, 2, lvls, 3, opt);
+                                    if(out_ref != out_sc || out_ref != out_bt) {
+                                        std::fprintf(stderr,"SVGF process_to_rgb8 mismatch (fp16=%d sep=%d lvls=%d f=%d)\n",
+                                                     int(use_fp16), int(sep), lvls, f);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 5c. Dynamic use_fp16 toggling, reset/resize, dirty_count edge cases (0, -1, >64, empty/OOB, full-area).
+                    {
+                        acg_svgf::FilterState st_ref, st_inc;
+                        st_ref.reset(ow, oh); st_inc.reset(ow, oh);
+                        std::vector<acg_svgf::GBufferPixel> gb(on);
+                        acg_svgf::BallStampRect prev_r[3]{}, dirty_r[6]{}, many_r[70]{};
+                        for(int k = 0; k < 70; ++k) many_r[k] = {0, 3, 0, 3};
+                        int dirty_cnt = 0;
+                        float bdx[16]{}, bdy[16]{};
+                        std::vector<std::uint8_t> ssafe(on), dis(on);
+                        std::vector<float> rgb_in(on * 3), rgb_ref, rgb_inc;
+                        const bool fp16_seq[8] = {false, false, true, true, false, true, true, true};
+                        for(int f = 0; f < 8; ++f) {
+                            if(f == 6) { st_ref.reset(ow, oh); st_inc.reset(ow, oh); }
+                            make_frame(f, gb, prev_r, dirty_r, dirty_cnt, bdx, bdy, ssafe, dis, rgb_in);
+                            rgb_ref = rgb_in; rgb_inc = rgb_in;
+                            acg_svgf::Options o_ref{fp16_seq[f], true, 3, ssafe.data(), 0.05f, dis.data(), true, {8, 8}, nullptr, 0};
+                            acg_svgf::Options o_inc = o_ref;
+                            acg_svgf::BallStampRect weird_r[8]{};
+                            if(f == 2) { o_inc.gbuf_dirty_rects = dirty_r; o_inc.gbuf_dirty_count = dirty_cnt; }
+                            else if(f == 3) {
+                                // Clamped OOB + empty rect + actual dirty rects
+                                weird_r[0] = {-10, 5, -5, 4};
+                                weird_r[1] = {20, 10, 20, 10}; // empty
+                                int wc = 2;
+                                for(int k = 0; k < dirty_cnt; ++k) weird_r[wc++] = dirty_r[k];
+                                o_inc.gbuf_dirty_rects = weird_r; o_inc.gbuf_dirty_count = wc;
+                            } else if(f == 4) { o_inc.gbuf_dirty_rects = many_r; o_inc.gbuf_dirty_count = 65; } // overflow -> full refresh
+                            else if(f == 5) {
+                                weird_r[0] = {0, ow - 1, 0, oh - 1}; // area > n/2 -> full refresh
+                                o_inc.gbuf_dirty_rects = weird_r; o_inc.gbuf_dirty_count = 1;
+                            } else if(f == 7) {
+                                o_inc.gbuf_dirty_rects = dirty_r; o_inc.gbuf_dirty_count = -1; // invalid -> full refresh
+                            }
+                            st_ref.process(rgb_ref.data(), gb.data(), bdx, bdy, 2, 2, 3, o_ref);
+                            st_inc.process(rgb_inc.data(), gb.data(), bdx, bdy, 2, 2, 3, o_inc);
+                            if(std::memcmp(rgb_ref.data(), rgb_inc.data(), rgb_ref.size() * sizeof(float)) != 0) {
+                                std::fprintf(stderr,"SVGF edge/toggle/reset parity mismatch at f=%d\n", f);
+                                return 1;
+                            }
+                        }
+                    }
+
+                    // 5d. Adversarial flat_mask transitions (non-flat->flat, new mesh appear/disappear) +
+                    //     in_place_hist safety fallback (bad normal outside R_N & stationary ball outside R_N).
+                    {
+                        const int aw = 65, ah = 41;
+                        const size_t an = size_t(aw) * size_t(ah);
+                        std::vector<acg_svgf::GBufferPixel> gb(an);
+                        for(int y = 0; y < ah; ++y) for(int x = 0; x < aw; ++x) {
+                            auto& g = gb[size_t(y) * aw + x];
+                            g.mesh_id = (y < 20) ? 3 : 0;
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = (y < 20) ? 1.8f : 2.0f;
+                            g.demodulate = 1; g.ar = 0.3f; g.ag = 0.4f; g.ab = 0.25f;
+                        }
+                        // Pixel (10,10) inside R_N starts non-flat on mesh 3; pixel (55,30) outside R_N has bad normal;
+                        // pixel (50,32) outside R_N is a stationary ball (mesh_id 105) intentionally omitted from R_N!
+                        gb[size_t(10) * aw + 10].depth = 2.5f;
+                        gb[size_t(30) * aw + 55].nx = gb[size_t(30) * aw + 55].ny = gb[size_t(30) * aw + 55].nz = 0.f;
+                        gb[size_t(32) * aw + 50].mesh_id = 105; gb[size_t(32) * aw + 50].demodulate = 0;
+                        std::vector<std::uint8_t> ssafe(an, 1u);
+                        ssafe[size_t(32) * aw + 50] = 0u;
+                        acg_svgf::FilterState st_ref, st_inc;
+                        st_ref.reset(aw, ah); st_inc.reset(aw, ah);
+                        const acg_svgf::BallStampRect drect{8, 14, 8, 14};
+                        for(int f = 0; f < 6; ++f) {
+                            if(f == 3) {
+                                // Mesh 3 becomes flat!
+                                gb[size_t(10) * aw + 10].depth = 1.8f;
+                            } else if(f == 4) {
+                                // Previously absent mesh 7 appears inside R_N!
+                                gb[size_t(11) * aw + 11].mesh_id = 7;
+                                gb[size_t(11) * aw + 11].depth = 1.9f;
+                            } else if(f == 5) {
+                                // Mesh 7 disappears completely inside R_N!
+                                gb[size_t(11) * aw + 11].mesh_id = 3;
+                                gb[size_t(11) * aw + 11].depth = 1.8f;
+                            }
+                            std::vector<float> rgb_in(an * 3);
+                            for(size_t i = 0; i < an; ++i) {
+                                if(f >= 2 && ssafe[i] && ((i + size_t(f)) & 1u) == 0u) {
+                                    rgb_in[3*i+0] = -1.f; rgb_in[3*i+1] = 0.f; rgb_in[3*i+2] = 0.f;
+                                } else {
+                                    const float v = 0.2f + 0.05f * float((i * 5 + size_t(f) * 3) % 7);
+                                    rgb_in[3*i+0] = v; rgb_in[3*i+1] = v * 0.8f; rgb_in[3*i+2] = v * 1.2f;
+                                }
+                            }
+                            std::vector<float> r_ref = rgb_in, r_inc = rgb_in;
+                            acg_svgf::Options o_ref{true, true, 3, ssafe.data(), 0.05f, nullptr, true, {8, 8}, nullptr, 0};
+                            acg_svgf::Options o_inc = o_ref;
+                            o_inc.gbuf_dirty_rects = &drect; o_inc.gbuf_dirty_count = 1;
+                            st_ref.process(r_ref.data(), gb.data(), zero_d, zero_d, 2, 2, 3, o_ref);
+                            st_inc.process(r_inc.data(), gb.data(), zero_d, zero_d, 2, 2, 3, o_inc);
+                            if(std::memcmp(r_ref.data(), r_inc.data(), r_ref.size() * sizeof(float)) != 0) {
+                                std::fprintf(stderr,"SVGF adversarial flat_mask/in_place fallback mismatch at f=%d\n", f);
+                                return 1;
+                            }
+                        }
+                    }
+
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                    // 5e. OpenMP 1t vs 4t bit-exactness for incremental cache + in_place_hist + dynamic strips + process_to_rgb8.
+                    {
+                        const int prev_t = omp_get_max_threads();
+                        for(bool use_fp16 : {false, true}) {
+                            acg_svgf::FilterState st1, st4;
+                            st1.reset(ow, oh); st4.reset(ow, oh);
+                            std::vector<acg_svgf::GBufferPixel> gb(on);
+                            acg_svgf::BallStampRect prev_r[3]{}, dirty_r[6]{};
+                            int dirty_cnt = 0;
+                            float bdx[16]{}, bdy[16]{};
+                            std::vector<std::uint8_t> ssafe(on), dis(on);
+                            std::vector<float> rgb_in(on * 3);
+                            std::vector<std::uint8_t> o1(on * 3), o4(on * 3);
+                            for(int f = 0; f < 6; ++f) {
+                                make_frame(f, gb, prev_r, dirty_r, dirty_cnt, bdx, bdy, ssafe, dis, rgb_in);
+                                acg_svgf::Options opt{use_fp16, true, 3, ssafe.data(), 0.05f, dis.data(), true, {8, 8},
+                                                      dirty_cnt > 0 ? dirty_r : nullptr, dirty_cnt};
+                                omp_set_num_threads(1);
+                                st1.process_to_rgb8(rgb_in.data(), o1.data(), batch_tm, gb.data(), bdx, bdy, 2, 2, 3, opt);
+                                omp_set_num_threads(4);
+                                st4.process_to_rgb8(rgb_in.data(), o4.data(), batch_tm, gb.data(), bdx, bdy, 2, 2, 3, opt);
+                                omp_set_num_threads(prev_t);
+                                if(o1 != o4) {
+                                    std::fprintf(stderr,"SVGF incremental 1t vs 4t mismatch (fp16=%d f=%d)\n", int(use_fp16), f);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+#endif
+                }
             }
         }
         // Verify intersect_primary_static + screen-AABB ball stamping matches intersect_primary
