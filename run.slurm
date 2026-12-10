@@ -12,6 +12,10 @@
 # Submit from the directory containing render.cu and scene.h. WIDTH, HEIGHT,
 # SPP and SCENE_TIME can be changed together for all three comparisons.
 set -euo pipefail
+if [[ ${ACG_GPU_ALLOCATION_APPROVED:-} != yes ]]; then
+    echo 'GPU execution requires explicit allocation approval; compile offline otherwise.' >&2
+    exit 2
+fi
 src=${SLURM_SUBMIT_DIR:?requires Slurm}
 job_dir="$src/runs/${SLURM_JOB_ID:?}"
 mkdir -p "$src/runs"
@@ -23,9 +27,10 @@ printf 'job_dir=%s\njob_id=%s\nnode=%s\nstart_utc=%s\ncuda_visible_devices=%s\n'
     "$job_dir" "$SLURM_JOB_ID" "$(hostname)" "$(date -u +%FT%TZ)" "${CUDA_VISIBLE_DEVICES:-unset}"
 printf 'width=%s height=%s spp=%s scene_time=%s\n' "$width" "$height" "$spp" "$time"
 printf '%s\n' 'exposure=1 tonemap=per-channel-Reinhard encoding=sRGB/P6 seed_base=0x63d83595'
-cp -- "$src/render.cu" "$src/scene.h" "$src/physics.py" .
+sources=(render.cu scene.h ball_finishes.h primary_sampling.h felt_pyramid.h ball_bvh.h sequence.h interpolate.h soft_intervals.h far_rail_filter.h physics.py)
+for source in "${sources[@]}"; do cp -- "$src/$source" .; done
 cp -- "$0" run.slurm
-sha256sum render.cu scene.h physics.py run.slurm > sources.sha256
+sha256sum "${sources[@]}" run.slurm > sources.sha256
 python3 physics.py . | tee physics.log
 sha256sum before.txt after.txt > snapshots.sha256
 nvidia-smi --query-gpu=index,name,uuid,driver_version,memory.total --format=csv
@@ -53,7 +58,8 @@ names=(point materials area)
 for stage in 0 1 2; do
     for snapshot in before after; do
         stem="stage${stage}_${names[$stage]}_${snapshot}"
-        cmd=(./render "$stage" "$width" "$height" "$spp" "$stem.ppm" "$time" "$snapshot.txt")
+        cmd=(env -u ACG_PRIMARY_SOBOL -u ACG_FELT_PREVIEW_FILTER -u ACG_RAIL_SPP -u ACG_FAR_RAIL_SPP -u ACG_FAR_RAIL_FILTER -u ACG_BVH_OVERLAP_THRESHOLD
+             ./render "$stage" "$width" "$height" "$spp" "$stem.ppm" "$time" "$snapshot.txt")
         printf 'render:'; printf ' %q' "${cmd[@]}"; printf '\n'
         "${cmd[@]}" > "$stem.csv"
         cat "$stem.csv"
