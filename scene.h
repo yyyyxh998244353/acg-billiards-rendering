@@ -131,6 +131,34 @@ inline SinCos fast_sincos_turn(float turn) {
     const float x = (t - static_cast<float>(q)) * 1.5707963267948966f;
     return eval_sincos_quadrant(x, q);
 }
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+struct SinCos4 { float32x4_t s, c; };
+inline SinCos4 fast_sincos_rad_bounded4(float32x4_t phase) {
+    // 4-wide ARM64 NEON 3-step Cody-Waite reduction modulo pi/2 (< 0.5 ULP for |phase| <= 16384).
+    const float32x4_t y = vmulq_n_f32(phase, 0.63661977236758134f);
+    const float32x4_t kf = vrndaq_f32(y);
+    const int32x4_t q = vcvtq_s32_f32(kf);
+    float32x4_t x = vfmsq_n_f32(phase, kf, 1.5703125f);
+    x = vfmsq_n_f32(x, kf, 4.837512969970703e-4f);
+    x = vfmsq_n_f32(x, kf, 7.549789948768648e-8f);
+    const float32x4_t x2 = vmulq_f32(x, x);
+    float32x4_t ps = vfmaq_f32(vdupq_n_f32(-1.98412698e-4f), x2, vdupq_n_f32(2.75573192e-6f));
+    ps = vfmaq_f32(vdupq_n_f32(8.33333333e-3f), x2, ps);
+    ps = vfmaq_f32(vdupq_n_f32(-1.66666667e-1f), x2, ps);
+    const float32x4_t s = vfmaq_f32(x, vmulq_f32(x, x2), ps);
+    float32x4_t pc = vfmaq_f32(vdupq_n_f32(-1.38888889e-3f), x2, vdupq_n_f32(2.48015873e-5f));
+    pc = vfmaq_f32(vdupq_n_f32(4.16666667e-2f), x2, pc);
+    pc = vfmaq_f32(vdupq_n_f32(-0.5f), x2, pc);
+    const float32x4_t c = vfmaq_f32(vdupq_n_f32(1.f), x2, pc);
+    const uint32x4_t q_u = vreinterpretq_u32_s32(q);
+    const uint32x4_t odd = vtstq_u32(q_u, vdupq_n_u32(1u));
+    const float32x4_t sv = vbslq_f32(odd, c, s);
+    const float32x4_t cv = vbslq_f32(odd, vnegq_f32(s), c);
+    const uint32x4_t sign_flip = vshlq_n_u32(vandq_u32(q_u, vdupq_n_u32(2u)), 30);
+    return {vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(sv), sign_flip)),
+            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(cv), sign_flip))};
+}
+#endif
 #endif
 ACG_HD inline Vec rotate(Vec v,Vec u,float a) {
     const SinCos sc=fast_sincos_rad(a);
@@ -139,6 +167,15 @@ ACG_HD inline Vec rotate(Vec v,Vec u,float a) {
 ACG_HD inline uint32_t hash32(uint32_t a) {
     a^=a>>16; a*=0x7feb352du; a^=a>>15; a*=0x846ca68bu; return a^(a>>16);
 }
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+inline uint32x4_t hash32x4(uint32x4_t a) {
+    a=veorq_u32(a,vshrq_n_u32(a,16));
+    a=vmulq_u32(a,vdupq_n_u32(0x7feb352du));
+    a=veorq_u32(a,vshrq_n_u32(a,15));
+    a=vmulq_u32(a,vdupq_n_u32(0x846ca68bu));
+    return veorq_u32(a,vshrq_n_u32(a,16));
+}
+#endif
 struct Rng {
     uint32_t s;
     static constexpr uint32_t multiplier=747796405u,increment=2891336453u;
@@ -1666,6 +1703,20 @@ ACG_HD constexpr float texture_band(float phase_halfwidth) {
 ACG_HD inline float grain(Vec p,float footprint=0) {
     const float b_rings=texture_band(150*footprint);
     if(b_rings==0.f) return .53f;
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+    if(fabsf(p.x)<=25.f && fabsf(p.y)<=60.f && fabsf(p.z)<=25.f) {
+        const float32x4_t bend_s=fast_sincos_rad_bounded4(float32x4_t{7.1f*p.x+2.9f*p.z,17.3f*p.x+7.f*p.y,0.f,0.f}).s;
+        const float bend=2.8f*vgetq_lane_f32(bend_s,0)+1.5f*vgetq_lane_f32(bend_s,1);
+        const float b_lines=texture_band(330*footprint);
+        const float b_pores=texture_band(660*footprint);
+        const float32x4_t det_s=fast_sincos_rad_bounded4(
+            float32x4_t{96.f*p.z+59.f*p.y+bend,239.f*p.z+123.f*p.y+2.3f*bend,611.f*p.z+2.f*bend,0.f}).s;
+        const float sum=.53f+.27f*b_rings*vgetq_lane_f32(det_s,0)+
+                        .12f*b_lines*vgetq_lane_f32(det_s,1)+
+                        .06f*b_pores*vgetq_lane_f32(det_s,2);
+        return clamp(sum,0,1);
+    }
+#endif
     const float bend=2.8f*fast_sin_rad(7.1f*p.x+2.9f*p.z)+1.5f*fast_sin_rad(17.3f*p.x+7*p.y);
     float sum=.53f+.27f*b_rings*fast_sin_rad(96*p.z+59*p.y+bend);
     const float b_lines=texture_band(330*footprint);
@@ -1717,8 +1768,19 @@ ACG_HD inline float wood_lattice(int along,int across) {
 ACG_HD inline Relief wood_band(float along,float across) {
     const int i=int(floorf(along)),j=int(floorf(across));
     const float u=along-i,v=across-j;
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    const uint32_t k0=uint32_t(i)*0x9e3779b9u, k1=uint32_t(i+1)*0x9e3779b9u;
+    const uint32_t l0=uint32_t(j)*0x85ebca6bu, l1=uint32_t(j+1)*0x85ebca6bu;
+    const uint32x4_t keys={k0^l0,k1^l0,k0^l1,k1^l1};
+    const float32x4_t vals=vsubq_f32(
+        vmulq_n_f32(vcvtq_f32_u32(vshrq_n_u32(hash32x4(keys),8)),0x1p-23f),
+        vdupq_n_f32(1.f));
+    const float a=vgetq_lane_f32(vals,0),b=vgetq_lane_f32(vals,1);
+    const float c=vgetq_lane_f32(vals,2),d=vgetq_lane_f32(vals,3);
+#else
     const float a=wood_lattice(i,j),b=wood_lattice(i+1,j);
     const float c=wood_lattice(i,j+1),d=wood_lattice(i+1,j+1);
+#endif
     const float x=u*u*(3-2*u),z=v*v*(3-2*v);
     const float lower=a+(b-a)*x,upper=c+(d-c)*x;
     return {lower+(upper-lower)*z,
@@ -1916,6 +1978,32 @@ ACG_HD ACG_NOINLINE inline Material material_timber(Hit h,Vec p,float footprint)
 ACG_HD ACG_NOINLINE inline Material material_floor(Vec p,float footprint) {
     float row=floorf(p.z/.155f),u=fract(p.x/1.07f+row*.38197f),v=fract(p.z/.155f);
     const Vec plank={p.x,p.y+row,p.z};
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+    if(fabsf(p.x)<=25.f && fabsf(plank.y)<=60.f && fabsf(p.z)<=25.f) {
+        constexpr Vec gfreq={32,0,415};
+        const float gband=texture_band((32.f+415.f)*footprint);
+        const float b_rings=texture_band(150.f*footprint);
+        const float joint_phase=row+floorf(p.x/1.07f+row*.38197f);
+        const SinCos4 sc0=fast_sincos_rad_bounded4(
+            float32x4_t{7.1f*plank.x+2.9f*plank.z,17.3f*plank.x+7.f*plank.y,dot(p,gfreq),joint_phase});
+        const float gs=vgetq_lane_f32(sc0.s,2), gc=vgetq_lane_f32(sc0.c,2);
+        const Relief grooves={gband*gs,gfreq*(gband*.00014f*gc)};
+        float gv=.53f;
+        if(b_rings>0.f) {
+            const float bend=2.8f*vgetq_lane_f32(sc0.s,0)+1.5f*vgetq_lane_f32(sc0.s,1);
+            const float b_lines=texture_band(330.f*footprint);
+            const float b_pores=texture_band(660.f*footprint);
+            const float32x4_t det_s=fast_sincos_rad_bounded4(
+                float32x4_t{96.f*plank.z+59.f*plank.y+bend,239.f*plank.z+123.f*plank.y+2.3f*bend,611.f*plank.z+2.f*bend,0.f}).s;
+            gv=clamp(.53f+.27f*b_rings*vgetq_lane_f32(det_s,0)+
+                     .12f*b_lines*vgetq_lane_f32(det_s,1)+
+                     .06f*b_pores*vgetq_lane_f32(det_s,2),0,1);
+        }
+        const Vec c=mix({.074f,.043f,.024f},{.312f,.183f,.100f},gv);
+        const float joints=(v<.008f || u<.0014f)?.48f:.93f+.07f*vgetq_lane_f32(sc0.s,3);
+        return varnish(c*(joints*(1+.07f*grooves.height)),.45f+.08f*grooves.height,grooves.gradient);
+    }
+#endif
     const Relief grooves=relief_wave(p,{32,0,415},footprint,.00014f);
     const Vec c=mix({.074f,.043f,.024f},{.312f,.183f,.100f},grain(plank,footprint));
     const float joints=(v<.008f || u<.0014f)?.48f:.93f+.07f*fast_sin_rad(row+floorf(p.x/1.07f+row*.38197f));
@@ -1960,11 +2048,25 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
         case CushionCloth: {
             const bool cushion=h.mat==CushionCloth;
             const bool end=cushion && h.id==CushionZ;
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+            const Vec yarn=end?Vec{p.z,p.y,p.x}:p;
+            const Vec yn=end?Vec{h.normal.z,h.normal.y,h.normal.x}:h.normal;
+            constexpr Vec fw={495,240,188}, ff={171,260,-540};
+            const Vec tw=fw-yn*dot(fw,yn), tf=ff-yn*dot(ff,yn);
+            const float bw=texture_band((fabsf(tw.x)+fabsf(tw.y)+fabsf(tw.z))*footprint);
+            const float bf=texture_band((fabsf(tf.x)+fabsf(tf.y)+fabsf(tf.z))*footprint);
+            const SinCos4 sc=fast_sincos_rad_bounded4(float32x4_t{dot(yarn,fw),dot(yarn,ff),12.f*p.z,0.f});
+            const float wh=bw*vgetq_lane_f32(sc.s,0), fh=bf*vgetq_lane_f32(sc.s,1);
+            const Vec wslope=fw*(bw*.00032f*vgetq_lane_f32(sc.c,0))+ff*(bf*.00024f*vgetq_lane_f32(sc.c,1));
+            const Relief weave={.62f*wh+.38f*fh,end?Vec{wslope.z,wslope.y,wslope.x}:wslope};
+            const float nap=.035f*fast_sin_rad_bounded(39.f*p.x+17.f*p.z+.8f*vgetq_lane_f32(sc.s,2));
+#else
             const Relief weave=cloth_weave(p,end,footprint,h.normal);
 #if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
             const float nap=.035f*fast_sin_rad_bounded(39*p.x+17*p.z+.8f*fast_sin_rad_bounded(12*p.z));
 #else
             const float nap=.035f*fast_sin_rad(39*p.x+17*p.z+.8f*fast_sin_rad(12*p.z));
+#endif
 #endif
             const float tone=.94f+nap+(cushion?.15f:.16f)*weave.height;
             const float across=end?fabsf(p.x)-table_nose_x:fabsf(p.z)-table_nose_z;
@@ -2973,7 +3075,7 @@ ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,float pitch,Rng &rng,
     lens={0,0,0};
 #endif
     const float focus=(camera_height-radius)/(-guide.d.y);
-#if defined(ACG_LENS_RADIAL) && !defined(ACG_PINHOLE)
+#if (defined(ACG_LENS_RADIAL) || !defined(ACG_NO_FAST_HOTPATH)) && !defined(ACG_PINHOLE)
     // The lens offset is perpendicular to the guide. Its maximum squared
     // relative length is about 1e-5, so the first-order inverse norm is enough.
     constexpr float inverse_focus=1.f/(camera_height-radius);

@@ -1968,6 +1968,48 @@ int main() {
                 return 1;
             }
         }
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+        for(int k=-4000;k<=4000;k+=4) {
+            const float xs[4]={float(k)*3.97f, float(k+1)*3.97f, float(k+2)*3.97f, float(k+3)*3.97f};
+            const SinCos4 sc4=fast_sincos_rad_bounded4(vld1q_f32(xs));
+            float s4[4], c4[4];
+            vst1q_f32(s4, sc4.s); vst1q_f32(c4, sc4.c);
+            for(int lane=0;lane<4;++lane) {
+                if(fabsf(s4[lane]-sinf(xs[lane]))>2.e-6f || fabsf(c4[lane]-cosf(xs[lane]))>2.e-6f) {
+                    std::fprintf(stderr,"fast_sincos_rad_bounded4 drift at x=%.3f\n",xs[lane]);
+                    return 1;
+                }
+            }
+        }
+        {
+            const uint32_t keys[8]={0u, 1u, 0x80000000u, 0xffffffffu, 0x12345678u, 0x9e3779b9u, 0xdeadbeefu, 0x00ff00ffu};
+            for(int blk=0;blk<8;blk+=4) {
+                uint32_t out4[4];
+                vst1q_u32(out4, hash32x4(vld1q_u32(keys+blk)));
+                for(int lane=0;lane<4;++lane) {
+                    if(out4[lane]!=hash32(keys[blk+lane])) {
+                        std::fprintf(stderr,"hash32x4 mismatch at lane %d\n",blk+lane);
+                        return 1;
+                    }
+                }
+            }
+        }
+#endif
+        {
+            // Verify camera() radial-lens ray directions stay unit length across all stages.
+            Rng cam_rng{0x7711aa33u};
+            const float pitch=camera_pixel_width(1280,720);
+            for(int st=0;st<=2;++st) {
+                for(int k=0;k<256;++k) {
+                    const Ray r=camera((k*37)%1280,(k*53)%720,1280,720,st,pitch,cam_rng);
+                    const float len=sqrtf(dot(r.d,r.d));
+                    if(fabsf(len-1.f)>1.e-6f) {
+                        std::fprintf(stderr,"camera() non-unit direction at st=%d len=%.8f\n",st,len);
+                        return 1;
+                    }
+                }
+            }
+        }
     }
     {
         // Verify compile-time room decomposition, O(1) room shell, table-only BVH,
