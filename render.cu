@@ -578,8 +578,14 @@ template<int FixedStage,int FixedAnalytic,bool SvGFOut,bool RtAdapt>
 static ACG_NOINLINE std::uint64_t render_row_fast(
     int y,int w,int h,float footprint,int stage,int spp,
     const Balls& b0,RowSeed seed,const float* shadows,const Sampling& sampling,
-    RGB8* row,float* lin_row,const acg_svgf::GBufferPixel* gb_row,int rt_adaptive) {
+    RGB8* row,float* lin_row,const acg_svgf::GBufferPixel* gb_row,int rt_adaptive,
+    int rt_glass_spp=0) {
     using namespace acg_scene_detail;
+    // Match build_svgf_static_gbuffer(): Felt -> 0, Lamp -> 31, other static Surface -> 1 + int(mat).
+    constexpr std::int16_t svgf_mesh_felt = 0;
+    constexpr std::int16_t svgf_mesh_timber = static_cast<std::int16_t>(1 + static_cast<int>(Timber));
+    constexpr std::int16_t svgf_mesh_floor = static_cast<std::int16_t>(1 + static_cast<int>(Floor));
+    constexpr std::int16_t svgf_mesh_cushion = static_cast<std::int16_t>(1 + static_cast<int>(CushionCloth));
     const bool has_pen=(sampling.penumbra.cells!=nullptr && sampling.penumbra.cell_px>0);
     const int pcell=has_pen?sampling.penumbra.cell_px:w;
     const bool sobol=sampling.primary_sobol;
@@ -600,11 +606,19 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
         const bool unocc_cell=RtAdapt?(ph.certified_cell && ph.blocker_mask==0 && ph.contact_mask==0):false;
         for(int x=x0;x<x1;++x) {
             int px_spp=spp;
+            bool px_sobol=sobol;
+            PathControl px_pc=path_control;
             if constexpr(RtAdapt) {
-                const std::int16_t mid=gb_row[x].mesh_id;
-                const bool low_var=(mid==6) || (mid==0 && unocc_cell) ||
-                    (rt_adaptive>=2 && (mid==1 || mid==2));
+                const acg_svgf::GBufferPixel& gb=gb_row[x];
+                const std::int16_t mid=gb.mesh_id;
+                const bool low_var=(mid==svgf_mesh_floor) || (mid==svgf_mesh_felt && unocc_cell) ||
+                    (rt_adaptive>=2 && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
                 if(low_var) px_spp=1;
+                if(gb.is_glass && rt_glass_spp>px_spp) {
+                    px_spp=rt_glass_spp;
+                    px_sobol=!random_light;
+                    px_pc=PathControl{3,0,0};
+                }
                 samples_total+=static_cast<std::uint64_t>(px_spp);
             }
             const auto column=static_cast<u32>(x);
@@ -616,14 +630,14 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             for(int s=0;s<px_spp;++s) {
                 const u32 sseed=mix_bits(first + static_cast<u32>(s));
                 Rng rng={hash32((sseed?sseed:base_seed) ^ path_key)};
-                const FirstSample light={random_light?~0u:static_cast<u32>(s), light_key, sobol};
+                const FirstSample light={random_light?~0u:static_cast<u32>(s), light_key, px_sobol};
                 const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
                 const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
                     ray,b0,stage,0.f,rng,use_analytic,cached,{},footprint,light,ph,
-                    empty_temporal,path_control);
+                    empty_temporal,px_pc);
                 r+=v.x; g+=v.y; b+=v.z;
             }
-            const float inv=RtAdapt?(px_spp==1?1.0f:inv_spp):inv_spp;
+            const float inv=RtAdapt?(px_spp==spp?inv_spp:(px_spp==1?1.0f:1.0f/px_spp)):inv_spp;
             if constexpr(SvGFOut) {
                 float* const dst=lin_row + 3*static_cast<size_t>(x);
                 dst[0]=r*inv;
@@ -1167,6 +1181,9 @@ int main(int argc, char** argv) try {
     int svgf_levels=4;
     int svgf_kernel=5;
     int rt_adaptive=0;
+#ifndef __CUDACC__
+    int rt_glass_spp=0;
+#endif
     if(const char* sv=std::getenv("ACG_SVGF"))
         svgf_mode=integer(sv,0,2,"SVGF denoising mode");
     if(const char* sl=std::getenv("ACG_SVGF_LEVELS")) {
@@ -1193,6 +1210,20 @@ int main(int argc, char** argv) try {
                 throw std::runtime_error("ACG_RT_ADAPTIVE cannot be combined with pilot adaptive, temporal shadow, or per-region SPP overrides");
         }
     }
+    if(const char* rtgs=std::getenv("ACG_RT_GLASS_SPP")) {
+        if(!rt_adaptive) throw std::runtime_error("ACG_RT_GLASS_SPP requires ACG_RT_ADAPTIVE=1|2");
+        const int parsed=integer(rtgs,0,256,"real-time glass spp");
+#ifndef __CUDACC__
+        rt_glass_spp=parsed;
+#else
+        (void)parsed;
+#endif
+    }
+#ifndef __CUDACC__
+    else if(rt_adaptive) {
+        rt_glass_spp=16;
+    }
+#endif
     if(svgf_mode) {
         if(stage!=2 || poses!=1 || filter_preview || sampling.far_rail_filter || std::getenv("ACG_FELT_CACHE"))
             throw std::runtime_error("ACG_SVGF requires single-pose stage 2 without preview/rail filters or felt cache");
@@ -1698,6 +1729,7 @@ int main(int argc, char** argv) try {
     const bool simple_budget = !sampling.adaptive_tile_spp && !sampling.felt_preview_feather &&
         !sampling.local_spp && !sampling.background_spp && !sampling.rail_sobol &&
         !sampling.glass_spp && !sampling.bed_spp && !sampling.rail_spp;
+    const bool use_rt_adaptive = rt_adaptive && (spp > 1 || rt_glass_spp > spp);
     std::uint64_t t_hits=0, t_misses=0, t_stores=0;
     std::uint64_t rt_adapt_samples=0;
     const auto render_rows = [&](auto single_pose,auto fixed_stage,auto fixed_analytic) {
@@ -1706,9 +1738,28 @@ int main(int argc, char** argv) try {
         constexpr int specialized_analytic=decltype(fixed_analytic)::value;
         std::uint8_t* const tvis_base=temporal_window>1?temporal_vis.data():nullptr;
         const acg_scene_detail::TemporalShadowState* const tstate_ptr=temporal_window>1?&temporal_state:nullptr;
+        if constexpr (single) {
+            if (use_rt_adaptive && simple_budget && !tvis_base && svgf_mode) {
+                const auto& b0 = prepared[0];
+#ifdef _OPENMP
+                // Small dynamic chunks prevent the 22-row glass-ball cluster (16-32 spp) from straggling.
+                #pragma omp parallel for schedule(dynamic, 2) reduction(+:rt_adapt_samples)
+#endif
+                for (int y = 0; y < h; ++y) {
+                    const size_t offset = static_cast<size_t>(y) * w;
+                    const float* const shadows = shadow_cache?shadow_cache + offset:nullptr;
+                    const RowSeed seed = row_seed(y,frame_seed);
+                    float* const lin_row = svgf_linear.data() + 3 * offset;
+                    rt_adapt_samples += render_row_fast<specialized_stage, specialized_analytic, true, true>(
+                        y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
+                        nullptr, lin_row, svgf_gbuf.data() + offset, rt_adaptive, rt_glass_spp);
+                }
+                return;
+            }
+        }
 #ifdef _OPENMP
         // Shrink chunks near the end to balance expensive rows across workers.
-        #pragma omp parallel for schedule(guided, 1) reduction(+:t_hits,t_misses,t_stores,rt_adapt_samples)
+        #pragma omp parallel for schedule(guided, 1) reduction(+:t_hits,t_misses,t_stores)
 #endif
         for (int y = 0; y < h; ++y) {
             const size_t offset = static_cast<size_t>(y) * w;
@@ -1727,19 +1778,13 @@ int main(int argc, char** argv) try {
                     const auto& b0 = prepared[0];
                     if (svgf_mode) {
                         float* const lin_row = svgf_linear.data() + 3 * offset;
-                        if (rt_adaptive && spp > 1) {
-                            rt_adapt_samples += render_row_fast<specialized_stage, specialized_analytic, true, true>(
-                                y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                                nullptr, lin_row, svgf_gbuf.data() + offset, rt_adaptive);
-                        } else {
-                            (void)render_row_fast<specialized_stage, specialized_analytic, true, false>(
-                                y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                                nullptr, lin_row, nullptr, 0);
-                        }
+                        (void)render_row_fast<specialized_stage, specialized_analytic, true, false>(
+                            y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
+                            nullptr, lin_row, nullptr, 0, 0);
                     } else {
                         (void)render_row_fast<specialized_stage, specialized_analytic, false, false>(
                             y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                            row, nullptr, nullptr, 0);
+                            row, nullptr, nullptr, 0, 0);
                     }
                     continue;
                 }
@@ -1864,9 +1909,10 @@ int main(int argc, char** argv) try {
                   << " accept_rate=" << std::setprecision(4) << sv_stats.accept_rate
                   << " clamp_rate=" << sv_stats.clamp_rate;
 #ifndef __CUDACC__
-        if(rt_adaptive && spp>1 && count>0)
+        if(use_rt_adaptive && count>0)
             std::cerr << " rt_adaptive=" << rt_adaptive
-                      << " avg_spp=" << std::setprecision(3) << (double(rt_adapt_samples)/double(count));
+                      << " avg_spp=" << std::setprecision(3) << (double(rt_adapt_samples)/double(count))
+                      << " rt_glass_spp=" << rt_glass_spp;
 #endif
         std::cerr << '\n';
     }

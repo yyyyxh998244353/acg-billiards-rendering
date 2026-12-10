@@ -2026,9 +2026,7 @@ int main() {
         // Move slot 0 tight against the far cushion and slot 1 adjacent to overlap in projection.
         b_gb.c[0]={0.15f,radius,-table_nose_z+radius};
         b_gb.c[1]={0.15f,radius,-table_nose_z+radius+2.05f*radius};
-        b_gb.box={b_gb.c[0],b_gb.c[0]};
-        for(int slot=1;slot<16;++slot) b_gb.box=unite(b_gb.box,{b_gb.c[slot],b_gb.c[slot]});
-        b_gb.box.a=b_gb.box.a-grey(radius+eps); b_gb.box.b=b_gb.box.b+grey(radius+eps);
+        sync_ball_bounds(b_gb);
         const int gw=160, gh=90;
         const float gfp=camera_pixel_width(gw,gh);
         const float inv_gfp=1.f/gfp;
@@ -3070,7 +3068,7 @@ int main() {
                         return 1;
                     }
                     // Rounds 18-20 Audit fixes coverage:
-                    // (1) Direct backed_liner() NEON-vs-scalar parity across 600 points around all 6 pockets.
+                    // (1) Direct backed_liner() NEON-vs-scalar parity across 720 points (6*120) around all 6 pockets.
                     {
                         auto scalar_backed_liner=[&](Vec point,Surface& mat,int& shape) -> bool {
                             const StaticScene& s_ref=room();
@@ -3130,15 +3128,51 @@ int main() {
                         const float gfp=camera_pixel_width(gw,gh);
                         std::vector<PenumbraCell> pcells(size_t(gx)*gy);
                         init_penumbra_static(pcells.data(),gw,gh,cell_px,gfp);
-                        update_penumbra_balls(pcells.data(),gx,gy,b20,soft_lamp,false);
-                        // Pick one penumbra felt pixel and one unoccluded felt pixel from the real PenumbraGrid.
+                        std::vector<PenumbraCell> pcells_fast=pcells;
+                        update_penumbra_balls(pcells.data(),gx,gy,b20,soft_lamp,true);
+                        update_penumbra_balls(pcells_fast.data(),gx,gy,b20,soft_lamp,false);
+                        // Verify need_full_mask=false agrees with true on (blocker_mask==0 && contact_mask==0) for AnalyticMode::Off.
+                        for(size_t ci=0;ci<pcells.size();++ci) {
+                            const bool u_full=(pcells[ci].blocker_mask==0 && pcells[ci].contact_mask==0);
+                            const bool u_fast=(pcells_fast[ci].blocker_mask==0 && pcells_fast[ci].contact_mask==0);
+                            if(u_full!=u_fast) {
+                                std::fprintf(stderr,"Round 20 PenumbraGrid need_full_mask=false vs true unoccluded mismatch at cell %zu\n",ci);
+                                return 1;
+                            }
+                        }
+                        // Pick one penumbra/occluded felt pixel and one unoccluded felt pixel from the real PenumbraGrid.
                         int px_pen=-1, py_pen=-1, px_unocc=-1, py_unocc=-1;
                         for(int y=16;y<gh-16 && (px_pen<0 || px_unocc<0);y+=3) {
                             for(int x=16;x<gw-16 && (px_pen<0 || px_unocc<0);x+=3) {
                                 const PenumbraCell& c=pcells[size_t(y/cell_px)*gx+(x/cell_px)];
                                 if(!c.static_clear) continue;
-                                if(px_pen<0 && c.blocker_mask!=0 && c.contact_mask==0) { px_pen=x; py_pen=y; }
-                                if(px_unocc<0 && c.blocker_mask==0 && c.contact_mask==0) { px_unocc=x; py_unocc=y; }
+                                if(px_pen<0 && c.blocker_mask!=0 && c.contact_mask==0) {
+                                    const Ray r_chk=camera_guide(camera_plane(x+0.5f,y+0.5f,gw,gh,gfp),2);
+                                    Hit h_chk{};
+                                    if(intersect_primary(r_chk,b20,2,eps,far_t,h_chk) &&
+                                       h_chk.mat==Felt && h_chk.normal.y==1) {
+                                        const Vec p_chk=r_chk.o+r_chk.d*h_chk.t+Vec{0,eps,0};
+                                        const Vec lpts[5]={
+                                            {0.f,light_y,light_z},
+                                            {-light_hx,light_y,light_z-light_hz},
+                                            {light_hx,light_y,light_z-light_hz},
+                                            {-light_hx,light_y,light_z+light_hz},
+                                            {light_hx,light_y,light_z+light_hz}
+                                        };
+                                        bool any_occ=false;
+                                        for(const Vec& lp:lpts)
+                                            if(visibility_to_light(p_chk,lp,b20,2)<1.f) { any_occ=true; break; }
+                                        if(any_occ) { px_pen=x; py_pen=y; }
+                                    }
+                                }
+                                if(px_unocc<0 && c.blocker_mask==0 && c.contact_mask==0) {
+                                    const Ray r_chk=camera_guide(camera_plane(x+0.5f,y+0.5f,gw,gh,gfp),2);
+                                    Hit h_chk{};
+                                    if(intersect_primary(r_chk,b20,2,eps,far_t,h_chk) &&
+                                       h_chk.mat==Felt && h_chk.normal.y==1) {
+                                        px_unocc=x; py_unocc=y;
+                                    }
+                                }
                             }
                         }
                         if(px_pen<0 || px_unocc<0) {
@@ -3183,36 +3217,44 @@ int main() {
                                 }
                             }
                         }
-                        // (3) TemporalShadowAccess + primary_nee=1|2 parity: cached light_idx=0,1 reuse matches uncached.
+                        // (3) TemporalShadowAccess + primary_nee=1|2 parity: cached light_idx=0,1 reuse matches uncached
+                        //     on both an occluded/penumbra felt pixel and an unoccluded felt pixel using init_temporal_cells.
                         {
                             TemporalShadowState ts{};
                             std::vector<TemporalCellMask> tcells(size_t(gx)*gy);
+                            init_temporal_cells(tcells.data(),gw,gh,cell_px,gfp);
                             ts.cells=tcells.data(); ts.gx=gx; ts.gy=gy; ts.cell_px=cell_px;
-                            ts.active=true; ts.cached_spp=4; ts.moved_mask=0u;
-                            for(auto& tc:tcells) {
-                                tc.valid_rect=1; tc.rx0=-2.f; tc.rx1=2.f; tc.rz0=-2.f; tc.rz1=2.f;
-                                tc.point_dirty_mask=0u; tc.area_dirty_mask=0u;
-                            }
-                            uint8_t packed=0u; uint64_t th=0, tm=0, tst=0;
-                            TemporalShadowAccess ta{&packed,&ts,&tcells[size_t(py_unocc/cell_px)*gx+(px_unocc/cell_px)],&th,&tm,&tst};
-                            const Ray ray=camera_guide(camera_plane(px_unocc+0.5f,py_unocc+0.5f,gw,gh,gfp),2);
-                            for(int pnee:{1,2}) {
-                                packed=0u; th=tm=tst=0;
-                                Rng ra{0x778899aau^uint32_t(pnee)}, rb=ra;
-                                ts.store_frame=true;
-                                const Vec c_rec=trace_felt_pass<FeltPass::Full,2>(ray,b20,2,0.f,ra,false,-1.f,{},gfp,{},{},ta,{0,2,pnee});
-                                ts.store_frame=false;
-                                const Vec c_use=trace_felt_pass<FeltPass::Full,2>(ray,b20,2,0.f,rb,false,-1.f,{},gfp,{},{},ta,{0,2,pnee});
-                                if(!std::isfinite(c_rec.x) || fabsf(c_rec.x-c_use.x)>1.e-5f || fabsf(c_rec.y-c_use.y)>1.e-5f || tst==0 || th==0) {
-                                    std::fprintf(stderr,"Round 20 TemporalShadowAccess + primary_nee=%d failed (tst=%llu th=%llu)\n",
-                                                 pnee,(unsigned long long)tst,(unsigned long long)th);
+                            temporal_shadow_begin_epoch(ts,b20,4);
+                            update_temporal_cells(tcells.data(),gx,gy,ts);
+                            for(int pi=0;pi<2;++pi) {
+                                const int px=pts[pi][0], py=pts[pi][1];
+                                const TemporalCellMask* tcell=lookup_temporal_cell(ts,px,py);
+                                if(!tcell || !tcell->valid_rect) {
+                                    std::fprintf(stderr,"Round 20 TemporalShadowAccess invalid cell at pi=%d (%d,%d)\n",pi,px,py);
                                     return 1;
+                                }
+                                const Ray ray=camera_guide(camera_plane(px+0.5f,py+0.5f,gw,gh,gfp),2);
+                                for(int pnee:{1,2}) {
+                                    uint8_t packed=0u; uint64_t th=0, tm=0, tst=0;
+                                    TemporalShadowAccess ta{&packed,&ts,tcell,&th,&tm,&tst};
+                                    Rng ra{0x778899aau^uint32_t(pi*17+pnee)}, rb=ra;
+                                    ts.store_frame=true;
+                                    const Vec c_rec=trace_felt_pass<FeltPass::Full,2>(ray,b20,2,0.f,ra,false,-1.f,{},gfp,{},{},ta,{0,2,pnee});
+                                    ts.store_frame=false;
+                                    const Vec c_use=trace_felt_pass<FeltPass::Full,2>(ray,b20,2,0.f,rb,false,-1.f,{},gfp,{},{},ta,{0,2,pnee});
+                                    if(!std::isfinite(c_rec.x) || !std::isfinite(c_rec.y) || !std::isfinite(c_rec.z) ||
+                                       !std::isfinite(c_use.x) || !std::isfinite(c_use.y) || !std::isfinite(c_use.z) ||
+                                       fabsf(c_rec.x-c_use.x)>1.e-5f || fabsf(c_rec.y-c_use.y)>1.e-5f || fabsf(c_rec.z-c_use.z)>1.e-5f ||
+                                       tst==0 || th==0) {
+                                        std::fprintf(stderr,"Round 20 TemporalShadowAccess + primary_nee=%d pi=%d failed (tst=%llu th=%llu)\n",
+                                                     pnee,pi,(unsigned long long)tst,(unsigned long long)th);
+                                        return 1;
+                                    }
                                 }
                             }
                         }
-                        // (4) Wall-embedded ball tie-break in intersect_with_inverse (Audit Minor #2):
+                        // (4) Balls::inside_room + sync_ball_bounds (all build modes) and wall-embedded ball tie-break:
                         //     balls crossing room_min_x must clear inside_room and resolve exact wall/ball tie to Ball.
-#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
                         {
                             Balls b_wall{};
                             float wall_pos[32];
@@ -3223,6 +3265,16 @@ int main() {
                                 std::fputs("Balls::inside_room flag classification failed.\n",stderr);
                                 return 1;
                             }
+                            // Verify default-constructed Balls defaults inside_room=false and sync_ball_bounds updates it.
+                            Balls b_manual{};
+                            if(b_manual.inside_room) { std::fputs("Default Balls::inside_room must be false.\n",stderr); return 1; }
+                            for(int i=0;i<16;++i) b_manual.c[i]=b20.c[i];
+                            sync_ball_bounds(b_manual);
+                            if(!b_manual.inside_room) { std::fputs("sync_ball_bounds failed to set inside_room=true.\n",stderr); return 1; }
+                            b_manual.c[0]={room_min_x-radius,radius,0.f};
+                            sync_ball_bounds(b_manual);
+                            if(b_manual.inside_room) { std::fputs("sync_ball_bounds failed to clear inside_room.\n",stderr); return 1; }
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
                             const Ray r_tie={{room_min_x+1.f,radius,0.f},{-1.f,0.f,0.f}};
                             const Vec iv_tie=invdir(r_tie.d);
                             Hit h_wall_only{};
@@ -3258,17 +3310,8 @@ int main() {
                             build_ball_bvh(t_wall,b_wall);
                             b_wall.tree=&t_wall;
                             if(!check_tie("bvh")) return 1;
-                            // Also verify default-constructed Balls defaults inside_room=false and sync_ball_bounds updates it.
-                            Balls b_manual{};
-                            if(b_manual.inside_room) { std::fputs("Default Balls::inside_room must be false.\n",stderr); return 1; }
-                            for(int i=0;i<16;++i) b_manual.c[i]=b20.c[i];
-                            sync_ball_bounds(b_manual);
-                            if(!b_manual.inside_room) { std::fputs("sync_ball_bounds failed to set inside_room=true.\n",stderr); return 1; }
-                            b_manual.c[0]={room_min_x-radius,radius,0.f};
-                            sync_ball_bounds(b_manual);
-                            if(b_manual.inside_room) { std::fputs("sync_ball_bounds failed to clear inside_room.\n",stderr); return 1; }
-                        }
 #endif
+                        }
                     }
                 }
             }
