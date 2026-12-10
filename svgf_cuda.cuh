@@ -13,10 +13,13 @@
 //   - Amortized checkerboard skip sentinel (linear_rgb[3*i] < 0.f -> exact history hold)
 //   - Short-history 3x3 spatial moment estimation (history_len < 4)
 //   - Glass & miss strict bypass (is_glass != 0 || mesh_id < 0)
+//   - Velocity-adaptive glass & opaque-ball temporal EMA bypass (negative history_len isolation)
+//   - Adaptive a-trous level bypass (flags 0x10u / 0x90u skip_mask)
 //   - Separable 1D-H + 1D-V a-trous wavelet filter (k=3 Radius=1 and k=5 Radius=2)
 //   - Optional IEEE-754 binary16 (FP16) working buffers (8 B/pixel) & rounding helper
 //   - Optional fused Reinhard + sRGB tonemap directly to packed RGB8 (3 B/pixel)
 //   - Dirty-rect G-buffer H2D upload planner covering prev_rects U curr_rects
+//   - Per-pixel GPU RT-adaptive SPP / Sobol / PathControl helper matching CPU render_row_fast
 
 #include <cmath>
 #include <cstddef>
@@ -366,6 +369,64 @@ ACG_HD inline void pack_gpu_color(GpuColor16* dst, float r, float g, float b, fl
             gpu_float_to_fp16_clamped(b), gpu_float_to_fp16_clamped(lum)};
 }
 
+// Optional Wave-3 GPU SVGF extensions (backward-compatible default = all off).
+struct GpuSvgfExtOptions {
+    bool glass_temporal = false;
+    int glass_temporal_cap[2] = {0, 0}; // [0]=slot 6 (clear), [1]=slot 9 (amber)
+    bool ball_temporal = false;
+    int ball_temporal_cap[16] = {};     // per-slot cap (0..15) for opaque balls (mid=100+slot, !is_glass)
+    int adaptive_levels = 0;            // 0=off, 1=skip lvl>=1, 2=+skip lvl>=0
+    std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12);
+    std::uint32_t adaptive_lvl0_mask = (1u << 0);
+};
+
+// Pure ACG_HD per-pixel RT-adaptive SPP/Sobol/PathControl budget matching CPU render_row_fast().
+ACG_HD inline void gpu_rt_adaptive_budget(
+    const acg_svgf::GBufferPixel& gb,
+    bool is_ball_halo,
+    bool unocc_cell,
+    int base_spp,
+    int rt_adaptive,
+    int rt_glass_spp,
+    int rt_ball_spp,
+    bool random_light,
+    bool base_sobol,
+    const acg_scene_detail::PathControl& base_pc,
+    int& out_spp,
+    bool& out_sobol,
+    acg_scene_detail::PathControl& out_pc) {
+    using namespace acg_scene_detail;
+    constexpr std::int16_t svgf_mesh_felt = 0;
+    constexpr std::int16_t svgf_mesh_timber = static_cast<std::int16_t>(1 + static_cast<int>(Timber));
+    constexpr std::int16_t svgf_mesh_floor = static_cast<std::int16_t>(1 + static_cast<int>(Floor));
+    constexpr std::int16_t svgf_mesh_cushion = static_cast<std::int16_t>(1 + static_cast<int>(CushionCloth));
+    int px_spp = base_spp;
+    bool px_sobol = base_sobol;
+    PathControl px_pc = base_pc;
+    const std::int16_t mid = gb.mesh_id;
+    if (rt_adaptive > 0) {
+        const bool low_var = (mid == svgf_mesh_floor) || (mid == svgf_mesh_felt && unocc_cell) ||
+            (rt_adaptive >= 2 && (mid == svgf_mesh_timber || mid == svgf_mesh_cushion));
+        if (low_var) px_spp = 1;
+    }
+    if (gb.is_glass && rt_glass_spp > 0) {
+        if (rt_glass_spp > px_spp) px_spp = rt_glass_spp;
+        if (rt_ball_spp > px_spp && mid >= 100 && mid != 106 && mid != 109) px_spp = rt_ball_spp;
+        px_sobol = !random_light;
+        px_pc = PathControl{3, 0, 0, base_pc.glass_split, base_pc.area_stratify, 0,
+                            base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify};
+    } else if (rt_ball_spp > 0 && ((mid >= 100 && !gb.is_glass) || is_ball_halo)) {
+        if (rt_ball_spp > px_spp) px_spp = rt_ball_spp;
+        px_sobol = !random_light;
+        const int rr = (base_pc.rr_start > 1) ? static_cast<int>(base_pc.rr_start) : 1;
+        px_pc = PathControl{rr, 0, 0, base_pc.glass_split, base_pc.area_stratify, 0,
+                            base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify};
+    }
+    out_spp = px_spp;
+    out_sobol = px_sobol;
+    out_pc = px_pc;
+}
+
 // ---- Pass 1: Demodulation, G-buffer packing & amortized -1.f sentinel detection ----
 
 ACG_HD inline void gpu_svgf_demod_pixel(
@@ -432,12 +493,24 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     GpuWorkingColor<UseFp16>* ping_col,
     float* ping_var,
     const std::uint8_t* static_safe = nullptr,
-    float static_alpha_min = 0.05f) {
+    float static_alpha_min = 0.05f,
+    int glass_temporal = 0,
+    const int* glass_temporal_cap = nullptr,
+    int ball_temporal = 0,
+    const int* ball_temporal_cap = nullptr,
+    int adaptive_levels = 0,
+    std::uint32_t adaptive_lvl1_mask = 0u,
+    std::uint32_t adaptive_lvl0_mask = 0u) {
     const std::size_t sw = static_cast<std::size_t>(w);
     const std::size_t i = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
     const std::int16_t mid = mesh_id[i];
     std::uint8_t flg = flags[i];
     const bool is_glass = (flg & 2u) != 0u;
+    const bool is_ball_bypass = (ball_temporal != 0) && (mid >= 100) && !is_glass;
+    const bool is_bypass = is_glass || is_ball_bypass;
+    const bool skip_amort = (flg & 0x10u) != 0u;
+    // Clear 0x90u after consuming Pass-1 amortized skip bit so Pass-4 adaptive skip_mask bits never collide.
+    flg = static_cast<std::uint8_t>(flg & ~0x90u);
 
     float gz = 0.f;
     if (mid >= 0) {
@@ -462,7 +535,7 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     grad_z[i] = gz;
 
     bool uniform_3x3 = false;
-    if (y > 0 && y + 1 < h && x > 0 && x + 1 < w && mid >= 0 && !is_glass) {
+    if (y > 0 && y + 1 < h && x > 0 && x + 1 < w && mid >= 0 && !is_bypass) {
         const std::int16_t* const r0 = mesh_id + i - sw;
         const std::int16_t* const r1 = mesh_id + i;
         const std::int16_t* const r2 = mesh_id + i + sw;
@@ -480,7 +553,7 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
 
     bool valid_hist = false;
     float pr = 0.f, pg = 0.f, pb = 0.f, pm1 = 0.f, pm2 = 0.f, plen = 0.f;
-    if (has_prev && prev_mesh_id && prev_geom && prev_hist && mid >= 0 && !is_glass) {
+    if (has_prev && prev_mesh_id && prev_geom && prev_hist && mid >= 0 && !is_bypass) {
         const acg_svgf::AtrousGeom cur_g = geom[i];
         const float z_tol = gpu_max(0.025f, 3.0f * gz);
         if (mid < 100) {
@@ -547,15 +620,101 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
                                static_alpha_min > 0.f && static_alpha_min <= 1.f)
         ? static_alpha_min : 0.05f;
     const float s_var_floor = s_alpha_min / (2.f - s_alpha_min);
+    const float s_hist_cap = (s_alpha_min < (1.f / 64.f))
+        ? gpu_min(16384.f, gpu_max(64.f, ceilf(1.f / s_alpha_min)))
+        : 64.f;
     const bool is_static_safe = (static_safe != nullptr && static_safe[i] != 0u &&
                                  mid >= 0 && mid < 100 && !is_glass);
 
     acg_svgf::HistoryPixel out{};
-    if (valid_hist) {
-        if ((flg & 0x10u) != 0u) {
+    if (glass_temporal && is_glass) {
+        const int glass_cap0 = (glass_temporal_cap && glass_temporal_cap[0] > 1) ? glass_temporal_cap[0] : 1;
+        const int glass_cap1 = (glass_temporal_cap && glass_temporal_cap[1] > 1) ? glass_temporal_cap[1] : 1;
+        const int glass_halo_cap = (glass_cap0 < glass_cap1) ? glass_cap0 : glass_cap1;
+        int gcap = 1;
+        if (mid == 106) gcap = glass_cap0;
+        else if (mid == 109) gcap = glass_cap1;
+        else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
+        else if (ball_temporal && mid >= 100 && mid < 116) {
+            const int bc = (ball_temporal_cap && ball_temporal_cap[mid - 100] > 1)
+                ? ball_temporal_cap[mid - 100] : 1;
+            gcap = (bc < glass_halo_cap) ? bc : glass_halo_cap;
+        }
+        bool glass_ok = false;
+        if (has_prev && prev_mesh_id && prev_geom && prev_hist &&
+            gcap > 1 && mid >= 0 && prev_mesh_id[i] == mid) {
+            const acg_svgf::HistoryPixel hp = prev_hist[i];
+            // Negative history_len tags glass-originated history so non-glass pixels never read it
+            // and glass/halo pixels never read non-glass SVGF history (zero extra VRAM buffers).
+            if (hp.history_len < 0.f) {
+                const acg_svgf::AtrousGeom pgeom = prev_geom[i];
+                const acg_svgf::AtrousGeom cur_g = geom[i];
+                const float z_tol = gpu_max(0.025f, 3.0f * gz);
+                if (fabsf(pgeom.depth - cur_g.depth) <= z_tol) {
+                    const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
+                    if (ndot >= 0.90f) {
+                        const float prev_n = gpu_max(1.f, -hp.history_len);
+                        const float new_n = gpu_min(prev_n + 1.f, static_cast<float>(gcap));
+                        const float alpha = 1.f / new_n;
+                        out.r = (1.f - alpha) * hp.r + alpha * cr;
+                        out.g = (1.f - alpha) * hp.g + alpha * cg;
+                        out.b = (1.f - alpha) * hp.b + alpha * cb;
+                        const float olum = gpu_luma(out.r, out.g, out.b);
+                        out.m1 = olum;
+                        out.m2 = olum * olum;
+                        out.history_len = -new_n;
+                        glass_ok = true;
+                    }
+                }
+            }
+        }
+        if (!glass_ok) {
+            out.r = cr; out.g = cg; out.b = cb;
+            out.m1 = clum; out.m2 = clum * clum;
+            out.history_len = -1.f;
+        }
+    } else if (ball_temporal && is_ball_bypass) {
+        const int slot = mid - 100;
+        const int bcap = (slot >= 0 && slot < 16 && ball_temporal_cap && ball_temporal_cap[slot] > 1)
+            ? ball_temporal_cap[slot] : 1;
+        bool ball_ok = false;
+        if (has_prev && prev_mesh_id && prev_geom && prev_hist &&
+            bcap > 1 && prev_mesh_id[i] == mid) {
+            const acg_svgf::HistoryPixel hp = prev_hist[i];
+            // Negative history_len tags ball-bypass history so non-ball SVGF never reads it
+            // and opaque balls never read spatially filtered SVGF history.
+            if (hp.history_len < 0.f) {
+                const acg_svgf::AtrousGeom pgeom = prev_geom[i];
+                const acg_svgf::AtrousGeom cur_g = geom[i];
+                const float z_tol = gpu_max(0.025f, 3.0f * gz);
+                if (fabsf(pgeom.depth - cur_g.depth) <= z_tol) {
+                    const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
+                    if (ndot >= 0.90f) {
+                        const float prev_n = gpu_max(1.f, -hp.history_len);
+                        const float new_n = gpu_min(prev_n + 1.f, static_cast<float>(bcap));
+                        const float alpha = 1.f / new_n;
+                        out.r = (1.f - alpha) * hp.r + alpha * cr;
+                        out.g = (1.f - alpha) * hp.g + alpha * cg;
+                        out.b = (1.f - alpha) * hp.b + alpha * cb;
+                        const float olum = gpu_luma(out.r, out.g, out.b);
+                        out.m1 = olum;
+                        out.m2 = olum * olum;
+                        out.history_len = -new_n;
+                        ball_ok = true;
+                    }
+                }
+            }
+        }
+        if (!ball_ok) {
+            out.r = cr; out.g = cg; out.b = cb;
+            out.m1 = clum; out.m2 = clum * clum;
+            out.history_len = -1.f;
+        }
+    } else if (valid_hist) {
+        if (skip_amort) {
             out = {pr, pg, pb, pm1, pm2, plen};
         } else if (is_static_safe) {
-            const float new_len = gpu_min(plen + 1.f, 64.f);
+            const float new_len = gpu_min(plen + 1.f, s_hist_cap);
             const float alpha = gpu_max(s_alpha_min, 1.f / new_len);
             out.r = (1.f - alpha) * pr + alpha * cr;
             out.g = (1.f - alpha) * pg + alpha * cg;
@@ -635,8 +794,14 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
         out.history_len = 1.f;
     }
 
-    if (out.history_len < 4.f && mid >= 0 && !is_glass) {
+    if (out.history_len < 4.f && mid >= 0 && !is_bypass) {
         flg = static_cast<std::uint8_t>(flg | 4u);
+    }
+    if (adaptive_levels > 0 && mid >= 0 && mid < 32 && !is_glass) {
+        std::uint8_t af = 0u;
+        if ((((adaptive_lvl1_mask >> mid) & 1u) != 0u) && out.history_len >= 8.f) af |= 0x10u;
+        if (adaptive_levels >= 2 && (((adaptive_lvl0_mask >> mid) & 1u) != 0u) && out.history_len >= 12.f) af |= 0x90u;
+        flg = static_cast<std::uint8_t>(flg | af);
     }
     flags[i] = flg;
     next_hist[i] = out;
@@ -713,10 +878,13 @@ ACG_HD inline void gpu_svgf_smooth_var_pixel(
     const float* src_var,
     const std::int16_t* mesh_id,
     const std::uint8_t* flags,
-    float* smooth_var) {
+    float* smooth_var,
+    int ball_temporal = 0,
+    std::uint8_t skip_mask = 0u) {
     const std::size_t sw = static_cast<std::size_t>(w);
     const std::size_t i = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
     const std::uint8_t flg = flags[i];
+    if (skip_mask && (flg & skip_mask) != 0u) return;
     if ((flg & 8u) != 0u) {
         const float* const v0 = src_var + i - sw;
         const float* const v1 = src_var + i;
@@ -727,7 +895,7 @@ ACG_HD inline void gpu_svgf_smooth_var_pixel(
         return;
     }
     const std::int16_t mid = mesh_id[i];
-    if (mid < 0 || (flg & 2u) != 0u) {
+    if (mid < 0 || (flg & 2u) != 0u || (ball_temporal && mid >= 100)) {
         smooth_var[i] = src_var[i];
         return;
     }
@@ -764,9 +932,10 @@ ACG_HD inline void gpu_svgf_atrous_h_pixel(
     const acg_svgf::AtrousGeom* geom,
     const std::int16_t* mesh_id,
     const std::uint8_t* flags,
-    const float* grad_z) {
+    const float* grad_z,
+    int ball_temporal = 0,
+    std::uint8_t skip_mask = 0u) {
     static_assert(Radius == 1 || Radius == 2, "Radius must be 1 (k=3) or 2 (k=5)");
-    (void)h;
     constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
                              Radius == 1 ? 0.25f : 1.f / 4.f,
                              Radius == 1 ? 0.f : 1.f / 16.f};
@@ -776,8 +945,24 @@ ACG_HD inline void gpu_svgf_atrous_h_pixel(
     const std::int16_t mid = mesh_id[i];
     const std::uint8_t flg = flags[i];
 
-    // Strict miss & glass bypass.
-    if (mid < 0 || (flg & 2u) != 0u) {
+    // Adaptive level bypass: pass through center color/var whenever any vertical neighbor in V-pass
+    // is non-skipped so V-pass reads valid intermediate data (matching CPU svgf.h).
+    if (skip_mask && (flg & skip_mask) != 0u) {
+        if constexpr (Radius == 1) {
+            const std::size_t sw = static_cast<std::size_t>(step) * static_cast<std::size_t>(w);
+            if ((y < step || (flags[i - sw] & skip_mask) != 0u) &&
+                (y + step >= h || (flags[i + sw] & skip_mask) != 0u)) {
+                return;
+            }
+        }
+        dst_col[i] = src_col[i];
+        if constexpr (WriteVar) dst_var[i] = src_var[i];
+        return;
+    }
+    (void)h;
+
+    // Strict miss, glass, and ball_temporal opaque-ball bypass.
+    if (mid < 0 || (flg & 2u) != 0u || (ball_temporal && mid >= 100)) {
         dst_col[i] = src_col[i];
         if constexpr (WriteVar) dst_var[i] = src_var[i];
         return;
@@ -843,7 +1028,9 @@ ACG_HD inline void store_atrous_v_pixel(
     acg_svgf::HistoryPixel* next_hist,
     float* linear_rgb,
     const acg_svgf::GBufferPixel* gbuf,
-    unsigned char* out_rgb8 = nullptr) {
+    unsigned char* out_rgb8 = nullptr,
+    int glass_temporal = 0,
+    int ball_temporal = 0) {
     if constexpr (FuseRemod) {
         const acg_svgf::GBufferPixel gb = gbuf[i];
         float out_r = dr, out_g = dg, out_b = db;
@@ -871,7 +1058,10 @@ ACG_HD inline void store_atrous_v_pixel(
         pack_gpu_color(dst_col + i, dr, dg, db, gpu_luma(dr, dg, db));
     }
     if (write_history && next_hist) {
-        if (!static_safe || !static_safe[i] || mid < 0 || mid >= 100 || (flg & 2u) != 0u) {
+        if ((glass_temporal && (flg & 2u) != 0u) ||
+            (ball_temporal && mid >= 100 && (flg & 2u) == 0u)) {
+            // Keep exact FP32 temporal EMA written in Pass 2 without FP16 round-trip.
+        } else if (!static_safe || !static_safe[i] || mid < 0 || mid >= 100 || (flg & 2u) != 0u) {
             next_hist[i].r = dr;
             next_hist[i].g = dg;
             next_hist[i].b = db;
@@ -898,7 +1088,10 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
     acg_svgf::HistoryPixel* next_hist,
     float* linear_rgb,
     const acg_svgf::GBufferPixel* gbuf,
-    unsigned char* out_rgb8 = nullptr) {
+    unsigned char* out_rgb8 = nullptr,
+    int glass_temporal = 0,
+    int ball_temporal = 0,
+    std::uint8_t skip_mask = 0u) {
     static_assert(Radius == 1 || Radius == 2, "Radius must be 1 (k=3) or 2 (k=5)");
     constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
                              Radius == 1 ? 0.25f : 1.f / 4.f,
@@ -909,12 +1102,50 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
     const std::int16_t mid = mesh_id[i];
     const std::uint8_t flg = flags[i];
 
-    // Strict miss & glass bypass.
-    if (mid < 0 || (flg & 2u) != 0u) {
+    // Adaptive level bypass: dst_col/dst_var is the in-place ping buffer (pre-H-pass src), so it
+    // already holds the exact unfiltered pixel value and next_hist already holds exact FP32 Pass-2 history.
+    if (skip_mask && (flg & skip_mask) != 0u) {
+        if constexpr (FuseRemod) {
+            const acg_svgf::AtrousColor cc = unpack_gpu_color(dst_col ? dst_col[i] : h_col[i]);
+            detail::store_atrous_v_pixel<true, UseFp16>(
+                i, mid, flg, cc.r, cc.g, cc.b, dst_col,
+                false, static_safe, next_hist, linear_rgb, gbuf, out_rgb8,
+                glass_temporal, ball_temporal);
+        }
+        return;
+    }
+
+    // Strict miss, glass, and ball_temporal opaque-ball bypass.
+    if (mid < 0 || (flg & 2u) != 0u || (ball_temporal && mid >= 100)) {
+        if constexpr (FuseRemod) {
+            if (next_hist && ((glass_temporal && (flg & 2u) != 0u) ||
+                              (ball_temporal && mid >= 100 && (flg & 2u) == 0u))) {
+                const acg_svgf::HistoryPixel nh = next_hist[i];
+                const acg_svgf::GBufferPixel gb = gbuf[i];
+                float out_r = nh.r, out_g = nh.g, out_b = nh.b;
+                if (gb.demodulate) {
+                    out_r *= gb.ar;
+                    out_g *= gb.ag;
+                    out_b *= gb.ab;
+                }
+                if (out_rgb8) {
+                    out_rgb8[3 * i + 0] = gpu_display_byte(out_r);
+                    out_rgb8[3 * i + 1] = gpu_display_byte(out_g);
+                    out_rgb8[3 * i + 2] = gpu_display_byte(out_b);
+                } else {
+                    linear_rgb[3 * i + 0] = out_r;
+                    linear_rgb[3 * i + 1] = out_g;
+                    linear_rgb[3 * i + 2] = out_b;
+                }
+                if constexpr (WriteVar) dst_var[i] = h_var[i];
+                return;
+            }
+        }
         const acg_svgf::AtrousColor cc = unpack_gpu_color(h_col[i]);
         detail::store_atrous_v_pixel<FuseRemod, UseFp16>(
             i, mid, flg, cc.r, cc.g, cc.b, dst_col,
-            write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8);
+            write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8,
+            glass_temporal, ball_temporal);
         if constexpr (WriteVar) dst_var[i] = h_var[i];
         return;
     }
@@ -960,7 +1191,8 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
     const float inv_w = 1.f / sum_w;
     detail::store_atrous_v_pixel<FuseRemod, UseFp16>(
         i, mid, flg, sum_r * inv_w, sum_g * inv_w, sum_b * inv_w, dst_col,
-        write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8);
+        write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8,
+        glass_temporal, ball_temporal);
     if constexpr (WriteVar) dst_var[i] = sum_v * (inv_w * inv_w);
 }
 
@@ -972,11 +1204,39 @@ ACG_HD inline void gpu_svgf_remod_pixel(
     const GpuWorkingColor<UseFp16>* src_col,
     const acg_svgf::GBufferPixel* gbuf,
     float* linear_rgb,
-    unsigned char* out_rgb8 = nullptr) {
+    unsigned char* out_rgb8 = nullptr,
+    const acg_svgf::HistoryPixel* next_hist = nullptr,
+    const std::int16_t* mesh_id = nullptr,
+    const std::uint8_t* flags = nullptr,
+    int glass_temporal = 0,
+    int ball_temporal = 0) {
     const std::size_t i = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
                           static_cast<std::size_t>(x);
-    const acg_svgf::AtrousColor c = unpack_gpu_color(src_col[i]);
     const acg_svgf::GBufferPixel gb = gbuf[i];
+    if (next_hist && mesh_id && flags) {
+        const std::uint8_t flg = flags[i];
+        if ((glass_temporal && (flg & 2u) != 0u) ||
+            (ball_temporal && mesh_id[i] >= 100 && (flg & 2u) == 0u)) {
+            const acg_svgf::HistoryPixel nh = next_hist[i];
+            float out_r = nh.r, out_g = nh.g, out_b = nh.b;
+            if (gb.demodulate) {
+                out_r *= gb.ar;
+                out_g *= gb.ag;
+                out_b *= gb.ab;
+            }
+            if (out_rgb8) {
+                out_rgb8[3 * i + 0] = gpu_display_byte(out_r);
+                out_rgb8[3 * i + 1] = gpu_display_byte(out_g);
+                out_rgb8[3 * i + 2] = gpu_display_byte(out_b);
+            } else {
+                linear_rgb[3 * i + 0] = out_r;
+                linear_rgb[3 * i + 1] = out_g;
+                linear_rgb[3 * i + 2] = out_b;
+            }
+            return;
+        }
+    }
+    const acg_svgf::AtrousColor c = unpack_gpu_color(src_col[i]);
     float out_r = c.r, out_g = c.g, out_b = c.b;
     if (gb.demodulate) {
         if constexpr (UseFp16) {
@@ -1030,7 +1290,14 @@ struct alignas(16) CudaSvgfParams {
     std::uint8_t has_prev = 0;
     std::uint8_t write_history = 0;
     std::uint8_t use_fp16 = 0;
-    std::uint8_t pad0 = 0;
+    std::uint8_t skip_mask = 0;
+    int glass_temporal = 0;
+    int ball_temporal = 0;
+    int adaptive_levels = 0;
+    std::uint32_t adaptive_lvl1_mask = 0u;
+    std::uint32_t adaptive_lvl0_mask = 0u;
+    int glass_temporal_cap[2] = {1, 1};
+    int ball_temporal_cap[16] = {};
     float ball_dx[16] = {};
     float ball_dy[16] = {};
 };
@@ -1065,7 +1332,10 @@ ACG_HD inline void kernel_body_temporal(int bx, int by, int tid, const CudaSvgfP
         p.irrad, p.geom, p.mesh_id, p.flags, p.grad_z,
         p.prev_geom, p.prev_mesh_id, p.prev_hist, p.next_hist,
         static_cast<GpuWorkingColor<UseFp16>*>(p.src_col),
-        p.src_var, p.static_safe, p.static_alpha_min);
+        p.src_var, p.static_safe, p.static_alpha_min,
+        p.glass_temporal, p.glass_temporal_cap,
+        p.ball_temporal, p.ball_temporal_cap,
+        p.adaptive_levels, p.adaptive_lvl1_mask, p.adaptive_lvl0_mask);
 }
 
 template<bool UseFp16>
@@ -1082,7 +1352,8 @@ ACG_HD inline void kernel_body_smooth_var(int bx, int by, int tid, const CudaSvg
     int x = 0, y = 0;
     acg_launch::acg_tile_pixel(bx, by, tid, x, y);
     if (x >= p.w || y >= p.h) return;
-    gpu_svgf_smooth_var_pixel(x, y, p.w, p.h, p.src_var, p.mesh_id, p.flags, p.smooth_var);
+    gpu_svgf_smooth_var_pixel(x, y, p.w, p.h, p.src_var, p.mesh_id, p.flags, p.smooth_var,
+                              p.ball_temporal, p.skip_mask);
 }
 
 template<int Radius, bool WriteVar, bool UseFp16>
@@ -1095,7 +1366,8 @@ ACG_HD inline void kernel_body_atrous_h(int bx, int by, int tid, const CudaSvgfP
         static_cast<const GpuWorkingColor<UseFp16>*>(p.src_col),
         static_cast<GpuWorkingColor<UseFp16>*>(p.dst_col),
         p.src_var, p.dst_var, p.smooth_var,
-        p.geom, p.mesh_id, p.flags, p.grad_z);
+        p.geom, p.mesh_id, p.flags, p.grad_z,
+        p.ball_temporal, p.skip_mask);
 }
 
 template<int Radius, bool WriteVar, bool FuseRemod, bool UseFp16>
@@ -1110,7 +1382,8 @@ ACG_HD inline void kernel_body_atrous_v(int bx, int by, int tid, const CudaSvgfP
         p.dst_var, p.src_var, p.smooth_var,
         p.geom, p.mesh_id, p.flags, p.grad_z,
         p.write_history != 0u, p.static_safe, p.next_hist,
-        p.linear_rgb, p.gbuf, p.out_rgb8);
+        p.linear_rgb, p.gbuf, p.out_rgb8,
+        p.glass_temporal, p.ball_temporal, p.skip_mask);
 }
 
 template<bool UseFp16>
@@ -1120,7 +1393,8 @@ ACG_HD inline void kernel_body_remod(int bx, int by, int tid, const CudaSvgfPara
     if (x >= p.w || y >= p.h) return;
     gpu_svgf_remod_pixel<UseFp16>(
         x, y, p.w, static_cast<const GpuWorkingColor<UseFp16>*>(p.src_col),
-        p.gbuf, p.linear_rgb, p.out_rgb8);
+        p.gbuf, p.linear_rgb, p.out_rgb8,
+        p.next_hist, p.mesh_id, p.flags, p.glass_temporal, p.ball_temporal);
 }
 
 } // namespace detail
@@ -1274,7 +1548,8 @@ public:
                  const std::uint8_t* d_static_safe = nullptr,
                  float static_alpha_min = 0.05f,
                  cudaStream_t stream = 0,
-                 unsigned char* d_out_rgb8 = nullptr) {
+                 unsigned char* d_out_rgb8 = nullptr,
+                 const GpuSvgfExtOptions& ext = {}) {
         if (w_ <= 0 || h_ <= 0) return;
         if (!d_linear_rgb || !d_gbuf) {
             throw std::invalid_argument("CudaSvgfState::process requires non-null linear_rgb and gbuf");
@@ -1283,11 +1558,11 @@ public:
             ensure_fp16_buffers();
             process_impl<true>(d_linear_rgb, d_gbuf, ball_dx, ball_dy, mode, levels,
                                kernel_size, step_base, d_static_safe, static_alpha_min,
-                               stream, d_out_rgb8);
+                               stream, d_out_rgb8, ext);
         } else {
             process_impl<false>(d_linear_rgb, d_gbuf, ball_dx, ball_dy, mode, levels,
                                 kernel_size, step_base, d_static_safe, static_alpha_min,
-                                stream, d_out_rgb8);
+                                stream, d_out_rgb8, ext);
         }
     }
 
@@ -1328,7 +1603,8 @@ private:
                       const std::uint8_t* d_static_safe,
                       float static_alpha_min,
                       cudaStream_t stream,
-                      unsigned char* d_out_rgb8) {
+                      unsigned char* d_out_rgb8,
+                      const GpuSvgfExtOptions& ext) {
         const acg_launch::TileGrid tg = acg_launch::acg_tile_grid(w_, h_);
         const dim3 block(acg_launch::kTileBlockThreads);
         const dim3 grid(static_cast<unsigned>(tg.gx), static_cast<unsigned>(tg.gy));
@@ -1366,10 +1642,22 @@ private:
         p.mode = mode;
         p.step = 1;
         p.static_alpha_min = static_alpha_min;
+        const int adaptive_levels = (levels > 0)
+            ? ((ext.adaptive_levels >= 2) ? 2 : ((ext.adaptive_levels == 1) ? 1 : 0))
+            : 0;
         p.has_prev = has_prev_ ? 1u : 0u;
         p.write_history = 0u;
         p.use_fp16 = UseFp16 ? 1u : 0u;
+        p.skip_mask = 0u;
+        p.glass_temporal = ext.glass_temporal ? 1 : 0;
+        p.ball_temporal = ext.ball_temporal ? 1 : 0;
+        p.adaptive_levels = adaptive_levels;
+        p.adaptive_lvl1_mask = ext.adaptive_lvl1_mask;
+        p.adaptive_lvl0_mask = ext.adaptive_lvl0_mask;
+        p.glass_temporal_cap[0] = (ext.glass_temporal_cap[0] > 1) ? ext.glass_temporal_cap[0] : 1;
+        p.glass_temporal_cap[1] = (ext.glass_temporal_cap[1] > 1) ? ext.glass_temporal_cap[1] : 1;
         for (int b = 0; b < 16; ++b) {
+            p.ball_temporal_cap[b] = (ext.ball_temporal_cap[b] > 1) ? ext.ball_temporal_cap[b] : 1;
             p.ball_dx[b] = ball_dx ? ball_dx[b] : 0.f;
             p.ball_dy[b] = ball_dy ? ball_dy[b] : 0.f;
         }
@@ -1393,6 +1681,10 @@ private:
         for (int lvl = 0; lvl < levels; ++lvl) {
             p.step = step;
             p.write_history = (lvl == 0) ? 1u : 0u;
+            p.skip_mask =
+                (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
+                : (lvl == 0) ? ((adaptive_levels >= 2) ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u))
+                             : static_cast<std::uint8_t>(0x10u);
             const bool write_var = (lvl + 1 < levels);
 
             cuda_svgf_smooth_var_kernel<0><<<grid, block, 0, stream>>>(p);
@@ -1526,7 +1818,8 @@ public:
                  int step_base = 2,
                  const std::uint8_t* static_safe = nullptr,
                  float static_alpha_min = 0.05f,
-                 unsigned char* out_rgb8 = nullptr) {
+                 unsigned char* out_rgb8 = nullptr,
+                 const GpuSvgfExtOptions& ext = {}) {
         if (w_ <= 0 || h_ <= 0) return;
         if (!linear_rgb || !gbuf) {
             throw std::invalid_argument("EmuSvgfState::process requires non-null linear_rgb and gbuf");
@@ -1536,10 +1829,10 @@ public:
             if (ping_col16_.size() != n) ping_col16_.resize(n);
             if (pong_col16_.size() != n) pong_col16_.resize(n);
             process_impl<true>(linear_rgb, gbuf, ball_dx, ball_dy, mode, levels,
-                               kernel_size, step_base, static_safe, static_alpha_min, out_rgb8);
+                               kernel_size, step_base, static_safe, static_alpha_min, out_rgb8, ext);
         } else {
             process_impl<false>(linear_rgb, gbuf, ball_dx, ball_dy, mode, levels,
-                                kernel_size, step_base, static_safe, static_alpha_min, out_rgb8);
+                                kernel_size, step_base, static_safe, static_alpha_min, out_rgb8, ext);
         }
     }
 
@@ -1555,7 +1848,8 @@ private:
                       int step_base,
                       const std::uint8_t* static_safe,
                       float static_alpha_min,
-                      unsigned char* out_rgb8) {
+                      unsigned char* out_rgb8,
+                      const GpuSvgfExtOptions& ext) {
         CudaSvgfParams p{};
         p.linear_rgb = linear_rgb;
         p.gbuf = gbuf;
@@ -1582,10 +1876,22 @@ private:
         p.mode = mode;
         p.step = 1;
         p.static_alpha_min = static_alpha_min;
+        const int adaptive_levels = (levels > 0)
+            ? ((ext.adaptive_levels >= 2) ? 2 : ((ext.adaptive_levels == 1) ? 1 : 0))
+            : 0;
         p.has_prev = has_prev_ ? 1u : 0u;
         p.write_history = 0u;
         p.use_fp16 = UseFp16 ? 1u : 0u;
+        p.skip_mask = 0u;
+        p.glass_temporal = ext.glass_temporal ? 1 : 0;
+        p.ball_temporal = ext.ball_temporal ? 1 : 0;
+        p.adaptive_levels = adaptive_levels;
+        p.adaptive_lvl1_mask = ext.adaptive_lvl1_mask;
+        p.adaptive_lvl0_mask = ext.adaptive_lvl0_mask;
+        p.glass_temporal_cap[0] = (ext.glass_temporal_cap[0] > 1) ? ext.glass_temporal_cap[0] : 1;
+        p.glass_temporal_cap[1] = (ext.glass_temporal_cap[1] > 1) ? ext.glass_temporal_cap[1] : 1;
         for (int b = 0; b < 16; ++b) {
+            p.ball_temporal_cap[b] = (ext.ball_temporal_cap[b] > 1) ? ext.ball_temporal_cap[b] : 1;
             p.ball_dx[b] = ball_dx ? ball_dx[b] : 0.f;
             p.ball_dy[b] = ball_dy ? ball_dy[b] : 0.f;
         }
@@ -1606,6 +1912,10 @@ private:
         for (int lvl = 0; lvl < levels; ++lvl) {
             p.step = step;
             p.write_history = (lvl == 0) ? 1u : 0u;
+            p.skip_mask =
+                (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
+                : (lvl == 0) ? ((adaptive_levels >= 2) ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u))
+                             : static_cast<std::uint8_t>(0x10u);
             const bool write_var = (lvl + 1 < levels);
 
             emu_launch_tiles(w_, h_, [&](int bx, int by, int tid) {

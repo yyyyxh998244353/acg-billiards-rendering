@@ -9761,7 +9761,677 @@ int main() {
                     }
                 }
             }
+    {
+            // Wave-4 Track E: GPU-resident SVGF Wave-3 parity (glass_temporal, ball_temporal,
+            // adaptive_levels=1|2, combined stack + fused RGB8) & GPU RT-adaptive SPP budget.
+            {
+                static_assert(sizeof(acg_launch::CudaFrameParams) % 16 == 0 &&
+                              sizeof(acg_launch::CudaFrameParams) <= 4096,
+                              "CudaFrameParams layout check");
+                static_assert(sizeof(acg_svgf_cuda::CudaSvgfParams) % 16 == 0 &&
+                              sizeof(acg_svgf_cuda::CudaSvgfParams) <= 4096,
+                              "CudaSvgfParams layout check");
+
+                // (E0) gpu_rt_adaptive_budget parity against CPU render_row_fast across all surfaces.
+                {
+                    const acg_scene_detail::PathControl base_pc{0, 2, 2, 3, 1, 1, 4, 2, 1};
+                    int spp_out = 0;
+                    bool sobol_out = false;
+                    acg_scene_detail::PathControl pc_out{};
+
+                    acg_svgf::GBufferPixel g_floor{};
+                    g_floor.mesh_id = static_cast<std::int16_t>(1 + static_cast<int>(Floor));
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_floor, false, false, 4, 1, 16, 8, false, false, base_pc, spp_out, sobol_out, pc_out);
+                    if (spp_out != 1 || sobol_out || pc_out.rr_start != 0 || pc_out.unocc_area_spp != 4 || pc_out.unocc_timber != 2 || pc_out.analytic_stratify != 1) {
+                        std::fputs("W4-E gpu_rt_adaptive_budget Floor failed.\n", stderr);
+                        return 1;
+                    }
+
+                    acg_svgf::GBufferPixel g_felt{};
+                    g_felt.mesh_id = 0;
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_felt, false, true, 4, 1, 16, 8, false, false, base_pc, spp_out, sobol_out, pc_out);
+                    if (spp_out != 1) { std::fputs("W4-E Felt unocc failed.\n", stderr); return 1; }
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_felt, false, false, 4, 1, 16, 8, false, false, base_pc, spp_out, sobol_out, pc_out);
+                    if (spp_out != 4) { std::fputs("W4-E Felt occ failed.\n", stderr); return 1; }
+
+                    // Static Felt under ball_halo boosts to rt_ball_spp with rr_start=max(0,1)=1 & unocc_area_spp=4.
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_felt, true, true, 2, 2, 8, 12, false, false, base_pc, spp_out, sobol_out, pc_out);
+                    if (spp_out != 12 || !sobol_out || pc_out.rr_start != 1 || pc_out.indirect_nee != 0 ||
+                        pc_out.primary_nee != 0 || pc_out.glass_split != 3 || pc_out.area_stratify != 1 ||
+                        pc_out.flux_nee != 0 || pc_out.unocc_area_spp != 4 || pc_out.unocc_timber != 2 || pc_out.analytic_stratify != 1) {
+                        std::fputs("W4-E Felt ball_halo boost failed.\n", stderr);
+                        return 1;
+                    }
+
+                    // Timber/Cushion: rt_adaptive=1 keeps base_spp, rt_adaptive=2 drops to 1.
+                    acg_svgf::GBufferPixel g_timber{};
+                    g_timber.mesh_id = static_cast<std::int16_t>(1 + static_cast<int>(Timber));
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_timber, false, false, 3, 1, 8, 8, false, false, base_pc, spp_out, sobol_out, pc_out);
+                    if (spp_out != 3) { std::fputs("W4-E Timber rt_adaptive=1 failed.\n", stderr); return 1; }
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_timber, false, false, 3, 2, 8, 8, false, false, base_pc, spp_out, sobol_out, pc_out);
+                    if (spp_out != 1) { std::fputs("W4-E Timber rt_adaptive=2 failed.\n", stderr); return 1; }
+                    acg_svgf::GBufferPixel g_cush{};
+                    g_cush.mesh_id = static_cast<std::int16_t>(1 + static_cast<int>(CushionCloth));
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_cush, false, false, 3, 2, 8, 8, false, false, base_pc, spp_out, sobol_out, pc_out);
+                    if (spp_out != 1) { std::fputs("W4-E Cushion rt_adaptive=2 failed.\n", stderr); return 1; }
+
+                    // Glass ball mid=106 ignores rt_ball_spp even when rt_ball_spp > rt_glass_spp.
+                    acg_svgf::GBufferPixel g_gl6{};
+                    g_gl6.mesh_id = 106; g_gl6.is_glass = 1u;
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_gl6, false, false, 2, 2, 8, 16, true, false, base_pc, spp_out, sobol_out, pc_out);
+                    if (spp_out != 8 || sobol_out || pc_out.rr_start != 3 || pc_out.unocc_area_spp != 4 || pc_out.unocc_timber != 2 || pc_out.analytic_stratify != 1) {
+                        std::fputs("W4-E Glass mid=106 budget failed.\n", stderr);
+                        return 1;
+                    }
+
+                    // Opaque ball mid=104 under glass halo (is_glass=1) takes max(rt_glass_spp, rt_ball_spp) and glass PathControl.
+                    acg_svgf::GBufferPixel g_op_halo{};
+                    g_op_halo.mesh_id = 104; g_op_halo.is_glass = 1u;
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_op_halo, false, false, 2, 2, 8, 16, false, false, base_pc, spp_out, sobol_out, pc_out);
+                    if (spp_out != 16 || !sobol_out || pc_out.rr_start != 3 || pc_out.unocc_area_spp != 4 || pc_out.unocc_timber != 2 || pc_out.analytic_stratify != 1) {
+                        std::fputs("W4-E Opaque ball under glass halo failed.\n", stderr);
+                        return 1;
+                    }
+
+                    // Normal opaque ball mid=104 preserves rr_start >= 1 (here rr_start=2 stays 2).
+                    acg_svgf::GBufferPixel g_op{};
+                    g_op.mesh_id = 104; g_op.is_glass = 0u;
+                    const acg_scene_detail::PathControl pc_rr2{2, 1, 1, 2, 1, 1, 2};
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(g_op, false, false, 2, 2, 8, 12, false, false, pc_rr2, spp_out, sobol_out, pc_out);
+                    if (spp_out != 12 || !sobol_out || pc_out.rr_start != 2 || pc_out.unocc_area_spp != 2) {
+                        std::fputs("W4-E Opaque ball mid=104 budget failed.\n", stderr);
+                        return 1;
+                    }
+                }
+
+#ifdef ACG_CUDA_EMU
+                auto ref_display_byte_e = [](float linear) -> unsigned char {
+                    if (!(linear > 0.0f)) return 0u;
+                    const float t = linear > 1.0f ? 1.0f - 1.0f / (1.0f + linear)
+                                                  : linear / (1.0f + linear);
+                    const float s = t <= 0.0031308f ? 12.92f * t
+                                                    : 1.055f * std::pow(t, 1.0f / 2.4f) - 0.055f;
+                    return static_cast<unsigned char>(255.0f * s + 0.5f);
+                };
+                const float z16[16]{};
+
+                // (E1) glass_temporal=1 parity: stationary cap=8, moving cap=1, halo cap=min(cap0,cap1),
+                //      FP16==FP32 exact glass bypass, and negative history_len isolation across cover/uncover.
+                for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                    for (int lvls : {0, 1, 2, 3}) {
+                        const int gw = 21, gh = 15;
+                        const size_t gn = static_cast<size_t>(gw) * gh;
+                        acg_svgf::FilterState cpu_st;
+                        acg_svgf_cuda::EmuSvgfState emu_st, emu_fp32_ref;
+                        cpu_st.reset(gw, gh);
+                        emu_st.reset(gw, gh, use_fp16 != 0);
+                        emu_fp32_ref.reset(gw, gh, false);
+
+                        for (int f = 0; f < 10; ++f) {
+                            std::vector<acg_svgf::GBufferPixel> gb(gn);
+                            for (int y = 0; y < gh; ++y) {
+                                for (int x = 0; x < gw; ++x) {
+                                    auto& g = gb[static_cast<size_t>(y) * gw + x];
+                                    g = {0.f, 1.f, 0.f, 2.2f, 0.22f, 0.50f, 0.28f, 0, 1u, 0u};
+                                    // Stationary clear glass ball (mid=106) at [3..5]x[3..5] + halo at x=6,y=4.
+                                    if (x >= 3 && x <= 5 && y >= 3 && y <= 5) {
+                                        g = {0.f, 1.f, 0.f, 1.85f, 1.f, 1.f, 1.f, 106, 0u, 1u};
+                                    } else if (x == 6 && y == 4) {
+                                        g.is_glass = 1u; // Felt halo pixel (mid=0, demodulate=1, is_glass=1)
+                                    }
+                                    // Moving amber glass ball (mid=109) at [11..13]x[6..8], cap=1 when f>=4.
+                                    if (x >= 11 && x <= 13 && y >= 6 && y <= 8) {
+                                        g = {0.f, 1.f, 0.f, 1.88f, 1.f, 1.f, 1.f, 109, 0u, 1u};
+                                    }
+                                    // Isolation probe at (16, 10): toggles Felt <-> Glass Halo on f==5.
+                                    if (x == 16 && y == 10 && f >= 5) {
+                                        g.is_glass = 1u;
+                                    }
+                                    // Reverse isolation probe at (17, 10): Glass Halo for f<5, then normal Felt for f>=5.
+                                    if (x == 17 && y == 10 && f < 5) {
+                                        g.is_glass = 1u;
+                                    }
+                                }
+                            }
+                            std::vector<float> raw(gn * 3);
+                            for (size_t i = 0; i < gn; ++i) {
+                                const float base = 0.25f + 0.12f * float((i * 7 + f * 13) % 9) / 9.f;
+                                raw[3 * i + 0] = base;
+                                raw[3 * i + 1] = base * 0.85f;
+                                raw[3 * i + 2] = base * 1.15f;
+                            }
+                            // Put a bright >65000 HDR specular spike on stationary glass center (4,4) to verify
+                            // FP16 mode keeps exact FP32 next_hist EMA without FP16 clamping.
+                            const size_t gl6_i = static_cast<size_t>(4) * gw + 4;
+                            raw[3 * gl6_i + 0] = 72000.f + 100.f * float(f);
+                            raw[3 * gl6_i + 1] = 2.4f + 0.3f * float(f);
+                            raw[3 * gl6_i + 2] = 0.9f;
+                            const size_t gl9_i = static_cast<size_t>(7) * gw + 12;
+                            raw[3 * gl9_i + 0] = 1.5f + 0.4f * float(f);
+                            raw[3 * gl9_i + 1] = 0.6f + 0.1f * float(f);
+                            raw[3 * gl9_i + 2] = 0.2f;
+
+                            const int cap0 = 8;
+                            const int cap1 = (f >= 4) ? 1 : 8;
+                            acg_svgf::Options cpu_opt{};
+                            cpu_opt.use_fp16 = (use_fp16 != 0);
+                            cpu_opt.separable = true;
+                            cpu_opt.step_base = 3;
+                            cpu_opt.glass_temporal = true;
+                            cpu_opt.glass_temporal_cap[0] = cap0;
+                            cpu_opt.glass_temporal_cap[1] = cap1;
+
+                            acg_svgf_cuda::GpuSvgfExtOptions gpu_ext{};
+                            gpu_ext.glass_temporal = true;
+                            gpu_ext.glass_temporal_cap[0] = cap0;
+                            gpu_ext.glass_temporal_cap[1] = cap1;
+
+                            std::vector<float> rgb_cpu = raw, rgb_emu = raw, rgb_ref32 = raw, rgb_emu_rgb8_in = raw;
+                            std::vector<unsigned char> emu_rgb8(gn * 3, 0u);
+                            cpu_st.process(rgb_cpu.data(), gb.data(), z16, z16, 2, lvls, 3, cpu_opt);
+                            emu_st.process(rgb_emu.data(), gb.data(), z16, z16, 2, lvls, 3,
+                                           use_fp16 != 0, 3, nullptr, 0.05f, nullptr, gpu_ext);
+                            emu_fp32_ref.process(rgb_ref32.data(), gb.data(), z16, z16, 2, lvls, 3,
+                                                 false, 3, nullptr, 0.05f, nullptr, gpu_ext);
+
+                            // Check stationary glass center (gl6_i): exact FP32 match with CPU AND FP16==FP32!
+                            const float expected_gl6_len = -float(std::min(f + 1, cap0));
+                            if (emu_st.prev_history()[gl6_i].history_len != expected_gl6_len ||
+                                cpu_st.prev_history()[gl6_i].history_len != expected_gl6_len) {
+                                std::fprintf(stderr, "W4-E glass_temporal gl6 history_len mismatch fp16=%d lvls=%d f=%d: emu=%.1f cpu=%.1f exp=%.1f\n",
+                                             use_fp16, lvls, f, emu_st.prev_history()[gl6_i].history_len,
+                                             cpu_st.prev_history()[gl6_i].history_len, expected_gl6_len);
+                                return 1;
+                            }
+                            for (int c = 0; c < 3; ++c) {
+                                if (std::fabs(rgb_emu[3 * gl6_i + c] - rgb_cpu[3 * gl6_i + c]) > 1e-3f ||
+                                    rgb_emu[3 * gl6_i + c] != rgb_ref32[3 * gl6_i + c]) {
+                                    std::fprintf(stderr, "W4-E glass_temporal gl6 FP32/FP16 mismatch fp16=%d lvls=%d f=%d c=%d: emu=%.6f cpu=%.6f ref32=%.6f\n",
+                                                 use_fp16, lvls, f, c, rgb_emu[3 * gl6_i + c], rgb_cpu[3 * gl6_i + c], rgb_ref32[3 * gl6_i + c]);
+                                    return 1;
+                                }
+                            }
+                            // Moving glass (gl9_i) on f>=4 resets to cap=1 (exact current frame, history_len=-1).
+                            if (f >= 4) {
+                                if (emu_st.prev_history()[gl9_i].history_len != -1.f ||
+                                    rgb_emu[3 * gl9_i + 0] != raw[3 * gl9_i + 0]) {
+                                    std::fprintf(stderr, "W4-E glass_temporal moving reset failed fp16=%d lvls=%d f=%d\n", use_fp16, lvls, f);
+                                    return 1;
+                                }
+                            }
+                            // Negative history_len isolation checks on f==5 (transition frame).
+                            const size_t iso_cov = static_cast<size_t>(10) * gw + 16;
+                            const size_t iso_unc = static_cast<size_t>(10) * gw + 17;
+                            if (f == 5) {
+                                if (emu_st.prev_history()[iso_cov].history_len != -1.f ||
+                                    emu_st.prev_history()[iso_unc].history_len != 1.f) {
+                                    std::fprintf(stderr, "W4-E glass_temporal isolation failed fp16=%d lvls=%d: cov=%.1f unc=%.1f\n",
+                                                 use_fp16, lvls, emu_st.prev_history()[iso_cov].history_len,
+                                                 emu_st.prev_history()[iso_unc].history_len);
+                                    return 1;
+                                }
+                            }
+                            // Full-frame parity against CPU FilterState (linear + RGB8 byte tolerance).
+                            for (size_t i = 0; i < gn; ++i) {
+                                for (int c = 0; c < 3; ++c) {
+                                    const unsigned char eb = acg_svgf_cuda::gpu_display_byte(rgb_emu[3 * i + c]);
+                                    const unsigned char cb = ref_display_byte_e(rgb_cpu[3 * i + c]);
+                                    if (std::abs(int(eb) - int(cb)) > 1) {
+                                        std::fprintf(stderr, "W4-E glass_temporal frame parity failed fp16=%d lvls=%d f=%d i=%zu c=%d: emu=%u cpu=%u\n",
+                                                     use_fp16, lvls, f, i, c, unsigned(eb), unsigned(cb));
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // (E2) ball_temporal=1 parity: stationary opaque ball accumulation (cap=8),
+                //      moving opaque ball reset (cap=1), zero spatial blur on 1px specular peak,
+                //      exact FP16==FP32 bypass, and glass_temporal=0 orthogonality.
+                for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                    for (int lvls : {0, 1, 2, 3}) {
+                        const int bw = 21, bh = 15;
+                        const size_t bn = static_cast<size_t>(bw) * bh;
+                        acg_svgf::FilterState cpu_st;
+                        acg_svgf_cuda::EmuSvgfState emu_st, emu_fp32_ref;
+                        cpu_st.reset(bw, bh);
+                        emu_st.reset(bw, bh, use_fp16 != 0);
+                        emu_fp32_ref.reset(bw, bh, false);
+
+                        for (int f = 0; f < 8; ++f) {
+                            std::vector<acg_svgf::GBufferPixel> gb(bn);
+                            for (int y = 0; y < bh; ++y) {
+                                for (int x = 0; x < bw; ++x) {
+                                    auto& g = gb[static_cast<size_t>(y) * bw + x];
+                                    g = {0.f, 1.f, 0.f, 2.2f, 0.18f, 0.48f, 0.22f, 0, 1u, 0u};
+                                    if (x >= 3 && x <= 7 && y >= 3 && y <= 7) {
+                                        g = {0.f, 1.f, 0.f, 1.82f, 1.f, 1.f, 1.f, 104, 0u, 0u}; // Stationary opaque ball 4
+                                    } else if (x >= 11 && x <= 14 && y >= 3 && y <= 6) {
+                                        g = {0.f, 1.f, 0.f, 1.84f, 1.f, 1.f, 1.f, 102, 0u, 0u}; // Moving opaque ball 2
+                                    } else if (x >= 15 && x <= 17 && y >= 9 && y <= 11) {
+                                        g = {0.f, 1.f, 0.f, 1.86f, 1.f, 1.f, 1.f, 106, 0u, 1u}; // Glass ball (glass_temporal=0!)
+                                    }
+                                }
+                            }
+                            std::vector<float> raw(bn * 3, 0.30f);
+                            for (size_t i = 0; i < bn; ++i) {
+                                const float j = 0.04f * float(int((i * 11 + static_cast<size_t>(f) * 5) % 7) - 3);
+                                raw[3 * i + 0] += j;
+                                raw[3 * i + 1] += 0.5f * j;
+                            }
+                            // 1-pixel specular peak at center of stationary opaque ball 4 (5,5): must NOT blur!
+                            const size_t spec_i = static_cast<size_t>(5) * bw + 5;
+                            raw[3 * spec_i + 0] = 80000.f;
+                            raw[3 * spec_i + 1] = 12.f;
+                            raw[3 * spec_i + 2] = 6.f;
+                            // Moving opaque ball 2 center (12,4)
+                            const size_t mov_i = static_cast<size_t>(4) * bw + 12;
+                            raw[3 * mov_i + 0] = 1.2f + 0.5f * float(f);
+                            const size_t gl_i = static_cast<size_t>(10) * bw + 16;
+
+                            acg_svgf::Options cpu_opt{};
+                            cpu_opt.use_fp16 = (use_fp16 != 0);
+                            cpu_opt.separable = true;
+                            cpu_opt.step_base = 2;
+                            cpu_opt.ball_temporal = true;
+                            for (int b = 0; b < 16; ++b) cpu_opt.ball_temporal_cap[b] = (b == 2) ? 1 : 8;
+
+                            acg_svgf_cuda::GpuSvgfExtOptions gpu_ext{};
+                            gpu_ext.ball_temporal = true;
+                            for (int b = 0; b < 16; ++b) gpu_ext.ball_temporal_cap[b] = (b == 2) ? 1 : 8;
+
+                            std::vector<float> rgb_cpu = raw, rgb_emu = raw, rgb_ref32 = raw;
+                            cpu_st.process(rgb_cpu.data(), gb.data(), z16, z16, 2, lvls, 5, cpu_opt);
+                            emu_st.process(rgb_emu.data(), gb.data(), z16, z16, 2, lvls, 5,
+                                           use_fp16 != 0, 2, nullptr, 0.05f, nullptr, gpu_ext);
+                            emu_fp32_ref.process(rgb_ref32.data(), gb.data(), z16, z16, 2, lvls, 5,
+                                                 false, 2, nullptr, 0.05f, nullptr, gpu_ext);
+
+                            // Stationary opaque ball 1px specular peak must stay exact (0 spatial blur, FP16==FP32).
+                            if (rgb_emu[3 * spec_i + 0] != 80000.f ||
+                                rgb_emu[3 * spec_i + 0] != rgb_cpu[3 * spec_i + 0] ||
+                                rgb_emu[3 * spec_i + 0] != rgb_ref32[3 * spec_i + 0] ||
+                                emu_st.prev_history()[spec_i].history_len != -float(f + 1)) {
+                                std::fprintf(stderr, "W4-E ball_temporal stationary specular failed fp16=%d lvls=%d f=%d: emu=%.2f cpu=%.2f len=%.1f\n",
+                                             use_fp16, lvls, f, rgb_emu[3 * spec_i + 0], rgb_cpu[3 * spec_i + 0],
+                                             emu_st.prev_history()[spec_i].history_len);
+                                return 1;
+                            }
+                            // Neighbor (6,5) of specular peak must NOT receive any leaked blur from 80000.f!
+                            const size_t nbr_i = static_cast<size_t>(5) * bw + 6;
+                            if (rgb_emu[3 * nbr_i + 0] > 1.0f ||
+                                std::fabs(rgb_emu[3 * nbr_i + 0] - rgb_cpu[3 * nbr_i + 0]) > 1e-5f) {
+                                std::fprintf(stderr, "W4-E ball_temporal spatial leak into neighbor fp16=%d lvls=%d f=%d: %.4f\n",
+                                             use_fp16, lvls, f, rgb_emu[3 * nbr_i + 0]);
+                                return 1;
+                            }
+                            // Moving opaque ball (cap=1) must pass exact current frame with history_len=-1.
+                            if (rgb_emu[3 * mov_i + 0] != raw[3 * mov_i + 0] ||
+                                emu_st.prev_history()[mov_i].history_len != -1.f) {
+                                std::fprintf(stderr, "W4-E ball_temporal moving bypass failed fp16=%d lvls=%d f=%d\n", use_fp16, lvls, f);
+                                return 1;
+                            }
+                            // Orthogonality: glass_temporal=0 + ball_temporal=1 -> glass writes positive history_len=1.f.
+                            if (emu_st.prev_history()[gl_i].history_len != 1.f) {
+                                std::fprintf(stderr, "W4-E ball_temporal/glass orthogonality failed: gl_len=%.1f\n",
+                                             emu_st.prev_history()[gl_i].history_len);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+
+                // (E3) adaptive_levels=1 & 2 parity (FP32 + FP16 + fused RGB8, k=3 & k=5, lvls=1..3,
+                //      vertical boundary passthrough at y+-step, and amortized 0x10u non-leakage on Timber!).
+                constexpr std::uint32_t kE3MaskL1 = (1u << 0) | (1u << 12);
+                constexpr std::uint32_t kE3MaskL0 = (1u << 0);
+                for (int al_mode : {1, 2}) {
+                    for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                        for (int ksz : {3, 5}) {
+                            for (int lvls : {1, 2, 3}) {
+                                const int aw = 25, ah = 17;
+                                const size_t an = static_cast<size_t>(aw) * ah;
+                                acg_svgf::FilterState cpu_st;
+                                acg_svgf_cuda::EmuSvgfState emu_st, emu_rgb8_st;
+                                cpu_st.reset(aw, ah);
+                                emu_st.reset(aw, ah, use_fp16 != 0);
+                                emu_rgb8_st.reset(aw, ah, use_fp16 != 0);
+
+                                // Mixed layout: Cushion (mid=12, y<4), Felt (mid=0, y in 4..12),
+                                // Timber (mid=3, y>=13), miss at (0,0), plus a vertical non-skipped
+                                // Felt strip at y==8 (history reset via depth jump every frame) to test
+                                // H-pass passthrough for non-skipped vertical neighbors at y+-step!
+                                std::vector<acg_svgf::GBufferPixel> gb(an);
+                                std::vector<std::uint8_t> ssafe(an, 0u);
+                                for (int y = 0; y < ah; ++y) {
+                                    for (int x = 0; x < aw; ++x) {
+                                        const size_t i = static_cast<size_t>(y) * aw + x;
+                                        if (x == 0 && y == 0) {
+                                            gb[i] = {0.f, 1.f, 0.f, 3.0f, 1.f, 1.f, 1.f, -1, 0u, 0u};
+                                        } else if (y < 4) {
+                                            gb[i] = {0.f, 1.f, 0.f, 2.3f, 0.16f, 0.42f, 0.24f, 12, 1u, 0u};
+                                            ssafe[i] = 1u;
+                                        } else if (y < 13) {
+                                            gb[i] = {0.f, 1.f, 0.f, 2.5f, 0.14f, 0.46f, 0.20f, 0, 1u, 0u};
+                                            if (y != 8) ssafe[i] = 1u;
+                                        } else {
+                                            gb[i] = {0.f, 1.f, 0.f, 2.1f, 0.44f, 0.28f, 0.14f, 3, 1u, 0u};
+                                            ssafe[i] = 1u;
+                                        }
+                                    }
+                                }
+
+                                Rng erng{0x517cc1b7u};
+                                for (int f = 0; f < 15; ++f) {
+                                    // Perturb depth on y==8 every frame so y==8 stays at history_len==1 (non-skipped)
+                                    // while y==7,9,5,11 converge to history_len>=12 (skipped) -> exercises H-pass passthrough!
+                                    for (int x = 0; x < aw; ++x) {
+                                        gb[static_cast<size_t>(8) * aw + x].depth = 2.5f + ((f & 1) ? 0.15f : 0.f);
+                                    }
+                                    std::vector<float> raw(an * 3);
+                                    for (size_t i = 0; i < an; ++i) {
+                                        const float v = 0.10f + 0.50f * erng.next();
+                                        raw[3 * i + 0] = v;
+                                        raw[3 * i + 1] = v * 0.92f;
+                                        raw[3 * i + 2] = v * 1.08f;
+                                    }
+                                    // On f>=10, inject amortized -1.f sentinel on Timber (mid=3, NOT in adaptive masks)
+                                    // to prove Pass-1 0x10u amortized bit never leaks into Pass-4 skip_mask=0x10u!
+                                    if (f >= 10) {
+                                        for (int x = 2; x < aw - 2; x += 2) {
+                                            const size_t ti = static_cast<size_t>(14) * aw + x;
+                                            raw[3 * ti + 0] = -1.f;
+                                            raw[3 * ti + 1] = 0.f;
+                                            raw[3 * ti + 2] = 0.f;
+                                        }
+                                    }
+
+                                    const std::uint8_t* ss_ptr = (f > 0) ? ssafe.data() : nullptr;
+                                    acg_svgf::Options cpu_opt{};
+                                    cpu_opt.use_fp16 = (use_fp16 != 0);
+                                    cpu_opt.separable = true;
+                                    cpu_opt.step_base = 3;
+                                    cpu_opt.static_safe = ss_ptr;
+                                    cpu_opt.adaptive_levels = al_mode;
+                                    cpu_opt.adaptive_lvl1_mask = kE3MaskL1;
+                                    cpu_opt.adaptive_lvl0_mask = kE3MaskL0;
+
+                                    acg_svgf_cuda::GpuSvgfExtOptions gpu_ext{};
+                                    gpu_ext.adaptive_levels = al_mode;
+                                    gpu_ext.adaptive_lvl1_mask = kE3MaskL1;
+                                    gpu_ext.adaptive_lvl0_mask = kE3MaskL0;
+
+                                    std::vector<float> rgb_cpu = raw, rgb_emu = raw, rgb_emu2 = raw;
+                                    std::vector<unsigned char> emu_rgb8(an * 3, 0u);
+                                    cpu_st.process(rgb_cpu.data(), gb.data(), z16, z16, 2, lvls, ksz, cpu_opt);
+                                    emu_st.process(rgb_emu.data(), gb.data(), z16, z16, 2, lvls, ksz,
+                                                   use_fp16 != 0, 3, ss_ptr, 0.05f, nullptr, gpu_ext);
+                                    emu_rgb8_st.process(rgb_emu2.data(), gb.data(), z16, z16, 2, lvls, ksz,
+                                                        use_fp16 != 0, 3, ss_ptr, 0.05f, emu_rgb8.data(), gpu_ext);
+
+                                    const int tol = use_fp16
+#ifdef ACG_SVGF_HAS_FP16
+                                        ? 1
+#else
+                                        ? 2
+#endif
+                                        : 1;
+                                    for (size_t i = 0; i < an; ++i) {
+                                        for (int c = 0; c < 3; ++c) {
+                                            if (!std::isfinite(rgb_emu[3 * i + c]) || rgb_emu[3 * i + c] < 0.f) {
+                                                std::fprintf(stderr, "W4-E adaptive_levels non-finite al=%d fp16=%d k=%d lvls=%d f=%d\n",
+                                                             al_mode, use_fp16, ksz, lvls, f);
+                                                return 1;
+                                            }
+                                            const unsigned char eb_lin = acg_svgf_cuda::gpu_display_byte(rgb_emu[3 * i + c]);
+                                            const unsigned char eb_fus = emu_rgb8[3 * i + c];
+                                            const unsigned char cb = ref_display_byte_e(rgb_cpu[3 * i + c]);
+                                            if (eb_lin != eb_fus) {
+                                                std::fprintf(stderr, "W4-E adaptive_levels fused RGB8 != linear+display al=%d fp16=%d k=%d lvls=%d f=%d i=%zu c=%d\n",
+                                                             al_mode, use_fp16, ksz, lvls, f, i, c);
+                                                return 1;
+                                            }
+                                            if (std::abs(int(eb_fus) - int(cb)) > tol) {
+                                                std::fprintf(stderr, "W4-E adaptive_levels CPU/GPU mismatch al=%d fp16=%d k=%d lvls=%d f=%d i=%zu c=%d: emu=%u cpu=%u (%.5f vs %.5f)\n",
+                                                             al_mode, use_fp16, ksz, lvls, f, i, c, unsigned(eb_fus), unsigned(cb),
+                                                             rgb_emu[3 * i + c], rgb_cpu[3 * i + c]);
+                                                return 1;
+                                            }
+                                            if (rgb_emu2[3 * i + c] != raw[3 * i + c]) {
+                                                std::fputs("W4-E fused RGB8 mutated linear_rgb.\n", stderr);
+                                                return 1;
+                                            }
+                                        }
+                                    }
+                                    // Verify adaptive_levels=2 on converged Felt (x=12,y=5) skips ALL spatial blur on f>=12.
+                                    if (al_mode == 2 && f >= 12) {
+                                        const size_t fi = static_cast<size_t>(5) * aw + 12;
+                                        const auto& hp = emu_st.prev_history()[fi];
+                                        const float expected_r = use_fp16
+                                            ? acg_svgf_cuda::gpu_round_fp16_clamped(hp.r) * acg_svgf_cuda::gpu_round_fp16_clamped(gb[fi].ar)
+                                            : hp.r * gb[fi].ar;
+                                        if (std::fabs(rgb_emu[3 * fi + 0] - expected_r) > 1e-6f) {
+                                            std::fprintf(stderr, "W4-E adaptive_levels=2 failed to bypass lvl=0 on converged Felt: got=%.6f exp=%.6f\n",
+                                                         rgb_emu[3 * fi + 0], expected_r);
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // (E4) Combined Wave-3 stack multi-frame parity:
+                //      glass_temporal=1 + ball_temporal=1 + adaptive_levels=2 + spec_demod=2 (mixed demodulate=0/1)
+                //      + static_safe + fused RGB8 across 16 frames with mid-sequence motion onset.
+                for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                    const int cw = 27, ch = 19;
+                    const size_t cn = static_cast<size_t>(cw) * ch;
+                    acg_svgf::FilterState cpu_st;
+                    acg_svgf_cuda::EmuSvgfState emu_st;
+                    cpu_st.reset(cw, ch);
+                    emu_st.reset(cw, ch, use_fp16 != 0);
+
+                    Rng crng{0x13579bdfu};
+                    auto cpu_tm = [&](const float* src, std::uint8_t* dst, int n) noexcept {
+                        for (int k = 0; k < n; ++k) dst[k] = ref_display_byte_e(src[k]);
+                    };
+                    for (int f = 0; f < 16; ++f) {
+                        std::vector<acg_svgf::GBufferPixel> gb(cn);
+                        std::vector<std::uint8_t> ssafe(cn, 0u);
+                        const int op_x0 = 4 + ((f >= 13) ? (f - 12) : 0);
+                        for (int y = 0; y < ch; ++y) {
+                            for (int x = 0; x < cw; ++x) {
+                                const size_t i = static_cast<size_t>(y) * cw + x;
+                                if (y < 4) {
+                                    // spec_demod=2 style: CushionCloth (demodulate=1) vs Timber (demodulate=0)
+                                    if (x < 14) {
+                                        gb[i] = {0.f, 1.f, 0.f, 2.3f, 0.16f, 0.40f, 0.22f, 12, 1u, 0u};
+                                    } else {
+                                        gb[i] = {0.f, 1.f, 0.f, 2.1f, 1.f, 1.f, 1.f, 3, 0u, 0u};
+                                    }
+                                    ssafe[i] = 1u;
+                                } else {
+                                    gb[i] = {0.f, 1.f, 0.f, 2.5f, 0.15f, 0.45f, 0.20f, 0, 1u, 0u};
+                                    ssafe[i] = 1u;
+                                }
+                                // Opaque ball slot 4 (stationary f<13, moves right f>=13).
+                                if (x >= op_x0 && x <= op_x0 + 2 && y >= 7 && y <= 9) {
+                                    gb[i] = {0.f, 1.f, 0.f, 1.82f, 1.f, 1.f, 1.f, 104, 0u, 0u};
+                                    ssafe[i] = 0u;
+                                }
+                                // Stationary clear glass ball slot 6 + halo overlapping opaque ball slot 5.
+                                if (x >= 16 && x <= 18 && y >= 8 && y <= 10) {
+                                    gb[i] = {0.f, 1.f, 0.f, 1.85f, 1.f, 1.f, 1.f, 106, 0u, 1u};
+                                    ssafe[i] = 0u;
+                                } else if (x == 19 && y == 9) {
+                                    gb[i] = {0.f, 1.f, 0.f, 1.83f, 1.f, 1.f, 1.f, 105, 0u, 1u}; // Opaque ball 5 under glass halo!
+                                    ssafe[i] = 0u;
+                                } else if (x == 15 && y == 9) {
+                                    gb[i].is_glass = 1u; // Felt glass halo
+                                    ssafe[i] = 0u;
+                                }
+                                // Amber glass ball slot 9 (stationary f<13, cap=1 f>=13).
+                                if (x >= 21 && x <= 23 && y >= 12 && y <= 14) {
+                                    gb[i] = {0.f, 1.f, 0.f, 1.86f, 1.f, 1.f, 1.f, 109, 0u, 1u};
+                                    ssafe[i] = 0u;
+                                }
+                            }
+                        }
+                        std::vector<float> raw(cn * 3);
+                        for (size_t i = 0; i < cn; ++i) {
+                            const float v = 0.08f + 0.55f * crng.next();
+                            raw[3 * i + 0] = v;
+                            raw[3 * i + 1] = v * 0.90f;
+                            raw[3 * i + 2] = v * 1.12f;
+                        }
+                        const int gcap0 = 8;
+                        const int gcap1 = (f >= 13) ? 1 : 8;
+                        const std::uint8_t* ss_ptr = (f > 0) ? ssafe.data() : nullptr;
+
+                        acg_svgf::Options cpu_opt{};
+                        cpu_opt.use_fp16 = (use_fp16 != 0);
+                        cpu_opt.separable = true;
+                        cpu_opt.step_base = 3;
+                        cpu_opt.static_safe = ss_ptr;
+                        cpu_opt.glass_temporal = true;
+                        cpu_opt.glass_temporal_cap[0] = gcap0;
+                        cpu_opt.glass_temporal_cap[1] = gcap1;
+                        cpu_opt.ball_temporal = true;
+                        for (int b = 0; b < 16; ++b) cpu_opt.ball_temporal_cap[b] = (f >= 13 && b == 4) ? 1 : 8;
+                        cpu_opt.adaptive_levels = 2;
+                        cpu_opt.adaptive_lvl1_mask = kE3MaskL1;
+                        cpu_opt.adaptive_lvl0_mask = kE3MaskL0;
+
+                        acg_svgf_cuda::GpuSvgfExtOptions gpu_ext{};
+                        gpu_ext.glass_temporal = true;
+                        gpu_ext.glass_temporal_cap[0] = gcap0;
+                        gpu_ext.glass_temporal_cap[1] = gcap1;
+                        gpu_ext.ball_temporal = true;
+                        for (int b = 0; b < 16; ++b) gpu_ext.ball_temporal_cap[b] = (f >= 13 && b == 4) ? 1 : 8;
+                        gpu_ext.adaptive_levels = 2;
+                        gpu_ext.adaptive_lvl1_mask = kE3MaskL1;
+                        gpu_ext.adaptive_lvl0_mask = kE3MaskL0;
+
+                        std::vector<float> lin_cpu = raw, lin_emu = raw;
+                        std::vector<std::uint8_t> out_cpu(cn * 3, 0u);
+                        std::vector<unsigned char> out_emu(cn * 3, 0u);
+                        cpu_st.process_to_rgb8(lin_cpu.data(), out_cpu.data(), cpu_tm, gb.data(), z16, z16, 2, 2, 3, cpu_opt);
+                        emu_st.process(lin_emu.data(), gb.data(), z16, z16, 2, 2, 3,
+                                       use_fp16 != 0, 3, ss_ptr, 0.05f, out_emu.data(), gpu_ext);
+
+                        const int tol = use_fp16
+#ifdef ACG_SVGF_HAS_FP16
+                            ? 1
+#else
+                            ? 2
+#endif
+                            : 1;
+                        for (size_t i = 0; i < cn; ++i) {
+                            for (int c = 0; c < 3; ++c) {
+                                if (std::abs(int(out_emu[3 * i + c]) - int(out_cpu[3 * i + c])) > tol) {
+                                    std::fprintf(stderr, "W4-E combined Wave-3 stack mismatch fp16=%d f=%d i=%zu c=%d: emu=%u cpu=%u\n",
+                                                 use_fp16, f, i, c, unsigned(out_emu[3 * i + c]), unsigned(out_cpu[3 * i + c]));
+                                    return 1;
+                                }
+                            }
+                            if (emu_st.prev_history()[i].history_len != cpu_st.prev_history()[i].history_len) {
+                                std::fprintf(stderr, "W4-E combined history_len mismatch fp16=%d f=%d i=%zu: emu=%.2f cpu=%.2f\n",
+                                             use_fp16, f, i, emu_st.prev_history()[i].history_len,
+                                             cpu_st.prev_history()[i].history_len);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+
+                // (E5) Edge tiny dimensions (1x1, 3x2, 5x3) with combined glass/ball temporal + adaptive_levels=2
+                //      across levels=0..3 and FP16/FP32 -> zero OOB, finite output, exact CPU parity.
+                for (auto [tw, th] : std::initializer_list<std::pair<int, int>>{{1, 1}, {3, 2}, {5, 3}}) {
+                    const size_t tn = static_cast<size_t>(tw) * th;
+                    for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                        for (int lvls : {0, 1, 2, 3}) {
+                            acg_svgf::FilterState cst;
+                            acg_svgf_cuda::EmuSvgfState est;
+                            cst.reset(tw, th);
+                            est.reset(tw, th, use_fp16 != 0);
+                            std::vector<acg_svgf::GBufferPixel> tgb(tn);
+                            for (size_t i = 0; i < tn; ++i) {
+                                tgb[i] = {0.f, 1.f, 0.f, 2.4f, 0.2f, 0.45f, 0.25f, 0, 1u, 0u};
+                            }
+                            if (tn >= 2) tgb[1] = {0.f, 1.f, 0.f, 1.85f, 1.f, 1.f, 1.f, 106, 0u, 1u};
+                            if (tn >= 3) tgb[2] = {0.f, 1.f, 0.f, 1.82f, 1.f, 1.f, 1.f, 104, 0u, 0u};
+                            acg_svgf::Options co{};
+                            co.use_fp16 = (use_fp16 != 0);
+                            co.separable = true;
+                            co.step_base = 3;
+                            co.glass_temporal = true;
+                            co.glass_temporal_cap[0] = 8; co.glass_temporal_cap[1] = 8;
+                            co.ball_temporal = true;
+                            for (int b = 0; b < 16; ++b) co.ball_temporal_cap[b] = 8;
+                            co.adaptive_levels = 2;
+                            co.adaptive_lvl1_mask = kE3MaskL1;
+                            co.adaptive_lvl0_mask = kE3MaskL0;
+                            acg_svgf_cuda::GpuSvgfExtOptions ge{};
+                            ge.glass_temporal = true;
+                            ge.glass_temporal_cap[0] = 8; ge.glass_temporal_cap[1] = 8;
+                            ge.ball_temporal = true;
+                            for (int b = 0; b < 16; ++b) ge.ball_temporal_cap[b] = 8;
+                            ge.adaptive_levels = 2;
+                            ge.adaptive_lvl1_mask = kE3MaskL1;
+                            ge.adaptive_lvl0_mask = kE3MaskL0;
+                            for (int f = 0; f < 14; ++f) {
+                                std::vector<float> lc(tn * 3, 0.32f + 0.02f * float(f & 3));
+                                std::vector<float> le = lc;
+                                cst.process(lc.data(), tgb.data(), z16, z16, 2, lvls, 3, co);
+                                est.process(le.data(), tgb.data(), z16, z16, 2, lvls, 3,
+                                            use_fp16 != 0, 3, nullptr, 0.05f, nullptr, ge);
+                                for (size_t k = 0; k < tn * 3; ++k) {
+                                    if (!std::isfinite(le[k]) || le[k] < 0.f ||
+                                        std::abs(int(acg_svgf_cuda::gpu_display_byte(le[k])) - int(ref_display_byte_e(lc[k]))) > 1) {
+                                        std::fprintf(stderr, "W4-E tiny %dx%d mismatch fp16=%d lvls=%d f=%d k=%zu\n",
+                                                     tw, th, use_fp16, lvls, f, k);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // (E6) Cross-track sync: static_alpha_min < 1/64 raises GPU history_len cap to ceil(1/alpha_min) matching CPU.
+                {
+                    const int sw = 9, sh = 5;
+                    const size_t sn = static_cast<size_t>(sw) * sh;
+                    std::vector<acg_svgf::GBufferPixel> sgb(sn);
+                    for (size_t i = 0; i < sn; ++i) sgb[i] = {0.f, 1.f, 0.f, 2.5f, 0.25f, 0.50f, 0.30f, 0, 1u, 0u};
+                    std::vector<std::uint8_t> ssafe(sn, 1u);
+                    acg_svgf::FilterState cst;
+                    acg_svgf_cuda::EmuSvgfState est;
+                    cst.reset(sw, sh);
+                    est.reset(sw, sh, true);
+                    for (int f = 0; f < 110; ++f) {
+                        std::vector<float> lc(sn * 3, 0.2f), le(sn * 3, 0.2f);
+                        const std::uint8_t* sp = (f > 0) ? ssafe.data() : nullptr;
+                        acg_svgf::Options co{true, true, 3, sp, 0.01f};
+                        cst.process(lc.data(), sgb.data(), z16, z16, 2, 0, 3, co);
+                        est.process(le.data(), sgb.data(), z16, z16, 2, 0, 3, true, 3, sp, 0.01f);
+                    }
+                    const float h_cpu = cst.prev_history()[size_t(2) * sw + 4].history_len;
+                    const float h_emu = est.prev_history()[size_t(2) * sw + 4].history_len;
+                    if (h_cpu != 100.f || h_emu != 100.f) {
+                        std::fprintf(stderr, "W4-E E6 static_alpha_min=0.01 cap mismatch: cpu=%.1f emu=%.1f\n", h_cpu, h_emu);
+                        return 1;
+                    }
+                }
+#endif
+            }
+    }
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
+    std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");
     std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, GPU-SVGF, dirty G-buffer, and fused RGB8 parity passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");

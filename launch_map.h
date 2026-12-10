@@ -11,6 +11,10 @@
 
 #include "scene.h"
 
+namespace acg_svgf {
+struct GBufferPixel;
+}
+
 #ifndef ACG_HD
 #  if defined(__CUDACC__) || defined(__CUDA__)
 #    define ACG_HD __host__ __device__
@@ -75,6 +79,8 @@ struct alignas(16) CudaFrameParams {
     const int* adaptive_tile_spp = nullptr;
     const Vec* felt_values = nullptr;
     std::uint8_t* temporal_vis = nullptr;
+    const acg_svgf::GBufferPixel* gbuf = nullptr;
+    const std::uint8_t* ball_halo = nullptr;
     std::size_t count = 0;
 
     // Frame dimensions & dispatch metadata
@@ -101,6 +107,9 @@ struct alignas(16) CudaFrameParams {
     int felt_preview_odd_spp = 2;
     int adaptive_tile_px = 16;
     int adaptive_tx = 0;
+    int rt_adaptive = 0;
+    int rt_glass_spp = 0;
+    int rt_ball_spp = 0;
     std::uint32_t stbn_seed = 0x63d83595u;
     std::uint16_t stbn_frame = 0;
     std::uint8_t stbn = 0;
