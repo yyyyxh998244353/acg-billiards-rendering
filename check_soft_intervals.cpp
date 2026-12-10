@@ -2858,6 +2858,166 @@ int main() {
                         }
                     }
                 }
+                // Round 19 checks:
+                // (a) ShadePoint direct_sample_sp_pt / direct_sample_sp_area bit-exact parity vs direct_sample_typed.
+#if !defined(ACG_NO_FAST_HOTPATH)
+                {
+                    Balls b19{}; place_balls(b19,2.2f,nullptr);
+                    const Material mats19[]={
+                        {{.06f,.36f,.19f},grey(.02f),.84f,{}},
+                        {{.75f,.18f,.12f},grey(.045f),.10f,{}},
+                        {{.22f,.14f,.08f},{.92f,.76f,.34f},.28f,{}},
+                    };
+                    for(int i=0;i<300;++i) {
+                        const Material& m=mats19[i%3];
+                        const Vec p={lerpf(-1.1f,1.1f,rng.next()),lerpf(0.f,0.6f,rng.next()),lerpf(-0.6f,0.6f,rng.next())};
+                        const Vec geom=unit({lerpf(-0.5f,0.5f,rng.next()),lerpf(0.3f,1.f,rng.next()),lerpf(-0.5f,0.5f,rng.next())});
+                        const Vec n=unit(geom+Vec{lerpf(-0.2f,0.2f,rng.next()),0.f,lerpf(-0.2f,0.2f,rng.next())});
+                        const Vec wo=unit({lerpf(-1.f,1.f,rng.next()),lerpf(0.15f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next())});
+                        const ShadePoint sp{p,n,wo,geom,p+geom*eps};
+                        const BrdfView vw=prepare_brdf_view(m,n,wo);
+                        const int st=i%3;
+                        const float cached=(i%5==0)?1.f:-1.f;
+                        const bool compete=(i&1)!=0;
+                        const Vec I=st==2?Vec{.36f,.326f,.304f}:Vec{8.05f,7.35f,6.37f};
+                        const Vec pt_sp=direct_sample_sp_pt<FeltPass::Full>(sp,point_light_position,I,m,vw,b19,st,cached);
+                        const Vec pt_ref=direct_sample_typed<FeltPass::Full,false>(
+                            p,n,wo,sp.origin,point_light_position,I,m,vw,b19,st,cached,false,geom);
+                        if(pt_sp.x!=pt_ref.x || pt_sp.y!=pt_ref.y || pt_sp.z!=pt_ref.z) {
+                            std::fprintf(stderr,"direct_sample_sp_pt parity mismatch at i=%d\n",i);
+                            return 1;
+                        }
+                        const Vec q={lerpf(-light_hx,light_hx,rng.next()),light_y,light_z+lerpf(-light_hz,light_hz,rng.next())};
+                        const float scale=(i%3==0)?2.f:((i%3==1)?1.f:0.8f);
+                        const Vec ar_sp=direct_sample_sp_area<FeltPass::Full>(sp,q,emission(),m,vw,b19,2,cached,compete,nullptr,1,scale);
+                        const Vec ar_ref=direct_sample_typed<FeltPass::Full,true>(
+                            p,n,wo,sp.origin,q,emission(),m,vw,b19,2,cached,compete,geom,nullptr,1,scale);
+                        if(ar_sp.x!=ar_ref.x || ar_sp.y!=ar_ref.y || ar_sp.z!=ar_ref.z) {
+                            std::fprintf(stderr,"direct_sample_sp_area parity mismatch at i=%d\n",i);
+                            return 1;
+                        }
+                    }
+                }
+#endif
+                // (b) sample_direction 4-lane vsqrtq_f32 parity vs scalar reference (including n.y==0, n.z==0, Sobol, VNDF).
+                {
+                    auto ref_sample_dir=[](Vec n,Vec wo,float rough,float spec_p,Rng& r,FirstSample first) -> Vec {
+                        const Frame f=frame(n);
+                        float choice,u,v;
+                        if(first.sobol) {
+                            r.advance_triple();
+                            choice=primary_sobol(first,Lobe);
+                            u=primary_sobol(first,DirectionU);
+                            v=primary_sobol(first,DirectionV);
+                        } else {
+                            choice=r.next(); u=r.next(); v=r.next();
+                        }
+                        const float rad=sqrtf(u);
+                        const SinCos sc=fast_sincos_turn(v);
+                        const float dx=rad*sc.c, dy=rad*sc.s;
+                        if(choice>=spec_p) return world(f,{dx,dy,sqrtf(1.f-u)});
+                        const float a=rough*rough;
+                        const Vec view=local(f,wo);
+                        const Vec vh=unit({a*view.x,a*view.y,view.z});
+                        const float l=vh.x*vh.x+vh.y*vh.y;
+                        const Vec t1=l>1.e-15f?Vec{-vh.y,vh.x,0}*(1.f/sqrtf(l)):Vec{1,0,0};
+                        const float s=.5f*(1.f+vh.z);
+                        const float visible_y=(1.f-s)*sqrtf(hi(0.f,1.f-dx*dx))+s*dy;
+                        const Vec h=t1*dx+cross(vh,t1)*visible_y+vh*sqrtf(hi(0.f,1.f-dx*dx-visible_y*visible_y));
+                        const Vec wh=world(f,unit({a*h.x,a*h.y,hi(0.f,h.z)}));
+                        return unit(wh*(2.f*dot(wo,wh))-wo);
+                    };
+                    const Vec edge_normals[]={
+                        {0.f,1.f,0.f}, {0.f,-1.f,0.f}, {1.f,0.f,0.f}, {0.f,0.f,1.f},
+                        unit({0.6f,0.f,0.8f}), unit({0.25f,0.9682458f,0.f}),
+                        unit({0.4f,0.85f,0.34f}), unit({-0.12f,0.95f,0.29f})
+                    };
+                    for(int i=0;i<2000;++i) {
+                        const Vec n=(i<80)?edge_normals[i%8]
+                                          :unit({lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next())});
+                        Vec wo=unit({lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next())});
+                        if(dot(wo,n)<=0.05f) wo=unit(n+Vec{0.1f,0.2f,-0.1f});
+                        const float rough=lerpf(0.06f,0.92f,rng.next());
+                        const float sp_p=(i%3==0)?0.f:((i%3==1)?1.f:lerpf(0.05f,0.95f,rng.next()));
+                        FirstSample fs{};
+                        if(i%4==0) { fs.sample=uint32_t(i); fs.key=0x9e3779b9u^uint32_t(i*17); fs.sobol=true; }
+                        Rng ra{0x31415926u^uint32_t(i*977)}, rb=ra;
+                        const Vec d_fast=sample_direction(n,wo,rough,sp_p,ra,fs);
+                        const Vec d_ref=ref_sample_dir(n,wo,rough,sp_p,rb,fs);
+                        if(ra.s!=rb.s || fabsf(d_fast.x-d_ref.x)>1.e-6f ||
+                           fabsf(d_fast.y-d_ref.y)>1.e-6f || fabsf(d_fast.z-d_ref.z)>1.e-6f) {
+                            std::fprintf(stderr,"sample_direction vsqrtq parity mismatch at i=%d\n",i);
+                            return 1;
+                        }
+                    }
+                }
+                // (c) intersect_bored_block leaf/pocket-tail oracle across all 6 slate pocket cutouts.
+                {
+                    int slate_idx=-1;
+                    for(int i=0;i<sc.size;++i) if(sc.p[i].shape==BoredBlock) { slate_idx=i; break; }
+                    if(slate_idx<0) { std::fputs("Missing BoredBlock in host_room.\n",stderr); return 1; }
+                    const Prim& slate=sc.p[slate_idx];
+                    auto ref_bored=[](const Prim& p,Ray r,Vec inv,float t0,Hit& h) {
+                        const Box b=p.box;
+                        const BoxCrossings c=box_crossings(b,r,inv);
+                        if(span_rejected(c,t0,h.t)) return;
+                        for(int k=0;k<2;++k) {
+                            const float t=k?c.exit:c.entry; if(t<=t0 || t>=h.t) continue;
+                            Vec pt=r.o+r.d*t;
+                            pt.y=lo(pt.y,b.b.y);
+                            if(pocket_cutout(pt)) continue;
+                            record(h,t,k?box_face<true>(c.far,inv):box_face<false>(c.near,inv),p.mat,p.shape);
+                            break;
+                        }
+                    };
+                    for(int i=0;i<1000;++i) {
+                        const int p=i%6;
+                        const int col=(p%3)-1;
+                        const float sz=(p<3)?-1.f:1.f;
+                        const float cx=col*pocket_x, cz=sz*(col?pocket_z:side_pocket_z);
+                        const Vec aim=(i%5==0)
+                            ?Vec{lerpf(-1.1f,1.1f,rng.next()),lerpf(-0.08f,0.f,rng.next()),lerpf(-0.55f,0.55f,rng.next())}
+                            :Vec{cx+lerpf(-pocket_bound*1.2f,pocket_bound*1.2f,rng.next()),
+                                 lerpf(-0.10f,0.01f,rng.next()),
+                                 cz+lerpf(-pocket_bound*1.2f,pocket_bound*1.2f,rng.next())};
+                        const Vec org={lerpf(-1.4f,1.4f,rng.next()),lerpf(-0.3f,0.8f,rng.next()),lerpf(-0.9f,0.9f,rng.next())};
+                        const Ray r={org,unit(aim-org)};
+                        const Vec inv=invdir(r.d);
+                        Hit hf{}, hr{}; hf.t=hr.t=far_t;
+                        intersect_bored_block<true>(slate,r,inv,eps,hf);
+                        ref_bored(slate,r,inv,eps,hr);
+                        if(hf.t!=hr.t || (hf.t<far_t && (hf.normal.x!=hr.normal.x || hf.normal.y!=hr.normal.y ||
+                           hf.normal.z!=hr.normal.z || hf.mat!=hr.mat))) {
+                            std::fprintf(stderr,"intersect_bored_block leaf/pocket mismatch at i=%d t=%.8f/%.8f\n",i,hf.t,hr.t);
+                            return 1;
+                        }
+                    }
+                }
+                // (d) slab_mask8_xz exact parity vs two slab_mask4_xz calls.
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+                {
+                    const PackedTable4& pt=host_packed_table4;
+                    for(int i=0;i<1000;++i) {
+                        const Vec ro={lerpf(-2.f,2.f,rng.next()),lerpf(-0.3f,1.5f,rng.next()),lerpf(-1.5f,1.5f,rng.next())};
+                        const Vec rd=unit({lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next())});
+                        const Vec inv=invdir(rd);
+                        if(!packed_full_ray(ro,inv)) continue;
+                        const float32x4_t ox=vdupq_n_f32(ro.x), oz=vdupq_n_f32(ro.z);
+                        const float32x4_t ix=vdupq_n_f32(inv.x), iz=vdupq_n_f32(inv.z);
+                        const float32x4_t t0v=vdupq_n_f32(eps), t1v=vdupq_n_f32(lerpf(0.2f,5.f,rng.next()));
+                        const uint32_t c8=slab_mask8_xz(pt.cush_ax,pt.cush_az,pt.cush_bx,pt.cush_bz,ox,oz,ix,iz,t0v,t1v)&pt.cushion_mask;
+                        const uint32_t c4=(slab_mask4_xz(pt.cush_ax,pt.cush_az,pt.cush_bx,pt.cush_bz,ox,oz,ix,iz,t0v,t1v)|
+                                          (slab_mask4_xz(pt.cush_ax+4,pt.cush_az+4,pt.cush_bx+4,pt.cush_bz+4,ox,oz,ix,iz,t0v,t1v)<<4))&pt.cushion_mask;
+                        const uint32_t w8=slab_mask8_xz(pt.well_ax,pt.well_az,pt.well_bx,pt.well_bz,ox,oz,ix,iz,t0v,t1v)&pt.well_mask;
+                        const uint32_t w4=(slab_mask4_xz(pt.well_ax,pt.well_az,pt.well_bx,pt.well_bz,ox,oz,ix,iz,t0v,t1v)|
+                                          (slab_mask4_xz(pt.well_ax+4,pt.well_az+4,pt.well_bx+4,pt.well_bz+4,ox,oz,ix,iz,t0v,t1v)<<4))&pt.well_mask;
+                        if(c8!=c4 || w8!=w4) {
+                            std::fprintf(stderr,"slab_mask8_xz parity mismatch at i=%d c=%u/%u w=%u/%u\n",i,c8,c4,w8,w4);
+                            return 1;
+                        }
+                    }
+                }
+#endif
             }
         }
     }
