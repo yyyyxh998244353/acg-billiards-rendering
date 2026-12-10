@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#101715">
+  <title>实时球台</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, "PingFang SC", "Microsoft YaHei", sans-serif; color: #f2f2ea; background: #101715; font-synthesis: none; --muted: #a0afa7; --line: #34403a; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(100%, 1920px); margin: 0 auto; padding: clamp(14px, 2.6vw, 44px); }
+    header, .status, .stats, .pocket-row, footer, label { display: flex; align-items: center; }
+    header { justify-content: space-between; gap: 1rem; margin-bottom: 1.25rem; }
+    h1 { display: flex; align-items: center; gap: .75rem; margin: 0; font-size: clamp(1.22rem, 2.3vw, 1.9rem); font-weight: 650; letter-spacing: .045em; }
+    .mark { display: inline-grid; place-items: center; width: 1.15em; height: 1.15em; border: 2px solid #c9d9ba; border-radius: 50%; }
+    .mark::after { content: ''; width: 42%; height: 42%; border-radius: 50%; background: #c9d9ba; }
+    .status { gap: .55rem; font-size: .85rem; color: #c3ccc5; }
+    .status::before { content: ''; width: .52rem; height: .52rem; border-radius: 50%; background: #c9a25f; }
+    .status[data-state="live"]::before { background: #9ee0b2; box-shadow: 0 0 8px #9ee0b23d; }
+    .status[data-state="error"]::before { background: #eb997f; }
+    .view { position: relative; overflow: hidden; width: 100%; aspect-ratio: 1.92; max-height: 72vh; max-height: 72svh; border: 1px solid var(--line); border-radius: 12px; background: #1c2421; }
+    canvas { display: block; width: 100%; height: 100%; }
+    .notice { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: max-content; max-width: 90%; border-radius: 6px; margin: 0; padding: .8rem 1.2rem; background: #101715eb; text-align: center; }
+    [hidden] { display: none !important; }
+    .stats { flex-wrap: wrap; gap: .8rem clamp(1.2rem, 4vw, 4rem); padding: 1.1rem 0; border-bottom: 1px solid var(--line); }
+    dl { margin: 0; }
+    .stats > div { display: flex; align-items: baseline; gap: .6rem; }
+    dt, .label, label, footer { color: var(--muted); font-size: .82rem; }
+    dd { margin: 0; font-size: 1.14rem; font-weight: 600; }
+    dd, output, .ball-chip, .numeric { font-variant-numeric: tabular-nums; }
+    .pocket-row { gap: 1rem; min-height: 3.5rem; padding: .6rem 0; }
+    .label { flex-shrink: 0; }
+    #pocketed { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+    .empty { font-size: .86rem; color: var(--muted); }
+    .ball-chip { display: inline-grid; place-content: center; width: 1.65rem; height: 1.65rem; border-radius: 50%; border: 1px solid #ffffff40; background: var(--ball); box-shadow: inset 0 -3px 4px #0004; }
+    .ball-chip.stripe { background: linear-gradient(#f0e8d6 16%, var(--ball) 18% 81%, #f0e8d6 83%); }
+    .ball-chip b { display: grid; place-content: center; min-width: 1rem; height: 1rem; border-radius: 50%; color: #191b18; background: #f6f1df; font: 700 .69rem/1 Inter, sans-serif; }
+    footer { flex-wrap: wrap; justify-content: space-between; gap: .5rem 1rem; border-top: 1px solid var(--line); padding-top: .75rem; }
+    label, .readout { gap: .5rem; }
+    select { font: inherit; color: #e6ece7; background: #1d2822; border: 1px solid #48564c; border-radius: 5px; padding: .36rem .4rem; }
+    select:focus-visible { outline: 2px solid #c9d9ba; outline-offset: 2px; }
+    .readout { display: flex; flex-wrap: wrap; align-items: baseline; }
+    .readout output { color: #e2e9e3; }
+    .divider { height: .75rem; width: 1px; background: var(--line); margin: 0 .3rem; }
+    @media (max-width: 650px) and (orientation: portrait) {
+      main { padding: 14px; }
+      header { margin: .2rem 0 .85rem; }
+      .view { aspect-ratio: .61; max-height: 65vh; max-height: 65svh; }
+      .stats { justify-content: space-between; gap: .5rem; }
+      .stats > div { gap: .4rem; }
+    }
+    @media (max-height: 500px) and (orientation: landscape) {
+      main { padding-top: 8px; }
+      header { margin-bottom: .4rem; }
+      .view { max-height: 78vh; max-height: 78svh; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1><span class="mark" aria-hidden="true"></span>实时球台</h1>
+      <span id="status" class="status" role="status">连接中</span>
+    </header>
+    <section class="view" aria-label="实时三维球台">
+      <canvas id="table" aria-label="球台与球的位置，按服务端物理状态实时更新"></canvas>
+      <p id="notice" class="notice" role="status">加载球台中</p>
+    </section>
+    <dl class="stats">
+      <div><dt>球局</dt><dd id="rack">—</dd></div>
+      <div><dt>累计击球</dt><dd id="shots">—</dd></div>
+      <div><dt>模拟时间</dt><dd id="clock">—</dd></div>
+    </dl>
+    <div class="pocket-row"><span class="label" id="pocket-label">本局落袋</span><div id="pocketed" aria-labelledby="pocket-label"><span class="empty">—</span></div></div>
+    <footer>
+      <label for="quality">渲染精度<select id="quality">
+        <option value="0.65">节能 · 0.65×</option>
+        <option value="1" selected>原生 · 1×</option>
+        <option value="1.5">超采样 · 1.5×</option>
+        <option value="2">超采样 · 2×</option>
+      </select></label>
+      <div class="readout"><span>绘图缓冲</span><output id="resolution">—</output><span class="divider" aria-hidden="true"></span><output id="fps" aria-label="实测帧率">— FPS</output></div>
+    </footer>
+    <noscript>请启用 JavaScript 查看实时球台。</noscript>
+  </main>
+  <script type="module" src="/live.js"></script>
+</body>
+</html>
