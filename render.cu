@@ -641,7 +641,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
         int x=x0;
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
         if constexpr(FixedStage==2) {
-            if(ph.primary_ball_mask==0u && (spp==1 || (RtAdapt && unocc_cell))) {
+            if(ph.primary_ball_mask==0u && (spp==1 || (RtAdapt && (unocc_cell || rt_adaptive>0)))) {
                 const float half_px=hi(.5f*footprint,0.f);
                 int bx[4];
                 Rng brngs[4];
@@ -672,12 +672,12 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         float bdepths[4], bpx[4], bpy[4], bpz[4], bfp[4];
                         bool all_slate=true;
                         for(int k=0;k<4;++k) {
-                            bdepths[k]=primary_slate_depth_lazy(brays[k],eps,far_t);
+                            bdepths[k]=primary_slate_cross_depth_lazy(brays[k],eps,far_t);
                             if(bdepths[k]<far_t) {
                                 const Vec pt=brays[k].o+brays[k].d*bdepths[k];
                                 bpx[k]=pt.x; bpy[k]=pt.y; bpz[k]=pt.z;
                                 bfp[k]=half_px/(-brays[k].d.y);
-                            } else all_slate=false;
+                            } else { all_slate=false; break; }
                         }
                         if(all_slate) {
                             FeltSlateEval fes[4];
@@ -854,12 +854,12 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         float depths[4], pxa[4], pya[4], pza[4], fpa[4];
                         bool all_slate=true;
                         for(int k=0;k<4;++k) {
-                            depths[k]=primary_slate_depth_lazy(rays[k],eps,far_t);
+                            depths[k]=primary_slate_cross_depth_lazy(rays[k],eps,far_t);
                             if(depths[k]<far_t) {
                                 const Vec pt=rays[k].o+rays[k].d*depths[k];
                                 pxa[k]=pt.x; pya[k]=pt.y; pza[k]=pt.z;
                                 fpa[k]=half_px/(-rays[k].d.y);
-                            } else all_slate=false;
+                            } else { all_slate=false; break; }
                         }
                         if(all_slate) {
                             FeltSlateEval fes[4];

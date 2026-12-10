@@ -591,26 +591,66 @@ ACG_HD inline bool inside_room_point_inset(Vec p,float margin) {
 }
 
 // Certify that every interior primitive extending above the slate (up to pocket_top)
-// lies outside the central rectangle in XZ.
-constexpr bool table_center_is_clear() {
+// lies outside a given XZ rectangle.
+constexpr bool rect_clear_above_slate(float x0,float x1,float z0,float z1) {
     for(int i=0;i<host_room.size;++i) {
         const Prim& p=host_room.p[i];
         if(!uses_box_span(p.shape) || (p.shape==Block && outside_room(p.box))) continue;
         const Box b=p.box;
         if(b.b.y<=0 || b.b.y>pocket_top) continue;
-        if(b.a.x<table_clear_x && b.b.x>-table_clear_x &&
-           b.a.z<table_clear_z && b.b.z>-table_clear_z) return false;
+        if(b.a.x<x1 && b.b.x>x0 && b.a.z<z1 && b.b.z>z0) return false;
     }
     return true;
 }
+constexpr bool table_center_is_clear() {
+    return rect_clear_above_slate(-table_clear_x,table_clear_x,-table_clear_z,table_clear_z);
+}
 static constexpr bool table_center_clear=table_center_is_clear();
 
+// Compile-time certified cross-shaped clear interior above the slate (1 mm inset from cushions & pockets):
+//   Rect 0: [-clear_cross_x0, +clear_cross_x0] x [-clear_cross_z0, +clear_cross_z0]
+//   Rect 1: [+clear_cross_side_x, +clear_cross_corner_x] x [-clear_cross_z1, +clear_cross_z1]
+//   Rect 2: [-clear_cross_corner_x, -clear_cross_side_x] x [-clear_cross_z1, +clear_cross_z1]
+constexpr float clear_cross_x0=table_nose_x-.001f;
+constexpr float clear_cross_z0=pocket_z-pocket_bound-.001f;
+constexpr float clear_cross_side_x=pocket_bound+.001f;
+constexpr float clear_cross_corner_x=pocket_x-pocket_bound-.001f;
+constexpr float clear_cross_z1=table_nose_z-.001f;
+static constexpr bool table_cross_clear=
+    rect_clear_above_slate(-clear_cross_x0,clear_cross_x0,-clear_cross_z0,clear_cross_z0) &&
+    rect_clear_above_slate( clear_cross_side_x, clear_cross_corner_x,-clear_cross_z1,clear_cross_z1) &&
+    rect_clear_above_slate(-clear_cross_corner_x,-clear_cross_side_x,-clear_cross_z1,clear_cross_z1);
+
 ACG_HD ACG_ALWAYS_INLINE bool clears_table_center(Vec origin,Vec inverse,float limit) {
+    if constexpr(table_cross_clear) {
+        if(!(origin.y>=0)) return false;
+        const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
+        return inside_slab(origin.x,inverse.x,-clear_cross_x0,clear_cross_x0,below_rails) &&
+               inside_slab(origin.z,inverse.z,-clear_cross_z0,clear_cross_z0,below_rails);
+    }
     if constexpr(!table_center_clear) return false;
     if(!(origin.y>=0)) return false;
     const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
     return inside_slab(origin.x,inverse.x,-table_clear_x,table_clear_x,below_rails) &&
            inside_slab(origin.z,inverse.z,-table_clear_z,table_clear_z,below_rails);
+}
+
+ACG_HD ACG_ALWAYS_INLINE bool clears_table_cross(Vec origin,Vec inverse,float limit) {
+    if constexpr(!table_cross_clear) return clears_table_center(origin,inverse,limit);
+    if(!(origin.y>=0)) return false;
+    const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
+    if(inside_slab(origin.x,inverse.x,-clear_cross_x0,clear_cross_x0,below_rails) &&
+       inside_slab(origin.z,inverse.z,-clear_cross_z0,clear_cross_z0,below_rails))
+        return true;
+    const float ax=fabsf(origin.x);
+    if(fabsf(origin.z)<clear_cross_z1 && ax>clear_cross_side_x && ax<clear_cross_corner_x) {
+        if(!inside_slab(origin.z,inverse.z,-clear_cross_z1,clear_cross_z1,below_rails))
+            return false;
+        return origin.x>0.f
+            ? inside_slab(origin.x,inverse.x, clear_cross_side_x, clear_cross_corner_x,below_rails)
+            : inside_slab(origin.x,inverse.x,-clear_cross_corner_x,-clear_cross_side_x,below_rails);
+    }
+    return false;
 }
 
 #if !defined(__CUDA_ARCH__)
@@ -695,6 +735,7 @@ struct alignas(16) PackedTable4 {
     int rail_count = 0, cushion_count = 0, well_count = 0;
     uint32_t rail_mask = 0, cushion_mask = 0, well_mask = 0;
     bool valid = false;
+    float slate_by = 0.f;
     float rail_ay = 0.f, rail_by = 0.f;
     float cush_ay = 0.f, cush_by = 0.f;
     float well_ay = 0.f, well_by = 0.f;
@@ -714,8 +755,9 @@ constexpr PackedTable4 make_packed_table4(const StaticScene& s) {
         if(p.side==2) return {};
         const Box b=p.box;
         if(p.shape==BoredBlock) {
-            if(t.slate_idx>=0) return {};
+            if(t.slate_idx>=0 || !(b.a.y<b.b.y)) return {};
             t.slate_idx=i;
+            t.slate_by=b.b.y;
         } else if(p.shape==RailX || p.shape==RailZ) {
             if(t.rail_count>=4) return {};
             const int k=t.rail_count++;
@@ -1637,6 +1679,140 @@ constexpr float primary_slate_height=camera_height+.01f;
 constexpr bool primary_slate_clear=primary_slate_height<light_y && clear_slate_column(primary_slate_height);
 static_assert(light_hz>0,"Emitter half width must be positive");
 
+// Compile-time certification for the extended clear-slate cross (Rect 0 + Rect 1 + Rect 2)
+// under downward stage-2 camera rays staying strictly in front of the floating screen.
+constexpr float primary_slate_screen_clear_z=
+    host_room_decomp.has_screen ? (host_room_decomp.screen.box.b.z+.001f) : room_min_z;
+constexpr bool certify_primary_slate_cross() {
+    if(!room_decomp_valid || !table_cross_clear || !(primary_slate_height<light_y)) return false;
+    if(!(clear_cross_z0+pocket_bound+eps<lo(pocket_z,side_pocket_z))) return false;
+    if(!(clear_cross_side_x>pocket_bound+eps && clear_cross_corner_x+pocket_bound+eps<pocket_x)) return false;
+    if(host_room_decomp.has_screen && !(primary_slate_screen_clear_z < -clear_cross_z1)) return false;
+    bool have_slate=false;
+    for(int i=0;i<host_room.size;++i) {
+        const Prim& p=host_room.p[i];
+        const Box b=p.box;
+        if(p.shape==Block && outside_room(b)) continue;
+        if(p.shape==Screen) continue;
+        if(b.b.y>pocket_top) return false;
+        if(p.shape==BoredBlock) {
+            if(have_slate || p.mat!=Felt || p.side==2 || !(b.a.y<0.f) || b.b.y!=0.f) return false;
+            if(!(b.a.x<-clear_cross_x0 && b.b.x>clear_cross_x0 &&
+                 b.a.z<-clear_cross_z1 && b.b.z>clear_cross_z1)) return false;
+            have_slate=true;
+        }
+    }
+    return have_slate;
+}
+static constexpr bool primary_slate_cross_clear=certify_primary_slate_cross();
+
+// Compile-time certification for analytic downward hits on the 4 flat Timber rail top strips (y == rail_top).
+// All bounds are inset by >= 1 mm from rail bevels, corner miters, cushions, and pocket bounds.
+constexpr float timber_top_margin=.001f;
+constexpr float timber_rx_z0=hi(table_nose_z+cushion_width,rail_z-(rail_half_width-.0017f))+timber_top_margin;
+constexpr float timber_rx_z1=rail_z+(rail_half_width-.009f)-timber_top_margin;
+constexpr float timber_rz_x0=hi(table_nose_x+cushion_width,rail_x-(rail_half_width-.0017f))+timber_top_margin;
+constexpr float timber_rz_x1=rail_x+(rail_half_width-.009f)-timber_top_margin;
+constexpr float timber_side_px=pocket_bound+timber_top_margin;
+constexpr float timber_side_pz=side_pocket_z+pocket_bound+timber_top_margin;
+constexpr float timber_corner_px0=pocket_x-pocket_bound-timber_top_margin;
+constexpr float timber_corner_px1=pocket_x+pocket_bound+timber_top_margin;
+constexpr float timber_corner_pz0=pocket_z-pocket_bound-timber_top_margin;
+constexpr float timber_corner_pz1=pocket_z+pocket_bound+timber_top_margin;
+constexpr float timber_miter_rx_max=(rail_x-rail_z)-timber_top_margin;
+constexpr float timber_miter_rz_min=(rail_x-rail_z)+timber_top_margin;
+
+constexpr bool certify_timber_top() {
+    if(!room_decomp_valid) return false;
+    if(!(timber_rx_z0<timber_rx_z1 && timber_rz_x0<timber_rz_x1)) return false;
+    if(!(timber_side_px<timber_corner_px0 && timber_corner_pz1<timber_rx_z1 && timber_side_pz<timber_rx_z1))
+        return false;
+    if(!(timber_corner_px1<timber_rz_x1 && timber_miter_rx_max+timber_rx_z1<rail_x+rail_half_width-timber_top_margin))
+        return false;
+    if(!(timber_rz_x1-timber_miter_rz_min<rail_z+rail_half_width-timber_top_margin)) return false;
+    int rx_mask=0, rz_mask=0;
+    constexpr float pad=.0005f;
+    // Check that box b in quadrant-reflected coordinates does not overlap any certified Timber strip.
+    auto box_overlaps_rect=[](Box b,float x0,float x1,float z0,float z1) -> bool {
+        return (b.a.x<x1+pad && b.b.x>x0-pad && b.a.z<z1+pad && b.b.z>z0-pad) ||
+               (b.a.x<-x0+pad && b.b.x>-x1-pad && b.a.z<z1+pad && b.b.z>z0-pad) ||
+               (b.a.x<x1+pad && b.b.x>x0-pad && b.a.z<-z0+pad && b.b.z>-z1-pad) ||
+               (b.a.x<-x0+pad && b.b.x>-x1-pad && b.a.z<-z0+pad && b.b.z>-z1-pad);
+    };
+    for(int i=0;i<host_room.size;++i) {
+        const Prim& p=host_room.p[i];
+        const Box b=p.box;
+        if(p.shape==Block && outside_room(b)) continue;
+        if(p.shape==Screen) continue;
+        if(b.b.y>rail_top) return false;
+        if(p.shape==RailX) {
+            if(p.mat!=Timber || b.b.y!=rail_top || !(b.a.y<rail_top)) return false;
+            if(p.side==1) {
+                if(!(b.a.x<=-(rail_x+rail_half_width) && b.b.x>=rail_x+rail_half_width &&
+                     b.a.z<timber_rx_z0 && b.b.z>timber_rx_z1)) return false;
+                rx_mask|=2;
+            } else if(p.side==-1) {
+                if(!(b.a.x<=-(rail_x+rail_half_width) && b.b.x>=rail_x+rail_half_width &&
+                     b.a.z<-timber_rx_z1 && b.b.z>-timber_rx_z0)) return false;
+                rx_mask|=1;
+            } else return false;
+        } else if(p.shape==RailZ) {
+            if(p.mat!=Timber || b.b.y!=rail_top || !(b.a.y<rail_top)) return false;
+            if(p.side==1) {
+                if(!(b.a.z<=-(rail_z+rail_half_width) && b.b.z>=rail_z+rail_half_width &&
+                     b.a.x<timber_rz_x0 && b.b.x>timber_rz_x1)) return false;
+                rz_mask|=2;
+            } else if(p.side==-1) {
+                if(!(b.a.z<=-(rail_z+rail_half_width) && b.b.z>=rail_z+rail_half_width &&
+                     b.a.x<-timber_rz_x1 && b.b.x>-timber_rz_x0)) return false;
+                rz_mask|=1;
+            } else return false;
+        } else {
+            // Non-rail table primitive must not overlap any certified flat-top strip at y == rail_top.
+            if(b.b.y<rail_top-pad) continue;
+            if(box_overlaps_rect(b,timber_side_px,timber_corner_px0,timber_rx_z0,timber_rx_z1) ||
+               box_overlaps_rect(b,0.f,timber_side_px,timber_side_pz,timber_rx_z1) ||
+               box_overlaps_rect(b,timber_corner_px0,timber_miter_rx_max+timber_rx_z1,timber_corner_pz1,timber_rx_z1) ||
+               box_overlaps_rect(b,timber_rz_x0,timber_rz_x1,0.f,timber_corner_pz0) ||
+               box_overlaps_rect(b,timber_corner_px1,timber_rz_x1,timber_corner_pz0,timber_rz_x1-timber_miter_rz_min))
+                return false;
+        }
+    }
+    return rx_mask==3 && rz_mask==3;
+}
+static constexpr bool timber_top_cert_valid=certify_timber_top();
+
+// Analytic downward hit on the 4 flat Timber rail tops (y == rail_top) with bit-for-bit identical
+// t = (rail_top - origin.y) * inverse.y, normal {0,1,0}, mat=Timber, and id=RailX|RailZ.
+ACG_HD ACG_ALWAYS_INLINE bool downward_hits_clear_timber_top(Vec origin,Vec dir,Vec inverse,float t0,float limit,
+                                                             float& t_rail,int& rail_shape) {
+    if constexpr(!timber_top_cert_valid) return false;
+    if(!(origin.y>rail_top && dir.y<-1.e-4f)) return false;
+    const float tr=(rail_top-origin.y)*inverse.y;
+    if(!(tr>t0 && tr<limit && tr<1.e4f)) return false;
+    const float ax=fabsf(origin.x+dir.x*tr);
+    const float az=fabsf(origin.z+dir.z*tr);
+    if(az>timber_rx_z0 && az<timber_rx_z1) {
+        if((ax>timber_side_px && ax<timber_corner_px0) ||
+           (az>timber_side_pz && ax<=timber_side_px) ||
+           (az>timber_corner_pz1 && ax>=timber_corner_px0 && ax-az<timber_miter_rx_max)) {
+            t_rail=tr;
+            rail_shape=RailX;
+            return true;
+        }
+        return false;
+    }
+    if(ax>timber_rz_x0 && ax<timber_rz_x1) {
+        if(az<timber_corner_pz0 ||
+           (ax>timber_corner_px1 && az>=timber_corner_pz0 && ax-az>timber_miter_rz_min)) {
+            t_rail=tr;
+            rail_shape=RailZ;
+            return true;
+        }
+    }
+    return false;
+}
+
 // For a downward ray (r.o.y > 0, inv.y < 0) after all above-table geometry (shell, screen, emitter)
 // has been tested, certify via monotonic slab bounds that the segment from y=min(r.o.y, pocket_top)
 // to y=0 stays strictly inside (-table_clear_x, table_clear_x) x (-table_clear_z, table_clear_z).
@@ -1936,8 +2112,10 @@ ACG_HD ACG_NOINLINE void intersect_table_static(const StaticScene& s,ACG_RAY_REF
             const PackedTable4& pt=host_packed_table4;
             int best_rank=-1;
             const float incoming_t=h.t;
-            intersect_bored_block<NeedNormal>(s.p[pt.slate_idx],r,inv,t0,h);
-            if(h.t<incoming_t) best_rank=pt.slate_idx;
+            if(!(r.o.y>=pt.slate_by && inv.y>0.f && t0>0.f)) {
+                intersect_bored_block<NeedNormal>(s.p[pt.slate_idx],r,inv,t0,h);
+                if(h.t<incoming_t) best_rank=pt.slate_idx;
+            }
             const float32x4_t ox=vdupq_n_f32(r.o.x), oz=vdupq_n_f32(r.o.z);
             const float32x4_t ix=vdupq_n_f32(inv.x), iz=vdupq_n_f32(inv.z);
             const float ty_top=(pt.rail_by-r.o.y)*inv.y;
@@ -2117,14 +2295,27 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
             const float t=emitter_hit(r,inv.y,t0,h.t);
             if(t<h.t) record(h,t,NeedNormal?Vec{0,-1,0}:Vec{},Lamp);
         }
-        const bool test_balls=!((r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f));
+        bool test_balls=!((r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f));
         bool test_table=false;
         bool packed_ray=false;
+#ifdef ACG_PACKED_ROOM
+        bool checked_packed=false;
+#endif
         float analytic_slate_t=0.f;
+        if(test_balls) {
+#ifdef ACG_PACKED_ROOM
+            packed_ray=packed_full_ray(r.o,inv);
+            checked_packed=true;
+            test_balls=packed_ray ? overlaps_finite(balls.box,r.o,inv,t0,h.t)
+                                  : overlaps(balls.box,r,inv,t0,h.t);
+#else
+            test_balls=overlaps(balls.box,r,inv,t0,h.t);
+#endif
+        }
         if constexpr(room_has_table) {
             if(!(inv.y>0 && (r.o.y>=pocket_top || (r.o.y>=0 && clears_table_center(r.o,inv,h.t))))) {
 #ifdef ACG_PACKED_ROOM
-                packed_ray=packed_full_ray(r.o,inv);
+                if(!checked_packed) packed_ray=packed_full_ray(r.o,inv);
                 test_table=packed_ray ? overlaps_finite(d.table_box,r.o,inv,t0,h.t)
                                       : overlaps(d.table_box,r,inv,t0,h.t);
 #else
@@ -2141,9 +2332,6 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
             }
             return h.t<t1;
         }
-#ifdef ACG_PACKED_ROOM
-        if(!test_table && balls.tree) packed_ray=packed_full_ray(r.o,inv);
-#endif
         return intersect_interior_objects<NeedNormal>(r,inv,balls,stage,t0,t1,h,test_balls,test_table,packed_ray,analytic_slate_t);
     }
 #endif
@@ -2282,6 +2470,33 @@ ACG_HD inline float primary_slate_depth_lazy(Ray r,float t0,float t1) {
     return t;
 }
 
+ACG_HD inline float primary_slate_cross_depth_lazy(Ray r,float t0,float t1) {
+    if constexpr(!primary_slate_cross_clear) return primary_slate_depth_lazy(r,t0,t1);
+    if(!(r.d.y<-.9f && r.d.y>=-1.01f &&
+         r.o.y>pocket_top && r.o.y<=primary_slate_height && t0>0.f &&
+         r.o.z>primary_slate_screen_clear_z && inside_room_point(r.o)))
+        return t1;
+    // r.d.y in [-1.01, -0.9) guarantees |r.d.y| >> 1e-20, so 1.f/r.d.y matches recip(r.d.y) bit-for-bit.
+    const float inv_y=1.f/r.d.y;
+    const float t=(0.f-r.o.y)*inv_y;
+    if(!(t>t0 && t<t1)) return t1;
+    const float x0=r.o.x+r.d.x*t;
+    const float z0=r.o.z+r.d.z*t;
+    if(!(fabsf(z0)<clear_cross_z1)) return t1;
+    const float t_top=(pocket_top-r.o.y)*inv_y;
+    const float x1=r.o.x+r.d.x*t_top;
+    const float z1=r.o.z+r.d.z*t_top;
+    const float minx=lo(x0,x1), maxx=hi(x0,x1);
+    const float minz=lo(z0,z1), maxz=hi(z0,z1);
+    if(minx>-clear_cross_x0 && maxx<clear_cross_x0 && minz>-clear_cross_z0 && maxz<clear_cross_z0)
+        return t;
+    if(minz>-clear_cross_z1 && maxz<clear_cross_z1 &&
+       ((minx>clear_cross_side_x && maxx<clear_cross_corner_x) ||
+        (minx>-clear_cross_corner_x && maxx<-clear_cross_side_x)))
+        return t;
+    return t1;
+}
+
 ACG_HD inline int acg_ctz32(uint32_t m) {
 #if defined(__CUDA_ARCH__)
     return __ffs(static_cast<int>(m)) - 1;
@@ -2367,9 +2582,12 @@ ACG_HD inline bool intersect_primary_static(Ray r,int stage,float t0,float t1,Hi
                                           !overlaps(d.table_box,r,inv,t0,h.t);
 #endif
                     if(!skip_table) {
-                        float analytic_slate_t=0.f;
-                        if(downward_hits_clear_slate(r.o,inv,t0,h.t,analytic_slate_t))
-                            record(h,analytic_slate_t,{0,1,0},Felt,BoredBlock);
+                        float analytic_t=0.f;
+                        int rail_shape=0;
+                        if(downward_hits_clear_timber_top(r.o,r.d,inv,t0,h.t,analytic_t,rail_shape))
+                            record(h,analytic_t,{0,1,0},Timber,rail_shape);
+                        else if(downward_hits_clear_slate(r.o,inv,t0,h.t,analytic_t))
+                            record(h,analytic_t,{0,1,0},Felt,BoredBlock);
                         else
                             intersect_table_static<true>(s,r,inv,stage,t0,h,packed_ray);
                     }
@@ -2426,9 +2644,14 @@ ACG_HD ACG_NOINLINE inline bool intersect_primary_static_fast(Ray r,Vec inv,int 
                         const bool hit_table=overlaps(d.table_box,r,inv,t0,h.t);
 #endif
                         if(hit_table) {
-                            float analytic_slate_t=0.f;
-                            if(downward_hits_clear_slate(r.o,inv,t0,h.t,analytic_slate_t)) {
-                                record(h,analytic_slate_t,{0,1,0},Felt,BoredBlock);
+                            float analytic_t=0.f;
+                            int rail_shape=0;
+                            if(downward_hits_clear_timber_top(r.o,r.d,inv,t0,h.t,analytic_t,rail_shape)) {
+                                record(h,analytic_t,{0,1,0},Timber,rail_shape);
+                                return true;
+                            }
+                            if(downward_hits_clear_slate(r.o,inv,t0,h.t,analytic_t)) {
+                                record(h,analytic_t,{0,1,0},Felt,BoredBlock);
                                 return true;
                             }
                             return intersect_primary_table_tail(r,inv,stage,t0,t1,h,pr);
@@ -2449,7 +2672,7 @@ ACG_HD inline bool intersect_primary_masked(Ray r,const Balls &balls,int stage,f
     if(primary_ball_mask==0u) {
 #ifndef ACG_NO_PRIMARY_SLATE
         if(stage==2) {
-            const float depth=primary_slate_depth_lazy(r,t0,t1);
+            const float depth=primary_slate_cross_depth_lazy(r,t0,t1);
             if(depth<t1) {
                 record(h,depth,{0,1,0},Felt,BoredBlock);
                 return true;
@@ -2491,7 +2714,7 @@ ACG_HD inline bool intersect_primary_masked(Ray r,const Balls &balls,int stage,f
     if(stage==2) {
 #if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
         if(primary_ball_mask!=0xffffu) {
-            const float depth=primary_slate_depth_lazy(r,t0,t1);
+            const float depth=primary_slate_cross_depth_lazy(r,t0,t1);
             if(depth<t1) {
                 h.t=t1;
                 if(acg_popcount32(primary_ball_mask)<=4) {
@@ -3445,8 +3668,10 @@ ACG_HD ACG_NOINLINE inline bool any_hit_table_dispatch(const StaticScene& s,ACG_
         if(packed_ray) {
             const PackedTable4& pt=host_packed_table4;
             Hit h; h.t=limit;
-            intersect_bored_block<false>(s.p[pt.slate_idx],r,inv,eps,h);
-            if(h.t<limit) return true;
+            if(!(r.o.y>=pt.slate_by && inv.y>0.f)) {
+                intersect_bored_block<false>(s.p[pt.slate_idx],r,inv,eps,h);
+                if(h.t<limit) return true;
+            }
             const float32x4_t ox=vdupq_n_f32(r.o.x), oz=vdupq_n_f32(r.o.z);
             const float32x4_t ix=vdupq_n_f32(inv.x), iz=vdupq_n_f32(inv.z);
             const float ty_top=(pt.rail_by-r.o.y)*inv.y;
@@ -3531,6 +3756,50 @@ ACG_HD ACG_NOINLINE inline float visibility_static_fallback(const StaticScene& s
 #endif
 }
 
+#if !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+ACG_HD ACG_NOINLINE inline float visibility_interior_objects(const Ray& r,Vec inv,float limit,const Balls& balls,
+                                                             int stage,float through,bool test_balls,bool test_table,
+                                                             bool packed_ray) {
+    if(test_balls) {
+#ifdef ACG_PACKED_ROOM
+        if(balls.tree && packed_ray) {
+            const PackedSlabs slabs{r.o,inv,eps};
+            if(any_hit_balls(r,inv,balls,stage,eps,limit,&slabs)) return 0.f;
+        } else
+#endif
+        if(any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
+    }
+    if(test_table && any_hit_table_dispatch(room(),r,inv,limit,packed_ray)) return 0.f;
+    return through;
+}
+
+ACG_HD ACG_NOINLINE inline float visibility_with_inverse_general(const Ray& r,Vec inv,float limit,const Balls& balls,
+                                                                 int stage,bool skip_static,
+                                                                 bool known_interior,bool skip_balls) {
+    const bool ordered_interval=!isnan(limit);
+    const bool miss_balls=skip_balls || (ordered_interval && (
+        (r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f)));
+    if(!miss_balls) {
+#ifdef ACG_PACKED_ROOM
+        if(balls.tree && ordered_interval && packed_full_ray(r.o,inv)) {
+            const PackedSlabs slabs{r.o,inv,eps};
+            if(any_hit_balls(r,inv,balls,stage,eps,limit,&slabs)) return 0.f;
+        } else
+#endif
+        if(any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
+    }
+    if(skip_static) return 1.f;
+    const StaticScene &s=room();
+    const bool interior=known_interior || inside_room(r.o,inv,limit);
+#ifdef ACG_PACKED_ROOM
+    return visibility_static_fallback(s,r,inv,stage,limit,interior,ordered_interval,
+                                      ordered_interval && packed_full_ray(r.o,inv));
+#else
+    return visibility_static_fallback(s,r,inv,stage,limit,interior,ordered_interval,false);
+#endif
+}
+#endif
+
 ACG_HD inline float visibility_with_inverse(Ray r,Vec inv,float limit,const Balls &balls,int stage,
                                             bool skip_static=false,bool test_emitter=true,
                                             bool known_interior=false,bool skip_balls=false) {
@@ -3549,6 +3818,55 @@ ACG_HD inline float visibility_with_inverse(Ray r,Vec inv,float limit,const Ball
 #else
     if(stage==2 && test_emitter && !skip_static && emitter_hit(r,inv.y,eps,limit)<limit) return 0.f;
     const bool ordered_interval=!isnan(limit);
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+    if constexpr(room_decomp_valid) {
+        if(ACG_UNLIKELY(!ordered_interval))
+            return visibility_with_inverse_general(r,inv,limit,balls,stage,skip_static,known_interior,skip_balls);
+        const bool interior=skip_static || known_interior || inside_room(r.o,inv,limit);
+        if(ACG_UNLIKELY(!interior))
+            return visibility_with_inverse_general(r,inv,limit,balls,stage,skip_static,known_interior,skip_balls);
+        bool test_balls=!skip_balls && !((r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f));
+        bool packed_ray=false;
+#ifdef ACG_PACKED_ROOM
+        bool checked_packed=false;
+#endif
+        if(test_balls) {
+#ifdef ACG_PACKED_ROOM
+            packed_ray=packed_full_ray(r.o,inv);
+            checked_packed=true;
+            test_balls=(packed_ray && balls.inside_room)
+                ? overlaps_finite(balls.box,r.o,inv,eps,limit)
+                : overlaps(balls.box,r,inv,eps,limit);
+#else
+            test_balls=overlaps(balls.box,r,inv,eps,limit);
+#endif
+        }
+        float through=1.f;
+        bool test_table=false;
+        if(!skip_static) {
+            if constexpr(room_has_screen) {
+                if(stage!=0) {
+                    through=visibility_room_screen(r,inv,eps,limit);
+                    if(through==0.f) return 0.f;
+                }
+            }
+            if constexpr(room_has_table) {
+                const RoomDecomposition& d=room_decomposition();
+                if(!(inv.y>0 && (r.o.y>=pocket_top || (r.o.y>=0 && clears_table_cross(r.o,inv,limit))))) {
+#ifdef ACG_PACKED_ROOM
+                    if(!checked_packed) packed_ray=packed_full_ray(r.o,inv);
+                    test_table=packed_ray ? overlaps_finite(d.table_box,r.o,inv,eps,limit)
+                                          : overlaps(d.table_box,r,inv,eps,limit);
+#else
+                    test_table=overlaps(d.table_box,r,inv,eps,limit);
+#endif
+                }
+            }
+        }
+        if(!test_balls && !test_table) return through;
+        return visibility_interior_objects(r,inv,limit,balls,stage,through,test_balls,test_table,packed_ray);
+    }
+#endif
 #if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
     const bool miss_balls=skip_balls || (ordered_interval && (
         (r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f)));
@@ -3778,6 +4096,28 @@ ACG_HD ACG_ALWAYS_INLINE Vec direct_sample_sp_pt(const ShadePoint& sp,Vec source
     if(vis==0) return grey(0);
     const BrdfEval ev=brdf_eval<false>(m,sp.n,sp.wo,wi,c,view);
     return ev.f*intensity*(vis*c*(inv_dist*inv_dist));
+}
+
+template<FeltPass Pass=FeltPass::Full>
+ACG_HD inline Vec direct_sample_sp_area_vis1(const ShadePoint& sp,Vec source,
+                                             const Material& m,const BrdfView& view,bool compete,
+                                             float nee_pdf_scale=float(area_samples)) {
+    constexpr Vec intensity=emission();
+    const Vec delta=source-sp.p;
+    const float nd=dot(sp.n,delta);
+    if(nd<=0.f || dot(sp.geometric,delta)<0.f || delta.y<=0.f) return grey(0);
+    const float d2=dot(delta,delta);
+    const float inv_dist=1.f/sqrtf(d2);
+    const Vec wi=delta*inv_dist;
+    const float c=nd*inv_dist;
+    const BrdfEval ev=brdf_eval<true>(m,sp.n,sp.wo,wi,c,view);
+    const float inv_lp_scaled=wi.y*(inv_dist*inv_dist)*(light_area/nee_pdf_scale);
+    float weight=1.f;
+    if(compete) {
+        const float u=ev.pdf*inv_lp_scaled;
+        weight=1.f/(1.f+u*u);
+    }
+    return area_brdf<Pass>(ev.f,m)*intensity*(c*weight*inv_lp_scaled);
 }
 
 template<FeltPass Pass=FeltPass::Full>
@@ -4061,7 +4401,7 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
     Rng &rng,const Hit& hit,bool analytic,float cached,bool compete,
     FirstSample first,const PenumbraHint& penumbra,const TemporalShadowAccess& temporal,
     float* out_nee_scale,int primary_nee,int area_stratify=0,int flux_nee=0) {
-    const Vec p=sp.p, n=sp.n, wo=sp.wo, geometric=sp.geometric, origin=sp.origin;
+    const Vec p=sp.p, n=sp.n, geometric=sp.geometric, origin=sp.origin;
     constexpr Vec I={.36f,.326f,.304f};
     if(out_nee_scale) *out_nee_scale=1.f;
     const AnalyticMode mode=penumbra.mode!=AnalyticMode::Off?penumbra.mode:
@@ -4113,7 +4453,7 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
 #if !defined(ACG_NO_FAST_HOTPATH)
             out=direct_sample_sp_pt<FeltPass::Full>(sp,point_light_position,pt_I,m,view,balls,stage,cached,tptr,0);
 #else
-            out=direct_sample_typed<FeltPass::Full,false>(p,n,wo,origin,point_light_position,pt_I,m,view,balls,stage,
+            out=direct_sample_typed<FeltPass::Full,false>(p,n,sp.wo,origin,point_light_position,pt_I,m,view,balls,stage,
                                                           cached,false,geometric,tptr,0);
 #endif
         }
@@ -4182,13 +4522,16 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
         }
         const Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
         Vec contribution;
-        if(eligible && analytic_area_sample(p,n,wo,q,m,view,balls,contribution,compete,blocker_mask,1.f))
+        if(eligible && analytic_area_sample(p,n,sp.wo,q,m,view,balls,contribution,compete,blocker_mask,1.f))
             return out+contribution;
-        const float vis=certified_unoccluded?1.f:-1.f;
 #if !defined(ACG_NO_FAST_HOTPATH)
-        out=out+direct_sample_sp_area<FeltPass::Full>(sp,q,m,view,balls,stage,vis,compete,tptr,1,1.f);
+        if(certified_unoccluded)
+            out=out+direct_sample_sp_area_vis1<FeltPass::Full>(sp,q,m,view,compete,1.f);
+        else
+            out=out+direct_sample_sp_area<FeltPass::Full>(sp,q,m,view,balls,stage,-1.f,compete,tptr,1,1.f);
 #else
-        out=out+direct_sample_typed<FeltPass::Full,true>(p,n,wo,origin,q,emission(),m,view,balls,stage,
+        const float vis=certified_unoccluded?1.f:-1.f;
+        out=out+direct_sample_typed<FeltPass::Full,true>(p,n,sp.wo,origin,q,emission(),m,view,balls,stage,
                                                          vis,compete,geometric,tptr,1,1.f);
 #endif
     }
@@ -4329,7 +4672,10 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
             // Only the certified felt passes or certified unoccluded cells may reuse full lamp visibility.
             const float vis=(Pass!=FeltPass::Full || certified_unoccluded)?1.f:-1.f;
 #if !defined(ACG_NO_FAST_HOTPATH)
-            out=out+direct_sample_sp_area<Pass>(sp,q,m,view,balls,stage,vis,compete,tptr,1+i);
+            if(vis==1.f)
+                out=out+direct_sample_sp_area_vis1<Pass>(sp,q,m,view,compete);
+            else
+                out=out+direct_sample_sp_area<Pass>(sp,q,m,view,balls,stage,vis,compete,tptr,1+i);
 #else
             out=out+direct_sample_typed<Pass,true>(p,n,wo,origin,q,emission(),m,view,balls,stage,
                                                    vis,compete,geometric,tptr,1+i);
@@ -4838,8 +5184,9 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     bool front;
     constexpr bool felt=Pass!=FeltPass::Full;
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_COUNT_TRAVERSAL)
-    const float direct_depth=(!felt && stage==2 && penumbra.primary_ball_mask==0u)
-        ? primary_slate_depth_lazy(ray,eps,far_t) : far_t;
+    const bool use_direct_slate=(!felt && stage==2 && penumbra.primary_ball_mask==0u);
+    const float direct_depth=use_direct_slate
+        ? primary_slate_cross_depth_lazy(ray,eps,far_t) : far_t;
     if(direct_depth<far_t) {
         record(hit,direct_depth,{0,1,0},Felt,BoredBlock);
         p=ray.o+ray.d*direct_depth;
@@ -4864,7 +5211,14 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         float t0=eps;
         if constexpr(felt) record(hit,-ray.o.y/ray.d.y,{0,1,0},Felt);
         else for(;;) {
-            if(!intersect_primary_masked(ray,balls,stage,t0,far_t,hit,penumbra.primary_ball_mask)) return {};
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_ROOM) && !defined(ACG_COUNT_TRAVERSAL)
+            const bool found=use_direct_slate
+                ? intersect_primary_static_fast(ray,invdir(ray.d),stage,t0,far_t,hit)
+                : intersect_primary_masked(ray,balls,stage,t0,far_t,hit,penumbra.primary_ball_mask);
+#else
+            const bool found=intersect_primary_masked(ray,balls,stage,t0,far_t,hit,penumbra.primary_ball_mask);
+#endif
+            if(!found) return {};
             if(hit.mat!=Grille || rng.next()<coverage(ray.o+ray.d*hit.t)) break;
             t0=hit.t+eps;
         }

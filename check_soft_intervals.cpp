@@ -6413,6 +6413,363 @@ int main() {
             }
         }
     }
+    // Wave-3 Track B oracle: analytic Timber top-strip, clear-slate cross, upward table-cap/cross/slate-skip,
+    // balls.box leaf cull in intersect_with_inverse & visibility_with_inverse, and direct_sample_sp_area_vis1.
+    {
+        static_assert(table_cross_clear, "table_cross_clear must certify for default room");
+        static_assert(primary_slate_cross_clear, "primary_slate_cross_clear must certify for default room");
+        static_assert(timber_top_cert_valid, "timber_top_cert_valid must certify for default room");
+
+        const StaticScene& s = room();
+        auto brute_static = [&](Ray r, Vec inv, int stage, float t0, float t1, Hit& out) -> bool {
+            out = {};
+            out.t = t1;
+            intersect_static<true>(s.p, s.n, s.nodes, r, inv, stage, t0, out, ScalarSlabs{r, inv, t0});
+            if (stage == 2) {
+                const float te = emitter_hit(r, inv.y, t0, out.t);
+                if (te < out.t) record(out, te, {0, -1, 0}, Lamp);
+            }
+            return out.t < t1;
+        };
+        auto brute_table_only = [&](Ray r, Vec inv, float t0, float t1, Hit& out) -> bool {
+            out = {};
+            out.t = t1;
+            const OrderedTree& tt = table_bvh();
+            intersect_static<true>(s.p, tt.n, tt.size, r, inv, 2, t0, out, ScalarSlabs{r, inv, t0});
+            return out.t < t1;
+        };
+        auto hit_exact = [](const Hit& a, const Hit& b) -> bool {
+            return a.t == b.t && a.mat == b.mat && a.id == b.id &&
+                   a.normal.x == b.normal.x && a.normal.y == b.normal.y && a.normal.z == b.normal.z;
+        };
+
+        Rng trng{0x3b7a91d5u};
+        auto u_rng = [&]() -> float { return trng.next(); };
+        auto s_rng = [&]() -> float { return 2.f * trng.next() - 1.f; };
+
+        // (1) 100,000-ray oracle for downward_hits_clear_timber_top + intersect_primary_static_fast vs brute-force.
+        int timber_analytic_hits = 0;
+        int timber_flat_total = 0;
+        const auto check_timber_ray = [&](Ray r, float t0, float t1, const char* tag, bool count_coverage) -> bool {
+            const Vec inv = invdir(r.d);
+            Hit ref{};
+            const bool ref_ok = brute_static(r, inv, 2, t0, t1, ref);
+            Hit fast{};
+            const bool fast_ok =
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                intersect_primary_static_fast(r, inv, 2, t0, t1, fast);
+#else
+                intersect_primary_static(r, 2, t0, t1, fast);
+#endif
+            if (ref_ok != fast_ok || (ref_ok && !hit_exact(ref, fast))) {
+                std::fprintf(stderr,
+                             "W3B Timber primary_static mismatch [%s]: ref(ok=%d t=%.9g mat=%d id=%d n=(%.4f,%.4f,%.4f)) "
+                             "vs fast(ok=%d t=%.9g mat=%d id=%d n=(%.4f,%.4f,%.4f)) o=(%.5f,%.5f,%.5f) d=(%.5f,%.5f,%.5f)\n",
+                             tag, int(ref_ok), ref.t, int(ref.mat), ref.id, ref.normal.x, ref.normal.y, ref.normal.z,
+                             int(fast_ok), fast.t, int(fast.mat), fast.id, fast.normal.x, fast.normal.y, fast.normal.z,
+                             r.o.x, r.o.y, r.o.z, r.d.x, r.d.y, r.d.z);
+                return false;
+            }
+            // Direct oracle check of downward_hits_clear_timber_top against brute_table_only.
+            Hit tbl{};
+            const bool tbl_ok = brute_table_only(r, inv, t0, t1, tbl);
+            float tr = 0.f;
+            int rshape = -1;
+            const bool ana = downward_hits_clear_timber_top(r.o, r.d, inv, t0, t1, tr, rshape);
+            if (ana) {
+                if (count_coverage) ++timber_analytic_hits;
+                if (!tbl_ok || tbl.t != tr || tbl.mat != Timber || tbl.id != rshape ||
+                    tbl.normal.x != 0.f || tbl.normal.y != 1.f || tbl.normal.z != 0.f) {
+                    std::fprintf(stderr,
+                                 "W3B downward_hits_clear_timber_top false hit [%s]: ana(t=%.9g id=%d) "
+                                 "vs tbl(ok=%d t=%.9g mat=%d id=%d n=(%.4f,%.4f,%.4f)) o=(%.5f,%.5f,%.5f) d=(%.5f,%.5f,%.5f)\n",
+                                 tag, tr, rshape, int(tbl_ok), tbl.t, int(tbl.mat), tbl.id,
+                                 tbl.normal.x, tbl.normal.y, tbl.normal.z,
+                                 r.o.x, r.o.y, r.o.z, r.d.x, r.d.y, r.d.z);
+                    return false;
+                }
+            }
+            if (count_coverage && tbl_ok && tbl.mat == Timber && tbl.normal.y == 1.f &&
+                tbl.normal.x == 0.f && tbl.normal.z == 0.f && r.o.y > rail_top && r.d.y < -0.5f) {
+                ++timber_flat_total;
+            }
+            return true;
+        };
+
+        // 50,000 random downward rays aimed across the table and surrounding rails.
+        for (int i = 0; i < 50000; ++i) {
+            const float tx = s_rng() * 1.55f;
+            const float tz = s_rng() * 0.90f;
+            const float oy = rail_top + 0.0005f + u_rng() * 2.40f;
+            const float ox = clamp(tx + s_rng() * 0.8f, room_min_x + 0.02f, room_max_x - 0.02f);
+            const float oz = clamp(tz + s_rng() * 0.8f, room_min_z + 0.02f, room_max_z - 0.02f);
+            const Vec d = unit(Vec{tx - ox, rail_top - oy, tz - oz});
+            if (!check_timber_ray({{ox, oy, oz}, d}, eps, far_t, "rand_table", true)) return 1;
+        }
+        // 40,000 adversarial boundary-grazing rays within +-5 mm of bevels, cushions, miters, and pockets.
+        for (int i = 0; i < 40000; ++i) {
+            const float sx = (i & 1) ? 1.f : -1.f;
+            const float sz = (i & 2) ? 1.f : -1.f;
+            float tx = 0.f, tz = 0.f;
+            const int mode = (i >> 2) % 8;
+            const float jit = s_rng() * 0.005f;
+            if (mode == 0) { // RailX inner bevel / CushionX seam
+                tx = sx * u_rng() * 1.46f;
+                tz = sz * (table_nose_z + cushion_width + jit);
+            } else if (mode == 1) { // RailX outer bevel
+                tx = sx * u_rng() * 1.46f;
+                tz = sz * (rail_z + rail_half_width - 0.009f + jit);
+            } else if (mode == 2) { // RailZ inner bevel / CushionZ seam
+                tx = sx * (table_nose_x + cushion_width + jit);
+                tz = sz * u_rng() * 0.83f;
+            } else if (mode == 3) { // RailZ outer bevel
+                tx = sx * (rail_x + rail_half_width - 0.009f + jit);
+                tz = sz * u_rng() * 0.83f;
+            } else if (mode == 4) { // Corner miter diagonal |x| - |z| == rail_x - rail_z
+                const float az = 0.68f + u_rng() * 0.14f;
+                tx = sx * (az + (rail_x - rail_z) + jit);
+                tz = sz * az;
+            } else if (mode == 5) { // Side pocket boundary
+                const float ang = u_rng() * (2.f * pi);
+                const float rad = pocket_bound + jit;
+                tx = std::cos(ang) * rad;
+                tz = sz * (side_pocket_z + std::sin(ang) * rad);
+            } else if (mode == 6) { // Corner pocket boundary
+                const float ang = u_rng() * (2.f * pi);
+                const float rad = pocket_bound + jit;
+                tx = sx * (pocket_x + std::cos(ang) * rad);
+                tz = sz * (pocket_z + std::sin(ang) * rad);
+            } else { // Corner pocket AABB edges
+                tx = sx * (pocket_x + ((i & 8) ? 1.f : -1.f) * pocket_bound + jit);
+                tz = sz * (pocket_z + s_rng() * (pocket_bound + 0.01f));
+            }
+            const float oy = rail_top + 0.0002f + u_rng() * 1.50f;
+            const float ox = clamp(tx + s_rng() * 0.35f, room_min_x + 0.02f, room_max_x - 0.02f);
+            const float oz = clamp(tz + s_rng() * 0.35f, room_min_z + 0.02f, room_max_z - 0.02f);
+            const Vec d = unit(Vec{tx - ox, rail_top - oy, tz - oz});
+            if (!check_timber_ray({{ox, oy, oz}, d}, eps, far_t, "boundary", false)) return 1;
+        }
+        // 10,000 degenerate/extreme rays (shallow, upward, below rail_top, tiny lateral dir, tight t0/t1, NaN).
+        for (int i = 0; i < 10000; ++i) {
+            const int sub = i % 10;
+            float ox = s_rng() * 1.44f, oz = s_rng() * 0.80f;
+            float oy = rail_top + 0.05f + u_rng() * 1.2f;
+            Vec d = unit(Vec{s_rng() * 0.3f, -0.5f - u_rng() * 0.5f, s_rng() * 0.3f});
+            float t0 = eps, t1 = far_t;
+            if (sub == 0) { d = unit(Vec{s_rng(), -1.e-5f, s_rng()}); oy = rail_top + 1.e-4f; }
+            else if (sub == 1) { d = unit(Vec{s_rng(), -1.e-4f, s_rng()}); oy = rail_top + 5.e-4f; }
+            else if (sub == 2) { d = unit(Vec{s_rng(), -1.e-3f, s_rng()}); oy = rail_top + 5.e-3f; }
+            else if (sub == 3) { d = unit(Vec{s_rng(), 0.2f + u_rng(), s_rng()}); } // upward
+            else if (sub == 4) { oy = rail_top - u_rng() * 0.04f; } // at/below rail_top
+            else if (sub == 5) { d = {0.f, -1.f, -0.f}; ox = 0.5f; oz = 0.75f; } // exact ±0 lateral
+            else if (sub == 6) { d = {1.e-25f, -1.f, -1.e-25f}; ox = 1.38f; oz = 0.2f; } // clamped inv lateral
+            else if (sub == 7) { d = {1.e-13f, -1.f, -1.e-13f}; ox = -0.6f; oz = -0.76f; } // tiny non-clamped lateral
+            else if (sub == 8) {
+                const float exact_tr = (rail_top - oy) * recip(d.y);
+                if (i & 1) t0 = exact_tr;
+                else t1 = exact_tr;
+            } else {
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                if (i & 1) t0 = qnan;
+                else t1 = qnan;
+            }
+            if (!check_timber_ray({{ox, oy, oz}, d}, t0, t1, "degenerate", false)) return 1;
+        }
+        if (timber_flat_total < 1000 || timber_analytic_hits < (timber_flat_total * 75) / 100) {
+            std::fprintf(stderr, "W3B Timber analytic hit rate too low: %d / %d\n",
+                         timber_analytic_hits, timber_flat_total);
+            return 1;
+        }
+
+        // (2) 30,000-ray oracle for primary_slate_cross_depth_lazy (Rect 0/1/2, screen, pockets, cushions, camera grid).
+        int slate_cross_hits = 0;
+        const auto check_slate_cross = [&](Ray r, float t0, float t1, const char* tag) -> bool {
+            const float d = primary_slate_cross_depth_lazy(r, t0, t1);
+            if (d < t1) {
+                ++slate_cross_hits;
+                Hit ref{};
+                const bool ref_ok = brute_static(r, invdir(r.d), 2, t0, t1, ref);
+                if (!ref_ok || ref.t != d || ref.mat != Felt || ref.id != BoredBlock ||
+                    ref.normal.x != 0.f || ref.normal.y != 1.f || ref.normal.z != 0.f) {
+                    std::fprintf(stderr,
+                                 "W3B primary_slate_cross_depth_lazy mismatch [%s]: got t=%.9g vs ref(ok=%d t=%.9g mat=%d id=%d) "
+                                 "o=(%.5f,%.5f,%.5f) d=(%.5f,%.5f,%.5f)\n",
+                                 tag, d, int(ref_ok), ref.t, int(ref.mat), ref.id,
+                                 r.o.x, r.o.y, r.o.z, r.d.x, r.d.y, r.d.z);
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (int i = 0; i < 15000; ++i) {
+            const float px = s_rng() * 1.35f;
+            const float pz = s_rng() * 0.72f;
+            const float oy = pocket_top - 0.005f + u_rng() * (primary_slate_height - pocket_top + 0.02f);
+            const float ox = px + s_rng() * 0.35f;
+            const float oz = pz + 0.25f + s_rng() * 0.45f;
+            const Vec d = unit(Vec{px - ox, -oy, pz - oz});
+            if (!check_slate_cross({{ox, oy, oz}, d}, eps, far_t, "rand_slate")) return 1;
+        }
+        // Targeted near-screen & near-pocket & near-cushion camera rays.
+        for (int i = 0; i < 15000; ++i) {
+            const int x = i % 160;
+            const int y = (i / 160) % 90;
+            Rng crng{hash32(0x51a7eu ^ static_cast<uint32_t>(i))};
+            const Ray r = camera(x, y, 160, 90, 2, camera_pixel_width(160, 90), crng);
+            if (!check_slate_cross(r, eps, far_t, "cam_grid")) return 1;
+        }
+        if (slate_cross_hits < 5000) {
+            std::fprintf(stderr, "W3B primary_slate_cross_depth_lazy hit count too low: %d\n", slate_cross_hits);
+            return 1;
+        }
+
+        // (3) 40,000-ray oracle for clears_table_center / clears_table_cross / upward slate-skip /
+        //     0-stack visibility_with_inverse & intersect_with_inverse balls.box leaf cull (scan & rebuild BVH).
+        Balls b_scan{};
+        place_balls(b_scan, 1.5f, nullptr);
+        BallBVH b_bvh{};
+        build_ball_bvh(b_bvh, b_scan);
+        Balls b_reb = b_scan;
+        b_reb.tree = &b_bvh;
+
+        auto brute_scene_vis = [&](Ray r, Vec inv, float limit, const Balls& b, int stage,
+                                   bool skip_static, bool test_emitter, bool skip_balls) -> float {
+            if (std::isnan(limit)) return 1.f;
+            if (stage == 2 && test_emitter && !skip_static && emitter_hit(r, inv.y, eps, limit) < limit)
+                return 0.f;
+            if (!skip_balls) {
+                for (int k = 0; k < 16; ++k) {
+                    float tb;
+                    if (sphere_t(r, b.c[k], ball_surface_radius(k, stage), eps, limit, tb)) return 0.f;
+                }
+            }
+            if (skip_static) return 1.f;
+            return visibility_static_any_hit(s.p, s.n, s.nodes, r, inv, stage, eps, limit, ScalarSlabs{r, inv, eps});
+        };
+        auto brute_scene_iwi = [&](Ray r, Vec inv, const Balls& b, int stage, float t0, float t1,
+                                   bool skip_static, bool test_emitter, Hit& out) -> bool {
+            out = {};
+            out.t = t1;
+            for (int k = 0; k < 16; ++k) intersect_ball_slot<true>(b, r, k, stage, t0, out);
+            if (!skip_static)
+                intersect_static<true>(s.p, s.n, s.nodes, r, inv, stage, t0, out, ScalarSlabs{r, inv, t0});
+            if (stage == 2 && test_emitter) {
+                const float te = emitter_hit(r, inv.y, t0, out.t);
+                if (te < out.t) record(out, te, {0, -1, 0}, Lamp);
+            }
+            return out.t < t1;
+        };
+
+        int cross_clear_hits = 0;
+        for (int i = 0; i < 40000; ++i) {
+            const int src_kind = i % 8;
+            Vec o{};
+            if (src_kind == 0) o = {s_rng() * 1.27f, eps, s_rng() * 0.635f}; // Felt (incl. outer cross)
+            else if (src_kind == 1) o = {s_rng() * 1.44f, rail_top + eps, (i & 8 ? 1.f : -1.f) * (0.69f + u_rng() * 0.12f)}; // Timber top
+            else if (src_kind == 2) o = {s_rng() * 1.32f, 0.005f + u_rng() * 0.039f, s_rng() * 0.687f}; // Mid Cushion/Ball height
+            else if (src_kind == 3) o = {s_rng() * 2.5f, room_min_y + eps, s_rng() * 2.0f}; // Floor
+            else if (src_kind == 4) o = {s_rng() * 1.35f, 0.f, s_rng() * 0.70f}; // Exact y == 0
+            else if (src_kind == 5) o = {s_rng() * 1.45f, rail_top, s_rng() * 0.81f}; // Exact y == rail_top
+            else if (src_kind == 6) o = {b_scan.c[i % 16].x + s_rng() * 0.03f, radius + s_rng() * 0.025f, b_scan.c[i % 16].z + s_rng() * 0.03f}; // Near balls
+            else o = {room_max_x + 0.2f, 0.5f, 0.f}; // Outside room fallback
+
+            Vec d{};
+            if ((i % 3) == 0) {
+                const Vec q = {s_rng() * light_hx, light_y, light_z + s_rng() * light_hz};
+                d = unit(q - o);
+            } else if ((i % 3) == 1) {
+                d = unit(point_light_position - o);
+            } else {
+                d = unit(Vec{s_rng(), (i & 16) ? (0.02f + u_rng()) : s_rng(), s_rng()});
+            }
+            const Ray r{o, d};
+            const Vec inv = invdir(d);
+            const float limit = (i % 17 == 0) ? (0.05f + u_rng() * 0.6f) : (0.5f + u_rng() * 4.0f);
+
+            // Verify clears_table_cross never false-positives against brute_table_only.
+            if (inv.y > 0.f && o.y >= 0.f && clears_table_cross(o, inv, limit)) {
+                ++cross_clear_hits;
+                Hit tbl{};
+                if (brute_table_only(r, inv, eps, limit, tbl)) {
+                    std::fprintf(stderr,
+                                 "W3B clears_table_cross false positive: tbl hit t=%.9g mat=%d o=(%.5f,%.5f,%.5f) d=(%.5f,%.5f,%.5f) lim=%.5f\n",
+                                 tbl.t, int(tbl.mat), o.x, o.y, o.z, d.x, d.y, d.z, limit);
+                    return 1;
+                }
+            }
+
+            const Balls& cur_b = (i & 1) ? b_reb : b_scan;
+            const int st = (i % 11 == 0) ? 0 : ((i % 13 == 0) ? 1 : 2);
+            const bool skip_st = (i % 19 == 0);
+            const bool test_em = !skip_st && (i % 23 != 0);
+            const bool skip_bl = (i % 29 == 0);
+            const bool k_int = (!skip_st && inside_room(o, inv, limit) && (i & 4) != 0);
+
+            const float ref_v = brute_scene_vis(r, inv, limit, cur_b, st, skip_st, test_em, skip_bl);
+            const float got_v = visibility_with_inverse(r, inv, limit, cur_b, st, skip_st, test_em, k_int, skip_bl);
+            if (std::fabs(ref_v - got_v) > 1.e-6f) {
+                std::fprintf(stderr,
+                             "W3B visibility_with_inverse mismatch i=%d st=%d sks=%d te=%d skb=%d: ref=%.7f got=%.7f o=(%.5f,%.5f,%.5f) d=(%.5f,%.5f,%.5f) lim=%.5f\n",
+                             i, st, int(skip_st), int(test_em), int(skip_bl), ref_v, got_v, o.x, o.y, o.z, d.x, d.y, d.z, limit);
+                return 1;
+            }
+
+            Hit ref_h{}, got_h{};
+            const bool ref_ok = brute_scene_iwi(r, inv, cur_b, st, eps, limit, skip_st, test_em, ref_h);
+            const bool got_ok = intersect_with_inverse<true>(r, inv, cur_b, st, eps, limit, got_h, false, skip_st, test_em);
+            if (ref_ok != got_ok || (ref_ok && !hit_exact(ref_h, got_h))) {
+                std::fprintf(stderr,
+                             "W3B intersect_with_inverse mismatch i=%d st=%d sks=%d te=%d: ref(ok=%d t=%.9g mat=%d id=%d) vs got(ok=%d t=%.9g mat=%d id=%d)\n",
+                             i, st, int(skip_st), int(test_em), int(ref_ok), ref_h.t, int(ref_h.mat), ref_h.id,
+                             int(got_ok), got_h.t, int(got_h.mat), got_h.id);
+                return 1;
+            }
+        }
+        // NaN limit safety for visibility_with_inverse.
+        {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const Ray r{{0.f, 0.02f, 0.f}, unit(Vec{0.1f, 0.9f, -0.1f})};
+            const float v_nan = visibility_with_inverse(r, invdir(r.d), qnan, b_reb, 2, false, true, false, false);
+            if (v_nan != 1.f) {
+                std::fprintf(stderr, "W3B visibility_with_inverse NaN limit returned %.6f\n", v_nan);
+                return 1;
+            }
+        }
+        if (cross_clear_hits < 2000) {
+            std::fprintf(stderr, "W3B clears_table_cross hit count too low: %d\n", cross_clear_hits);
+            return 1;
+        }
+
+        // (4) direct_sample_sp_area_vis1 exact 0-ULP parity vs direct_sample_sp_area(..., cached=1.f).
+#if !defined(ACG_NO_FAST_HOTPATH)
+        for (int i = 0; i < 2000; ++i) {
+            const Vec p{s_rng() * 1.2f, 0.f, s_rng() * 0.6f};
+            const Vec g{0.f, 1.f, 0.f};
+            const Vec n = unit(Vec{s_rng() * 0.25f, 1.f, s_rng() * 0.25f});
+            const Vec wo = unit(Vec{s_rng() * 0.4f, 0.5f + u_rng() * 0.5f, s_rng() * 0.4f});
+            const ShadePoint sp{p, n, wo, g, p + g * eps};
+            const Vec q{s_rng() * light_hx, light_y, light_z + s_rng() * light_hz};
+            const Material m{{0.026f + 0.3f * u_rng(), 0.236f, 0.139f},
+                             grey(0.022f + 0.1f * u_rng()), 0.2f + 0.6f * u_rng(), {}};
+            const BrdfView view = prepare_brdf_view(m, n, wo);
+            const bool comp = (i & 1) != 0;
+            const float scale = (i & 2) ? 1.f : float(area_samples);
+            const Vec a0 = direct_sample_sp_area<FeltPass::Full>(sp, q, m, view, b_reb, 2, 1.f, comp, nullptr, 1, scale);
+            const Vec b0 = direct_sample_sp_area_vis1<FeltPass::Full>(sp, q, m, view, comp, scale);
+            const Vec a1 = direct_sample_sp_area<FeltPass::Basis>(sp, q, m, view, b_reb, 2, 1.f, comp, nullptr, 1, scale);
+            const Vec b1 = direct_sample_sp_area_vis1<FeltPass::Basis>(sp, q, m, view, comp, scale);
+            const Vec a2 = direct_sample_sp_area<FeltPass::Residual>(sp, q, m, view, b_reb, 2, 1.f, comp, nullptr, 1, scale);
+            const Vec b2 = direct_sample_sp_area_vis1<FeltPass::Residual>(sp, q, m, view, comp, scale);
+            if (a0.x != b0.x || a0.y != b0.y || a0.z != b0.z ||
+                a1.x != b1.x || a1.y != b1.y || a1.z != b1.z ||
+                a2.x != b2.x || a2.y != b2.y || a2.z != b2.z) {
+                std::fprintf(stderr, "W3B direct_sample_sp_area_vis1 0-ULP mismatch at i=%d\n", i);
+                return 1;
+            }
+        }
+#endif
+    }
+    std::puts("Wave-3B Timber top-strip, clear-slate cross, table-cap/cross/balls leaf cull, and area_vis1 oracle passed.");
     std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, and GPU-SVGF parity passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
