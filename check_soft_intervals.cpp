@@ -3312,11 +3312,172 @@ int main() {
                             if(!check_tie("bvh")) return 1;
 #endif
                         }
+                        // (5) W4: downward_hits_clear_slate oracle (ball-height & above-rail, boundary, t0>=t_slate,
+                        //     exact Ball/Felt tie, extreme/clamped inv, intersect_primary_static) & trace_felt_pass split checks.
+                        {
+                            static_assert(downward_table_center_clear,
+                                          "Static scene must certify downward clear slate column up to pocket_top.");
+                            const StaticScene& sc_w4=room();
+                            Balls b_w4{};
+                            place_balls(b_w4,0.8f,nullptr);
+                            Rng r_w4{0x5734a1b2u};
+                            int bypass_low=0, bypass_high=0;
+                            for(int i=0;i<2000;++i) {
+                                const bool low=(i&1)!=0;
+                                const float ox=lerpf(-1.55f,1.55f,r_w4.next());
+                                const float oz=lerpf(-0.95f,0.95f,r_w4.next());
+                                const float oy=low?lerpf(1.e-5f,pocket_top,r_w4.next()):lerpf(pocket_top+1.e-4f,2.3f,r_w4.next());
+                                const float tx=lerpf(-1.35f,1.35f,r_w4.next());
+                                const float tz=lerpf(-0.75f,0.75f,r_w4.next());
+                                const Vec rd=unit({tx-ox,-oy-lerpf(0.f,0.1f,r_w4.next()),tz-oz});
+                                const Ray ray={{ox,oy,oz},rd};
+                                const Vec inv=invdir(rd);
+                                const float t0=(i%19==0)?((0.f-oy)*inv.y+1.e-4f):eps;
+                                const float t1=(i%23==0)?((0.f-oy)*inv.y*0.5f):far_t;
+                                float ts=0.f;
+                                if(downward_hits_clear_slate(ray.o,inv,t0,t1,ts)) {
+                                    if(low) ++bypass_low; else ++bypass_high;
+                                }
+                                Hit hf{}, hr{};
+                                const bool okf=intersect_with_inverse<true>(ray,inv,b_w4,2,t0,t1,hf);
+                                hr.t=t1;
+                                intersect_balls<true>(ray,inv,b_w4,2,t0,hr);
+                                intersect_static<true>(sc_w4.p,sc_w4.n,sc_w4.nodes,ray,inv,2,t0,hr,ScalarSlabs{ray,inv,t0});
+                                const float et=emitter_hit(ray,inv.y,t0,hr.t);
+                                if(et<hr.t) record(hr,et,{0,-1,0},Lamp);
+                                const bool okr=(hr.t<t1);
+                                if(okf!=okr || (okf && (hf.t!=hr.t || hf.mat!=hr.mat || hf.id!=hr.id ||
+                                   hf.normal.x!=hr.normal.x || hf.normal.y!=hr.normal.y || hf.normal.z!=hr.normal.z))) {
+                                    std::fprintf(stderr,"W4 downward_hits_clear_slate oracle mismatch i=%d low=%d t=%.8f/%.8f mat=%d/%d id=%d/%d\n",
+                                                 i,int(low),hf.t,hr.t,int(hf.mat),int(hr.mat),hf.id,hr.id);
+                                    return 1;
+                                }
+                                // Static primary parity for downward clear-slate rays.
+                                Hit hps{}, hpr{};
+                                const bool okps=intersect_primary_static(ray,2,t0,t1,hps);
+                                hpr.t=t1;
+                                intersect_static<true>(sc_w4.p,sc_w4.n,sc_w4.nodes,ray,inv,2,t0,hpr,ScalarSlabs{ray,inv,t0});
+                                const float et2=emitter_hit(ray,inv.y,t0,hpr.t);
+                                if(et2<hpr.t) record(hpr,et2,{0,-1,0},Lamp);
+                                const bool okpr=(hpr.t<t1);
+                                if(okps!=okpr || (okps && (hps.t!=hpr.t || hps.mat!=hpr.mat || hps.id!=hpr.id ||
+                                   hps.normal.x!=hpr.normal.x || hps.normal.y!=hpr.normal.y || hps.normal.z!=hpr.normal.z))) {
+                                    std::fprintf(stderr,"W4 intersect_primary_static mismatch i=%d t=%.8f/%.8f mat=%d/%d\n",
+                                                 i,hps.t,hpr.t,int(hps.mat),int(hpr.mat));
+                                    return 1;
+                                }
+                            }
+                            if(bypass_low==0 || bypass_high==0) {
+                                std::fprintf(stderr,"W4 downward_hits_clear_slate test failed to exercise both low (%d) and high (%d) paths.\n",
+                                             bypass_low,bypass_high);
+                                return 1;
+                            }
+                            // Exact Ball/Felt tie inside clear slate: Ball must win over analytic Felt.
+                            {
+                                Balls b_tie=b_w4;
+                                b_tie.c[0]={0.1f,radius,0.1f};
+                                sync_ball_bounds(b_tie);
+                                // Horizontal tangent at y=0 directly beneath ball center is not downward; instead place
+                                // a downward ray from inside clear column whose ball hit t equals (0 - oy)*inv.y exactly.
+                                const float oy=2.f*radius;
+                                const float dx=radius; // Ray at x = cx + radius going straight down hits sphere tangentially at y=radius (t=radius), wait:
+                                // Use sphere center shifted down to y=0? Keep valid ball at y=radius: ray starting at (cx+r, r, cz) going (-1,-1,0)/sqrt(2)
+                                // hits sphere at (cx, 0, cz) at exact t = sqrt(2)*r == (0 - r)/(-1/sqrt(2))!
+                                const float inv_s2=0.707106781f;
+                                const Ray r_tie={{b_tie.c[0].x+radius,radius,b_tie.c[0].z},{-inv_s2,-inv_s2,0.f}};
+                                const Vec iv_tie=invdir(r_tie.d);
+                                float ts_tie=0.f;
+                                if(!downward_hits_clear_slate(r_tie.o,iv_tie,eps,far_t,ts_tie)) {
+                                    std::fputs("W4 tie ray failed to engage downward_hits_clear_slate.\n",stderr);
+                                    return 1;
+                                }
+                                Hit hf{}, hr{};
+                                const bool okf=intersect_with_inverse<true>(r_tie,iv_tie,b_tie,2,eps,far_t,hf);
+                                hr.t=far_t;
+                                intersect_balls<true>(r_tie,iv_tie,b_tie,2,eps,hr);
+                                intersect_static<true>(sc_w4.p,sc_w4.n,sc_w4.nodes,r_tie,iv_tie,2,eps,hr,ScalarSlabs{r_tie,iv_tie,eps});
+                                if(okf!=(hr.t<far_t) || hf.t!=hr.t || hf.mat!=hr.mat || hf.id!=hr.id) {
+                                    std::fprintf(stderr,"W4 Ball/Felt tie mismatch t=%.8f/%.8f mat=%d/%d\n",
+                                                 hf.t,hr.t,int(hf.mat),int(hr.mat));
+                                    return 1;
+                                }
+                                (void)oy; (void)dx;
+                            }
+                            // Adversarial NaN / near-horizontal / exact-boundary downward rays.
+                            {
+                                float ts_adv=0.f;
+                                const float qnan=std::numeric_limits<float>::quiet_NaN();
+                                if(downward_hits_clear_slate({0.f,0.02f,0.f},{1.e20f,-1.e20f,1.e20f},eps,far_t,ts_adv) ||
+                                   downward_hits_clear_slate({table_clear_x,0.02f,0.f},{1.e20f,-1.f,1.e20f},eps,far_t,ts_adv) ||
+                                   downward_hits_clear_slate({0.f,0.02f,table_clear_z},{1.e20f,-1.f,1.e20f},eps,far_t,ts_adv) ||
+                                   downward_hits_clear_slate({qnan,0.02f,0.f},{1.f,-1.f,1.f},eps,far_t,ts_adv) ||
+                                   downward_hits_clear_slate({0.f,0.02f,0.f},{1.f,-1.f,1.f},eps,qnan,ts_adv)) {
+                                    std::fputs("W4 downward_hits_clear_slate accepted adversarial boundary/NaN/near-horizontal ray.\n",stderr);
+                                    return 1;
+                                }
+                            }
+                            // trace_felt_pass depth-0 vs bounce split parity: FixedStage=2 vs FixedStage=-1 across
+                            // Felt, Ball, Glass (clear+amber, with/without Sobol), Rail, Cushion, Lamp, Basis/Residual,
+                            // and all PathControl / AnalyticMode combinations.
+                            {
+                                const float pw_w4=camera_pixel_width(320,180);
+                                const Vec targets[]={
+                                    {0.f,0.f,0.f},                               // Felt
+                                    b_w4.c[glass_ball_slot],                     // Clear glass ball
+                                    b_w4.c[amber_ball_slot],                     // Amber glass ball
+                                    b_w4.c[0],                                   // Cue ball
+                                    {rail_x,rail_top,0.f},                       // Timber rail
+                                    {0.f,cushion_nose_y,table_nose_z},           // CushionCloth
+                                    {0.f,light_y,light_z},                       // Direct Lamp (upward)
+                                };
+                                for(int ti=0;ti<7;++ti) {
+                                    const Vec o=(ti==6)?Vec{0.f,0.2f,light_z}:Vec{targets[ti].x,camera_height,targets[ti].z+.25f};
+                                    const Ray ray={o,unit(targets[ti]-o)};
+                                    for(int rr:{0,1,3}) for(int pnee:{0,1,2}) for(int inee:{0,1,2}) for(int sob:{0,1}) {
+                                        const AnalyticMode am=AnalyticMode((ti+rr+pnee)&3);
+                                        const PenumbraHint ph{am};
+                                        const FirstSample fs{uint32_t(ti*17+rr*5+pnee),0x9e3779b9u^uint32_t(inee*31),sob!=0};
+                                        const PathControl pc{rr,inee,pnee};
+                                        Rng r_fix{0x2468ace0u^uint32_t(ti*97+rr*13+pnee*7+inee*3+sob)};
+                                        Rng r_dyn=r_fix;
+                                        const Vec c_fix=trace_felt_pass<FeltPass::Full,2>(ray,b_w4,2,0.f,r_fix,am==AnalyticMode::All,-1.f,{},pw_w4,fs,ph,{},pc);
+                                        const Vec c_dyn=trace_felt_pass<FeltPass::Full,-1>(ray,b_w4,2,0.f,r_dyn,am==AnalyticMode::All,-1.f,{},pw_w4,fs,ph,{},pc);
+                                        if(!std::isfinite(c_fix.x) || !std::isfinite(c_fix.y) || !std::isfinite(c_fix.z) ||
+                                           c_fix.x!=c_dyn.x || c_fix.y!=c_dyn.y || c_fix.z!=c_dyn.z || r_fix.s!=r_dyn.s) {
+                                            std::fprintf(stderr,"W4 trace_felt_pass FixedStage=2 vs -1 mismatch ti=%d rr=%d pnee=%d inee=%d sob=%d\n",
+                                                         ti,rr,pnee,inee,sob);
+                                            return 1;
+                                        }
+                                    }
+                                }
+                                // FeltPass::Basis and FeltPass::Residual + stage 0/1 smoke check.
+                                const Ray r_felt=camera_guide({0.f,0.f,0.f},2);
+                                Rng rb1{0x13579bdfu}, rb2=rb1, rr1{0x24681357u}, rr2=rr1;
+                                const Vec vb1=trace_felt_pass<FeltPass::Basis,2>(r_felt,b_w4,2,0.f,rb1,false,-1.f,{},pw_w4);
+                                const Vec vb2=trace_felt_pass<FeltPass::Basis,-1>(r_felt,b_w4,2,0.f,rb2,false,-1.f,{},pw_w4);
+                                const Vec vr1=trace_felt_pass<FeltPass::Residual,2>(r_felt,b_w4,2,0.f,rr1,false,-1.f,{.2f,.3f,.4f},pw_w4);
+                                const Vec vr2=trace_felt_pass<FeltPass::Residual,-1>(r_felt,b_w4,2,0.f,rr2,false,-1.f,{.2f,.3f,.4f},pw_w4);
+                                if(vb1.x!=vb2.x || vb1.y!=vb2.y || vb1.z!=vb2.z || rb1.s!=rb2.s ||
+                                   vr1.x!=vr2.x || vr1.y!=vr2.y || vr1.z!=vr2.z || rr1.s!=rr2.s) {
+                                    std::fputs("W4 FeltPass::Basis/Residual FixedStage parity failed.\n",stderr);
+                                    return 1;
+                                }
+                                for(int st_id:{0,1}) {
+                                    Rng rs{0x55aa55aau^uint32_t(st_id)};
+                                    const Vec vs=trace_felt_pass<FeltPass::Full,-1>(r_felt,b_w4,st_id,0.f,rs,false,-1.f,{},pw_w4);
+                                    if(!std::isfinite(vs.x) || !std::isfinite(vs.y) || !std::isfinite(vs.z)) {
+                                        std::fprintf(stderr,"W4 stage=%d trace_felt_pass non-finite.\n",st_id);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
+    std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
     std::puts("Inline binary32 Cody-Waite sincos passed.");
     std::puts("SVGF edge-stopping and shadow-ghosting clamp passed.");
