@@ -1762,6 +1762,7 @@ int main(int argc, char** argv) try {
     int svgf_separable=0;
     int svgf_step_base=2;
     int svgf_static_cap=0;
+    int svgf_glass_temporal=0;
     int rt_adaptive=0;
     int rt_amortize=0;
     int rt_disocclude=0;
@@ -1797,6 +1798,11 @@ int main(int argc, char** argv) try {
         svgf_static_cap=integer(sc,0,1,"SVGF static clamp bypass");
         if(svgf_static_cap && svgf_mode!=2)
             throw std::runtime_error("ACG_SVGF_STATIC_CAP requires ACG_SVGF=2");
+    }
+    if(const char* gt=std::getenv("ACG_SVGF_GLASS_TEMPORAL")) {
+        svgf_glass_temporal=integer(gt,0,1,"SVGF glass temporal accumulation");
+        if(svgf_glass_temporal && svgf_mode!=2)
+            throw std::runtime_error("ACG_SVGF_GLASS_TEMPORAL requires ACG_SVGF=2");
     }
     if(const char* rta=std::getenv("ACG_RT_ADAPTIVE")) {
         rt_adaptive=integer(rta,0,2,"real-time G-buffer adaptive mode");
@@ -2642,10 +2648,26 @@ int main(int argc, char** argv) try {
         const double gbuffer_ms=elapsed_ms(gb_start);
 #endif
         const auto sv_start=Clock::now();
+        int svgf_glass_cap[2]={0,0};
+        if(svgf_glass_temporal) {
+            float curr_c[16][3], prev_c[16][3];
+            for(int b=0;b<16;++b) {
+                curr_c[b][0]=prepared[0].c[b].x;
+                curr_c[b][1]=prepared[0].c[b].y;
+                curr_c[b][2]=prepared[0].c[b].z;
+                prev_c[b][0]=svgf_prev_balls.c[b].x;
+                prev_c[b][1]=svgf_prev_balls.c[b].y;
+                prev_c[b][2]=svgf_prev_balls.c[b].z;
+            }
+            acg_svgf::compute_glass_temporal_caps(
+                svgf_glass_cap,curr_c,prev_c,svgf_have_prev,footprint,
+                8,0.015f,10.f*acg_scene_detail::radius);
+        }
         const acg_svgf::Options sv_opts{
             svgf_fp16!=0, svgf_separable!=0, svgf_step_base,
             svgf_static_cap?svgf_static_safe.data():nullptr, 0.05f,
-            (rt_disocclude>=2)?svgf_disocclude.data():nullptr
+            (rt_disocclude>=2)?svgf_disocclude.data():nullptr,
+            svgf_glass_temporal!=0, {svgf_glass_cap[0], svgf_glass_cap[1]}
         };
         const acg_svgf::Stats sv_stats=svgf_state.process(
             svgf_linear.data(),svgf_gbuf.data(),svgf_ball_dx,svgf_ball_dy,
@@ -2681,6 +2703,7 @@ int main(int argc, char** argv) try {
                   << " accept_rate=" << std::setprecision(4) << sv_stats.accept_rate
                   << " clamp_rate=" << sv_stats.clamp_rate;
         if(svgf_static_cap) std::cerr << " static_cap=1";
+        if(svgf_glass_temporal) std::cerr << " glass_temp=" << svgf_glass_cap[0] << ',' << svgf_glass_cap[1];
 #ifndef __CUDACC__
         if(use_rt_adaptive && count>0) {
             std::cerr << " rt_adaptive=" << rt_adaptive

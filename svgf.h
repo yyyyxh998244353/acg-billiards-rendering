@@ -283,7 +283,61 @@ struct Options {
     const std::uint8_t* static_safe = nullptr;
     float static_alpha_min = 0.05f;
     const std::uint8_t* disocclude = nullptr;
+    bool glass_temporal = false;
+    int glass_temporal_cap[2] = {0, 0}; // per-slot cap: [0]=slot 6 (clear), [1]=slot 9 (amber)
 };
+
+// Compute per-glass-ball temporal accumulation caps for slots 6 (clear) and 9 (amber).
+// `curr_c[16][3]` and `prev_c[16][3]` hold world-space ball centers in meters.
+// A glass ball accumulates up to `max_cap` frames only if `has_prev`, its own motion satisfies
+// u / footprint <= v_px_thresh, and no other moving ball passes within `r_infl` meters along
+// its swept segment [prev_c[j], curr_c[j]]; otherwise its cap is 1 (exact current frame).
+inline void compute_glass_temporal_caps(
+    int out_cap[2], const float curr_c[16][3], const float prev_c[16][3],
+    bool has_prev, float footprint, int max_cap = 8,
+    float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f) {
+    out_cap[0] = 1;
+    out_cap[1] = 1;
+    if (!has_prev || max_cap <= 1 || !(footprint > 0.f) || !(v_px_thresh >= 0.f) || !(r_infl >= 0.f)) return;
+    const float u_thresh = v_px_thresh * footprint;
+    const float u2_thresh = u_thresh * u_thresh;
+    const float r_infl2 = r_infl * r_infl;
+    float move2[16];
+    for (int b = 0; b < 16; ++b) {
+        const float dx = curr_c[b][0] - prev_c[b][0];
+        const float dy = curr_c[b][1] - prev_c[b][1];
+        const float dz = curr_c[b][2] - prev_c[b][2];
+        move2[b] = dx * dx + dy * dy + dz * dz;
+    }
+    constexpr int glass_slots[2] = {6, 9};
+    for (int g = 0; g < 2; ++g) {
+        const int s = glass_slots[g];
+        if (!(move2[s] <= u2_thresh)) continue;
+        bool blocked = false;
+        const float gx = curr_c[s][0], gy = curr_c[s][1], gz = curr_c[s][2];
+        for (int j = 0; j < 16; ++j) {
+            if (j == s) continue;
+            if (move2[j] <= u2_thresh) continue;
+            const float ax = prev_c[j][0], ay = prev_c[j][1], az = prev_c[j][2];
+            const float vx = curr_c[j][0] - ax, vy = curr_c[j][1] - ay, vz = curr_c[j][2] - az;
+            const float vv = move2[j];
+            float t = 0.f;
+            if (vv > 0.f) {
+                t = ((gx - ax) * vx + (gy - ay) * vy + (gz - az) * vz) / vv;
+                if (t < 0.f) t = 0.f;
+                else if (t > 1.f) t = 1.f;
+            }
+            const float ex = gx - (ax + t * vx);
+            const float ey = gy - (ay + t * vy);
+            const float ez = gz - (az + t * vz);
+            if (!(ex * ex + ey * ey + ez * ez > r_infl2)) {
+                blocked = true;
+                break;
+            }
+        }
+        if (!blocked) out_cap[g] = max_cap;
+    }
+}
 
 struct Stats {
     double accept_rate = 0.0;
@@ -501,7 +555,7 @@ public:
     const HistoryPixel* prev_history() const { return has_prev_ ? prev_hist_.data() : nullptr; }
     const std::int16_t* prev_mesh_id() const { return has_prev_ ? prev_mesh_id_.data() : nullptr; }
     float prev_history_len(size_t i) const {
-        return (has_prev_ && i < prev_hist_.size()) ? prev_hist_[i].history_len : 0.f;
+        return (has_prev_ && i < prev_hist_.size()) ? std::fabs(prev_hist_[i].history_len) : 0.f;
     }
 
     // Filter one frame in place: `linear_rgb` holds raw linear HDR RGB (length 3*w*h) on entry
@@ -586,6 +640,10 @@ private:
         const bool compact_3x3 = (stats.kernel_size == 3);
         const bool separable = stats.separable;
         const int step_base = stats.step_base;
+        const bool glass_temporal = opts.glass_temporal;
+        const int glass_cap0 = std::max(1, opts.glass_temporal_cap[0]);
+        const int glass_cap1 = std::max(1, opts.glass_temporal_cap[1]);
+        const int glass_halo_cap = std::min(glass_cap0, glass_cap1);
 
 #ifdef ACG_SVGF_HAS_FP16
         if constexpr (UseFp16) {
@@ -1234,7 +1292,45 @@ private:
                     }
 
                     HistoryPixel out{};
-                    if (valid_hist) {
+                    if (glass_temporal && is_glass) {
+                        int gcap = 1;
+                        if (mid == 106) gcap = glass_cap0;
+                        else if (mid == 109) gcap = glass_cap1;
+                        else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
+                        bool glass_ok = false;
+                        if (has_prev_ && gcap > 1 && mid >= 0 && prev_mids[i] == mid) {
+                            const HistoryPixel& hp = prev_hist_[i];
+                            // Negative history_len tags glass-originated history so non-glass pixels never read it
+                            // and glass/halo pixels never read non-glass SVGF history (zero extra buffers).
+                            if (hp.history_len < 0.f) {
+                                const AtrousGeom& pgeom = prev_geoms[i];
+                                const AtrousGeom& cur_g = geoms_all[i];
+                                const float z_tol = std::max(0.025f, 3.0f * gz);
+                                if (std::fabs(pgeom.depth - cur_g.depth) <= z_tol) {
+                                    const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
+                                    if (ndot >= 0.90f) {
+                                        const float prev_n = std::max(1.f, -hp.history_len);
+                                        const float new_n = std::min(prev_n + 1.f, static_cast<float>(gcap));
+                                        const float alpha = 1.f / new_n;
+                                        out.r = (1.f - alpha) * hp.r + alpha * cr;
+                                        out.g = (1.f - alpha) * hp.g + alpha * cg;
+                                        out.b = (1.f - alpha) * hp.b + alpha * cb;
+                                        const float olum = luma(out.r, out.g, out.b);
+                                        out.m1 = olum;
+                                        out.m2 = olum * olum;
+                                        out.history_len = -new_n;
+                                        ++l_acc;
+                                        glass_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!glass_ok) {
+                            out.r = cr; out.g = cg; out.b = cb;
+                            out.m1 = clum; out.m2 = clum * clum;
+                            out.history_len = -1.f;
+                        }
+                    } else if (valid_hist) {
                         ++l_acc;
                         if (flg & 0x10u) {
                             out = {pr, pg, pb, pm1, pm2, plen};
@@ -1636,36 +1732,36 @@ private:
                     if (compact_3x3) {
                         if (write_var) {
                             swapped_to_dst = run_atrous_separable_omp<1, true, false, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe, glass_temporal);
                         } else {
                             swapped_to_dst = run_atrous_separable_omp<1, false, true, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe, glass_temporal);
                         }
                     } else {
                         if (write_var) {
                             swapped_to_dst = run_atrous_separable_omp<2, true, false, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe, glass_temporal);
                         } else {
                             swapped_to_dst = run_atrous_separable_omp<2, false, true, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe, glass_temporal);
                         }
                     }
                 } else {
                     if (compact_3x3) {
                         if (write_var) {
                             run_atrous_level_omp<1, true, false, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe, glass_temporal);
                         } else {
                             run_atrous_level_omp<1, false, true, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe, glass_temporal);
                         }
                     } else {
                         if (write_var) {
                             run_atrous_level_omp<2, true, false, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe, glass_temporal);
                         } else {
                             run_atrous_level_omp<2, false, true, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, linear_rgb, gbuf, static_safe, glass_temporal);
                         }
                     }
                 }
@@ -1680,6 +1776,20 @@ private:
                 #pragma omp for schedule(static)
 #endif
                 for (size_t i = 0; i < n; ++i) {
+                    if (glass_temporal && (flags_[i] & 2u)) {
+                        const HistoryPixel& nh = next_hist_[i];
+                        const GBufferPixel& g = gbuf[i];
+                        if (g.demodulate) {
+                            linear_rgb[3 * i + 0] = nh.r * g.ar;
+                            linear_rgb[3 * i + 1] = nh.g * g.ag;
+                            linear_rgb[3 * i + 2] = nh.b * g.ab;
+                        } else {
+                            linear_rgb[3 * i + 0] = nh.r;
+                            linear_rgb[3 * i + 1] = nh.g;
+                            linear_rgb[3 * i + 2] = nh.b;
+                        }
+                        continue;
+                    }
                     const AtrousColor c = unpack_col_scalar(src_col[i]);
 #ifdef ACG_SVGF_HAS_FP16
                     if constexpr (UseFp16) {
@@ -1728,7 +1838,8 @@ private:
                               const float* src_var, float* dst_var,
                               int step, bool write_history, std::uint32_t flat_mask,
                               float* linear_rgb, const GBufferPixel* gbuf,
-                              const std::uint8_t* static_safe) {
+                              const std::uint8_t* static_safe,
+                              bool glass_temporal = false) {
         static_assert(Radius == 1 || Radius == 2);
         constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
                                  Radius == 1 ? 0.25f : 1.f / 4.f,
@@ -1774,7 +1885,9 @@ private:
                 pack_col_scalar(&dst_col[idx], dr, dg, db, luma(dr, dg, db));
             }
             if (write_history) {
-                if (!static_safe || !static_safe[idx] || mids[idx] < 0 || mids[idx] >= 100 || (flgs[idx] & 2u)) {
+                if (glass_temporal && (flgs[idx] & 2u)) {
+                    // Keep exact FP32 temporal EMA written in Pass 2 without FP16 round-trip.
+                } else if (!static_safe || !static_safe[idx] || mids[idx] < 0 || mids[idx] >= 100 || (flgs[idx] & 2u)) {
                     nhist[idx].r = dr; nhist[idx].g = dg; nhist[idx].b = db;
                 }
             }
@@ -1791,6 +1904,23 @@ private:
                 const std::int16_t mid = mids[i];
                 const std::uint8_t flg = flgs[i];
                 if (mid < 0 || (flg & 2u)) {
+                    if constexpr (FuseRemod) {
+                        if (glass_temporal && (flg & 2u)) {
+                            const HistoryPixel& nh = nhist[i];
+                            const GBufferPixel& gb = gbuf[i];
+                            if (gb.demodulate) {
+                                linear_rgb[3 * i + 0] = nh.r * gb.ar;
+                                linear_rgb[3 * i + 1] = nh.g * gb.ag;
+                                linear_rgb[3 * i + 2] = nh.b * gb.ab;
+                            } else {
+                                linear_rgb[3 * i + 0] = nh.r;
+                                linear_rgb[3 * i + 1] = nh.g;
+                                linear_rgb[3 * i + 2] = nh.b;
+                            }
+                            if constexpr (WriteVar) dst_var[i] = src_var[i];
+                            continue;
+                        }
+                    }
                     const AtrousColor cc = unpack_col_scalar(src_col[i]);
                     store_pixel(i, cc.r, cc.g, cc.b);
                     if constexpr (WriteVar) dst_var[i] = src_var[i];
@@ -2139,7 +2269,8 @@ private:
                                   float* src_var, float* dst_var,
                                   int step, bool write_history, std::uint32_t flat_mask,
                                   float* linear_rgb, const GBufferPixel* gbuf,
-                                  const std::uint8_t* static_safe) {
+                                  const std::uint8_t* static_safe,
+                                  bool glass_temporal = false) {
         static_assert(Radius == 1 || Radius == 2);
         using ColT = WorkingColor<UseFp16>;
         constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
@@ -2343,7 +2474,9 @@ private:
                     pack_col_scalar(&final_dst_col[idx], dr, dg, db, luma(dr, dg, db));
                 }
                 if (write_history) {
-                    if (!static_safe || !static_safe[idx] || mids[idx] < 0 || mids[idx] >= 100 || (flgs[idx] & 2u)) {
+                    if (glass_temporal && (flgs[idx] & 2u)) {
+                        // Keep exact FP32 temporal EMA written in Pass 2 without FP16 round-trip.
+                    } else if (!static_safe || !static_safe[idx] || mids[idx] < 0 || mids[idx] >= 100 || (flgs[idx] & 2u)) {
                         nhist[idx].r = dr; nhist[idx].g = dg; nhist[idx].b = db;
                     }
                 }
@@ -2363,6 +2496,23 @@ private:
                 const std::int16_t mid = mids[i];
                 const std::uint8_t flg = flgs[i];
                 if (mid < 0 || (flg & 2u)) {
+                    if constexpr (FuseRemod) {
+                        if (glass_temporal && (flg & 2u)) {
+                            const HistoryPixel& nh = nhist[i];
+                            const GBufferPixel& gb = gbuf[i];
+                            if (gb.demodulate) {
+                                linear_rgb[3 * i + 0] = nh.r * gb.ar;
+                                linear_rgb[3 * i + 1] = nh.g * gb.ag;
+                                linear_rgb[3 * i + 2] = nh.b * gb.ab;
+                            } else {
+                                linear_rgb[3 * i + 0] = nh.r;
+                                linear_rgb[3 * i + 1] = nh.g;
+                                linear_rgb[3 * i + 2] = nh.b;
+                            }
+                            if constexpr (WriteVar) final_dst_var[i] = hv_mid[x];
+                            continue;
+                        }
+                    }
                     const AtrousColor cc = unpack_col_scalar(hc_mid[x]);
                     store_pixel(i, cc.r, cc.g, cc.b);
                     if constexpr (WriteVar) final_dst_var[i] = hv_mid[x];
