@@ -1069,6 +1069,46 @@ ACG_HD inline void intersect_balls(Ray r,Vec inv,const Balls &balls,int stage,fl
     }
 }
 
+ACG_HD inline bool any_hit_balls(Ray r,Vec inv,const Balls &balls,int stage,float t0,float limit
+#ifdef ACG_PACKED_ROOM
+                                ,const PackedSlabs* shared=nullptr
+#endif
+                                ) {
+#ifdef ACG_COUNT_TRAVERSAL
+    ++ball_counters.rays;
+    if(!balls.tree) ++ball_counters.boxes;
+#endif
+    if(balls.tree) {
+        return any_hit_ball_bvh(*balls.tree,balls,r,inv,stage,t0,limit
+#ifdef ACG_PACKED_ROOM
+                                ,shared
+#endif
+                                );
+    }
+    if(!overlaps(balls.box,r,inv,t0,limit)) return false;
+#ifdef ACG_PACKED_ROOM
+    if(balls.packed && packed_ball_ray(r)) {
+        for(uint32_t slots=packed_ball_candidates(*balls.packed,r);slots;slots&=slots-1) {
+            const int i=__builtin_ctz(slots);
+#ifdef ACG_COUNT_TRAVERSAL
+            ++ball_counters.spheres;
+#endif
+            float t;
+            if(sphere_t(r,balls.c[i],ball_surface_radius(i,stage),t0,limit,t)) return true;
+        }
+        return false;
+    }
+#endif
+    for(int i=0;i<16;++i) {
+#ifdef ACG_COUNT_TRAVERSAL
+        ++ball_counters.spheres;
+#endif
+        float t;
+        if(sphere_t(r,balls.c[i],ball_surface_radius(i,stage),t0,limit,t)) return true;
+    }
+    return false;
+}
+
 ACG_HD inline float emitter_hit(Ray r,float inverse_y,float t0,float t1) {
     if(fabsf(r.d.y)<=1.e-12f) return t1;
     const float t=(light_y-r.o.y)*inverse_y;
@@ -1676,10 +1716,36 @@ ACG_HD inline Vec sample_direction(Vec n,Vec wo,float rough,float specular_proba
     Vec wh=world(f,unit({a*h.x,a*h.y,hi(0,h.z)})); return unit(wh*(2*dot(wo,wh))-wo);
 }
 ACG_HD inline float power_weight(float a,float b) { return a*a/(a*a+b*b); }
+template<class TreeNode,class Slabs>
+ACG_HD inline float visibility_static_any_hit(const Prim* primitives,const TreeNode* nodes,int count,
+                                              Ray ray,Vec inv,int stage,float t0,float limit,const Slabs& slabs) {
+    float through=1.f;
+    for(int i=0;i<count;) {
+        const TreeNode& node=nodes[i];
+        const NodeIndices indices=node_indices(node);
+        if(!slabs(node,limit)) { i=indices.escape; continue; }
+        for(int j=indices.first;j<indices.first+indices.count;++j) {
+            const Prim& p=primitives[j];
+            if(stage==0 && p.side==2) continue;
+            Hit h;
+            h.t=limit;
+            primitive<false>(p,ray,inv,t0,h);
+            if(h.t<limit) {
+                if(p.shape!=Screen) return 0.f;
+                through*=1.f-coverage(ray.o+ray.d*h.t);
+                if(through==0.f) return 0.f;
+            }
+        }
+        ++i;
+    }
+    return through;
+}
+
 ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bool skip_static=false,
                                bool test_emitter=true) {
-    Hit h;
     const Vec inv=invdir(r.d);
+#ifdef ACG_NO_ANY_HIT_SHADOW
+    Hit h;
 #if !defined(__CUDA_ARCH__)
     const bool interior=!skip_static && inside_room(r.o,inv,limit);
 #else
@@ -1693,6 +1759,45 @@ ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bo
         through*=1-coverage(r.o+r.d*h.t);
     }
     return through;
+#else
+    if(stage==2 && test_emitter && !skip_static && emitter_hit(r,inv.y,eps,limit)<limit) return 0.f;
+#ifdef ACG_PACKED_ROOM
+    const bool ordered_interval=!isnan(limit);
+    const bool packed_ray=ordered_interval && packed_full_ray(r.o,inv);
+    const PackedSlabs slabs{r.o,inv,eps};
+    if(any_hit_balls(r,inv,balls,stage,eps,limit,packed_ray?&slabs:nullptr)) return 0.f;
+#else
+    if(any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
+#endif
+    if(skip_static) return 1.f;
+    const StaticScene &s=room();
+#if !defined(__CUDA_ARCH__)
+    const bool interior=inside_room(r.o,inv,limit);
+#else
+    constexpr bool interior=false;
+#endif
+#if defined(ACG_PACKED_ROOM)
+    if(ordered_interval && (interior || packed_ray)) {
+        if(interior && inv.y>0 && (r.o.y>=pocket_top || clears_table_center(r.o,inv,limit))) {
+            return visibility_static_any_hit(s.p,packed_above_rails.data(),
+                                             static_cast<int>(packed_above_rails.size()),
+                                             r,inv,stage,eps,limit,slabs);
+        }
+        const PackedNode* nodes=interior?packed_interior.data():packed_room.data();
+        const int count=interior?static_cast<int>(packed_interior.size()):static_cast<int>(packed_room.size());
+        return visibility_static_any_hit(s.p,nodes,count,r,inv,stage,eps,limit,slabs);
+    }
+    const Node* nodes=interior?interior_tree.n:s.n;
+    const int count=interior?interior_tree.size:s.nodes;
+    return visibility_static_any_hit(s.p,nodes,count,r,inv,stage,eps,limit,ScalarSlabs{r,inv,eps});
+#elif !defined(__CUDA_ARCH__)
+    const Node* nodes=interior?interior_tree.n:s.n;
+    const int count=interior?interior_tree.size:s.nodes;
+    return visibility_static_any_hit(s.p,nodes,count,r,inv,stage,eps,limit,ScalarSlabs{r,inv,eps});
+#else
+    return visibility_static_any_hit(s.p,s.n,s.nodes,r,inv,stage,eps,limit,ScalarSlabs{r,inv,eps});
+#endif
+#endif
 }
 
 #if !defined(__CUDACC__) && !defined(__CUDA__)

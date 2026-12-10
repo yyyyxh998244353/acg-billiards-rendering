@@ -196,6 +196,32 @@ ACG_HD inline bool intersect(const BallBVH &tree,const Balls &balls,Ray r,int st
     record(h,best,NeedNormal?unit((r.o-balls.c[slot])+r.d*best):Vec{},Ball,slot);
     return true;
 }
+
+template<class Slabs>
+ACG_HD inline bool any_hit(const BallBVH &tree,const Balls &balls,Ray r,int stage,float t0,float limit,
+                           const Slabs& overlaps_node) {
+    static_assert(BallBVH::slot_count>1,"The ball BVH root must be internal");
+#ifdef ACG_COUNT_TRAVERSAL
+    ++ball_counters.boxes;
+#endif
+    if(!overlaps_node(tree.box[0],limit)) return false;
+    for(int i=1;i<BallBVH::node_count;) {
+        int tag=tree.tag[i];
+#ifdef ACG_COUNT_TRAVERSAL
+        ++ball_counters.boxes;
+#endif
+        if(!overlaps_node(tree.box[i],limit)) { i=tag<0?-tag:i+1; continue; }
+        if(tag>=0) {
+#ifdef ACG_COUNT_TRAVERSAL
+            ++ball_counters.spheres;
+#endif
+            float t;
+            if(sphere_t(r,balls.c[tag],ball_surface_radius(tag,stage),t0,limit,t)) return true;
+        }
+        ++i;
+    }
+    return false;
+}
 } // namespace ball_bvh_detail
 
 // inv=invdir(r.d); r.d is unit length as required by sphere_t. Return true
@@ -216,6 +242,26 @@ ACG_HD inline bool intersect_ball_bvh(const BallBVH &tree,const Balls &balls,Ray
     }
 #endif
     return ball_bvh_detail::intersect<NeedNormal>(tree,balls,r,stage,t0,h,
+        [&](const auto& bounds,float best) {
+            return overlaps(ball_bvh_detail::load_box(bounds),r,inv,t0,best);
+        });
+}
+
+ACG_HD inline bool any_hit_ball_bvh(const BallBVH &tree,const Balls &balls,Ray r,Vec inv,
+                                    int stage,float t0,float limit
+#ifdef ACG_PACKED_ROOM
+                                    ,const PackedSlabs* shared=nullptr
+#endif
+                                    ) {
+#ifdef ACG_PACKED_ROOM
+    if(tree.packed_safe) {
+        if(shared)
+            return ball_bvh_detail::any_hit(tree,balls,r,stage,t0,limit,*shared);
+        if(packed_full_ray(r.o,inv) && !isnan(t0) && !isnan(limit))
+            return ball_bvh_detail::any_hit(tree,balls,r,stage,t0,limit,PackedSlabs{r.o,inv,t0});
+    }
+#endif
+    return ball_bvh_detail::any_hit(tree,balls,r,stage,t0,limit,
         [&](const auto& bounds,float best) {
             return overlaps(ball_bvh_detail::load_box(bounds),r,inv,t0,best);
         });

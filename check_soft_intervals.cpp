@@ -1352,6 +1352,18 @@ int main() {
                 std::fputs("Adaptive BVH diverged from scan/rebuild/refit intersection.\n",stderr);
                 return 1;
             }
+            // Verify any_hit_balls matches closest-hit ball intersection across scan and BVH trees.
+            const Vec inv=invdir(r.d);
+            Hit hb0, hb1;
+            hb0.t=hb1.t=2.5f;
+            intersect_balls(r,inv,scan_b,2,eps,hb0);
+            intersect_balls(r,inv,rebuild_b,2,eps,hb1);
+            const bool ah0=any_hit_balls(r,inv,scan_b,2,eps,2.5f);
+            const bool ah1=any_hit_balls(r,inv,rebuild_b,2,eps,2.5f);
+            if(ah0!=(hb0.t<2.5f) || ah1!=(hb1.t<2.5f) || ah0!=ah1) {
+                std::fputs("Any-hit ball traversal diverged from closest-hit ball query.\n",stderr);
+                return 1;
+            }
         }
     }
     {
