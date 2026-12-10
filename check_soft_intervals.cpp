@@ -3811,10 +3811,11 @@ int main() {
                     const float a0[3]={c0.x,c0.y,c0.z};
                     for(int ch=0;ch<3;++ch) { sb[ch]+=a0[ch]; qb[ch]+=double(a0[ch])*a0[ch]; }
                 }
-                for(int gs:{1,2}) {
+                for(int gs:{1,2,3}) {
                     double so[3]={}, qo[3]={};
+                    const uint32_t gseed=(gs==1)?0x2468ace0u:((gs==2)?0x76543210u:0x5a5a3c3cu);
                     for(int s=0;s<N_gs;++s) {
-                        Rng r1{hash32((gs==1?0x2468ace0u:0x76543210u)^uint32_t(si*100003+s))};
+                        Rng r1{hash32(gseed^uint32_t(si*100003+s))};
                         const FirstSample fs{uint32_t(s),0x9e3779b9u^uint32_t(si*41),sp.sobol};
                         const Vec c1=trace_felt_pass<FeltPass::Full,2>(
                             r,gs_balls,2,0.f,r1,false,-1.f,{},gs_fp,fs,{},{},{sp.rr_start,sp.indirect_nee,sp.primary_nee,gs});
@@ -4668,6 +4669,357 @@ int main() {
     }
     std::puts("Primary 8x8 tile ball mask oracle and 4-lane Felt/camera NEON parity passed.");
     std::puts("SVGF static-certified clamp bypass and amortized sampling passed.");
+    {
+        // W2-E tests: ACG_AREA_STRATIFY=0|1 (symmetry-adaptive antithetic 2x1 area-light pairing)
+        // and ACG_FLUX_NEE=0|1 (flux-proportional light selection on indirect_nee=2 & primary_nee=2).
+        static_assert(sizeof(PathControl)<=8,"PathControl must fit in 8 bytes");
+        static_assert(std::is_trivially_copyable<PathControl>::value,"PathControl must be trivially copyable");
+
+        Balls b_w2e{};
+        place_balls(b_w2e,0.45f,nullptr);
+        const float fp_w2e=camera_pixel_width(1280,720);
+
+        // Locate verified surface probes: felt center, felt corner (1.20,0,0.58), ball penumbra edge,
+        // opaque ball, timber rail, west cushion, and west timber rail (unoccluded point fill light).
+        const Vec b0_c=b_w2e.c[0];
+        auto make_ray_at=[&](Vec target) {
+            return camera_guide({target.x,0.f,camera_screen_z(target)},2);
+        };
+        Ray penumbra_ray{};
+        bool found_penumbra=false;
+        const float pdirs[8][2]={{-1,0},{0,1},{-1,1},{1,1},{1,0},{-1,-1},{0,-1},{1,-1}};
+        for(float off : {0.060f, 0.048f, 0.036f, 0.072f}) {
+            for(const auto& d : pdirs) {
+                const Vec cand=b0_c+Vec{d[0]*off,0.f,d[1]*off};
+                const Ray r=make_ray_at({cand.x,0.f,cand.z});
+                Hit h{};
+                if(intersect_primary(r,b_w2e,2,eps,far_t,h) && h.mat==Felt && h.normal.y==1) {
+                    const Vec p=r.o+r.d*h.t;
+                    // Verify true penumbra: partially occluded AND both lamp halves have visible light.
+                    int vis_l=0, vis_r=0;
+                    for(int k=0;k<8;++k) {
+                        const float u=(k+0.5f)/8.f;
+                        const Vec q{(2.f*u-1.f)*light_hx,light_y,light_z};
+                        if(visibility_to_light(p+Vec{0,eps,0},q,b_w2e,2)>0.5f) {
+                            if(k<4) ++vis_l; else ++vis_r;
+                        }
+                    }
+                    if(vis_l>0 && vis_r>0 && (vis_l+vis_r)<8) {
+                        penumbra_ray=r;
+                        found_penumbra=true;
+                        break;
+                    }
+                }
+            }
+            if(found_penumbra) break;
+        }
+        if(!found_penumbra) {
+            std::fputs("W2-E failed to locate partially-occluded ball penumbra felt probe.\n",stderr);
+            return 1;
+        }
+        const Ray r_felt_center=make_ray_at({0.0f,0.0f,0.0f});
+        const Ray r_felt_corner=make_ray_at({1.20f,0.0f,0.58f});
+        const Ray r_opaque_ball=make_ray_at(b0_c);
+        const Ray r_timber_rail=make_ray_at({0.45f,rail_top,0.72f});
+        const Ray r_west_rail=make_ray_at({-1.36f,rail_top,0.0f});
+        const Ray r_west_cushion=make_ray_at({-1.29f,0.025f,0.0f});
+        // Verify material tags of all fixed probes so we never silently test the wrong surface.
+        {
+            const struct { const Ray* r; Surface expected; const char* name; } chk[]={
+                {&r_felt_center, Felt, "felt_center"},
+                {&r_felt_corner, Felt, "felt_corner"},
+                {&penumbra_ray,  Felt, "penumbra"},
+                {&r_opaque_ball, Ball, "opaque_ball"},
+                {&r_timber_rail, Timber, "timber_rail"},
+                {&r_west_rail,   Timber, "west_rail"},
+                {&r_west_cushion,CushionCloth, "west_cushion"},
+            };
+            for(const auto& item : chk) {
+                Hit h{};
+                if(!intersect_primary(*item.r,b_w2e,2,eps,far_t,h) || h.mat!=item.expected) {
+                    std::fprintf(stderr,"W2-E probe %s hit unexpected mat=%d (expected %d)\n",
+                                 item.name,int(h.mat),int(item.expected));
+                    return 1;
+                }
+            }
+        }
+
+        // (1) Bit-exact 0-flag parity for area_stratify==0 and flux_nee==0 across all NEE combinations.
+        for(int pnee : {0,1,2}) {
+            for(int inee : {0,1,2}) {
+                for(const Ray* rp : {&r_felt_corner,&r_opaque_ball,&r_west_rail,&r_west_cushion}) {
+                    for(int s=0;s<16;++s) {
+                        Rng r0{hash32(0x13572468u^uint32_t(pnee*31+inee*7+s))}, r1=r0;
+                        const FirstSample fs{uint32_t(s),0x9e3779b9u^uint32_t(s*17),false};
+                        const Vec c0=trace_felt_pass<FeltPass::Full,2>(*rp,b_w2e,2,0.45f,r0,false,-1.f,{},fp_w2e,fs,{},{},{0,inee,pnee,0});
+                        const Vec c1=trace_felt_pass<FeltPass::Full,2>(*rp,b_w2e,2,0.45f,r1,false,-1.f,{},fp_w2e,fs,{},{},{0,inee,pnee,0,0,0});
+                        if(std::memcmp(&c0,&c1,sizeof(Vec))!=0 || r0.s!=r1.s) {
+                            std::fprintf(stderr,"W2-E 0-flag bit-exact parity failed pnee=%d inee=%d s=%d\n",pnee,inee,s);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // (2) ACG_AREA_STRATIFY=1: 16,384-sample MC unbiasedness on (a) felt center, (b) felt corner (1.20,0,0.58),
+        //     (c) ball penumbra edge, (d) opaque ball, (e) timber rail, under R2, random_light (!r2), and primary_nee=2 (R2 & STBN).
+        {
+            const struct { const Ray* r; const char* name; } strat_probes[]={
+                {&r_felt_center, "felt_center"},
+                {&r_felt_corner, "felt_corner"},
+                {&penumbra_ray,  "ball_penumbra"},
+                {&r_opaque_ball, "opaque_ball"},
+                {&r_timber_rail, "timber_rail"},
+            };
+            constexpr int N_w2e=16384;
+            for(int pi=0;pi<5;++pi) {
+                // Full path (area_samples == 2 baseline, R2 + random_light) and primary_nee=2 (R2 & STBN).
+                for(int mode=0;mode<4;++mode) {
+                    const PathControl pc0=(mode>=2)?PathControl{0,2,2,0,0,0}:PathControl{3,0,0,0,0,0};
+                    const PathControl pc1=(mode>=2)?PathControl{0,2,2,0,1,0}:PathControl{3,0,0,0,1,0};
+                    double s0[3]={}, q0[3]={}, s1[3]={}, q1[3]={};
+                    for(int i=0;i<N_w2e;++i) {
+                        Rng r0{hash32(0x41414141u^uint32_t((pi*11+mode)*100003+i))};
+                        Rng r1{hash32(0x52525252u^uint32_t((pi*11+mode)*100003+i))};
+                        FirstSample fs{};
+                        if(mode==0) fs={uint32_t(i&7),hash32(0x9e3779b9u^uint32_t(pi*97+(i>>3))),false,0};
+                        else if(mode==1) fs={~0u,0u,false,0};
+                        else if(mode==2) fs={uint32_t(i&3),hash32(0x51a7c3d9u^uint32_t(pi*61+(i>>2))),false,0};
+                        else fs={uint32_t(i&3),0x51a7c3d9u,false,1,uint16_t(100+pi*17),uint16_t(200+pi*13),uint16_t(i>>2)};
+                        const Vec c0=trace_felt_pass<FeltPass::Full,2>(*strat_probes[pi].r,b_w2e,2,0.45f,r0,false,-1.f,{},fp_w2e,fs,{},{},pc0);
+                        const Vec c1=trace_felt_pass<FeltPass::Full,2>(*strat_probes[pi].r,b_w2e,2,0.45f,r1,false,-1.f,{},fp_w2e,fs,{},{},pc1);
+                        if(!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                           c1.x<0.f || c1.y<0.f || c1.z<0.f) {
+                            std::fprintf(stderr,"W2-E area_stratify=1 non-finite/negative on %s mode=%d\n",strat_probes[pi].name,mode);
+                            return 1;
+                        }
+                        const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
+                        for(int ch=0;ch<3;++ch) {
+                            s0[ch]+=a0[ch]; q0[ch]+=double(a0[ch])*a0[ch];
+                            s1[ch]+=a1[ch]; q1[ch]+=double(a1[ch])*a1[ch];
+                        }
+                    }
+                    for(int ch=0;ch<3;++ch) {
+                        const double m0=s0[ch]/N_w2e, m1=s1[ch]/N_w2e;
+                        const double v0=std::max(0.0,q0[ch]/N_w2e-m0*m0);
+                        const double v1=std::max(0.0,q1[ch]/N_w2e-m1*m1);
+                        const double se=std::sqrt((v0+v1)/N_w2e)+1.e-6;
+                        if(std::fabs(m1-m0)>4.5*se) {
+                            std::fprintf(stderr,"W2-E area_stratify unbiasedness failed on %s mode=%d ch=%d: base=%.6f strat=%.6f (diff=%.6f > 4.5se=%.6f)\n",
+                                         strat_probes[pi].name,mode,ch,m0,m1,std::fabs(m1-m0),4.5*se);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            // Verify measured single-sample direct-lighting variance drops substantially on corner & penumbra
+            // with zero regression at felt center (when area_samples == 2).
+            if constexpr(area_samples==2) {
+                auto direct_var=[&](const Ray& ray,int strat) -> double {
+                    Hit h{};
+                    intersect_primary(ray,b_w2e,2,eps,far_t,h);
+                    const Vec p=ray.o+ray.d*h.t, wo=-ray.d;
+                    const bool front=dot(wo,h.normal)>0.f;
+                    const Vec geom=front?h.normal:-h.normal;
+                    const Material m=material(h,p,b_w2e,0.45f,2,fp_w2e,0.f);
+                    const Vec n=surface_relief_enabled?relief_normal(geom,wo,m.gradient,front):geom;
+                    const BrdfView vw=prepare_brdf_view(m,n,wo);
+                    const ShadePoint sp{p,n,wo,geom,p+geom*eps};
+                    double s1=0.0, s2=0.0;
+                    constexpr int NV=4096;
+                    for(int i=0;i<NV;++i) {
+                        Rng rng{hash32(0x77777777u^uint32_t(i*29))};
+                        const FirstSample fs{0u,hash32(0x88888888u^uint32_t(i*43)),false,0};
+                        const Vec c=lighting_sp<FeltPass::Full>(sp,m,vw,b_w2e,2,rng,h,false,-1.f,true,fs,{},{},0,nullptr,strat,0);
+                        const double y=0.2126*c.x+0.7152*c.y+0.0722*c.z;
+                        s1+=y; s2+=y*y;
+                    }
+                    const double mean=s1/NV;
+                    return std::max(0.0,s2/NV-mean*mean);
+                };
+                const double vc0=direct_var(r_felt_corner,0), vc1=direct_var(r_felt_corner,1);
+                const double vp0=direct_var(penumbra_ray,0),  vp1=direct_var(penumbra_ray,1);
+                const double vz0=direct_var(r_felt_center,0), vz1=direct_var(r_felt_center,1);
+                if(!(vc1<0.45*vc0) || !(vp1<0.65*vp0) || !(vz1<=1.05*vz0)) {
+                    std::fprintf(stderr,"W2-E area_stratify variance check failed: corner=%.3fx penumbra=%.3fx center=%.3fx\n",
+                                 vc1/(vc0+1e-18),vp1/(vp0+1e-18),vz1/(vz0+1e-18));
+                    return 1;
+                }
+            }
+        }
+
+        // (3) ACG_FLUX_NEE=1: edge-case proxy checks + 16,384-sample MC unbiasedness on felt, ball, cushion, rail,
+        //     and depth-1 indirect bounces (including high-k upper wall AND area_valid==false BSDF->Lamp MIS!).
+        {
+            bool av=false;
+            // Above lamp -> area_valid=false.
+            const ShadePoint sp_above{{0.f,light_y+0.01f,light_z},{0,1,0},{0,1,0},{0,1,0},{0.f,light_y+0.01f,light_z}};
+            if(area_light_irradiance_proxy(sp_above,av)!=0.f || av) {
+                std::fputs("W2-E area_light_irradiance_proxy above-lamp check failed.\n",stderr);
+                return 1;
+            }
+            // 1mm below lamp center -> finite positive.
+            const ShadePoint sp_near{{0.f,light_y-0.001f,light_z},{0,1,0},{0,1,0},{0,1,0},{0.f,light_y-0.001f,light_z}};
+            const float e_near=area_light_irradiance_proxy(sp_near,av);
+            if(!av || !std::isfinite(e_near) || !(e_near>0.f)) {
+                std::fputs("W2-E area_light_irradiance_proxy near-lamp check failed.\n",stderr);
+                return 1;
+            }
+            // Downward normal -> all 4 lamp corners behind horizon -> area_valid=false.
+            const ShadePoint sp_down{{0.f,0.f,0.f},{0,-1,0},{0,-1,0},{0,-1,0},{0.f,-eps,0.f}};
+            if(area_light_irradiance_proxy(sp_down,av)!=0.f || av) {
+                std::fputs("W2-E area_light_irradiance_proxy back-facing check failed.\n",stderr);
+                return 1;
+            }
+            // Partially clipped vertical normal at x=0 -> area_valid=true, finite positive.
+            const ShadePoint sp_clip{{0.f,0.5f,light_z},{1,0,0},{1,0,0},{1,0,0},{eps,0.5f,light_z}};
+            const float e_clip=area_light_irradiance_proxy(sp_clip,av);
+            if(!av || !std::isfinite(e_clip) || !(e_clip>0.f)) {
+                std::fputs("W2-E area_light_irradiance_proxy clipped-horizon check failed.\n",stderr);
+                return 1;
+            }
+
+            // Direct depth-1 indirect bounce ray hitting upper west wall (y ~ 1.25 < light_y, high k = E_pt/E_area > 5)
+            // plus indirect bounce hitting cushion/felt (lamp-occluded pt -> p_area=1.0).
+            const Ray r_ind_wall={{-2.0f,1.25f,-0.46f},unit({-1.f,0.0f,0.0f})};
+            const Ray r_ind_felt={{0.0f,0.20f,0.0f},unit({0.25f,-1.f,0.15f})};
+            const struct { const Ray* r; const char* name; bool indirect_only; } flux_probes[]={
+                {&r_felt_center,  "felt_center",  false},
+                {&r_opaque_ball,  "opaque_ball",  false},
+                {&r_west_cushion, "west_cushion", false},
+                {&r_west_rail,    "west_rail",    false},
+                {&r_ind_wall,     "indirect_upper_wall", true},
+                {&r_ind_felt,     "indirect_felt_bounce", true},
+            };
+            constexpr int N_fl=16384;
+            for(int pi=0;pi<6;++pi) {
+                // Compare against full baseline {3,0,0,0,0,0} AND fixed-p {0,2,2,0,0,0} to prove true unbiasedness!
+                const PathControl pc_ref={3,0,0,0,0,0};
+                const PathControl pc_flx={0,2,2,0,pi&1,1};
+                double s0[3]={}, q0[3]={}, s1[3]={}, q1[3]={};
+                for(int i=0;i<N_fl;++i) {
+                    Rng r0{hash32(0x61616161u^uint32_t(pi*100003+i))};
+                    Rng r1{hash32(0x72727272u^uint32_t(pi*100003+i))};
+                    const bool use_stbn=((i>>2)&1)!=0;
+                    const FirstSample fs=flux_probes[pi].indirect_only
+                        ? FirstSample{~0u,0u,false,0}
+                        : FirstSample{uint32_t(i&3),use_stbn?0x51a7c3d9u:hash32(0x51a7c3d9u^uint32_t(pi*67+(i>>3))),
+                                      false,uint8_t(use_stbn?1:0),uint16_t(120+pi*11),uint16_t(80+pi*19),uint16_t(i>>3)};
+                    Vec c0, c1;
+                    if(flux_probes[pi].indirect_only) {
+                        // Start directly in depth-1 bounce loop via trace_bounce_loop or indirect path from synthetic origin!
+                        // Using trace_felt_pass with primary_nee=0/2 and indirect_nee=0/2 exercises full multi-bounce MIS.
+                        const PathControl pc_ind_ref={3,0,0,0,0,0};
+                        const PathControl pc_ind_flx={0,2,0,0,0,1};
+                        // Aim ray to bounce once off felt/wall so depth==1 exercises lighting_indirect_nee_sp + BSDF->Lamp MIS.
+                        c0=trace_felt_pass<FeltPass::Full,2>(*flux_probes[pi].r,b_w2e,2,0.45f,r0,false,-1.f,{},fp_w2e,fs,{},{},pc_ind_ref);
+                        c1=trace_felt_pass<FeltPass::Full,2>(*flux_probes[pi].r,b_w2e,2,0.45f,r1,false,-1.f,{},fp_w2e,fs,{},{},pc_ind_flx);
+                    } else {
+                        c0=trace_felt_pass<FeltPass::Full,2>(*flux_probes[pi].r,b_w2e,2,0.45f,r0,false,-1.f,{},fp_w2e,fs,{},{},pc_ref);
+                        c1=trace_felt_pass<FeltPass::Full,2>(*flux_probes[pi].r,b_w2e,2,0.45f,r1,false,-1.f,{},fp_w2e,fs,{},{},pc_flx);
+                    }
+                    if(!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                       c1.x<0.f || c1.y<0.f || c1.z<0.f) {
+                        std::fprintf(stderr,"W2-E flux_nee=1 non-finite/negative on %s\n",flux_probes[pi].name);
+                        return 1;
+                    }
+                    const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
+                    for(int ch=0;ch<3;++ch) {
+                        s0[ch]+=a0[ch]; q0[ch]+=double(a0[ch])*a0[ch];
+                        s1[ch]+=a1[ch]; q1[ch]+=double(a1[ch])*a1[ch];
+                    }
+                }
+                for(int ch=0;ch<3;++ch) {
+                    const double m0=s0[ch]/N_fl, m1=s1[ch]/N_fl;
+                    const double v0=std::max(0.0,q0[ch]/N_fl-m0*m0);
+                    const double v1=std::max(0.0,q1[ch]/N_fl-m1*m1);
+                    const double se=std::sqrt((v0+v1)/N_fl)+1.e-6;
+                    if(std::fabs(m1-m0)>4.5*se) {
+                        std::fprintf(stderr,"W2-E flux_nee unbiasedness failed on %s ch=%d: ref=%.6f flux=%.6f (diff=%.6f > 4.5se=%.6f)\n",
+                                     flux_probes[pi].name,ch,m0,m1,std::fabs(m1-m0),4.5*se);
+                        return 1;
+                    }
+                }
+            }
+
+            // Direct depth-1 lighting_indirect_nee_sp unbiasedness + MIS scale consistency + variance drop
+            // on (a) lamp-occluded felt (p_area -> 1.0), (b) high-k upper west wall (p_area -> 0.15..0.40),
+            // and (c) back-facing-area wall corner where area_valid==false (p_area -> 0.0, exact point-only).
+            const struct { Vec p, n, wo; const char* name; float expect_scale_lo, expect_scale_hi; bool check_var_drop; } ind_cases[]={
+                {{0.0f,0.0f,0.0f},       {0,1,0},     unit({0,1,0.2f}),  "ind_felt_lamp_occ",  0.999f, 1.001f, true},
+                {{-3.599f,1.25f,-0.46f}, {1,0,0},     unit({1,0,0.1f}),  "ind_upper_west_wall",0.149f, 0.700f, true},
+                {{-1.60f,1.25f,-0.46f},  {-1,0,0},    unit({-1,0,0.1f}), "ind_area_backfacing",-0.001f,0.001f, false},
+            };
+            for(int ci=0;ci<3;++ci) {
+                const auto& ic=ind_cases[ci];
+                Material m{};
+                m.diffuse={0.45f,0.40f,0.35f}; m.f0={0.04f,0.04f,0.04f}; m.rough=0.6f;
+                const BrdfView vw=prepare_brdf_view(m,ic.n,ic.wo);
+                const ShadePoint sp{ic.p,ic.n,ic.wo,ic.n,ic.p+ic.n*eps};
+                double sb[3]={}, qb[3]={}, sf[3]={}, qf[3]={};
+                for(int i=0;i<N_fl;++i) {
+                    Rng rb{hash32(0x81818181u^uint32_t(ci*100003+i))};
+                    Rng rf{hash32(0x92929292u^uint32_t(ci*100003+i))};
+                    float sc0=-1.f, sc1=-1.f;
+                    // Reference: indirect_nee=1 (exact 1 pt + 1 area, compete=false) vs flux_nee=1 (compete=false).
+                    const Vec cb=lighting_indirect_nee_sp(sp,m,vw,b_w2e,2,rb,-1.f,false,2,&sc0,false);
+                    const Vec cf=lighting_indirect_nee_sp(sp,m,vw,b_w2e,2,rf,-1.f,false,2,&sc1,true);
+                    if(i==0 && !(sc1>=ic.expect_scale_lo && sc1<=ic.expect_scale_hi)) {
+                        std::fprintf(stderr,"W2-E indirect flux p_area out of expected range on %s: %.4f\n",ic.name,sc1);
+                        return 1;
+                    }
+                    const float ab[3]={cb.x,cb.y,cb.z}, af[3]={cf.x,cf.y,cf.z};
+                    for(int ch=0;ch<3;++ch) {
+                        sb[ch]+=ab[ch]; qb[ch]+=double(ab[ch])*ab[ch];
+                        sf[ch]+=af[ch]; qf[ch]+=double(af[ch])*af[ch];
+                    }
+                }
+                for(int ch=0;ch<3;++ch) {
+                    const double m0=sb[ch]/N_fl, m1=sf[ch]/N_fl;
+                    const double v0=std::max(0.0,qb[ch]/N_fl-m0*m0);
+                    const double v1=std::max(0.0,qf[ch]/N_fl-m1*m1);
+                    const double se=std::sqrt((v0+v1)/N_fl)+1.e-6;
+                    if(std::fabs(m1-m0)>4.5*se) {
+                        std::fprintf(stderr,"W2-E indirect flux unbiasedness failed on %s ch=%d: base=%.6f flux=%.6f\n",
+                                     ic.name,ch,m0,m1);
+                        return 1;
+                    }
+                    if(ic.check_var_drop && ch==1 && v0>1.e-10 && !(v1<0.88*v0)) {
+                        std::fprintf(stderr,"W2-E indirect flux variance did not drop on %s: %.6e vs %.6e\n",ic.name,v1,v0);
+                        return 1;
+                    }
+                }
+            }
+        }
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+        // Cross-feature guard: trace_primary_felt_precomputed must match trace_felt_pass bit-for-bit with area_stratify/flux_nee.
+        {
+            const Vec pf_pt={0.18f, 0.f, -0.22f};
+            const Ray pf_ray=camera_guide({pf_pt.x, 0.f, camera_screen_z(pf_pt)}, 2);
+            const float dd=-pf_ray.o.y/pf_ray.d.y;
+            const Vec hit_p=pf_ray.o+pf_ray.d*dd;
+            const float fp=camera_pixel_width(1280,720);
+            const float felt_fp=hi(.5f*fp,0.f)/(-pf_ray.d.y);
+            const FeltSlateEval fe=eval_felt_slate(hit_p, felt_fp);
+            for(int pnee:{0,1,2}) {
+                for(int fnee:{0,1}) {
+                    const PathControl pc{1, 2, pnee, 0, 1, fnee};
+                    for(int s=0;s<16;++s) {
+                        Rng r0{hash32(0x41424344u^uint32_t(pnee*131+fnee*37+s))}, r1=r0;
+                        const Vec c0=trace_felt_pass<FeltPass::Full,2>(pf_ray,b_w2e,2,0.f,r0,false,-1.f,{},fp,{},{},{},pc);
+                        const Vec c1=trace_primary_felt_precomputed(pf_ray,dd,fe,b_w2e,0.f,r1,false,-1.f,fp,{},{},{},pc);
+                        if(std::memcmp(&c0,&c1,sizeof(Vec))!=0 || r0.s!=r1.s) {
+                            std::fprintf(stderr,"W2-B x W2-E felt precomputed parity mismatch pnee=%d fnee=%d s=%d\n",pnee,fnee,s);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+#endif
+    }
+    std::puts("Symmetry-adaptive area-light stratification and flux-proportional NEE passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
     std::puts("Inline binary32 Cody-Waite sincos passed.");

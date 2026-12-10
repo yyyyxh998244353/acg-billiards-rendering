@@ -31,6 +31,8 @@
 #endif
 using acg_scene_detail::BallBVH;
 using acg_scene_detail::Balls;
+static_assert(std::is_trivially_copyable<acg_scene_detail::PathControl>::value,
+              "PathControl must stay trivially copyable for CUDA kernel arguments");
 #include "sequence.h"
 #include "interpolate.h"
 #include "adaptive_sampling.h"
@@ -779,7 +781,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 if(gb.is_glass && rt_glass_spp>0) {
                     if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
                     px_sobol=!random_light;
-                    px_pc=PathControl{3,0,0,path_control.glass_split};
+                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0};
                 }
                 samples_total+=static_cast<std::uint64_t>(px_spp);
             }
@@ -1647,25 +1649,35 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF requires single-pose stage 2 without preview/rail filters or felt cache");
     }
     if(const char* rr=std::getenv("ACG_RR_START"))
-        sampling.path_control.rr_start=integer(rr,0,3,"Russian roulette start depth");
+        sampling.path_control.rr_start=static_cast<std::int8_t>(integer(rr,0,3,"Russian roulette start depth"));
     if(const char* inee=std::getenv("ACG_INDIRECT_NEE")) {
-        sampling.path_control.indirect_nee=integer(inee,0,2,"indirect NEE mode");
+        sampling.path_control.indirect_nee=static_cast<std::int8_t>(integer(inee,0,2,"indirect NEE mode"));
         if(sampling.path_control.indirect_nee && stage!=2)
             throw std::runtime_error("ACG_INDIRECT_NEE requires stage 2");
     }
     if(const char* pnee=std::getenv("ACG_PRIMARY_NEE")) {
-        sampling.path_control.primary_nee=integer(pnee,0,2,"primary NEE mode");
+        sampling.path_control.primary_nee=static_cast<std::int8_t>(integer(pnee,0,2,"primary NEE mode"));
         if(sampling.path_control.primary_nee && stage!=2)
             throw std::runtime_error("ACG_PRIMARY_NEE requires stage 2");
     }
     if(const char* gsplit=std::getenv("ACG_GLASS_SPLIT")) {
-        sampling.path_control.glass_split=integer(gsplit,0,2,"glass Fresnel split mode");
+        sampling.path_control.glass_split=static_cast<std::int8_t>(integer(gsplit,0,3,"glass Fresnel split mode"));
         if(sampling.path_control.glass_split && stage!=2)
             throw std::runtime_error("ACG_GLASS_SPLIT requires stage 2");
 #ifdef ACG_NO_REFRACTION
         if(sampling.path_control.glass_split)
             throw std::runtime_error("ACG_GLASS_SPLIT requires refraction");
 #endif
+    }
+    if(const char* astr=std::getenv("ACG_AREA_STRATIFY")) {
+        sampling.path_control.area_stratify=static_cast<std::int8_t>(integer(astr,0,1,"area-light stratified antithetic pairing"));
+        if(sampling.path_control.area_stratify && stage!=2)
+            throw std::runtime_error("ACG_AREA_STRATIFY requires stage 2");
+    }
+    if(const char* fnee=std::getenv("ACG_FLUX_NEE")) {
+        sampling.path_control.flux_nee=static_cast<std::int8_t>(integer(fnee,0,1,"flux-proportional NEE light selection"));
+        if(sampling.path_control.flux_nee && stage!=2)
+            throw std::runtime_error("ACG_FLUX_NEE requires stage 2");
     }
     if(const char* st=std::getenv("ACG_STBN")) {
         sampling.stbn=static_cast<std::uint8_t>(integer(st,0,1,"spatiotemporal blue-noise dithering"));
