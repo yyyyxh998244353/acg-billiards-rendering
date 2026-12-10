@@ -916,6 +916,9 @@ private:
                                    opts.static_alpha_min > 0.f && opts.static_alpha_min <= 1.f)
             ? opts.static_alpha_min : 0.05f;
         const float s_var_floor = s_alpha_min / (2.f - s_alpha_min);
+        const float s_hist_cap = (s_alpha_min < (1.f / 64.f))
+            ? std::min(16384.f, std::max(64.f, std::ceil(1.f / s_alpha_min)))
+            : 64.f;
         const int w = w_, h = h_;
         const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
         const bool compact_3x3 = (stats.kernel_size == 3);
@@ -1889,7 +1892,7 @@ private:
                                             bv = safe_div4(bv, alb.val[2]);
                                         }
                                         const float32x4_t clum4 = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(rv, 0.2126f), gv, 0.7152f), bv, 0.0722f);
-                                        new_len = vminnmq_f32(vaddq_f32(plen, one_v), vdupq_n_f32(64.f));
+                                        new_len = vminnmq_f32(vaddq_f32(plen, one_v), vdupq_n_f32(s_hist_cap));
                                         const float32x4_t alpha = vmaxnmq_f32(vdupq_n_f32(s_alpha_min), vdivq_f32(one_v, new_len));
                                         const float32x4_t inv_a = vsubq_f32(one_v, alpha);
                                         if (use_flat_neon_fma) {
@@ -2362,7 +2365,7 @@ private:
                         if (skip_amort) {
                             out = {pr, pg, pb, pm1, pm2, plen};
                         } else if (static_safe && static_safe[i] && mid >= 0 && mid < 100 && !is_glass) {
-                            const float new_len = std::min(plen + 1.f, 64.f);
+                            const float new_len = std::min(plen + 1.f, s_hist_cap);
                             const float alpha = std::max(s_alpha_min, 1.f / new_len);
                             out.r = (1.f - alpha) * pr + alpha * cr;
                             out.g = (1.f - alpha) * pg + alpha * cg;

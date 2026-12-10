@@ -9376,6 +9376,392 @@ int main() {
         }
     }
     std::puts("Certified unoccluded flat Timber rail tops (200k-ray oracle, Tier-1 vis=1, and ACG_UNOCC_TIMBER=0|1|2 MIS) passed.");
+            // Wave 4B tests:
+            // (a) 16,384-sample MC unbiasedness (<= 4.5 sigma) for ACG_ANALYTIC_STRATIFY=1 on 1-3 ball penumbra points + BSDF->Lamp MIS symmetry.
+            {
+                static_assert(sizeof(PathControl) <= 8, "PathControl with analytic_stratify must fit in 8 bytes");
+                Balls balls{};
+                place_balls(balls, 0.f, nullptr);
+                // Three penumbra points on the standard rack certified to have 1, 2, and 3 blocking balls.
+                struct PenCase { Vec p; int min_blockers; };
+                const PenCase cases[3] = {
+                    {{0.500f, 0.f, -0.140f}, 1},
+                    {{0.480f, 0.f, -0.110f}, 2},
+                    {{0.500f, 0.f, -0.080f}, 3},
+                };
+                const Vec wo = unit({-0.06f, 0.96f, 0.27f});
+                const Vec normals[2] = {{0.f, 1.f, 0.f}, unit({0.14f, 1.f, -0.10f})};
+                for (int ci = 0; ci < 3; ++ci) {
+                    const Vec p = cases[ci].p;
+                    const Vec org = p + Vec{0.f, eps, 0.f};
+                    const Hit hit{1.2f, {0.f, 1.f, 0.f}, Felt, BoredBlock};
+                    if (!soft_eligible_common(2, hit, p, {0.f, 1.f, 0.f}, balls.c)) {
+                        std::fprintf(stderr, "W4-B penumbra case %d is not soft_eligible_common\n", ci);
+                        return 1;
+                    }
+                    // Verify how many distinct balls actually block at least one z-slice from p.
+                    uint32_t actual_mask = 0u;
+                    for (int iz = 0; iz < 9; ++iz) {
+                        const double z = double(light_z) + (double(iz) / 4.0 - 1.0) * 0.9 * double(light_hz);
+                        SoftSlice full_s;
+                        soft_slice<true>(p, balls.c, z, full_s, soft_lamp, radius, eps, 0xffffu);
+                        for (int b = 0; b < 16; ++b) {
+                            SoftSlice s1;
+                            soft_slice<true>(p, balls.c, z, s1, soft_lamp, radius, eps, 1u << b);
+                            SoftSlice s0;
+                            soft_slice<true>(p, balls.c, z, s0, soft_lamp, radius, eps, 0u);
+                            if (s1.geometry < s0.geometry - 1e-9) actual_mask |= (1u << b);
+                        }
+                    }
+                    int nblk = 0;
+                    for (uint32_t m = actual_mask; m; m &= m - 1) ++nblk;
+                    if (nblk < cases[ci].min_blockers) {
+                        std::fprintf(stderr, "W4-B case %d only has %d blockers (need >= %d)\n", ci, nblk, cases[ci].min_blockers);
+                        return 1;
+                    }
+                    const Material m = material(hit, p, balls, 1.2f, 2);
+                    PenumbraHint ph{};
+                    ph.mode = AnalyticMode::Hybrid;
+                    ph.certified_cell = true;
+                    ph.blocker_mask = static_cast<uint16_t>(actual_mask);
+                    ph.contact_mask = 0u;
+                    ph.rx0 = p.x - 0.01f; ph.rx1 = p.x + 0.01f;
+                    ph.rz0 = p.z - 0.01f; ph.rz1 = p.z + 0.01f;
+                    const TemporalShadowAccess no_temp{};
+                    for (int ni = 0; ni < 2; ++ni) {
+                        const Vec n = normals[ni];
+                        const BrdfView view = prepare_brdf_view(m, n, wo);
+                        const ShadePoint sp{p, n, wo, {0.f, 1.f, 0.f}, org};
+                        constexpr int N = 16384;
+                        double sum_nee_ref[3]{}, sum_nee_str[3]{}, sum_nee_diff2[3]{};
+                        double sum_full_ref[3]{}, sum_full_mis[3]{}, sum_mis_diff2[3]{};
+                        double sum_base_y = 0.0, sum_base_y2 = 0.0, sum_str_y2 = 0.0;
+                        for (int k = 0; k < N; ++k) {
+                            Rng r_ref{hash32(uint32_t(k) ^ (0x13579bdfu + uint32_t(ci * 17 + ni)))};
+                            Rng r_str{hash32(uint32_t(k) ^ (0x2468ace1u + uint32_t(ci * 17 + ni)))};
+                            Rng r_base{hash32(uint32_t(k) ^ (0x2468ace1u + uint32_t(ci * 17 + ni)))};
+                            Rng r_bsdf{hash32(uint32_t(k) ^ (0x9e3779b9u + uint32_t(ci * 17 + ni)))};
+                            Rng r_nocomp{hash32(uint32_t(k) ^ (0x51a7c3d9u + uint32_t(ci * 17 + ni)))};
+                            float s_ref = 0.f, s_str = 0.f, s_base = 0.f;
+                            // Unbiased 2-sample shadow-ray NEE (same nee_scale = 2.f as stratified analytic).
+                            PenumbraHint ph_off{};
+                            ph_off.mode = AnalyticMode::Off;
+                            const Vec v_ref = lighting_sp(sp, m, view, balls, 2, r_ref, hit, false, -1.f, true, {}, ph_off, no_temp, 0, &s_ref);
+                            const Vec v_str = lighting_primary_nee_sp(sp, m, view, balls, 2, r_str, hit, false, -1.f, true, {}, ph, no_temp, &s_str, 1, 0, 0, 0, 0, 1);
+                            const Vec v_base = lighting_primary_nee_sp(sp, m, view, balls, 2, r_base, hit, false, -1.f, true, {}, ph, no_temp, &s_base, 1, 0, 0, 0, 0, 0);
+                            if (s_ref != 2.f || s_str != 2.f || s_base != 1.f) {
+                                std::fprintf(stderr, "W4-B unexpected nee_scale ref=%.2f str=%.2f base=%.2f\n", s_ref, s_str, s_base);
+                                return 1;
+                            }
+                            // BSDF->Lamp contribution weighted with returned s_str == 2.f to prove full MIS sum == 1.
+                            Vec v_bsdf{};
+                            const Vec wi = sample_direction(n, wo, m.rough, view.specular_probability, r_bsdf);
+                            const float c = dot(n, wi);
+                            if (c > 0.f && wi.y > 0.f) {
+                                float bpdf = 0.f;
+                                const Vec bf = brdf(m, n, wo, wi, c, view, bpdf);
+                                if (bpdf > 0.f) {
+                                    Hit bhit;
+                                    if (intersect({org, wi}, balls, 2, eps, far_t, bhit) && bhit.mat == Lamp && dot(-wi, bhit.normal) > 0.f) {
+                                        const Vec lp_p = org + wi * bhit.t;
+                                        const Vec d = lp_p - p;
+                                        const float d2 = dot(d, d);
+                                        const float lp = d2 * sqrtf(d2) / (light_area * d.y);
+                                        const float w_bsdf = power_weight(bpdf, s_str * lp);
+                                        v_bsdf = bf * (c / bpdf) * emission() * w_bsdf;
+                                    }
+                                }
+                            }
+                            // Non-competing NEE-only reference (w_NEE = 1, zero BSDF lamp term) for exact total direct radiance.
+                            const Vec v_tot_ref = lighting_sp(sp, m, view, balls, 2, r_nocomp, hit, false, -1.f, false, {}, ph_off, no_temp);
+                            const Vec v_tot_mis = v_str + v_bsdf;
+
+                            const float rr[3] = {v_ref.x, v_ref.y, v_ref.z};
+                            const float ss[3] = {v_str.x, v_str.y, v_str.z};
+                            const float tr[3] = {v_tot_ref.x, v_tot_ref.y, v_tot_ref.z};
+                            const float tm[3] = {v_tot_mis.x, v_tot_mis.y, v_tot_mis.z};
+                            for (int ch = 0; ch < 3; ++ch) {
+                                sum_nee_ref[ch] += rr[ch];
+                                sum_nee_str[ch] += ss[ch];
+                                const double dn = double(ss[ch]) - double(rr[ch]);
+                                sum_nee_diff2[ch] += dn * dn;
+                                sum_full_ref[ch] += tr[ch];
+                                sum_full_mis[ch] += tm[ch];
+                                const double dm = double(tm[ch]) - double(tr[ch]);
+                                sum_mis_diff2[ch] += dm * dm;
+                            }
+                            sum_base_y += v_base.y;
+                            sum_base_y2 += double(v_base.y) * double(v_base.y);
+                            sum_str_y2 += double(v_str.y) * double(v_str.y);
+                        }
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const double m_diff = (sum_nee_str[ch] - sum_nee_ref[ch]) / double(N);
+                            const double var_d = std::max(0.0, sum_nee_diff2[ch] / double(N) - m_diff * m_diff);
+                            const double se = std::sqrt(var_d / double(N)) + 1e-7;
+                            const double z_nee = std::fabs(m_diff) / se;
+                            if (!(z_nee <= 4.5)) {
+                                std::fprintf(stderr, "W4-B analytic_stratify NEE bias case=%d n=%d ch=%d z=%.2f (diff=%.3e se=%.3e)\n",
+                                             ci, ni, ch, z_nee, m_diff, se);
+                                return 1;
+                            }
+                            const double m_mis = (sum_full_mis[ch] - sum_full_ref[ch]) / double(N);
+                            const double var_m = std::max(0.0, sum_mis_diff2[ch] / double(N) - m_mis * m_mis);
+                            const double se_m = std::sqrt(var_m / double(N)) + 1e-7;
+                            const double z_mis = std::fabs(m_mis) / se_m;
+                            if (!(z_mis <= 4.5)) {
+                                std::fprintf(stderr, "W4-B analytic_stratify MIS conservation bias case=%d n=%d ch=%d z=%.2f (diff=%.3e se=%.3e)\n",
+                                             ci, ni, ch, z_mis, m_mis, se_m);
+                                return 1;
+                            }
+                        }
+                        // Variance check: 2 antithetic z-slices must beat 1 z-slice on the green channel.
+                        const double var_base = sum_base_y2 / double(N) - (sum_base_y / double(N)) * (sum_base_y / double(N));
+                        const double var_str = sum_str_y2 / double(N) - (sum_nee_str[1] / double(N)) * (sum_nee_str[1] / double(N));
+                        if (!(var_str < var_base)) {
+                            std::fprintf(stderr, "W4-B analytic_stratify did not reduce variance case=%d n=%d (str=%.3e base=%.3e)\n",
+                                         ci, ni, var_str, var_base);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            // (b) Clipped PenumbraCell brute-force oracle across all recovered cells (0 false positives vs visibility_to_light).
+            {
+                Balls far_balls{};
+                for (int i = 0; i < 16; ++i) far_balls.c[i] = {10.f + float(i), radius, 10.f};
+                float edge_bpos[32] = {
+                     table_nose_x - radius - 0.002f,  0.10f, // touching +X cushion
+                    -table_nose_x + radius + 0.002f, -0.22f, // touching -X cushion
+                     0.35f, -table_nose_z + radius + 0.002f, // touching far -Z cushion
+                    -0.42f,  table_nose_z - radius - 0.002f, // touching near +Z cushion
+                     1.12f, -0.52f, // near +X/-Z corner pocket
+                     0.02f, -0.56f, // near far side pocket
+                    -0.10f,  0.05f,  0.18f,  0.12f,
+                     0.62f,  0.00f, -0.68f,  0.15f,
+                     0.00f,  0.48f, -0.90f, -0.45f,
+                     0.85f,  0.42f, -0.30f, -0.20f,
+                     0.45f,  0.25f, -0.50f,  0.30f
+                };
+                Balls edge_balls{};
+                place_balls(edge_balls, 0.f, edge_bpos);
+                for (const auto dims : std::array<std::pair<int, int>, 2>{{{1280, 720}, {317, 179}}}) {
+                    const int pw = dims.first, ph_px = dims.second, cpx = 8;
+                    const float pitch = camera_pixel_width(pw, ph_px);
+                    const int gx = (pw + cpx - 1) / cpx, gy = (ph_px + cpx - 1) / cpx;
+                    std::vector<PenumbraCell> base_cells(size_t(gx) * gy), clip_cells(size_t(gx) * gy);
+                    init_penumbra_static(base_cells.data(), pw, ph_px, cpx, pitch, soft_lamp, false);
+                    init_penumbra_static(clip_cells.data(), pw, ph_px, cpx, pitch, soft_lamp, true);
+                    int recovered = 0;
+                    for (int idx = 0; idx < gx * gy; ++idx) {
+                        const auto& b = base_cells[idx];
+                        const auto& c = clip_cells[idx];
+                        if (b.static_clear) {
+                            if (!c.static_clear || c.clipped != 0 ||
+                                b.rx0 != c.rx0 || b.rx1 != c.rx1 || b.rz0 != c.rz0 || b.rz1 != c.rz1) {
+                                std::fprintf(stderr, "W4-B clip_interior altered already-clear cell %d (%dx%d)\n", idx, pw, ph_px);
+                                return 1;
+                            }
+                            continue;
+                        }
+                        if (!c.static_clear) continue;
+                        if (c.clipped != 1 || !(c.rx0 < c.rx1 && c.rz0 < c.rz1)) {
+                            std::fprintf(stderr, "W4-B recovered cell %d missing clipped flag or invalid rect\n", idx);
+                            return 1;
+                        }
+                        ++recovered;
+                        // Brute-force check 3x3 receiver grid (including all 4 exact corners) x 5x5 lamp grid.
+                        for (int iz = 0; iz < 3; ++iz) {
+                            const float pz = (iz == 0) ? c.rz0 : ((iz == 2) ? c.rz1 : 0.5f * (c.rz0 + c.rz1));
+                            for (int ix = 0; ix < 3; ++ix) {
+                                const float px_w = (ix == 0) ? c.rx0 : ((ix == 2) ? c.rx1 : 0.5f * (c.rx0 + c.rx1));
+                                const Vec org = {px_w, eps, pz};
+                                for (int lz = 0; lz < 5; ++lz) {
+                                    const float v = (lz == 0) ? 0.001f : ((lz == 4) ? 0.999f : (float(lz) * 0.25f));
+                                    for (int lx = 0; lx < 5; ++lx) {
+                                        const float u = (lx == 0) ? 0.001f : ((lx == 4) ? 0.999f : (float(lx) * 0.25f));
+                                        const Vec q = {(2.f * u - 1.f) * light_hx, light_y, light_z + (2.f * v - 1.f) * light_hz};
+                                        if (visibility_to_light(org, q, far_balls, 2) != 1.f) {
+                                            std::fprintf(stderr, "W4-B clipped cell %d (%dx%d) false positive at (%.5f,%.5f) -> (%.5f,%.5f)\n",
+                                                         idx, pw, ph_px, px_w, pz, q.x, q.z);
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ((pw == 1280 && recovered < 400) || recovered <= 0) {
+                        std::fprintf(stderr, "W4-B insufficient clipped cells recovered (%d at %dx%d)\n", recovered, pw, ph_px);
+                        return 1;
+                    }
+                    // Ball-blocker + edge_ball_clear oracle with cushion-touching balls.
+                    update_penumbra_balls(clip_cells.data(), gx, gy, edge_balls, soft_lamp, true, true, pw, ph_px, cpx, pitch);
+                    int edge_clear_checked = 0, edge_blocked_seen = 0, clipped_unocc_checked = 0;
+                    for (int cy = 0; cy < gy; ++cy) {
+                        for (int cx = 0; cx < gx; ++cx) {
+                            const auto& c = clip_cells[cy * gx + cx];
+                            if (c.clipped && c.blocker_mask == 0 && c.contact_mask == 0) {
+                                ++clipped_unocc_checked;
+                                const Vec org = {0.5f * (c.rx0 + c.rx1), eps, 0.5f * (c.rz0 + c.rz1)};
+                                for (int lz = 0; lz < 3; ++lz) {
+                                    for (int lx = 0; lx < 3; ++lx) {
+                                        const Vec q = {(float(lx) - 1.f) * 0.95f * light_hx, light_y,
+                                                       light_z + (float(lz) - 1.f) * 0.95f * light_hz};
+                                        if (visibility_to_light(org, q, edge_balls, 2) != 1.f) {
+                                            std::fprintf(stderr, "W4-B clipped unocc cell (%d,%d) leaked ball shadow!\n", cx, cy);
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                            if (c.clipped || (!c.static_clear && c.valid_rect &&
+                                !(c.rx1 < -table_nose_x || c.rx0 > table_nose_x || c.rz1 < -table_nose_z || c.rz0 > table_nose_z))) {
+                                if (!c.edge_ball_clear) {
+                                    ++edge_blocked_seen;
+                                } else {
+                                    // Verify center camera ray hitting Felt in this edge_ball_clear tile has identical
+                                    // lamp visibility with edge_balls vs far_balls (zero ball occlusion!).
+                                    const int sx = std::min(pw - 1, cx * cpx + cpx / 2);
+                                    const int sy = std::min(ph_px - 1, cy * cpx + cpx / 2);
+                                    const Ray ray = camera_guide(camera_plane(float(sx) + 0.5f, float(sy) + 0.5f, pw, ph_px, pitch), 2);
+                                    Hit hhit;
+                                    if (intersect_primary(ray, edge_balls, 2, eps, far_t, hhit) && hhit.mat == Felt) {
+                                        ++edge_clear_checked;
+                                        const Vec p = ray.o + ray.d * hhit.t;
+                                        const Vec org = p + Vec{0.f, eps, 0.f};
+                                        for (int lz = 0; lz < 3; ++lz) {
+                                            for (int lx = 0; lx < 3; ++lx) {
+                                                const Vec q = {(float(lx) - 1.f) * 0.95f * light_hx, light_y,
+                                                               light_z + (float(lz) - 1.f) * 0.95f * light_hz};
+                                                const float v_eb = visibility_to_light(org, q, edge_balls, 2);
+                                                const float v_fb = visibility_to_light(org, q, far_balls, 2);
+                                                if (v_eb != v_fb) {
+                                                    std::fprintf(stderr, "W4-B edge_ball_clear cell (%d,%d) leaked ball shadow (%.1f vs %.1f)!\n",
+                                                                 cx, cy, v_eb, v_fb);
+                                                    return 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (clipped_unocc_checked == 0 || edge_clear_checked == 0 || edge_blocked_seen == 0) {
+                        std::fprintf(stderr, "W4-B edge oracle insufficient coverage (%d/%d/%d at %dx%d)\n",
+                                     clipped_unocc_checked, edge_clear_checked, edge_blocked_seen, pw, ph_px);
+                        return 1;
+                    }
+                }
+            }
+            // (c) static_alpha_min cap & convergence test in FilterState (NEON Path A + scalar static_safe tail).
+            {
+                const int sw = 27, sh = 11; // odd width exercises both 4-wide NEON Path A (x=4..23) and scalar tail (x=24..26).
+                const size_t sn = size_t(sw) * sh;
+                std::vector<acg_svgf::GBufferPixel> sgb(sn);
+                for (size_t i = 0; i < sn; ++i) {
+                    sgb[i] = {0.f, 1.f, 0.f, 2.5f, 0.25f, 0.50f, 0.30f, 0, 1u, 0u};
+                }
+                std::vector<std::uint8_t> ssafe(sn, 1u);
+                const float z16[16]{};
+                const size_t i_neon = size_t(5) * sw + 8;
+                const size_t i_scal = size_t(5) * sw + 25;
+                for (int use_fp16 : {0, 1}) {
+                    for (int sep : {0, 1}) {
+                        acg_svgf::FilterState st05, st64, st01, st_bad;
+                        st05.reset(sw, sh); st64.reset(sw, sh); st01.reset(sw, sh); st_bad.reset(sw, sh);
+                        Rng trng{0x24681357u};
+                        double sse05 = 0.0, sse01 = 0.0;
+                        constexpr int nframes = 115;
+                        for (int f = 0; f < nframes; ++f) {
+                            const float noise = (trng.next() - 0.5f) * 0.24f;
+                            const float rval = 0.125f * (1.f + noise);
+                            const float gval = 0.250f * (1.f - noise);
+                            const float bval = 0.150f * (1.f + 0.5f * noise);
+                            std::vector<float> l05(sn * 3), l64(sn * 3), l01(sn * 3), lbad(sn * 3);
+                            for (size_t i = 0; i < sn; ++i) {
+                                l05[3 * i + 0] = rval; l05[3 * i + 1] = gval; l05[3 * i + 2] = bval;
+                            }
+                            l64 = l05; l01 = l05; lbad = l05;
+                            const std::uint8_t* sp = (f > 0) ? ssafe.data() : nullptr;
+                            acg_svgf::Options o05{use_fp16 != 0, sep != 0, 3, sp, 0.05f};
+                            acg_svgf::Options o64{use_fp16 != 0, sep != 0, 3, sp, 1.f / 64.f};
+                            acg_svgf::Options o01{use_fp16 != 0, sep != 0, 3, sp, 0.01f};
+                            acg_svgf::Options obad{use_fp16 != 0, sep != 0, 3, sp, -0.5f};
+                            st05.process(l05.data(), sgb.data(), z16, z16, 2, 0, 3, o05);
+                            st64.process(l64.data(), sgb.data(), z16, z16, 2, 0, 3, o64);
+                            st01.process(l01.data(), sgb.data(), z16, z16, 2, 0, 3, o01);
+                            st_bad.process(lbad.data(), sgb.data(), z16, z16, 2, 0, 3, obad);
+                            if (f >= 60) {
+                                const double e05 = double(l05[3 * i_neon + 1]) - 0.250;
+                                const double e01 = double(l01[3 * i_neon + 1]) - 0.250;
+                                sse05 += e05 * e05;
+                                sse01 += e01 * e01;
+                            }
+                            if (f == nframes - 1) {
+                                // Check exact history_len caps on both NEON Path A and scalar tail!
+                                if (st05.prev_history()[i_neon].history_len != 64.f ||
+                                    st05.prev_history()[i_scal].history_len != 64.f ||
+                                    st64.prev_history()[i_neon].history_len != 64.f ||
+                                    st64.prev_history()[i_scal].history_len != 64.f ||
+                                    st01.prev_history()[i_neon].history_len != 100.f ||
+                                    st01.prev_history()[i_scal].history_len != 100.f ||
+                                    st_bad.prev_history()[i_neon].history_len != 64.f ||
+                                    st_bad.prev_history()[i_scal].history_len != 64.f) {
+                                    std::fprintf(stderr, "W4-B static_alpha_min cap mismatch fp16=%d sep=%d: 05=%.1f/%.1f 64=%.1f/%.1f 01=%.1f/%.1f bad=%.1f/%.1f\n",
+                                                 use_fp16, sep,
+                                                 st05.prev_history()[i_neon].history_len, st05.prev_history()[i_scal].history_len,
+                                                 st64.prev_history()[i_neon].history_len, st64.prev_history()[i_scal].history_len,
+                                                 st01.prev_history()[i_neon].history_len, st01.prev_history()[i_scal].history_len,
+                                                 st_bad.prev_history()[i_neon].history_len, st_bad.prev_history()[i_scal].history_len);
+                                    return 1;
+                                }
+                                // Invalid static_alpha_min must match default 0.05f bit-for-bit!
+                                if (std::memcmp(l05.data(), lbad.data(), sn * 3 * sizeof(float)) != 0) {
+                                    std::fprintf(stderr, "W4-B invalid static_alpha_min did not fall back to 0.05f\n");
+                                    return 1;
+                                }
+                                // NEON Path A and scalar tail fed identical input must converge identically!
+                                for (int ch = 0; ch < 3; ++ch) {
+                                    if (std::fabs(l01[3 * i_neon + ch] - l01[3 * i_scal + ch]) > 1e-5f) {
+                                        std::fprintf(stderr, "W4-B static_alpha_min NEON/scalar mismatch fp16=%d sep=%d ch=%d: %.6f vs %.6f\n",
+                                                     use_fp16, sep, ch, l01[3 * i_neon + ch], l01[3 * i_scal + ch]);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                        if (!(sse01 < sse05 * 0.5)) {
+                            std::fprintf(stderr, "W4-B static_alpha_min=0.01 did not converge tighter than 0.05 (sse01=%.3e sse05=%.3e)\n",
+                                         sse01, sse05);
+                            return 1;
+                        }
+                    }
+                }
+                // Also verify the lower CLI bound 0.005f raises history_len cap to 200.f on both NEON and scalar lanes.
+                {
+                    const int tw = 9, th = 5;
+                    const size_t tn = size_t(tw) * th;
+                    std::vector<acg_svgf::GBufferPixel> tgb(tn);
+                    for (size_t i = 0; i < tn; ++i) tgb[i] = {0.f, 1.f, 0.f, 2.5f, 0.3f, 0.4f, 0.3f, 0, 1u, 0u};
+                    std::vector<std::uint8_t> tss(tn, 1u);
+                    acg_svgf::FilterState st200;
+                    st200.reset(tw, th);
+                    for (int f = 0; f < 210; ++f) {
+                        std::vector<float> lin(tn * 3, 0.2f);
+                        acg_svgf::Options opt{true, true, 3, (f ? tss.data() : nullptr), 0.005f};
+                        st200.process(lin.data(), tgb.data(), z16, z16, 2, 0, 3, opt);
+                    }
+                    if (st200.prev_history()[size_t(2) * tw + 4].history_len != 200.f ||
+                        st200.prev_history()[size_t(2) * tw + 8].history_len != 200.f) {
+                        std::fprintf(stderr, "W4-B static_alpha_min=0.005 failed cap=200.f (%.1f / %.1f)\n",
+                                     st200.prev_history()[size_t(2) * tw + 4].history_len,
+                                     st200.prev_history()[size_t(2) * tw + 8].history_len);
+                        return 1;
+                    }
+                }
+            }
+    std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");
     std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, GPU-SVGF, dirty G-buffer, and fused RGB8 parity passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");

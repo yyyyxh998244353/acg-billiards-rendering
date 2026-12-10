@@ -285,6 +285,7 @@ struct PenumbraHint {
     uint16_t blocker_mask = 0xffffu;
     uint16_t contact_mask = 0xffffu;
     bool certified_cell = false;
+    bool clipped_cell = false;
     uint16_t primary_ball_mask = 0xffffu;
     float rx0 = 0.f, rx1 = 0.f, rz0 = 0.f, rz1 = 0.f;
 };
