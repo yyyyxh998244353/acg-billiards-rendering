@@ -15,6 +15,8 @@
 //   - Glass & miss strict bypass (is_glass != 0 || mesh_id < 0)
 //   - Separable 1D-H + 1D-V a-trous wavelet filter (k=3 Radius=1 and k=5 Radius=2)
 //   - Optional IEEE-754 binary16 (FP16) working buffers (8 B/pixel) & rounding helper
+//   - Optional fused Reinhard + sRGB tonemap directly to packed RGB8 (3 B/pixel)
+//   - Dirty-rect G-buffer H2D upload planner covering prev_rects U curr_rects
 
 #include <cmath>
 #include <cstddef>
@@ -153,6 +155,188 @@ ACG_HD inline float gpu_fp16_to_float(std::uint16_t h) {
 ACG_HD inline float gpu_round_fp16_clamped(float v) {
     return gpu_fp16_to_float(gpu_float_to_fp16_clamped(v));
 }
+
+// Per-channel Reinhard + piecewise sRGB transfer matching render.cu::display_reference()
+// bit-for-bit on host and GPU (handles negative, NaN, and +Inf safely).
+ACG_HD inline unsigned char gpu_display_byte(float linear) {
+    if (!(linear > 0.0f)) return 0u;
+    const float t = linear > 1.0f ? 1.0f - 1.0f / (1.0f + linear)
+                                  : linear / (1.0f + linear);
+    const float s = t <= 0.0031308f ? 12.92f * t : 1.055f * powf(t, 1.0f / 2.4f) - 0.055f;
+    return static_cast<unsigned char>(255.0f * s + 0.5f);
+}
+
+// ---- Dirty-rect G-buffer upload planner (covers old_prev_rects U curr_rects) ----
+
+struct DirtyRectPlan {
+    acg_svgf::BallStampRect rects[32]{};
+    int count = 0;
+    bool full_frame = false;
+    std::size_t total_pixels = 0;
+};
+
+inline DirtyRectPlan build_dirty_gbuffer_rects(
+    int w, int h,
+    const acg_svgf::BallStampRect* prev_rects,
+    const acg_svgf::BallStampRect* curr_rects,
+    int num_rects = 16,
+    bool force_full = false) {
+    DirtyRectPlan plan{};
+    if (w <= 0 || h <= 0) return plan;
+    const std::size_t frame_px = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    if (force_full || !prev_rects || !curr_rects || num_rects <= 0 || num_rects > 16) {
+        plan.rects[0] = {0, w - 1, 0, h - 1};
+        plan.count = 1;
+        plan.full_frame = true;
+        plan.total_pixels = frame_px;
+        return plan;
+    }
+
+    auto push_clamped = [&](const acg_svgf::BallStampRect& rc) {
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
+        const int x0 = (rc.x0 < 0) ? 0 : rc.x0;
+        const int y0 = (rc.y0 < 0) ? 0 : rc.y0;
+        const int x1 = (rc.x1 >= w) ? (w - 1) : rc.x1;
+        const int y1 = (rc.y1 >= h) ? (h - 1) : rc.y1;
+        if (x0 > x1 || y0 > y1) return;
+        plan.rects[plan.count++] = {x0, x1, y0, y1};
+    };
+
+    for (int i = 0; i < num_rects; ++i) {
+        push_clamped(prev_rects[i]);
+        push_clamped(curr_rects[i]);
+    }
+
+    // Greedily merge pairs whose bounding union saves duplicate pixels or H2D call overhead.
+    const std::size_t merge_slack_px = (frame_px / 256u < 256u) ? (frame_px / 256u) : 256u;
+    auto rect_area = [](const acg_svgf::BallStampRect& r) -> std::size_t {
+        return static_cast<std::size_t>(r.x1 - r.x0 + 1) *
+               static_cast<std::size_t>(r.y1 - r.y0 + 1);
+    };
+    bool merged = true;
+    while (merged && plan.count > 1) {
+        merged = false;
+        for (int i = 0; i < plan.count && !merged; ++i) {
+            for (int j = i + 1; j < plan.count; ++j) {
+                const acg_svgf::BallStampRect& a = plan.rects[i];
+                const acg_svgf::BallStampRect& b = plan.rects[j];
+                const acg_svgf::BallStampRect u{
+                    (a.x0 < b.x0) ? a.x0 : b.x0,
+                    (a.x1 > b.x1) ? a.x1 : b.x1,
+                    (a.y0 < b.y0) ? a.y0 : b.y0,
+                    (a.y1 > b.y1) ? a.y1 : b.y1
+                };
+                if (rect_area(u) <= rect_area(a) + rect_area(b) + merge_slack_px) {
+                    plan.rects[i] = u;
+                    plan.rects[j] = plan.rects[--plan.count];
+                    merged = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::size_t total_px = 0;
+    for (int i = 0; i < plan.count; ++i) total_px += rect_area(plan.rects[i]);
+    if (total_px * 4u >= frame_px * 3u) {
+        plan.rects[0] = {0, w - 1, 0, h - 1};
+        plan.count = 1;
+        plan.full_frame = true;
+        plan.total_pixels = frame_px;
+        return plan;
+    }
+    plan.total_pixels = total_px;
+    return plan;
+}
+
+inline void copy_dirty_gbuffer_host(
+    acg_svgf::GBufferPixel* dst,
+    const acg_svgf::GBufferPixel* src,
+    int w, int h,
+    const DirtyRectPlan& plan) {
+    if (!dst || !src || w <= 0 || h <= 0 || plan.count <= 0) return;
+    const std::size_t sw = static_cast<std::size_t>(w);
+    if (plan.full_frame) {
+        std::memcpy(dst, src, sw * static_cast<std::size_t>(h) * sizeof(acg_svgf::GBufferPixel));
+        return;
+    }
+    for (int k = 0; k < plan.count; ++k) {
+        const acg_svgf::BallStampRect& rc = plan.rects[k];
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(rc.x1 - rc.x0 + 1) * sizeof(acg_svgf::GBufferPixel);
+        for (int y = rc.y0; y <= rc.y1; ++y) {
+            const std::size_t off = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(rc.x0);
+            std::memcpy(dst + off, src + off, row_bytes);
+        }
+    }
+}
+
+inline void copy_dirty_mesh_ids_host(
+    std::int16_t* dst_mesh_id,
+    const acg_svgf::GBufferPixel* src_gbuf,
+    int w, int h,
+    const DirtyRectPlan& plan) {
+    if (!dst_mesh_id || !src_gbuf || w <= 0 || h <= 0 || plan.count <= 0) return;
+    const std::size_t sw = static_cast<std::size_t>(w);
+    if (plan.full_frame) {
+        const std::size_t n = sw * static_cast<std::size_t>(h);
+        for (std::size_t i = 0; i < n; ++i) dst_mesh_id[i] = src_gbuf[i].mesh_id;
+        return;
+    }
+    for (int k = 0; k < plan.count; ++k) {
+        const acg_svgf::BallStampRect& rc = plan.rects[k];
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+        for (int y = rc.y0; y <= rc.y1; ++y) {
+            const std::size_t row = static_cast<std::size_t>(y) * sw;
+            for (int x = rc.x0; x <= rc.x1; ++x) {
+                const std::size_t idx = row + static_cast<std::size_t>(x);
+                dst_mesh_id[idx] = src_gbuf[idx].mesh_id;
+            }
+        }
+    }
+}
+
+#ifdef __CUDACC__
+inline cudaError_t upload_dirty_gbuffer_cuda(
+    acg_svgf::GBufferPixel* d_dst,
+    const acg_svgf::GBufferPixel* h_src,
+    int w, int h,
+    const DirtyRectPlan& plan,
+    cudaStream_t stream = 0) {
+    if (!d_dst || !h_src || w <= 0 || h <= 0 || plan.count <= 0) return cudaSuccess;
+    const std::size_t pitch = static_cast<std::size_t>(w) * sizeof(acg_svgf::GBufferPixel);
+    if (plan.full_frame) {
+        return cudaMemcpyAsync(d_dst, h_src,
+                               static_cast<std::size_t>(h) * pitch,
+                               cudaMemcpyHostToDevice, stream);
+    }
+    for (int k = 0; k < plan.count; ++k) {
+        const acg_svgf::BallStampRect& rc = plan.rects[k];
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+        const std::size_t off = static_cast<std::size_t>(rc.y0) * static_cast<std::size_t>(w) +
+                                static_cast<std::size_t>(rc.x0);
+        const std::size_t width_bytes =
+            static_cast<std::size_t>(rc.x1 - rc.x0 + 1) * sizeof(acg_svgf::GBufferPixel);
+        const std::size_t height_rows = static_cast<std::size_t>(rc.y1 - rc.y0 + 1);
+        cudaError_t err = cudaSuccess;
+        if (rc.x0 == 0 && rc.x1 == w - 1) {
+            err = cudaMemcpyAsync(d_dst + off, h_src + off,
+                                  height_rows * pitch, cudaMemcpyHostToDevice, stream);
+        } else if (height_rows == 1u) {
+            err = cudaMemcpyAsync(d_dst + off, h_src + off,
+                                  width_bytes, cudaMemcpyHostToDevice, stream);
+        } else {
+            err = cudaMemcpy2DAsync(d_dst + off, pitch,
+                                    h_src + off, pitch,
+                                    width_bytes, height_rows,
+                                    cudaMemcpyHostToDevice, stream);
+        }
+        if (err != cudaSuccess) return err;
+    }
+    return cudaSuccess;
+}
+#endif
 
 // Compact 8-byte FP16 working color struct for half-bandwidth GPU a-trous ping-pong buffers.
 struct alignas(8) GpuColor16 {
@@ -658,23 +842,30 @@ ACG_HD inline void store_atrous_v_pixel(
     const std::uint8_t* static_safe,
     acg_svgf::HistoryPixel* next_hist,
     float* linear_rgb,
-    const acg_svgf::GBufferPixel* gbuf) {
+    const acg_svgf::GBufferPixel* gbuf,
+    unsigned char* out_rgb8 = nullptr) {
     if constexpr (FuseRemod) {
         const acg_svgf::GBufferPixel gb = gbuf[i];
+        float out_r = dr, out_g = dg, out_b = db;
         if (gb.demodulate) {
             if constexpr (UseFp16) {
-                linear_rgb[3 * i + 0] = dr * gpu_round_fp16_clamped(gb.ar);
-                linear_rgb[3 * i + 1] = dg * gpu_round_fp16_clamped(gb.ag);
-                linear_rgb[3 * i + 2] = db * gpu_round_fp16_clamped(gb.ab);
+                out_r = dr * gpu_round_fp16_clamped(gb.ar);
+                out_g = dg * gpu_round_fp16_clamped(gb.ag);
+                out_b = db * gpu_round_fp16_clamped(gb.ab);
             } else {
-                linear_rgb[3 * i + 0] = dr * gb.ar;
-                linear_rgb[3 * i + 1] = dg * gb.ag;
-                linear_rgb[3 * i + 2] = db * gb.ab;
+                out_r = dr * gb.ar;
+                out_g = dg * gb.ag;
+                out_b = db * gb.ab;
             }
+        }
+        if (out_rgb8) {
+            out_rgb8[3 * i + 0] = gpu_display_byte(out_r);
+            out_rgb8[3 * i + 1] = gpu_display_byte(out_g);
+            out_rgb8[3 * i + 2] = gpu_display_byte(out_b);
         } else {
-            linear_rgb[3 * i + 0] = dr;
-            linear_rgb[3 * i + 1] = dg;
-            linear_rgb[3 * i + 2] = db;
+            linear_rgb[3 * i + 0] = out_r;
+            linear_rgb[3 * i + 1] = out_g;
+            linear_rgb[3 * i + 2] = out_b;
         }
     } else {
         pack_gpu_color(dst_col + i, dr, dg, db, gpu_luma(dr, dg, db));
@@ -706,7 +897,8 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
     const std::uint8_t* static_safe,
     acg_svgf::HistoryPixel* next_hist,
     float* linear_rgb,
-    const acg_svgf::GBufferPixel* gbuf) {
+    const acg_svgf::GBufferPixel* gbuf,
+    unsigned char* out_rgb8 = nullptr) {
     static_assert(Radius == 1 || Radius == 2, "Radius must be 1 (k=3) or 2 (k=5)");
     constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
                              Radius == 1 ? 0.25f : 1.f / 4.f,
@@ -722,7 +914,7 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
         const acg_svgf::AtrousColor cc = unpack_gpu_color(h_col[i]);
         detail::store_atrous_v_pixel<FuseRemod, UseFp16>(
             i, mid, flg, cc.r, cc.g, cc.b, dst_col,
-            write_history, static_safe, next_hist, linear_rgb, gbuf);
+            write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8);
         if constexpr (WriteVar) dst_var[i] = h_var[i];
         return;
     }
@@ -768,36 +960,43 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
     const float inv_w = 1.f / sum_w;
     detail::store_atrous_v_pixel<FuseRemod, UseFp16>(
         i, mid, flg, sum_r * inv_w, sum_g * inv_w, sum_b * inv_w, dst_col,
-        write_history, static_safe, next_hist, linear_rgb, gbuf);
+        write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8);
     if constexpr (WriteVar) dst_var[i] = sum_v * (inv_w * inv_w);
 }
 
-// ---- Pass 5 fallback when levels <= 0: pure albedo remodulation ----
+// ---- Pass 5 fallback when levels <= 0: pure albedo remodulation (+ optional fused tonemap) ----
 
 template<bool UseFp16 = false>
 ACG_HD inline void gpu_svgf_remod_pixel(
     int x, int y, int w,
     const GpuWorkingColor<UseFp16>* src_col,
     const acg_svgf::GBufferPixel* gbuf,
-    float* linear_rgb) {
+    float* linear_rgb,
+    unsigned char* out_rgb8 = nullptr) {
     const std::size_t i = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
                           static_cast<std::size_t>(x);
     const acg_svgf::AtrousColor c = unpack_gpu_color(src_col[i]);
     const acg_svgf::GBufferPixel gb = gbuf[i];
+    float out_r = c.r, out_g = c.g, out_b = c.b;
     if (gb.demodulate) {
         if constexpr (UseFp16) {
-            linear_rgb[3 * i + 0] = c.r * gpu_round_fp16_clamped(gb.ar);
-            linear_rgb[3 * i + 1] = c.g * gpu_round_fp16_clamped(gb.ag);
-            linear_rgb[3 * i + 2] = c.b * gpu_round_fp16_clamped(gb.ab);
+            out_r = c.r * gpu_round_fp16_clamped(gb.ar);
+            out_g = c.g * gpu_round_fp16_clamped(gb.ag);
+            out_b = c.b * gpu_round_fp16_clamped(gb.ab);
         } else {
-            linear_rgb[3 * i + 0] = c.r * gb.ar;
-            linear_rgb[3 * i + 1] = c.g * gb.ag;
-            linear_rgb[3 * i + 2] = c.b * gb.ab;
+            out_r = c.r * gb.ar;
+            out_g = c.g * gb.ag;
+            out_b = c.b * gb.ab;
         }
+    }
+    if (out_rgb8) {
+        out_rgb8[3 * i + 0] = gpu_display_byte(out_r);
+        out_rgb8[3 * i + 1] = gpu_display_byte(out_g);
+        out_rgb8[3 * i + 2] = gpu_display_byte(out_b);
     } else {
-        linear_rgb[3 * i + 0] = c.r;
-        linear_rgb[3 * i + 1] = c.g;
-        linear_rgb[3 * i + 2] = c.b;
+        linear_rgb[3 * i + 0] = out_r;
+        linear_rgb[3 * i + 1] = out_g;
+        linear_rgb[3 * i + 2] = out_b;
     }
 }
 
@@ -821,6 +1020,7 @@ struct alignas(16) CudaSvgfParams {
     float* src_var = nullptr;
     float* dst_var = nullptr;
     float* smooth_var = nullptr;
+    unsigned char* out_rgb8 = nullptr;
 
     int w = 0;
     int h = 0;
@@ -910,7 +1110,7 @@ ACG_HD inline void kernel_body_atrous_v(int bx, int by, int tid, const CudaSvgfP
         p.dst_var, p.src_var, p.smooth_var,
         p.geom, p.mesh_id, p.flags, p.grad_z,
         p.write_history != 0u, p.static_safe, p.next_hist,
-        p.linear_rgb, p.gbuf);
+        p.linear_rgb, p.gbuf, p.out_rgb8);
 }
 
 template<bool UseFp16>
@@ -920,7 +1120,7 @@ ACG_HD inline void kernel_body_remod(int bx, int by, int tid, const CudaSvgfPara
     if (x >= p.w || y >= p.h) return;
     gpu_svgf_remod_pixel<UseFp16>(
         x, y, p.w, static_cast<const GpuWorkingColor<UseFp16>*>(p.src_col),
-        p.gbuf, p.linear_rgb);
+        p.gbuf, p.linear_rgb, p.out_rgb8);
 }
 
 } // namespace detail
@@ -1055,6 +1255,8 @@ public:
     const acg_svgf::HistoryPixel* prev_history() const { return has_prev_ ? d_prev_hist_ : nullptr; }
     const std::int16_t* prev_mesh_id() const { return has_prev_ ? d_prev_mesh_id_ : nullptr; }
 
+    // When d_out_rgb8 is non-null, the final pass fuses albedo remodulation + Reinhard/sRGB
+    // tonemapping directly into d_out_rgb8 (3 B/pixel) without writing back d_linear_rgb.
     void process(float* d_linear_rgb,
                  const acg_svgf::GBufferPixel* d_gbuf,
                  const float ball_dx[16],
@@ -1066,15 +1268,21 @@ public:
                  int step_base = 2,
                  const std::uint8_t* d_static_safe = nullptr,
                  float static_alpha_min = 0.05f,
-                 cudaStream_t stream = 0) {
+                 cudaStream_t stream = 0,
+                 unsigned char* d_out_rgb8 = nullptr) {
         if (w_ <= 0 || h_ <= 0) return;
+        if (!d_linear_rgb || !d_gbuf) {
+            throw std::invalid_argument("CudaSvgfState::process requires non-null linear_rgb and gbuf");
+        }
         if (use_fp16) {
             ensure_fp16_buffers();
             process_impl<true>(d_linear_rgb, d_gbuf, ball_dx, ball_dy, mode, levels,
-                               kernel_size, step_base, d_static_safe, static_alpha_min, stream);
+                               kernel_size, step_base, d_static_safe, static_alpha_min,
+                               stream, d_out_rgb8);
         } else {
             process_impl<false>(d_linear_rgb, d_gbuf, ball_dx, ball_dy, mode, levels,
-                                kernel_size, step_base, d_static_safe, static_alpha_min, stream);
+                                kernel_size, step_base, d_static_safe, static_alpha_min,
+                                stream, d_out_rgb8);
         }
     }
 
@@ -1114,7 +1322,8 @@ private:
                       int step_base,
                       const std::uint8_t* d_static_safe,
                       float static_alpha_min,
-                      cudaStream_t stream) {
+                      cudaStream_t stream,
+                      unsigned char* d_out_rgb8) {
         const acg_launch::TileGrid tg = acg_launch::acg_tile_grid(w_, h_);
         const dim3 block(acg_launch::kTileBlockThreads);
         const dim3 grid(static_cast<unsigned>(tg.gx), static_cast<unsigned>(tg.gy));
@@ -1137,6 +1346,7 @@ private:
         p.src_var = d_ping_var_;
         p.dst_var = d_pong_var_;
         p.smooth_var = d_smooth_var_;
+        p.out_rgb8 = d_out_rgb8;
         p.w = w_;
         p.h = h_;
         p.mode = mode;
@@ -1297,17 +1507,21 @@ public:
                  bool use_fp16 = false,
                  int step_base = 2,
                  const std::uint8_t* static_safe = nullptr,
-                 float static_alpha_min = 0.05f) {
+                 float static_alpha_min = 0.05f,
+                 unsigned char* out_rgb8 = nullptr) {
         if (w_ <= 0 || h_ <= 0) return;
+        if (!linear_rgb || !gbuf) {
+            throw std::invalid_argument("EmuSvgfState::process requires non-null linear_rgb and gbuf");
+        }
         if (use_fp16) {
             const std::size_t n = static_cast<std::size_t>(w_) * static_cast<std::size_t>(h_);
             if (ping_col16_.size() != n) ping_col16_.resize(n);
             if (pong_col16_.size() != n) pong_col16_.resize(n);
             process_impl<true>(linear_rgb, gbuf, ball_dx, ball_dy, mode, levels,
-                               kernel_size, step_base, static_safe, static_alpha_min);
+                               kernel_size, step_base, static_safe, static_alpha_min, out_rgb8);
         } else {
             process_impl<false>(linear_rgb, gbuf, ball_dx, ball_dy, mode, levels,
-                                kernel_size, step_base, static_safe, static_alpha_min);
+                                kernel_size, step_base, static_safe, static_alpha_min, out_rgb8);
         }
     }
 
@@ -1322,7 +1536,8 @@ private:
                       int kernel_size,
                       int step_base,
                       const std::uint8_t* static_safe,
-                      float static_alpha_min) {
+                      float static_alpha_min,
+                      unsigned char* out_rgb8) {
         CudaSvgfParams p{};
         p.linear_rgb = linear_rgb;
         p.gbuf = gbuf;
@@ -1343,6 +1558,7 @@ private:
         p.src_var = ping_var_.data();
         p.dst_var = pong_var_.data();
         p.smooth_var = smooth_var_.data();
+        p.out_rgb8 = out_rgb8;
         p.w = w_;
         p.h = h_;
         p.mode = mode;

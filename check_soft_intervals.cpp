@@ -7182,6 +7182,299 @@ int main() {
                 }
             }
         }
+
+        // (5) GPU fused Reinhard/sRGB tonemap, dirty-rect G-buffer upload planner, and
+        //     end-to-end -DACG_CUDA_EMU RGB8 parity across 4 moving-ball frames on odd 25x17.
+        {
+            auto ref_display_byte = [](float linear) -> unsigned char {
+                if (!(linear > 0.0f)) return 0u;
+                const float t = linear > 1.0f ? 1.0f - 1.0f / (1.0f + linear)
+                                              : linear / (1.0f + linear);
+                const float s = t <= 0.0031308f ? 12.92f * t
+                                                : 1.055f * std::pow(t, 1.0f / 2.4f) - 0.055f;
+                return static_cast<unsigned char>(255.0f * s + 0.5f);
+            };
+            const float pinf = std::numeric_limits<float>::infinity();
+            const float ninf = -std::numeric_limits<float>::infinity();
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float edge_vals[] = {
+                ninf, -10.f, -1.e-6f, -0.f, 0.f, qnan, pinf,
+                1.e-7f, 0.0031307f, 0.0031308f, 0.0031309f,
+                0.01f, 0.18f, 0.5f, 0.999999f, 1.0f, 1.000001f,
+                2.5f, 10.f, 100.f, 65000.f, 1.e30f
+            };
+            for (float v : edge_vals) {
+                const unsigned char g = acg_svgf_cuda::gpu_display_byte(v);
+                const unsigned char r = ref_display_byte(v);
+                if (g != r) {
+                    std::fprintf(stderr, "gpu_display_byte edge mismatch for %.9g: gpu=%u ref=%u\n",
+                                 v, unsigned(g), unsigned(r));
+                    return 1;
+                }
+            }
+            for (int k = 0; k <= 2000; ++k) {
+                const float v = (k == 0) ? 0.f : std::pow(10.f, -6.f + 9.f * float(k) / 2000.f);
+                const unsigned char g = acg_svgf_cuda::gpu_display_byte(v);
+                const unsigned char r = ref_display_byte(v);
+                if (g != r) {
+                    std::fprintf(stderr, "gpu_display_byte sweep mismatch at k=%d (v=%.9g): gpu=%u ref=%u\n",
+                                 k, v, unsigned(g), unsigned(r));
+                    return 1;
+                }
+            }
+
+            // (5b) DirtyRectPlan edge cases (0x0, empty, clamping, overlap merge, >75% full fallback).
+            {
+                acg_svgf::BallStampRect empty16[16]{};
+                const auto p_zero = acg_svgf_cuda::build_dirty_gbuffer_rects(0, 0, empty16, empty16);
+                if (p_zero.count != 0 || p_zero.total_pixels != 0 || p_zero.full_frame) {
+                    std::fputs("DirtyRectPlan 0x0 failed.\n", stderr);
+                    return 1;
+                }
+                const auto p_empty = acg_svgf_cuda::build_dirty_gbuffer_rects(25, 17, empty16, empty16, 16, false);
+                if (p_empty.count != 0 || p_empty.total_pixels != 0 || p_empty.full_frame) {
+                    std::fputs("DirtyRectPlan empty rects failed.\n", stderr);
+                    return 1;
+                }
+                const auto p_full = acg_svgf_cuda::build_dirty_gbuffer_rects(25, 17, empty16, empty16, 16, true);
+                if (!p_full.full_frame || p_full.count != 1 || p_full.total_pixels != 25u * 17u) {
+                    std::fputs("DirtyRectPlan force_full failed.\n", stderr);
+                    return 1;
+                }
+                acg_svgf::BallStampRect pr[16]{}, cr[16]{};
+                pr[0] = {-3, 2, -2, 3};  // out-of-bounds clamp -> [0..2] x [0..3]
+                cr[0] = {1, 4, 1, 4};    // overlaps pr[0] -> merges cleanly
+                pr[1] = {18, 28, 12, 20}; // right/bottom clamp -> [18..24] x [12..16]
+                cr[1] = {19, 24, 13, 16};
+                const auto p_part = acg_svgf_cuda::build_dirty_gbuffer_rects(25, 17, pr, cr, 16, false);
+                if (p_part.full_frame || p_part.count != 2 || p_part.total_pixels >= 25u * 17u) {
+                    std::fprintf(stderr, "DirtyRectPlan partial merge failed: full=%d count=%d px=%zu\n",
+                                 int(p_part.full_frame), p_part.count, p_part.total_pixels);
+                    return 1;
+                }
+                acg_svgf::BallStampRect big[16]{};
+                big[0] = {0, 22, 0, 15}; // > 75% of 25x17 -> full-frame fallback
+                const auto p_fb = acg_svgf_cuda::build_dirty_gbuffer_rects(25, 17, big, big, 16, false);
+                if (!p_fb.full_frame || p_fb.count != 1 || p_fb.total_pixels != 25u * 17u) {
+                    std::fputs("DirtyRectPlan >75% full-frame fallback failed.\n", stderr);
+                    return 1;
+                }
+            }
+
+            // (5c) End-to-end GPU SVGF + fused RGB8 tonemap + dirty-rect G-buffer upload on 25x17.
+#ifdef ACG_CUDA_EMU
+            {
+                constexpr int ew = 25, eh = 17;
+                constexpr size_t en = static_cast<size_t>(ew) * static_cast<size_t>(eh);
+
+                // Build static scene G-buffer (miss corner, felt, bevel timber).
+                std::vector<acg_svgf::GBufferPixel> static_gb(en);
+                for (int y = 0; y < eh; ++y) {
+                    for (int x = 0; x < ew; ++x) {
+                        const size_t i = static_cast<size_t>(y) * ew + static_cast<size_t>(x);
+                        acg_svgf::GBufferPixel g{};
+                        if (x == 0 && y == 0) {
+                            g.mesh_id = -1;
+                            g.demodulate = 0u;
+                        } else if (x >= 18) {
+                            g.mesh_id = 3;
+                            g.nx = 0.25881905f; g.ny = 0.96592583f; g.nz = 0.f;
+                            g.depth = 1.92f - 0.01f * float(x - 18);
+                            g.ar = 0.44f; g.ag = 0.27f; g.ab = 0.15f;
+                            g.demodulate = 1u;
+                        } else {
+                            g.mesh_id = 0;
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f;
+                            g.depth = 2.0f;
+                            g.ar = 0.16f; g.ag = 0.52f; g.ab = 0.22f;
+                            g.demodulate = 1u;
+                        }
+                        static_gb[i] = g;
+                    }
+                }
+
+                struct EmuE2ECfg { bool fp16; int levels; int kernel; int step_base; };
+                const EmuE2ECfg e2e_cfgs[] = {
+                    {false, 3, 5, 2},
+                    {true,  3, 5, 2},
+                    {false, 2, 3, 3},
+                    {true,  2, 3, 3},
+                    {false, 0, 3, 2},
+                    {true,  0, 3, 2}
+                };
+                for (const EmuE2ECfg& cfg : e2e_cfgs) {
+                    acg_svgf::FilterState cpu_st;
+                    acg_svgf_cuda::EmuSvgfState emu_st;
+                    cpu_st.reset(ew, eh);
+                    emu_st.reset(ew, eh, cfg.fp16);
+
+                    std::vector<acg_svgf::GBufferPixel> host_gb = static_gb;
+                    std::vector<acg_svgf::GBufferPixel> dev_gb(en);
+                    std::vector<std::int16_t> host_prev_mid(en, -1);
+                    acg_svgf::BallStampRect prev_rects[16]{};
+                    bool have_prev_rects = false;
+                    bool dev_gb_uploaded = false;
+
+                    for (int f = 0; f < 4; ++f) {
+                        acg_svgf::BallStampRect old_prev[16]{};
+                        if (have_prev_rects) {
+                            std::memcpy(old_prev, prev_rects, sizeof(old_prev));
+                            acg_svgf::disocclude_restore_rects(host_gb.data(), static_gb.data(), ew, prev_rects, nullptr);
+                        } else {
+                            host_gb = static_gb;
+                        }
+                        for (int b = 0; b < 16; ++b) prev_rects[b] = {};
+
+                        // Moving opaque ball (slot 0) + stationary glass ball (slot 1).
+                        const float bcx = 8.2f + 1.25f * float(f);
+                        const float bcy = 6.3f + 0.75f * float(f);
+                        const float gcx = 15.0f, gcy = 12.0f;
+                        const float rad = 2.1f;
+                        auto stamp_ball = [&](int slot, float cx, float cy, bool glass) {
+                            const int x0 = std::max(0, int(std::floor(cx - rad - 1.f)));
+                            const int x1 = std::min(ew - 1, int(std::ceil(cx + rad + 1.f)));
+                            const int y0 = std::max(0, int(std::floor(cy - rad - 1.f)));
+                            const int y1 = std::min(eh - 1, int(std::ceil(cy + rad + 1.f)));
+                            prev_rects[slot] = {x0, x1, y0, y1};
+                            for (int y = y0; y <= y1; ++y) {
+                                for (int x = x0; x <= x1; ++x) {
+                                    const float dx = (float(x) - cx) / 2.5f;
+                                    const float dy = (float(y) - cy) / 2.5f;
+                                    if ((float(x) - cx) * (float(x) - cx) + (float(y) - cy) * (float(y) - cy) > rad * rad)
+                                        continue;
+                                    const size_t i = static_cast<size_t>(y) * ew + static_cast<size_t>(x);
+                                    const float nz = std::sqrt(std::max(0.01f, 1.f - dx * dx - dy * dy));
+                                    acg_svgf::GBufferPixel g{};
+                                    g.nx = glass ? 0.f : dx;
+                                    g.ny = glass ? 1.f : nz;
+                                    g.nz = glass ? 0.f : dy;
+                                    g.depth = glass ? 1.84f : (1.80f - 0.05f * nz);
+                                    g.ar = 1.f; g.ag = 1.f; g.ab = 1.f;
+                                    g.mesh_id = static_cast<std::int16_t>(100 + slot);
+                                    g.demodulate = 0u;
+                                    g.is_glass = glass ? 1u : 0u;
+                                    host_gb[i] = g;
+                                }
+                            }
+                        };
+                        stamp_ball(0, bcx, bcy, false);
+                        stamp_ball(1, gcx, gcy, true);
+
+                        const acg_svgf_cuda::DirtyRectPlan dirty = acg_svgf_cuda::build_dirty_gbuffer_rects(
+                            ew, eh, old_prev, prev_rects, 16, !dev_gb_uploaded || !have_prev_rects);
+                        if (f == 0) {
+                            if (!dirty.full_frame || dirty.total_pixels != en) {
+                                std::fputs("E2E dirty G-buffer frame 0 must upload full frame.\n", stderr);
+                                return 1;
+                            }
+                        } else {
+                            if (dirty.full_frame || dirty.total_pixels >= en) {
+                                std::fprintf(stderr, "E2E dirty G-buffer frame %d expected partial upload, got full=%d px=%zu/%zu\n",
+                                             f, int(dirty.full_frame), dirty.total_pixels, en);
+                                return 1;
+                            }
+                        }
+                        acg_svgf_cuda::copy_dirty_gbuffer_host(dev_gb.data(), host_gb.data(), ew, eh, dirty);
+                        dev_gb_uploaded = true;
+                        have_prev_rects = true;
+
+                        // Simulated device G-buffer must match full host G-buffer bit-for-bit on every pixel.
+                        for (size_t i = 0; i < en; ++i) {
+                            if (std::memcmp(&dev_gb[i], &host_gb[i], sizeof(acg_svgf::GBufferPixel)) != 0) {
+                                std::fprintf(stderr, "Dirty G-buffer copy diverged from host at f=%d i=%zu\n", f, i);
+                                return 1;
+                            }
+                        }
+
+                        // Build static_safe on frames >= 1 using host_prev_mid mirror (exact render.cu CUDA flow).
+                        std::vector<std::uint8_t> ssafe(en, 0u);
+                        if (f > 0) {
+                            for (size_t i = 0; i < en; ++i) {
+                                if (host_prev_mid[i] != emu_st.prev_mesh_id()[i]) {
+                                    std::fprintf(stderr, "Dirty host_prev_mesh_id diverged from EmuSvgfState at f=%d i=%zu\n", f, i);
+                                    return 1;
+                                }
+                                const int x = static_cast<int>(i % ew);
+                                const int y = static_cast<int>(i / ew);
+                                if (host_gb[i].mesh_id == 3 && host_prev_mid[i] == 3 && x >= 19 && y >= 1 && y + 1 < eh)
+                                    ssafe[i] = 1u;
+                            }
+                        }
+                        acg_svgf_cuda::copy_dirty_mesh_ids_host(host_prev_mid.data(), host_gb.data(), ew, eh, dirty);
+
+                        float bdx[16]{}, bdy[16]{};
+                        if (f > 0) { bdx[0] = 1.25f; bdy[0] = 0.75f; }
+
+                        std::vector<float> rgb_raw(en * 3, 0.f);
+                        for (int y = 0; y < eh; ++y) {
+                            for (int x = 0; x < ew; ++x) {
+                                const size_t i = static_cast<size_t>(y) * ew + static_cast<size_t>(x);
+                                const acg_svgf::GBufferPixel& g = host_gb[i];
+                                const float n0 = 0.05f * float(((x * 13 + y * 29 + f * 17) % 11) - 5) / 5.f;
+                                if (g.mesh_id < 0) {
+                                    rgb_raw[3 * i + 0] = 0.08f; rgb_raw[3 * i + 1] = 0.10f; rgb_raw[3 * i + 2] = 0.14f;
+                                } else if (g.is_glass) {
+                                    rgb_raw[3 * i + 0] = 1.15f + 0.25f * float((x + y + f) & 1);
+                                    rgb_raw[3 * i + 1] = 0.45f + 0.12f * float((x ^ y) & 1);
+                                    rgb_raw[3 * i + 2] = 0.15f;
+                                } else if (g.mesh_id >= 100) {
+                                    rgb_raw[3 * i + 0] = 0.78f + n0;
+                                    rgb_raw[3 * i + 1] = 0.22f + 0.5f * n0;
+                                    rgb_raw[3 * i + 2] = 0.19f + 0.5f * n0;
+                                } else if (g.mesh_id == 3) {
+                                    rgb_raw[3 * i + 0] = std::max(0.01f, (0.48f + n0) * g.ar);
+                                    rgb_raw[3 * i + 1] = std::max(0.01f, (0.44f + n0) * g.ag);
+                                    rgb_raw[3 * i + 2] = std::max(0.01f, (0.40f + n0) * g.ab);
+                                } else {
+                                    const float d2 = (float(x) - bcx) * (float(x) - bcx) + (float(y) - bcy) * (float(y) - bcy);
+                                    const float shade = (d2 < 14.f) ? 0.20f : 0.72f;
+                                    rgb_raw[3 * i + 0] = std::max(0.01f, (shade + n0) * g.ar);
+                                    rgb_raw[3 * i + 1] = std::max(0.01f, (shade + n0) * g.ag);
+                                    rgb_raw[3 * i + 2] = std::max(0.01f, (shade + n0) * g.ab);
+                                }
+                            }
+                        }
+
+                        std::vector<float> rgb_cpu = rgb_raw;
+                        std::vector<float> rgb_emu = rgb_raw;
+                        std::vector<unsigned char> emu_rgb8(en * 3, 0u);
+                        const std::uint8_t* ss_ptr = (f > 0) ? ssafe.data() : nullptr;
+
+                        const acg_svgf::Options cpu_opts{cfg.fp16, true, cfg.step_base, ss_ptr, 0.05f};
+                        cpu_st.process(rgb_cpu.data(), host_gb.data(), bdx, bdy, 2, cfg.levels, cfg.kernel, cpu_opts);
+                        emu_st.process(rgb_emu.data(), dev_gb.data(), bdx, bdy, 2, cfg.levels, cfg.kernel,
+                                       cfg.fp16, cfg.step_base, ss_ptr, 0.05f, emu_rgb8.data());
+
+                        // Verify fused RGB8 output matches CPU FilterState + display_byte and leaves rgb_emu untouched.
+                        const int max_byte_tol = cfg.fp16
+#ifdef ACG_SVGF_HAS_FP16
+                            ? 1
+#else
+                            ? 2
+#endif
+                            : 1;
+                        for (size_t i = 0; i < en; ++i) {
+                            for (int c = 0; c < 3; ++c) {
+                                const unsigned char cpu_b = ref_display_byte(rgb_cpu[3 * i + c]);
+                                const unsigned char emu_b = emu_rgb8[3 * i + c];
+                                const int diff = std::abs(int(emu_b) - int(cpu_b));
+                                if (diff > max_byte_tol) {
+                                    std::fprintf(stderr, "E2E GPU-SVGF RGB8 mismatch (fp16=%d lv=%d k=%d sb=%d f=%d i=%zu c=%d): emu=%u cpu=%u\n",
+                                                 int(cfg.fp16), cfg.levels, cfg.kernel, cfg.step_base,
+                                                 f, i, c, unsigned(emu_b), unsigned(cpu_b));
+                                    return 1;
+                                }
+                                if (rgb_emu[3 * i + c] != rgb_raw[3 * i + c]) {
+                                    std::fprintf(stderr, "E2E fused RGB8 unexpectedly overwrote linear_rgb at i=%zu c=%d\n", i, c);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+        }
     }
     // Wave-3 Track B oracle: analytic Timber top-strip, clear-slate cross, upward table-cap/cross/slate-skip,
     // balls.box leaf cull in intersect_with_inverse & visibility_with_inverse, and direct_sample_sp_area_vis1.
@@ -8037,7 +8330,7 @@ int main() {
         }
     }
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");
-    std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, and GPU-SVGF parity passed.");
+    std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, GPU-SVGF, dirty G-buffer, and fused RGB8 parity passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
     std::puts("Inline binary32 Cody-Waite sincos passed.");
