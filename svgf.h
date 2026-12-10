@@ -68,12 +68,221 @@ struct alignas(16) AtrousGeom {
     float nx, ny, nz, depth;
 };
 
+// Sparse per-pixel disocclusion & shadow-wake bitmask (ACG_RT_DISOCCLUDE=1|2).
+constexpr std::uint8_t kDisGeoUncover = 1u << 0; // prev was ball (>=100), curr is static (<100)
+constexpr std::uint8_t kDisGeoChange  = 1u << 1; // static -> ball or ball A -> ball B
+constexpr std::uint8_t kDisWakeArea   = 1u << 2; // moving ball area-light umbra/penumbra changed on felt
+constexpr std::uint8_t kDisWakeFill   = 1u << 3; // moving ball point fill-light hard shadow XOR on felt
+constexpr std::uint8_t kDisLighten    = 1u << 4; // transitioning out of shadow (history too dark)
+constexpr std::uint8_t kDisDarken     = 1u << 5; // transitioning into shadow (history too bright)
+constexpr std::uint8_t kDisWakeMask   = kDisWakeArea | kDisWakeFill;
+constexpr std::uint8_t kDisDirMask    = kDisLighten | kDisDarken;
+
+// Closed-form shadow quadratic for felt point q=(qx, 0, qz), ball center c=(cx, R, cz),
+// radius R > 0, and light point p=(px, L, pz) with L > 2R > 0.
+// With m = c_xz - q_xz and u = p_xz - q_xz:
+//   Q_p(q) = 2*R*L*(m.u) - (m x u)^2 - L^2*(|m|^2 - R^2) >= 0  <=>  segment q->p intersects sphere.
+inline float eval_shadow_quad(float mx, float mz, float ux, float uz,
+                              float R, float L, float m2_minus_R2) {
+    const float cross = mx * uz - mz * ux;
+    return 2.f * R * L * (mx * ux + mz * uz) - cross * cross - L * L * m2_minus_R2;
+}
+
+struct AreaShadowStatus {
+    bool out = false;   // max_{rect} Q >= 0 (inside outer penumbra or umbra)
+    bool umb = false;   // min_{4 corners} Q >= 0 (inside full umbra)
+};
+
+// Exact concave quadratic extrema over rectangular emitter [lx0, lx1] x {L} x [lz0, lz1].
+// Hessian of Q(u_x, u_z) is negative semidefinite and grad Q . m = 2*R*L*|m|^2 > 0 for m != 0,
+// so min is always attained at the 4 corners and max is attained at the 4 corners or 4 clamped edge extrema.
+inline AreaShadowStatus eval_area_shadow_rect(float qx, float qz, float cx, float cz, float R,
+                                              float lx0, float lx1, float lz0, float lz1, float L) {
+    const float mx = cx - qx, mz = cz - qz;
+    const float m2_minus_R2 = mx * mx + mz * mz - R * R;
+    const float ux0 = lx0 - qx, ux1 = lx1 - qx;
+    const float uz0 = lz0 - qz, uz1 = lz1 - qz;
+
+    const float q00 = eval_shadow_quad(mx, mz, ux0, uz0, R, L, m2_minus_R2);
+    const float q10 = eval_shadow_quad(mx, mz, ux1, uz0, R, L, m2_minus_R2);
+    const float q01 = eval_shadow_quad(mx, mz, ux0, uz1, R, L, m2_minus_R2);
+    const float q11 = eval_shadow_quad(mx, mz, ux1, uz1, R, L, m2_minus_R2);
+    const bool umb = (std::min(std::min(q00, q10), std::min(q01, q11)) >= 0.f);
+    bool out = (std::max(std::max(q00, q10), std::max(q01, q11)) >= 0.f);
+    if (!out) {
+        const float RL = R * L;
+        const float mx2 = mx * mx;
+        const float num_x0 = mz * (RL + mx * ux0);
+        if (num_x0 > mx2 * uz0 && num_x0 < mx2 * uz1)
+            out = (eval_shadow_quad(mx, mz, ux0, num_x0 / mx2, R, L, m2_minus_R2) >= 0.f);
+        if (!out) {
+            const float num_x1 = mz * (RL + mx * ux1);
+            if (num_x1 > mx2 * uz0 && num_x1 < mx2 * uz1)
+                out = (eval_shadow_quad(mx, mz, ux1, num_x1 / mx2, R, L, m2_minus_R2) >= 0.f);
+        }
+        if (!out) {
+            const float mz2 = mz * mz;
+            const float num_z0 = mx * (RL + mz * uz0);
+            if (num_z0 > mz2 * ux0 && num_z0 < mz2 * ux1)
+                out = (eval_shadow_quad(mx, mz, num_z0 / mz2, uz0, R, L, m2_minus_R2) >= 0.f);
+            if (!out) {
+                const float num_z1 = mx * (RL + mz * uz1);
+                if (num_z1 > mz2 * ux0 && num_z1 < mz2 * ux1)
+                    out = (eval_shadow_quad(mx, mz, num_z1 / mz2, uz1, R, L, m2_minus_R2) >= 0.f);
+            }
+        }
+    }
+    return {out, umb};
+}
+
+// Flux-weighted direction proxy for penumbra->penumbra transitions: Q evaluated at the
+// closest point on the rectangular emitter [lx0, lx1] x {L} x [lz0, lz1] to felt point q.
+inline float eval_area_shadow_nearest_q(float qx, float qz, float cx, float cz, float R,
+                                        float lx0, float lx1, float lz0, float lz1, float L) {
+    const float mx = cx - qx, mz = cz - qz;
+    const float m2_minus_R2 = mx * mx + mz * mz - R * R;
+    const float ux_n = std::clamp(0.f, lx0 - qx, lx1 - qx);
+    const float uz_n = std::clamp(0.f, lz0 - qz, lz1 - qz);
+    return eval_shadow_quad(mx, mz, ux_n, uz_n, R, L, m2_minus_R2);
+}
+
+struct DisoccludeBudget {
+    int uncover_spp = 0;
+    int wake_spp = 0;
+};
+
+// Deterministically cap extra disocclusion/wake samples per frame to <= 0.03 * total_pixels.
+inline DisoccludeBudget compute_disocclude_budget(int disocclude_mode, int base_spp,
+                                                  size_t total_pixels,
+                                                  size_t uncover_count,
+                                                  size_t wake_only_count) {
+    if (disocclude_mode <= 0 || total_pixels == 0) return {};
+    const std::uint64_t cap = static_cast<std::uint64_t>(0.03 * static_cast<double>(total_pixels));
+    int uspp = std::max(base_spp, 4);
+    int wspp = (disocclude_mode >= 2) ? std::max(base_spp, 2) : 0;
+    auto worst_extra = [&](int u, int w) -> std::uint64_t {
+        const std::uint64_t du = (u > 1) ? static_cast<std::uint64_t>(u - 1) : 0ull;
+        const std::uint64_t dw = (w > 1) ? static_cast<std::uint64_t>(w - 1) : 0ull;
+        return du * static_cast<std::uint64_t>(uncover_count) +
+               dw * static_cast<std::uint64_t>(wake_only_count);
+    };
+    if (worst_extra(uspp, wspp) > cap) uspp = std::max(base_spp, 3);
+    if (worst_extra(uspp, wspp) > cap) wspp = 0;
+    if (worst_extra(uspp, wspp) > cap) uspp = std::max(base_spp, 2);
+    if (worst_extra(uspp, wspp) > cap) uspp = 0;
+    return {uspp, wspp};
+}
+
+struct BallStampRect {
+    int x0 = 0, x1 = -1, y0 = 0, y1 = -1;
+};
+
+struct DisoccludeDirtyRects {
+    BallStampRect rects[48]{};
+    int count = 0;
+
+    void clear_mask(std::uint8_t* dis, int w) const {
+        for (int k = 0; k < count; ++k) {
+            const BallStampRect& rc = rects[k];
+            if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+            const size_t span = static_cast<size_t>(rc.x1 - rc.x0 + 1);
+            for (int y = rc.y0; y <= rc.y1; ++y) {
+                std::memset(dis + static_cast<size_t>(y) * w + rc.x0, 0, span);
+            }
+        }
+    }
+
+    void push(const BallStampRect& rc) {
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1 || count >= 48) return;
+        rects[count++] = rc;
+    }
+};
+
+// Invariant G0: before restoring prev ball rects from static_gbuf into gbuf, snapshot any
+// previous ball slot (mesh_id in [100, 115]) into dis[px] with bit 7 set (0x80 | slot).
+// Overlapping prev_rects are safe because restored pixels drop below 100 and are not re-saved.
+inline void disocclude_restore_rects(GBufferPixel* gbuf, const GBufferPixel* static_gbuf,
+                                     int w, const BallStampRect prev_rects[16],
+                                     std::uint8_t* dis) {
+    for (int slot = 0; slot < 16; ++slot) {
+        const BallStampRect& rc = prev_rects[slot];
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+        const int span = rc.x1 - rc.x0 + 1;
+        const size_t span_bytes = static_cast<size_t>(span) * sizeof(GBufferPixel);
+        for (int y = rc.y0; y <= rc.y1; ++y) {
+            const size_t off = static_cast<size_t>(y) * w + rc.x0;
+            if (dis) {
+                for (int k = 0; k < span; ++k) {
+                    const std::int16_t pm = gbuf[off + static_cast<size_t>(k)].mesh_id;
+                    if (pm >= 100 && pm < 116)
+                        dis[off + static_cast<size_t>(k)] = static_cast<std::uint8_t>(0x80u | static_cast<unsigned>(pm - 100));
+                }
+            }
+            std::memcpy(gbuf + off, static_gbuf + off, span_bytes);
+        }
+    }
+}
+
+// After stamping all current balls (and optional glass halo), scan union(old_prev_rects, curr_rects)
+// to convert temporary prev-slot tags (0x80 | slot) into final kDisGeoUncover / kDisGeoChange flags.
+// Bit 6 (0x40) marks classified pixels during the pass so overlapping rects remain exact and race-free.
+inline size_t disocclude_classify_rects(const GBufferPixel* gbuf, int w,
+                                        const BallStampRect old_prev_rects[16],
+                                        const BallStampRect curr_rects[16],
+                                        std::uint8_t* dis,
+                                        DisoccludeDirtyRects* dis_dirty = nullptr) {
+    size_t uncover_cnt = 0;
+    auto classify_rect = [&](const BallStampRect& rc) {
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
+        for (int y = rc.y0; y <= rc.y1; ++y) {
+            const size_t row = static_cast<size_t>(y) * w;
+            for (int x = rc.x0; x <= rc.x1; ++x) {
+                const size_t px = row + static_cast<size_t>(x);
+                const std::uint8_t d = dis[px];
+                if (d & 0x40u) continue;
+                const int prev_slot = (d & 0x80u) ? static_cast<int>(d & 0x0Fu) : -1;
+                const GBufferPixel& gp = gbuf[px];
+                const std::int16_t cur_mid = gp.mesh_id;
+                std::uint8_t res = 0u;
+                if (prev_slot >= 0 && cur_mid < 100) {
+                    res = kDisGeoUncover;
+                    if (!gp.is_glass) ++uncover_cnt;
+                } else if (cur_mid >= 100 && (prev_slot < 0 || cur_mid != 100 + prev_slot)) {
+                    res = kDisGeoChange;
+                }
+                dis[px] = static_cast<std::uint8_t>(0x40u | res);
+            }
+        }
+    };
+    auto strip_rect = [&](const BallStampRect& rc) {
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
+        for (int y = rc.y0; y <= rc.y1; ++y) {
+            const size_t row = static_cast<size_t>(y) * w;
+            for (int x = rc.x0; x <= rc.x1; ++x) {
+                dis[row + static_cast<size_t>(x)] &= static_cast<std::uint8_t>(~0x40u);
+            }
+        }
+    };
+    for (int slot = 0; slot < 16; ++slot) classify_rect(old_prev_rects[slot]);
+    for (int slot = 0; slot < 16; ++slot) classify_rect(curr_rects[slot]);
+    for (int slot = 0; slot < 16; ++slot) {
+        strip_rect(old_prev_rects[slot]);
+        if (dis_dirty) dis_dirty->push(old_prev_rects[slot]);
+    }
+    for (int slot = 0; slot < 16; ++slot) {
+        strip_rect(curr_rects[slot]);
+        if (dis_dirty) dis_dirty->push(curr_rects[slot]);
+    }
+    return uncover_cnt;
+}
+
 struct Options {
     bool use_fp16 = false;
     bool separable = false;
     int step_base = 2; // 2 => steps 1, 2, 4, ...; 3 => steps 1, 3, 9, ...
     const std::uint8_t* static_safe = nullptr;
     float static_alpha_min = 0.05f;
+    const std::uint8_t* disocclude = nullptr;
 };
 
 struct Stats {
@@ -367,6 +576,7 @@ private:
         stats.separable = opts.separable;
         stats.step_base = (opts.step_base == 3) ? 3 : 2;
         const std::uint8_t* const static_safe = opts.static_safe;
+        const std::uint8_t* const disocclude = opts.disocclude;
         const float s_alpha_min = (std::isfinite(opts.static_alpha_min) &&
                                    opts.static_alpha_min > 0.f && opts.static_alpha_min <= 1.f)
             ? opts.static_alpha_min : 0.05f;
@@ -741,6 +951,10 @@ private:
                     // Because fast_reproj_mask certifies constant depth+normal across both frames, prev_geoms is unread.
                     if (inner_y && has_prev_ && (clamp_history || static_safe) && x > 0 && x + 7 < w &&
                         mid >= 0 && mid < 32 && (((fast_reproj_mask >> mid) & 1u) != 0u)) {
+                        std::uint32_t d4 = 0u;
+                        if (disocclude) {
+                            std::memcpy(&d4, disocclude + i, sizeof(d4));
+                        }
                         std::uint32_t s4 = 0u;
                         bool all_static_safe = false;
                         if (static_safe) {
@@ -749,7 +963,8 @@ private:
                                 (static_safe[i + 0] != 0u && static_safe[i + 1] != 0u &&
                                  static_safe[i + 2] != 0u && static_safe[i + 3] != 0u);
                         }
-                        if ((clamp_history && s4 == 0u) || all_static_safe) {
+                        if (((d4 & 0x0C0C0C0Cu) == 0u || all_static_safe) &&
+                            ((clamp_history && s4 == 0u) || all_static_safe)) {
                             std::uint32_t f4;
                             std::memcpy(&f4, flags_.data() + i, sizeof(f4));
                             if ((f4 & 0x02020202u) == 0u) {
@@ -1034,6 +1249,28 @@ private:
                             out.history_len = new_len;
                         } else {
                             float hist_cap = 32.f;
+                            float alpha_floor = 0.20f;
+                            float gamma_lo = 1.5f;
+                            float gamma_hi = 1.5f;
+                            const std::uint8_t dis_flg = disocclude ? disocclude[i] : 0u;
+                            const bool wake_active = clamp_history && ((dis_flg & kDisWakeMask) != 0u);
+                            if (wake_active) {
+                                const std::uint8_t dir = dis_flg & kDisDirMask;
+                                hist_cap = 4.f;
+                                if (dir == kDisLighten) {
+                                    gamma_lo = 0.25f;
+                                    gamma_hi = 1.5f;
+                                    alpha_floor = 0.50f;
+                                } else if (dir == kDisDarken) {
+                                    gamma_lo = 1.5f;
+                                    gamma_hi = 0.25f;
+                                    alpha_floor = 0.50f;
+                                } else {
+                                    gamma_lo = 1.0f;
+                                    gamma_hi = 1.0f;
+                                    alpha_floor = 0.25f;
+                                }
+                            }
                             if (clamp_history) {
                                 if (uniform_3x3) {
 #ifdef ACG_SVGF_NEON
@@ -1056,9 +1293,11 @@ private:
                                     const float32x4_t inv9 = vdupq_n_f32(1.f / 9.f);
                                     const float32x4_t mean = vmulq_f32(s1, inv9);
                                     const float32x4_t var = vmaxnmq_f32(vdupq_n_f32(0.f), vfmsq_f32(vmulq_f32(s2, inv9), mean, mean));
-                                    const float32x4_t sig = vmulq_n_f32(vsqrtq_f32(var), 1.5f);
+                                    const float32x4_t sd = vsqrtq_f32(var);
+                                    const float32x4_t sig_lo = vmulq_n_f32(sd, gamma_lo);
+                                    const float32x4_t sig_hi = vmulq_n_f32(sd, gamma_hi);
                                     const float32x4_t pv = {pr, pg, pb, 0.f};
-                                    const float32x4_t cl = vminnmq_f32(vmaxnmq_f32(pv, vsubq_f32(mean, sig)), vaddq_f32(mean, sig));
+                                    const float32x4_t cl = vminnmq_f32(vmaxnmq_f32(pv, vsubq_f32(mean, sig_lo)), vaddq_f32(mean, sig_hi));
                                     const float cr_cl = vgetq_lane_f32(cl, 0);
                                     const float cg_cl = vgetq_lane_f32(cl, 1);
                                     const float cb_cl = vgetq_lane_f32(cl, 2);
@@ -1088,10 +1327,9 @@ private:
                                     const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr * mr));
                                     const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg * mg));
                                     const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb * mb));
-                                    constexpr float gamma = 1.5f;
-                                    const float cr_cl = std::clamp(pr, mr - gamma * vr, mr + gamma * vr);
-                                    const float cg_cl = std::clamp(pg, mg - gamma * vg, mg + gamma * vg);
-                                    const float cb_cl = std::clamp(pb, mb - gamma * vb, mb + gamma * vb);
+                                    const float cr_cl = std::clamp(pr, mr - gamma_lo * vr, mr + gamma_hi * vr);
+                                    const float cg_cl = std::clamp(pg, mg - gamma_lo * vg, mg + gamma_hi * vg);
+                                    const float cb_cl = std::clamp(pb, mb - gamma_lo * vb, mb + gamma_hi * vb);
                                     if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
                                         ++l_cl;
                                         pr = cr_cl; pg = cg_cl; pb = cb_cl;
@@ -1126,10 +1364,9 @@ private:
                                         const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr * mr));
                                         const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg * mg));
                                         const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb * mb));
-                                        constexpr float gamma = 1.5f;
-                                        const float cr_cl = std::clamp(pr, mr - gamma * vr, mr + gamma * vr);
-                                        const float cg_cl = std::clamp(pg, mg - gamma * vg, mg + gamma * vg);
-                                        const float cb_cl = std::clamp(pb, mb - gamma * vb, mb + gamma * vb);
+                                        const float cr_cl = std::clamp(pr, mr - gamma_lo * vr, mr + gamma_hi * vr);
+                                        const float cg_cl = std::clamp(pg, mg - gamma_lo * vg, mg + gamma_hi * vg);
+                                        const float cb_cl = std::clamp(pb, mb - gamma_lo * vb, mb + gamma_hi * vb);
                                         if (cr_cl != pr || cg_cl != pg || cb_cl != pb) {
                                             ++l_cl;
                                             pr = cr_cl; pg = cg_cl; pb = cb_cl;
@@ -1141,8 +1378,9 @@ private:
                                     }
                                 }
                             }
-                            const float new_len = std::min(plen + 1.f, hist_cap);
-                            const float alpha = std::max(0.20f, 1.f / new_len);
+                            const float new_len = wake_active ? (std::min(plen, 3.f) + 1.f)
+                                                              : std::min(plen + 1.f, hist_cap);
+                            const float alpha = std::max(alpha_floor, 1.f / new_len);
                             out.r = (1.f - alpha) * pr + alpha * cr;
                             out.g = (1.f - alpha) * pg + alpha * cg;
                             out.b = (1.f - alpha) * pb + alpha * cb;

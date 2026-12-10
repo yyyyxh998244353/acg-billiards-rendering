@@ -602,7 +602,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     const Balls& b0,RowSeed seed,const float* shadows,const Sampling& sampling,
     RGB8* row,float* lin_row,const acg_svgf::GBufferPixel* gb_row,int rt_adaptive,
     int rt_glass_spp=0,const std::uint8_t* static_safe_row=nullptr,
-    const acg_svgf::HistoryPixel* prev_hist_row=nullptr,int frame_parity=0) {
+    const acg_svgf::HistoryPixel* prev_hist_row=nullptr,int frame_parity=0,
+    const std::uint8_t* dis_row=nullptr,int dis_uncover_spp=0,int dis_wake_spp=0) {
     using namespace acg_scene_detail;
     // Match build_svgf_static_gbuffer(): Felt -> 0, Lamp -> 31, other static Surface -> 1 + int(mat).
     constexpr std::int16_t svgf_mesh_felt = 0;
@@ -632,7 +633,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 ph.mode=static_cast<AnalyticMode>(FixedAnalytic);
         }
         if(ball_tile_row) ph.primary_ball_mask=ball_tile_row[x0>>3];
-        const bool unocc_cell=RtAdapt?(ph.certified_cell && ph.blocker_mask==0 && ph.contact_mask==0):false;
+        const bool unocc_cell=(RtAdapt && rt_adaptive>0)?(ph.certified_cell && ph.blocker_mask==0 && ph.contact_mask==0):false;
         int x=x0;
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
         if constexpr(FixedStage==2) {
@@ -724,8 +725,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     nbatch=0;
                 };
                 for(;x<x1;++x) {
+                    const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
                     if constexpr(RtAdapt && SvGFOut) {
-                        if(static_safe_row && (((x ^ y ^ frame_parity) & 1) == 0) &&
+                        if(static_safe_row && dis_flg==0u && (((x ^ y ^ frame_parity) & 1) == 0) &&
                            static_safe_row[x] && prev_hist_row[x].history_len >= 12.f) {
                             float* const dst=lin_row + 3*static_cast<size_t>(x);
                             dst[0]=-1.f; dst[1]=0.f; dst[2]=0.f;
@@ -735,9 +737,18 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     if constexpr(RtAdapt) {
                         const acg_svgf::GBufferPixel& gb=gb_row[x];
                         const std::int16_t mid=gb.mesh_id;
-                        const bool low_var=(mid==svgf_mesh_floor) || (mid==svgf_mesh_felt && unocc_cell) ||
-                            (rt_adaptive>=2 && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
-                        const int px_spp=low_var?1:spp;
+                        int px_spp=spp;
+                        if(rt_adaptive>0) {
+                            const bool low_var=(mid==svgf_mesh_floor) || (mid==svgf_mesh_felt && unocc_cell) ||
+                                (rt_adaptive>=2 && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
+                            if(low_var) px_spp=1;
+                        }
+                        if(dis_flg) {
+                            if((dis_flg & acg_svgf::kDisGeoUncover) && dis_uncover_spp>px_spp)
+                                px_spp=dis_uncover_spp;
+                            else if((dis_flg & acg_svgf::kDisWakeMask) && dis_wake_spp>px_spp)
+                                px_spp=dis_wake_spp;
+                        }
                         if(px_spp!=1 || (gb.is_glass && rt_glass_spp>0)) {
                             if(nbatch) flush_batch();
                             break;
@@ -759,8 +770,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
         }
 #endif
         for(;x<x1;++x) {
+            const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
             if constexpr(RtAdapt && SvGFOut) {
-                if(static_safe_row && (((x ^ y ^ frame_parity) & 1) == 0) &&
+                if(static_safe_row && dis_flg==0u && (((x ^ y ^ frame_parity) & 1) == 0) &&
                    static_safe_row[x] && prev_hist_row[x].history_len >= 12.f) {
                     float* const dst=lin_row + 3*static_cast<size_t>(x);
                     dst[0]=-1.f;
@@ -775,9 +787,17 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             if constexpr(RtAdapt) {
                 const acg_svgf::GBufferPixel& gb=gb_row[x];
                 const std::int16_t mid=gb.mesh_id;
-                const bool low_var=(mid==svgf_mesh_floor) || (mid==svgf_mesh_felt && unocc_cell) ||
-                    (rt_adaptive>=2 && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
-                if(low_var) px_spp=1;
+                if(rt_adaptive>0) {
+                    const bool low_var=(mid==svgf_mesh_floor) || (mid==svgf_mesh_felt && unocc_cell) ||
+                        (rt_adaptive>=2 && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
+                    if(low_var) px_spp=1;
+                }
+                if(dis_flg) {
+                    if((dis_flg & acg_svgf::kDisGeoUncover) && dis_uncover_spp>px_spp)
+                        px_spp=dis_uncover_spp;
+                    else if((dis_flg & acg_svgf::kDisWakeMask) && dis_wake_spp>px_spp)
+                        px_spp=dis_wake_spp;
+                }
                 if(gb.is_glass && rt_glass_spp>0) {
                     if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
                     px_sobol=!random_light;
@@ -1170,14 +1190,25 @@ void build_svgf_static_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float
     }
 }
 
-struct BallStampRect { int x0, x1, y0, y1; };
+using acg_svgf::BallStampRect;
+using acg_svgf::DisoccludeDirtyRects;
 
 void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel* static_gbuf,
                       int w, int h, float footprint, const Balls& balls, int stage,
                       BallStampRect prev_rects[16], bool& has_prev_rects,
-                      int glass_halo = 0) {
+                      int glass_halo = 0,
+                      std::uint8_t* dis = nullptr,
+                      DisoccludeDirtyRects* dis_dirty = nullptr,
+                      size_t* out_uncover_count = nullptr) {
     using namespace acg_scene_detail;
-    if (!has_prev_rects) {
+    const bool had_prev = has_prev_rects;
+    BallStampRect old_prev_rects[16]{};
+    if (out_uncover_count) *out_uncover_count = 0;
+    if (dis && dis_dirty) {
+        dis_dirty->clear_mask(dis, w);
+        dis_dirty->count = 0;
+    }
+    if (!had_prev) {
 #if defined(_OPENMP) && !defined(__CUDACC__)
         #pragma omp parallel for schedule(static)
 #endif
@@ -1186,15 +1217,9 @@ void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel
             std::memcpy(gbuf + row, static_gbuf + row, static_cast<size_t>(w) * sizeof(acg_svgf::GBufferPixel));
         }
     } else {
-        for (int slot = 0; slot < 16; ++slot) {
-            const BallStampRect& rc = prev_rects[slot];
-            if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
-            const size_t span_bytes = static_cast<size_t>(rc.x1 - rc.x0 + 1) * sizeof(acg_svgf::GBufferPixel);
-            for (int y = rc.y0; y <= rc.y1; ++y) {
-                const size_t off = static_cast<size_t>(y) * w + rc.x0;
-                std::memcpy(gbuf + off, static_gbuf + off, span_bytes);
-            }
-        }
+        if (dis) std::memcpy(old_prev_rects, prev_rects, sizeof(old_prev_rects));
+        // Invariant G0: restore all previous ball rects before stamping any current ball.
+        acg_svgf::disocclude_restore_rects(gbuf, static_gbuf, w, prev_rects, dis);
     }
     const float inv_fp = 1.f / footprint;
     bool glass_stamped[2] = {false, false};
@@ -1268,8 +1293,183 @@ void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel
             }
         }
     }
+    if (dis && had_prev) {
+        const size_t uncover_cnt = acg_svgf::disocclude_classify_rects(
+            gbuf, w, old_prev_rects, prev_rects, dis, dis_dirty);
+        if (out_uncover_count) *out_uncover_count = uncover_cnt;
+    }
     has_prev_rects = true;
 }
+
+#ifndef __CUDACC__
+size_t build_svgf_shadow_wake(std::uint8_t* dis, DisoccludeDirtyRects& dis_dirty,
+                              const acg_svgf::GBufferPixel* gbuf,
+                              std::uint8_t* static_safe,
+                              int w, int h, float footprint,
+                              const Balls& prev_balls, const Balls& curr_balls,
+                              int stage) {
+    using namespace acg_scene_detail;
+    if (stage != 2) return 0;
+    constexpr float R = radius;
+    constexpr float L_area = light_y;
+    constexpr float lx0 = -light_hx, lx1 = light_hx;
+    constexpr float lz0 = light_z - light_hz, lz1 = light_z + light_hz;
+    constexpr float k_area = (2.f * R) / (L_area - 2.f * R);
+    constexpr float L_pt = point_light_position.y;
+    constexpr float px_pt = point_light_position.x, pz_pt = point_light_position.z;
+    constexpr float k_pt = (2.f * R) / (L_pt - 2.f * R);
+    // Exact conservative interior bounds where occluded_by_lamp_fast({qx, eps, qz}, point_light_position) is always true.
+    constexpr float dy_pt = L_pt - eps;
+    constexpr float t_lamp = L_area - eps;
+    constexpr bool has_lamp_occ_slab = (L_pt > L_area + 4.f * eps);
+    constexpr float inv_occ_a = has_lamp_occ_slab ? (1.f / (dy_pt - t_lamp)) : 0.f;
+    constexpr float hx_in = light_hx - 0.001f;
+    constexpr float hz_in = light_hz - 0.001f;
+    constexpr float occ_qx_lo = (-hx_in * dy_pt - t_lamp * px_pt) * inv_occ_a + 1.e-4f;
+    constexpr float occ_qx_hi = ( hx_in * dy_pt - t_lamp * px_pt) * inv_occ_a - 1.e-4f;
+    constexpr float occ_qz_lo = light_z + (-hz_in * dy_pt - t_lamp * (pz_pt - light_z)) * inv_occ_a + 1.e-4f;
+    constexpr float occ_qz_hi = light_z + ( hz_in * dy_pt - t_lamp * (pz_pt - light_z)) * inv_occ_a - 1.e-4f;
+
+    const float inv_fp = 1.f / footprint;
+    const float half_w = 0.5f * float(w);
+    const float half_h = 0.5f * float(h);
+    const float inv_cos = 1.f / camera_cos;
+
+    struct MovingBallWake {
+        float cpx, cpz, ccx, ccz;
+        float pax0, pax1, paz0, paz1;
+        float cax0, cax1, caz0, caz1;
+        int sx0, sx1, sy0, sy1;
+        bool need_fill;
+    };
+    MovingBallWake moving[16]{};
+    int n_moving = 0;
+    int min_y = h, max_y = -1;
+    size_t scan_px = 0;
+
+    for (int slot = 0; slot < 16; ++slot) {
+        const Vec cp = prev_balls.c[slot];
+        const Vec cc = curr_balls.c[slot];
+        const float dcx = cc.x - cp.x, dcz = cc.z - cp.z;
+        if (dcx * dcx + dcz * dcz < 1.e-12f) continue;
+
+        const float pax0 = (cp.x - R) + std::min(0.f, k_area * (cp.x - R - lx1));
+        const float pax1 = (cp.x + R) + std::max(0.f, k_area * (cp.x + R - lx0));
+        const float paz0 = (cp.z - R) + std::min(0.f, k_area * (cp.z - R - lz1));
+        const float paz1 = (cp.z + R) + std::max(0.f, k_area * (cp.z + R - lz0));
+        const float cax0 = (cc.x - R) + std::min(0.f, k_area * (cc.x - R - lx1));
+        const float cax1 = (cc.x + R) + std::max(0.f, k_area * (cc.x + R - lx0));
+        const float caz0 = (cc.z - R) + std::min(0.f, k_area * (cc.z - R - lz1));
+        const float caz1 = (cc.z + R) + std::max(0.f, k_area * (cc.z + R - lz0));
+
+        float qx0 = std::min(pax0, cax0), qx1 = std::max(pax1, cax1);
+        float qz0 = std::min(paz0, caz0), qz1 = std::max(paz1, caz1);
+
+        const float pbx0 = (cp.x - R) + std::min(0.f, k_pt * (cp.x - R - px_pt));
+        const float pbx1 = (cp.x + R) + std::max(0.f, k_pt * (cp.x + R - px_pt));
+        const float pbz0 = (cp.z - R) + std::min(0.f, k_pt * (cp.z - R - pz_pt));
+        const float pbz1 = (cp.z + R) + std::max(0.f, k_pt * (cp.z + R - pz_pt));
+        const float cbx0 = (cc.x - R) + std::min(0.f, k_pt * (cc.x - R - px_pt));
+        const float cbx1 = (cc.x + R) + std::max(0.f, k_pt * (cc.x + R - px_pt));
+        const float cbz0 = (cc.z - R) + std::min(0.f, k_pt * (cc.z - R - pz_pt));
+        const float cbz1 = (cc.z + R) + std::max(0.f, k_pt * (cc.z + R - pz_pt));
+        const float bx0 = std::min(pbx0, cbx0), bx1 = std::max(pbx1, cbx1);
+        const float bz0 = std::min(pbz0, cbz0), bz1 = std::max(pbz1, cbz1);
+        const bool need_fill = !(has_lamp_occ_slab &&
+                                 bx0 > occ_qx_lo && bx1 < occ_qx_hi &&
+                                 bz0 > occ_qz_lo && bz1 < occ_qz_hi);
+        if (need_fill) {
+            qx0 = std::min(qx0, bx0); qx1 = std::max(qx1, bx1);
+            qz0 = std::min(qz0, bz0); qz1 = std::max(qz1, bz1);
+        }
+
+        const int sx0 = std::max(0, int(std::floor(qx0 * inv_fp + half_w - 1.5f)));
+        const int sx1 = std::min(w - 1, int(std::ceil(qx1 * inv_fp + half_w + 0.5f)));
+        const int sy0 = std::max(0, int(std::floor((qz0 * camera_cos + camera_sin * R) * inv_fp + half_h - 1.5f)));
+        const int sy1 = std::min(h - 1, int(std::ceil((qz1 * camera_cos + camera_sin * R) * inv_fp + half_h + 0.5f)));
+        if (sx0 > sx1 || sy0 > sy1) continue;
+        dis_dirty.push({sx0, sx1, sy0, sy1});
+        moving[n_moving++] = {cp.x, cp.z, cc.x, cc.z,
+                              pax0, pax1, paz0, paz1,
+                              cax0, cax1, caz0, caz1,
+                              sx0, sx1, sy0, sy1, need_fill};
+        min_y = std::min(min_y, sy0);
+        max_y = std::max(max_y, sy1);
+        scan_px += static_cast<size_t>(sx1 - sx0 + 1) * static_cast<size_t>(sy1 - sy0 + 1);
+    }
+    if (n_moving == 0 || min_y > max_y) return 0;
+    (void)scan_px;
+
+    size_t wake_only_count = 0;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+    #pragma omp parallel for schedule(dynamic, 8) reduction(+:wake_only_count) if(scan_px >= 4096)
+#endif
+    for (int y = min_y; y <= max_y; ++y) {
+        const float qz = ((float(y) + 0.5f - half_h) * footprint - camera_sin * R) * inv_cos;
+        const size_t row = static_cast<size_t>(y) * w;
+        const float uz_pt = pz_pt - qz;
+        for (int b = 0; b < n_moving; ++b) {
+            const MovingBallWake& mb = moving[b];
+            if (y < mb.sy0 || y > mb.sy1) continue;
+            const bool pz_in = (qz >= mb.paz0 && qz <= mb.paz1);
+            const bool cz_in = (qz >= mb.caz0 && qz <= mb.caz1);
+            if (!pz_in && !cz_in && !mb.need_fill) continue;
+            const float mzp = mb.cpz - qz, mzc = mb.ccz - qz;
+            for (int x = mb.sx0; x <= mb.sx1; ++x) {
+                const size_t i = row + static_cast<size_t>(x);
+                // gbuf[i].mesh_id == 0 iff static_gbuf[i].mesh_id == 0 (Felt) and not covered by a ball (< 100).
+                if (gbuf[i].mesh_id != 0) continue;
+                const float qx = (float(x) + 0.5f - half_w) * footprint;
+
+                acg_svgf::AreaShadowStatus sp{}, sc{};
+                if (pz_in && qx >= mb.pax0 && qx <= mb.pax1)
+                    sp = acg_svgf::eval_area_shadow_rect(qx, qz, mb.cpx, mb.cpz, R, lx0, lx1, lz0, lz1, L_area);
+                if (cz_in && qx >= mb.cax0 && qx <= mb.cax1)
+                    sc = acg_svgf::eval_area_shadow_rect(qx, qz, mb.ccx, mb.ccz, R, lx0, lx1, lz0, lz1, L_area);
+                const bool wake_area = (sp.out || sc.out) && !(sp.umb && sc.umb);
+
+                bool wake_fill = false;
+                bool fill_prev = false;
+                if (mb.need_fill && !occluded_by_lamp_fast({qx, eps, qz}, point_light_position)) {
+                    const float ux_pt = px_pt - qx;
+                    const float mxp = mb.cpx - qx, mxc = mb.ccx - qx;
+                    fill_prev = acg_svgf::eval_shadow_quad(mxp, mzp, ux_pt, uz_pt, R, L_pt,
+                                                           mxp * mxp + mzp * mzp - R * R) >= 0.f;
+                    const bool fill_curr = acg_svgf::eval_shadow_quad(mxc, mzc, ux_pt, uz_pt, R, L_pt,
+                                                                      mxc * mxc + mzc * mzc - R * R) >= 0.f;
+                    wake_fill = (fill_prev != fill_curr);
+                }
+                if (!wake_area && !wake_fill) continue;
+
+                std::uint8_t bits = 0u;
+                if (wake_area) {
+                    bits |= acg_svgf::kDisWakeArea;
+                    if ((sp.out && !sc.out) || (sp.umb && !sc.umb)) {
+                        bits |= acg_svgf::kDisLighten;
+                    } else if ((!sp.out && sc.out) || (!sp.umb && sc.umb)) {
+                        bits |= acg_svgf::kDisDarken;
+                    } else {
+                        const float qnp = acg_svgf::eval_area_shadow_nearest_q(qx, qz, mb.cpx, mb.cpz, R, lx0, lx1, lz0, lz1, L_area);
+                        const float qnc = acg_svgf::eval_area_shadow_nearest_q(qx, qz, mb.ccx, mb.ccz, R, lx0, lx1, lz0, lz1, L_area);
+                        bits |= (qnc < qnp) ? acg_svgf::kDisLighten : acg_svgf::kDisDarken;
+                    }
+                }
+                if (wake_fill) {
+                    bits |= acg_svgf::kDisWakeFill;
+                    bits |= fill_prev ? acg_svgf::kDisLighten : acg_svgf::kDisDarken;
+                }
+                const std::uint8_t prev_d = dis[i];
+                if ((prev_d & (acg_svgf::kDisGeoUncover | acg_svgf::kDisWakeMask)) == 0u && !gbuf[i].is_glass) {
+                    ++wake_only_count;
+                }
+                dis[i] = static_cast<std::uint8_t>(prev_d | bits);
+                if (static_safe) static_safe[i] = 0u;
+            }
+        }
+    }
+    return wake_only_count;
+}
+#endif
 
 void build_svgf_static_base_safe(std::uint8_t* base_safe, const acg_svgf::GBufferPixel* static_gbuf, size_t n) {
 #if defined(_OPENMP) && !defined(__CUDACC__)
@@ -1564,6 +1764,7 @@ int main(int argc, char** argv) try {
     int svgf_static_cap=0;
     int rt_adaptive=0;
     int rt_amortize=0;
+    int rt_disocclude=0;
 #ifndef __CUDACC__
     int rt_glass_spp=0;
     int rt_glass_halo=0;
@@ -1618,6 +1819,20 @@ int main(int argc, char** argv) try {
 #endif
         if(rt_amortize && (!rt_adaptive || !svgf_static_cap))
             throw std::runtime_error("ACG_RT_AMORTIZE requires ACG_RT_ADAPTIVE=1|2 and ACG_SVGF_STATIC_CAP=1");
+    }
+    if(const char* rtd=std::getenv("ACG_RT_DISOCCLUDE")) {
+        rt_disocclude=integer(rtd,0,2,"real-time disocclusion and shadow-wake mode");
+#ifdef __CUDACC__
+        if(rt_disocclude) throw std::runtime_error("ACG_RT_DISOCCLUDE is currently CPU-only");
+#endif
+        if(rt_disocclude) {
+            if(!svgf_mode) throw std::runtime_error("ACG_RT_DISOCCLUDE requires ACG_SVGF=1|2");
+            if(adaptive_mode!=acg_adaptive::Mode::Off || temporal_window>1 ||
+               sampling.local_spp || sampling.background_spp || sampling.rail_sobol ||
+               sampling.glass_spp || sampling.bed_spp || sampling.rail_spp ||
+               sampling.felt_preview_feather)
+                throw std::runtime_error("ACG_RT_DISOCCLUDE cannot be combined with pilot adaptive, temporal shadow, or per-region SPP overrides");
+        }
     }
     if(const char* rtgs=std::getenv("ACG_RT_GLASS_SPP")) {
         if(!rt_adaptive) throw std::runtime_error("ACG_RT_GLASS_SPP requires ACG_RT_ADAPTIVE=1|2");
@@ -1758,6 +1973,10 @@ int main(int argc, char** argv) try {
     std::vector<acg_svgf::GBufferPixel> svgf_gbuf, svgf_static_gbuf;
     std::vector<std::uint8_t> svgf_static_safe, svgf_static_base_safe;
     std::vector<std::uint8_t> svgf_prev_penumbra_unocc;
+    std::vector<std::uint8_t> svgf_disocclude;
+#ifndef __CUDACC__
+    DisoccludeDirtyRects svgf_dis_dirty{};
+#endif
     acg_svgf::FilterState svgf_state;
     Balls svgf_prev_balls{};
     bool svgf_have_prev=false;
@@ -1772,6 +1991,9 @@ int main(int argc, char** argv) try {
         if(svgf_static_cap) {
             svgf_static_safe.assign(count,0u);
             svgf_static_base_safe.resize(count);
+        }
+        if(rt_disocclude) {
+            svgf_disocclude.assign(count,0u);
         }
         svgf_state.reset(w,h);
     }
@@ -2121,9 +2343,11 @@ int main(int argc, char** argv) try {
     constexpr const char* backend = "cuda";
 #else
     constexpr double upload_ms=0;
-    const bool use_rt_adaptive = rt_adaptive && (spp > 1 || rt_glass_spp > 0 || rt_amortize);
-    const int active_glass_halo = (use_rt_adaptive && rt_glass_spp > 0) ? rt_glass_halo : 0;
+    const bool use_rt_adaptive = (rt_adaptive && (spp > 1 || rt_glass_spp > 0 || rt_amortize)) || (rt_disocclude > 0);
+    const int active_glass_halo = (rt_adaptive && rt_glass_spp > 0) ? rt_glass_halo : 0;
     double gbuffer_ms=0.0;
+    size_t dis_uncover_cnt=0, dis_wake_cnt=0;
+    acg_svgf::DisoccludeBudget dis_budget{};
     if(svgf_mode) {
         const auto gb_start=Clock::now();
         if(!svgf_have_static_gbuf) {
@@ -2136,7 +2360,10 @@ int main(int argc, char** argv) try {
         if(svgf_static_cap && had_prev_rects)
             std::memcpy(prev_rects_copy,svgf_prev_ball_rects,sizeof(prev_rects_copy));
         stamp_svgf_balls(svgf_gbuf.data(),svgf_static_gbuf.data(),w,h,footprint,prepared[0],stage,
-                         svgf_prev_ball_rects,svgf_have_prev_ball_rects,active_glass_halo);
+                         svgf_prev_ball_rects,svgf_have_prev_ball_rects,active_glass_halo,
+                         rt_disocclude?svgf_disocclude.data():nullptr,
+                         rt_disocclude?&svgf_dis_dirty:nullptr,
+                         rt_disocclude?&dis_uncover_cnt:nullptr);
         if(svgf_static_cap) {
             build_svgf_static_safe(
                 svgf_static_safe.data(),svgf_static_base_safe.data(),svgf_gbuf.data(),
@@ -2146,6 +2373,17 @@ int main(int argc, char** argv) try {
                 (use_penumbra_grid && svgf_have_prev_penumbra)?svgf_prev_penumbra_unocc.data():nullptr,
                 sampling.penumbra.gx,sampling.penumbra.gy,sampling.penumbra.cell_px,
                 frame>0 && svgf_have_prev && had_prev_rects && svgf_state.has_prev());
+        }
+        if(rt_disocclude>=2 && svgf_have_prev) {
+            dis_wake_cnt=build_svgf_shadow_wake(
+                svgf_disocclude.data(),svgf_dis_dirty,
+                svgf_gbuf.data(),
+                svgf_static_cap?svgf_static_safe.data():nullptr,
+                w,h,footprint,svgf_prev_balls,prepared[0],stage);
+        }
+        if(rt_disocclude) {
+            dis_budget=acg_svgf::compute_disocclude_budget(
+                rt_disocclude,spp,count,dis_uncover_cnt,dis_wake_cnt);
         }
         gbuffer_ms=elapsed_ms(gb_start);
     }
@@ -2241,6 +2479,8 @@ int main(int argc, char** argv) try {
                     rt_amortize ? svgf_state.prev_history() : nullptr;
                 const std::uint8_t* const static_safe_base =
                     (rt_amortize && prev_hist_base) ? svgf_static_safe.data() : nullptr;
+                const std::uint8_t* const dis_base =
+                    rt_disocclude ? svgf_disocclude.data() : nullptr;
                 const int frame_parity = static_cast<int>(frame & 1u);
 #ifdef _OPENMP
                 // Small dynamic chunks prevent the 22-row glass-ball cluster (16-32 spp) from straggling.
@@ -2256,7 +2496,9 @@ int main(int argc, char** argv) try {
                         nullptr, lin_row, svgf_gbuf.data() + offset, rt_adaptive, rt_glass_spp,
                         static_safe_base ? (static_safe_base + offset) : nullptr,
                         prev_hist_base ? (prev_hist_base + offset) : nullptr,
-                        frame_parity);
+                        frame_parity,
+                        dis_base ? (dis_base + offset) : nullptr,
+                        dis_budget.uncover_spp, dis_budget.wake_spp);
                 }
                 return;
             }
@@ -2402,7 +2644,8 @@ int main(int argc, char** argv) try {
         const auto sv_start=Clock::now();
         const acg_svgf::Options sv_opts{
             svgf_fp16!=0, svgf_separable!=0, svgf_step_base,
-            svgf_static_cap?svgf_static_safe.data():nullptr, 0.05f
+            svgf_static_cap?svgf_static_safe.data():nullptr, 0.05f,
+            (rt_disocclude>=2)?svgf_disocclude.data():nullptr
         };
         const acg_svgf::Stats sv_stats=svgf_state.process(
             svgf_linear.data(),svgf_gbuf.data(),svgf_ball_dx,svgf_ball_dy,
@@ -2445,6 +2688,9 @@ int main(int argc, char** argv) try {
                       << " rt_glass_spp=" << rt_glass_spp
                       << " rt_glass_halo=" << active_glass_halo;
             if(rt_amortize) std::cerr << " rt_amortize=1";
+            if(rt_disocclude) std::cerr << " rt_disocclude=" << rt_disocclude
+                                        << " dis_uncover=" << dis_uncover_cnt
+                                        << " dis_wake=" << dis_wake_cnt;
         }
 #endif
         std::cerr << '\n';

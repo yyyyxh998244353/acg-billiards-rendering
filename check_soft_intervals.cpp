@@ -5020,6 +5020,463 @@ int main() {
 #endif
     }
     std::puts("Symmetry-adaptive area-light stratification and flux-proportional NEE passed.");
+    // --- Wave-2 Track W2-A: Zero-lag disocclusion, closed-form shadow-wake quadratic,
+    //     and asymmetric SVGF shadow-wake clamp ---
+    {
+        // (1) Q_p(q) vs brute-force sphere_t ray test on 100,000 random pairs (area & point lights + grazing/degenerate).
+        {
+            Rng trng{0x2a71d0c3u};
+            constexpr float R = radius;
+            int boundary_ties = 0;
+            for (int k = 0; k < 100000; ++k) {
+                const bool use_pt = (k & 1) != 0;
+                const float L = use_pt ? point_light_position.y : light_y;
+                const float px = use_pt ? point_light_position.x : ((2.f * trng.next() - 1.f) * light_hx);
+                const float pz = use_pt ? point_light_position.z : (light_z + (2.f * trng.next() - 1.f) * light_hz);
+                const float cx = (2.f * trng.next() - 1.f) * 1.25f;
+                const float cz = (2.f * trng.next() - 1.f) * 0.62f;
+                float qx, qz;
+                if (k < 2000) {
+                    // Directly beneath or axis-aligned with ball center (mx==0 or mz==0).
+                    qx = (k % 3 == 0) ? cx : (cx + (2.f * trng.next() - 1.f) * 0.12f);
+                    qz = (k % 3 == 1) ? cz : (cz + (2.f * trng.next() - 1.f) * 0.12f);
+                } else if (k < 50000) {
+                    // Concentrated around the projected shadow cone (exercises penumbra/grazing boundary heavily).
+                    const float t_proj = R / (L - R);
+                    const float sx = cx + (cx - px) * t_proj;
+                    const float sz = cz + (cz - pz) * t_proj;
+                    qx = sx + (2.f * trng.next() - 1.f) * 0.09f;
+                    qz = sz + (2.f * trng.next() - 1.f) * 0.09f;
+                } else {
+                    // Table-wide uniform felt points.
+                    qx = (2.f * trng.next() - 1.f) * 1.30f;
+                    qz = (2.f * trng.next() - 1.f) * 0.68f;
+                }
+                const float mx = cx - qx, mz = cz - qz;
+                const float ux = px - qx, uz = pz - qz;
+                const float Q = acg_svgf::eval_shadow_quad(mx, mz, ux, uz, R, L, mx * mx + mz * mz - R * R);
+                const bool q_hit = (Q >= 0.f);
+
+                const Vec orig{qx, 0.f, qz};
+                const Vec diff{ux, L, uz};
+                const float dist = std::sqrt(ux * ux + L * L + uz * uz);
+                const Ray ray{orig, diff * (1.f / dist)};
+                float t_hit = 0.f;
+                const bool brute_hit = sphere_t(ray, Vec{cx, R, cz}, R, 0.f, dist, t_hit);
+
+                if (q_hit != brute_hit) {
+                    // Allow only extreme float32 grazing ties where |Q| < 1e-5 * L^2 * R^2.
+                    if (std::fabs(Q) < 1.e-5f) {
+                        ++boundary_ties;
+                    } else {
+                        std::fprintf(stderr, "Q_p vs sphere_t mismatch at k=%d: Q=%.8g q_hit=%d brute=%d\n",
+                                     k, Q, int(q_hit), int(brute_hit));
+                        return 1;
+                    }
+                }
+            }
+            if (boundary_ties > 25) {
+                std::fprintf(stderr, "Q_p vs sphere_t had excessive boundary ties: %d\n", boundary_ties);
+                return 1;
+            }
+        }
+
+        // (2) Exact concave-quadratic rect extrema (eval_area_shadow_rect) + conservative AABB oracle.
+        {
+            Rng trng{0x91e4f05bu};
+            constexpr float R = radius;
+            constexpr float L = light_y;
+            constexpr float lx0 = -light_hx, lx1 = light_hx;
+            constexpr float lz0 = light_z - light_hz, lz1 = light_z + light_hz;
+            constexpr float k_area = (2.f * R) / (L - 2.f * R);
+            int edge_only_hits = 0, umbra_hits = 0, penumbra_hits = 0;
+            for (int k = 0; k < 2000; ++k) {
+                float cx = (2.f * trng.next() - 1.f) * 1.25f;
+                float cz = (2.f * trng.next() - 1.f) * 0.62f;
+                float qx, qz;
+                if (k < 200) {
+                    qx = (k & 1) ? cx : (cx + (2.f * trng.next() - 1.f) * 0.08f);
+                    qz = (k & 1) ? (cz + (2.f * trng.next() - 1.f) * 0.08f) : cz;
+                } else if (k < 600) {
+                    // Explicitly target outer-crescent edge-interior shadow projections (all 4 corners miss, edge interior hits).
+                    const int edge = k & 3;
+                    const float px = (edge == 0) ? lx0 : ((edge == 1) ? lx1 : (lx0 + (lx1 - lx0) * (0.35f + 0.30f * trng.next())));
+                    const float pz = (edge == 2) ? lz0 : ((edge == 3) ? lz1 : (lz0 + (lz1 - lz0) * (0.35f + 0.30f * trng.next())));
+                    if (edge == 0) { cx = lx0 + 0.45f; cz = pz + (2.f * trng.next() - 1.f) * 0.05f; }
+                    else if (edge == 1) { cx = lx1 - 0.45f; cz = pz + (2.f * trng.next() - 1.f) * 0.05f; }
+                    else if (edge == 2) { cx = px + (2.f * trng.next() - 1.f) * 0.05f; cz = lz0 + 0.45f; }
+                    else { cx = px + (2.f * trng.next() - 1.f) * 0.05f; cz = lz1 - 0.45f; }
+                    const float dx = cx - px, dz = cz - pz;
+                    const float dn = std::max(1.e-4f, std::sqrt(dx * dx + dz * dz));
+                    const float t_proj = R / (L - R);
+                    const float push = (0.96f + 0.08f * trng.next()) * R;
+                    qx = cx + dx * t_proj + (dx / dn) * push;
+                    qz = cz + dz * t_proj + (dz / dn) * push;
+                } else {
+                    qx = cx + (2.f * trng.next() - 1.f) * 0.14f;
+                    qz = cz + (2.f * trng.next() - 1.f) * 0.14f;
+                }
+                const auto st = acg_svgf::eval_area_shadow_rect(qx, qz, cx, cz, R, lx0, lx1, lz0, lz1, L);
+                if (st.umb && !st.out) {
+                    std::fputs("eval_area_shadow_rect violated umb => out invariant.\n", stderr);
+                    return 1;
+                }
+                // Check conservative world AABB whenever out == true.
+                if (st.out) {
+                    const float ax0 = (cx - R) + std::min(0.f, k_area * (cx - R - lx1)) - 1.e-5f;
+                    const float ax1 = (cx + R) + std::max(0.f, k_area * (cx + R - lx0)) + 1.e-5f;
+                    const float az0 = (cz - R) + std::min(0.f, k_area * (cz - R - lz1)) - 1.e-5f;
+                    const float az1 = (cz + R) + std::max(0.f, k_area * (cz + R - lz0)) + 1.e-5f;
+                    if (qx < ax0 || qx > ax1 || qz < az0 || qz > az1) {
+                        std::fprintf(stderr, "Shadow AABB missed occluded point at k=%d: q=(%.5f,%.5f) box=[%.5f,%.5f]x[%.5f,%.5f]\n",
+                                     k, qx, qz, ax0, ax1, az0, az1);
+                        return 1;
+                    }
+                }
+                // Brute-force 33x33 grid over the rectangular lamp.
+                const float mx = cx - qx, mz = cz - qz;
+                const float m2r2 = mx * mx + mz * mz - R * R;
+                bool brute_any = false, brute_all = true;
+                float brute_max = -1.e30f, brute_min = 1.e30f;
+                for (int iy = 0; iy <= 32; ++iy) {
+                    const float pz = lz0 + (lz1 - lz0) * (float(iy) / 32.f);
+                    for (int ix = 0; ix <= 32; ++ix) {
+                        const float px = lx0 + (lx1 - lx0) * (float(ix) / 32.f);
+                        const float qv = acg_svgf::eval_shadow_quad(mx, mz, px - qx, pz - qz, R, L, m2r2);
+                        brute_max = std::max(brute_max, qv);
+                        brute_min = std::min(brute_min, qv);
+                        if (qv >= 0.f) brute_any = true;
+                        else brute_all = false;
+                    }
+                }
+                if (brute_any && !st.out && brute_max > 1.e-5f) {
+                    std::fprintf(stderr, "eval_area_shadow_rect missed penumbra at k=%d (brute_max=%.6g)\n", k, brute_max);
+                    return 1;
+                }
+                if (!brute_all && st.umb && brute_min < -1.e-5f) {
+                    std::fprintf(stderr, "eval_area_shadow_rect false umbra at k=%d (brute_min=%.6g)\n", k, brute_min);
+                    return 1;
+                }
+                // Track edge-only hits (all 4 corners < 0, yet st.out == true).
+                const float c00 = acg_svgf::eval_shadow_quad(mx, mz, lx0 - qx, lz0 - qz, R, L, m2r2);
+                const float c10 = acg_svgf::eval_shadow_quad(mx, mz, lx1 - qx, lz0 - qz, R, L, m2r2);
+                const float c01 = acg_svgf::eval_shadow_quad(mx, mz, lx0 - qx, lz1 - qz, R, L, m2r2);
+                const float c11 = acg_svgf::eval_shadow_quad(mx, mz, lx1 - qx, lz1 - qz, R, L, m2r2);
+                if (st.out && std::max(std::max(c00, c10), std::max(c01, c11)) < 0.f) ++edge_only_hits;
+                if (st.umb) ++umbra_hits;
+                if (st.out && !st.umb) ++penumbra_hits;
+            }
+            if (edge_only_hits < 50 || umbra_hits < 20 || penumbra_hits < 200) {
+                std::fprintf(stderr, "eval_area_shadow_rect coverage too low: edge=%d umb=%d pen=%d\n",
+                             edge_only_hits, umbra_hits, penumbra_hits);
+                return 1;
+            }
+        }
+
+        // (3) dis==0 0-byte identity in svgf.h (both FP32 2D and FP16 separable step_base=3, non-mult-of-4 dims).
+        {
+            const float bdx[16]{}, bdy[16]{};
+            const int sw = 25, sh = 17;
+            const size_t n = size_t(sw) * sh;
+            std::vector<acg_svgf::GBufferPixel> gb(n);
+            for (int y = 0; y < sh; ++y) {
+                for (int x = 0; x < sw; ++x) {
+                    auto& g = gb[size_t(y) * sw + x];
+                    g.ny = 1.f;
+                    g.depth = (y < 9) ? 2.0f : (2.0f + 1.e-4f * float(x));
+                    g.ar = 0.4f; g.ag = 0.6f; g.ab = 0.5f;
+                    g.mesh_id = (y < 9) ? int16_t(0) : int16_t(2);
+                    g.demodulate = 1u;
+                }
+            }
+            std::vector<std::uint8_t> dis_zero(n, 0u);
+            for (int combo = 0; combo < 2; ++combo) {
+                const bool use_w3 = (combo == 1);
+                acg_svgf::FilterState st_null, st_zero;
+                st_null.reset(sw, sh);
+                st_zero.reset(sw, sh);
+                for (int f = 0; f < 4; ++f) {
+                    std::vector<float> rgb0(n * 3);
+                    for (size_t i = 0; i < n; ++i) {
+                        const float v = 0.30f + 0.04f * float((i * 3 + size_t(f) * 11) % 7);
+                        rgb0[3 * i + 0] = v; rgb0[3 * i + 1] = v * 0.9f; rgb0[3 * i + 2] = v * 1.1f;
+                    }
+                    auto rgb1 = rgb0;
+                    const acg_svgf::Options o0{use_w3, use_w3, use_w3 ? 3 : 2, nullptr, 0.05f, nullptr};
+                    const acg_svgf::Options o1{use_w3, use_w3, use_w3 ? 3 : 2, nullptr, 0.05f, dis_zero.data()};
+                    const auto s0 = st_null.process(rgb0.data(), gb.data(), bdx, bdy, 2, 2, 3, o0);
+                    const auto s1 = st_zero.process(rgb1.data(), gb.data(), bdx, bdy, 2, 2, 3, o1);
+                    if (rgb0 != rgb1 || s0.accept_rate != s1.accept_rate || s0.clamp_rate != s1.clamp_rate) {
+                        std::fprintf(stderr, "SVGF disocclude=all-zero deviated from nullptr (combo=%d, f=%d)\n", combo, f);
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        // (4) Asymmetric shadow-wake clamp in svgf.h: LIGHTEN, DARKEN, AMBIG, NEON-vs-scalar parity,
+        //     and static_safe precedence.
+        {
+            const float bdx[16]{}, bdy[16]{};
+            const int sw = 28, sh = 18;
+            const size_t n = size_t(sw) * sh;
+            std::vector<acg_svgf::GBufferPixel> gb(n);
+            for (int y = 0; y < sh; ++y) {
+                for (int x = 0; x < sw; ++x) {
+                    auto& g = gb[size_t(y) * sw + x];
+                    g.ny = 1.f;
+                    g.depth = (y < 9) ? 2.0f : (2.0f + 1.e-4f * float(x)); // top half certified flat (NEON 4-wide), bottom scalar
+                    g.ar = 0.5f; g.ag = 0.5f; g.ab = 0.5f;
+                    g.mesh_id = (y < 9) ? int16_t(0) : int16_t(2);
+                    g.demodulate = 1u;
+                }
+            }
+            // Subtest A: history too dark -> LIGHTEN clamps tightly upward (mu - 0.25*sigma, alpha=0.50),
+            //            while DARKEN keeps lower bound loose (mu - 1.5*sigma, no clamp if within 1.5*sigma).
+            {
+                acg_svgf::FilterState st;
+                st.reset(sw, sh);
+                std::vector<float> rgb(n * 3);
+                // Warmup 8 frames at demodulated value 0.40 (linear = 0.20, albedo = 0.5).
+                for (int f = 0; f < 8; ++f) {
+                    std::fill(rgb.begin(), rgb.end(), 0.20f);
+                    const acg_svgf::Options o{false, false, 2, nullptr, 0.05f, nullptr};
+                    st.process(rgb.data(), gb.data(), bdx, bdy, 2, 0, 3, o);
+                }
+                // Frame 8: build a 3x3 neighborhood with demod mean = 1.00, std_dev = 0.40
+                // (values in 3x3: three 0.60, three 1.00, three 1.40 -> mean=1.00, var=2/3*0.16? No, 6/9*0.16 = 0.10667, sd=0.3266;
+                //  easier: use checkerboard pattern around centers -> exact mean=1.0, sd=sqrt(8/9)*0.5=0.4714).
+                // Wait: set col%3==0 -> 0.50, col%3==1 -> 1.00, col%3==2 -> 1.50 (demod):
+                // In ANY 3x3 window: 3 cols of 0.50, 3 of 1.00, 3 of 1.50 -> exact mean = 1.00, sd = sqrt(1/6) = 0.40825!
+                // Old history = 0.40 = mean - 1.47*sd (INSIDE [mean - 1.5*sd, mean + 1.5*sd] -> normal 1.5s clamp does NOT fire!).
+                // Under LIGHTEN (lower = 1.00 - 0.25*0.40825 = 0.89794): CLAMPS to 0.89794, blends alpha=0.50 -> 0.5*0.89794 + 0.5*cur!
+                // Under DARKEN (lower = 1.00 - 1.5*0.40825 = 0.38763): NO clamp, blends alpha=0.50 with 0.40 -> 0.5*0.40 + 0.5*cur!
+                // Under AMBIG (lower = 1.00 - 1.0*0.40825 = 0.59175): CLAMPS to 0.59175, blends alpha=0.25!
+                for (int y = 0; y < sh; ++y) {
+                    for (int x = 0; x < sw; ++x) {
+                        const float demod = (x % 3 == 0) ? 0.50f : ((x % 3 == 1) ? 1.00f : 1.50f);
+                        const float lin = demod * 0.5f;
+                        const size_t i = size_t(y) * sw + x;
+                        rgb[3 * i + 0] = lin; rgb[3 * i + 1] = lin; rgb[3 * i + 2] = lin;
+                    }
+                }
+                std::vector<std::uint8_t> dis(n, 0u);
+                std::vector<std::uint8_t> ssafe(n, 0u);
+                // Pick x = 4, 7, 10, 13, 16 (all have x%3 == 1 => cur demod == 1.00!) on BOTH y=4 (flat NEON) and y=13 (non-flat scalar).
+                for (int y : {4, 13}) {
+                    dis[size_t(y) * sw + 4]  = 0u; // baseline (unclamped, alpha=0.20)
+                    dis[size_t(y) * sw + 7]  = acg_svgf::kDisWakeArea | acg_svgf::kDisLighten;
+                    dis[size_t(y) * sw + 10] = acg_svgf::kDisWakeArea | acg_svgf::kDisDarken;
+                    dis[size_t(y) * sw + 13] = acg_svgf::kDisWakeArea | acg_svgf::kDisLighten | acg_svgf::kDisDarken;
+                    dis[size_t(y) * sw + 16] = acg_svgf::kDisWakeArea | acg_svgf::kDisLighten;
+                    ssafe[size_t(y) * sw + 16] = 1u; // static_safe takes precedence
+                }
+                const acg_svgf::Options o{false, false, 2, ssafe.data(), 0.05f, dis.data()};
+                st.process(rgb.data(), gb.data(), bdx, bdy, 2, 0, 3, o);
+                const float sd = std::sqrt(1.f / 6.f);
+                const float exp_base = 0.80f * 0.40f + 0.20f * 1.00f;                       // 0.5200
+                const float exp_lgt  = 0.50f * (1.00f - 0.25f * sd) + 0.50f * 1.00f;        // ~0.9490
+                const float exp_drk  = 0.50f * 0.40f + 0.50f * 1.00f;                       // 0.7000 (not clamped on lower!)
+                const float exp_amb  = 0.75f * (1.00f - 1.00f * sd) + 0.25f * 1.00f;        // ~0.6938
+                const float exp_ss   = (1.f - 1.f / 9.f) * 0.40f + (1.f / 9.f) * 1.00f;     // static_safe (len=9)
+                for (int y : {4, 13}) {
+                    const float r_base = st.prev_history()[size_t(y) * sw + 4].r;
+                    const float r_lgt  = st.prev_history()[size_t(y) * sw + 7].r;
+                    const float r_drk  = st.prev_history()[size_t(y) * sw + 10].r;
+                    const float r_amb  = st.prev_history()[size_t(y) * sw + 13].r;
+                    const float r_ss   = st.prev_history()[size_t(y) * sw + 16].r;
+                    const float l_lgt  = st.prev_history_len(size_t(y) * sw + 7);
+                    const float l_amb  = st.prev_history_len(size_t(y) * sw + 13);
+                    const float l_ss   = st.prev_history_len(size_t(y) * sw + 16);
+                    if (std::fabs(r_base - exp_base) > 1.e-4f ||
+                        std::fabs(r_lgt  - exp_lgt)  > 1.e-4f ||
+                        std::fabs(r_drk  - exp_drk)  > 1.e-4f ||
+                        std::fabs(r_amb  - exp_amb)  > 1.e-4f ||
+                        std::fabs(r_ss   - exp_ss)   > 1.e-4f ||
+                        l_lgt != 4.f || l_amb != 4.f || l_ss != 9.f) {
+                        std::fprintf(stderr, "SVGF asymmetric LIGHTEN test failed (y=%d): base=%.4f(%.4f) lgt=%.4f(%.4f) drk=%.4f(%.4f) amb=%.4f(%.4f) ss=%.4f(%.4f)\n",
+                                     y, r_base, exp_base, r_lgt, exp_lgt, r_drk, exp_drk, r_amb, exp_amb, r_ss, exp_ss);
+                        return 1;
+                    }
+                }
+                // Direct NEON (y=4) vs scalar (y=13) parity check.
+                for (int x : {4, 7, 10, 13, 16}) {
+                    const auto& h_neon = st.prev_history()[size_t(4) * sw + x];
+                    const auto& h_scal = st.prev_history()[size_t(13) * sw + x];
+                    if (std::fabs(h_neon.r - h_scal.r) > 1.e-5f || h_neon.history_len != h_scal.history_len) {
+                        std::fprintf(stderr, "SVGF asymmetric wake NEON-vs-scalar mismatch at x=%d\n", x);
+                        return 1;
+                    }
+                }
+            }
+            // Subtest B: history too bright (demod 1.60 vs mean 1.00, sd 0.40825 -> +1.47*sd) -> DARKEN clamps tightly downward,
+            //            while LIGHTEN keeps upper bound loose (1.5*sd -> not clamped).
+            {
+                acg_svgf::FilterState st;
+                st.reset(sw, sh);
+                std::vector<float> rgb(n * 3);
+                for (int f = 0; f < 8; ++f) {
+                    std::fill(rgb.begin(), rgb.end(), 0.80f); // demod 1.60
+                    const acg_svgf::Options o{false, false, 2, nullptr, 0.05f, nullptr};
+                    st.process(rgb.data(), gb.data(), bdx, bdy, 2, 0, 3, o);
+                }
+                for (int y = 0; y < sh; ++y) {
+                    for (int x = 0; x < sw; ++x) {
+                        const float demod = (x % 3 == 0) ? 0.50f : ((x % 3 == 1) ? 1.00f : 1.50f);
+                        const float lin = demod * 0.5f;
+                        const size_t i = size_t(y) * sw + x;
+                        rgb[3 * i + 0] = lin; rgb[3 * i + 1] = lin; rgb[3 * i + 2] = lin;
+                    }
+                }
+                std::vector<std::uint8_t> dis(n, 0u);
+                for (int y : {4, 13}) {
+                    dis[size_t(y) * sw + 7]  = acg_svgf::kDisWakeFill | acg_svgf::kDisDarken;
+                    dis[size_t(y) * sw + 10] = acg_svgf::kDisWakeFill | acg_svgf::kDisLighten;
+                }
+                const acg_svgf::Options o{false, false, 2, nullptr, 0.05f, dis.data()};
+                st.process(rgb.data(), gb.data(), bdx, bdy, 2, 0, 3, o);
+                const float sd = std::sqrt(1.f / 6.f);
+                const float exp_drk = 0.50f * (1.00f + 0.25f * sd) + 0.50f * 1.00f; // tightly clamped downward!
+                const float exp_lgt = 0.50f * 1.60f + 0.50f * 1.00f;                // upper bound loose (1.5*sd -> not clamped)
+                for (int y : {4, 13}) {
+                    const float r_drk = st.prev_history()[size_t(y) * sw + 7].r;
+                    const float r_lgt = st.prev_history()[size_t(y) * sw + 10].r;
+                    if (std::fabs(r_drk - exp_drk) > 1.e-4f || std::fabs(r_lgt - exp_lgt) > 1.e-4f) {
+                        std::fprintf(stderr, "SVGF asymmetric DARKEN test failed (y=%d): drk=%.4f(%.4f) lgt=%.4f(%.4f)\n",
+                                     y, r_drk, exp_drk, r_lgt, exp_lgt);
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        // (5) prev_mesh != curr_mesh exactness for sparse disocclude_restore_rects + disocclude_classify_rects
+        //     under heavy 2-way/3-way overlapping ball rects, glass halo, edge clipping, and sparse clear.
+        {
+            const int sw = 67, sh = 43;
+            const size_t n = size_t(sw) * sh;
+            std::vector<acg_svgf::GBufferPixel> static_gb(n), gbuf(n), prev_oracle(n);
+            for (size_t i = 0; i < n; ++i) {
+                static_gb[i].mesh_id = (i % 7 == 0) ? int16_t(2) : int16_t(0);
+                static_gb[i].depth = 2.0f;
+            }
+            gbuf = static_gb;
+            std::vector<std::uint8_t> dis(n, 0u);
+            acg_svgf::BallStampRect prev_rects[16]{};
+            acg_svgf::DisoccludeDirtyRects dirty{};
+            Rng trng{0x55a1c9e3u};
+            int cx_b[16], cy_b[16];
+            for (int s = 0; s < 16; ++s) {
+                cx_b[s] = 10 + (s % 4) * 14;
+                cy_b[s] = 8 + (s / 4) * 9;
+            }
+            for (int f = 0; f < 6; ++f) {
+                prev_oracle = gbuf;
+                acg_svgf::BallStampRect old_rects[16];
+                std::memcpy(old_rects, prev_rects, sizeof(old_rects));
+                if (f > 0) {
+                    dirty.clear_mask(dis.data(), sw);
+                    dirty.count = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        if (dis[i] != 0u) {
+                            std::fprintf(stderr, "DisoccludeDirtyRects::clear_mask left stale byte at f=%d i=%zu\n", f, i);
+                            return 1;
+                        }
+                    }
+                    acg_svgf::disocclude_restore_rects(gbuf.data(), static_gb.data(), sw, prev_rects, dis.data());
+                }
+                // Move balls (force overlaps: ball 0 onto ball 1's old spot, ball 2 stationary overlapped by ball 3, ball 15 clipped at edge).
+                if (f > 0) {
+                    cx_b[0] = cx_b[1]; cy_b[0] = cy_b[1];
+                    cx_b[1] = std::min(sw - 3, cx_b[1] + 5);
+                    cx_b[3] = cx_b[2] + (f % 2 == 0 ? 1 : -1); cy_b[3] = cy_b[2];
+                    cx_b[15] = sw - 1; cy_b[15] = sh - 1;
+                    for (int s = 4; s < 15; ++s) {
+                        cx_b[s] = std::clamp(cx_b[s] + int(trng.next() * 7.f) - 3, 1, sw - 2);
+                        cy_b[s] = std::clamp(cy_b[s] + int(trng.next() * 7.f) - 3, 1, sh - 2);
+                    }
+                }
+                // Stamp synthetic ball discs + glass halo on slots 6 and 9.
+                for (int s = 0; s < 16; ++s) {
+                    const int r = 4;
+                    const int x0 = std::max(0, cx_b[s] - r - 1), x1 = std::min(sw - 1, cx_b[s] + r + 1);
+                    const int y0 = std::max(0, cy_b[s] - r - 1), y1 = std::min(sh - 1, cy_b[s] + r + 1);
+                    prev_rects[s] = {x0, x1, y0, y1};
+                    for (int y = y0; y <= y1; ++y) {
+                        for (int x = x0; x <= x1; ++x) {
+                            const int dx = x - cx_b[s], dy = y - cy_b[s];
+                            if (dx * dx + dy * dy <= r * r) {
+                                auto& gp = gbuf[size_t(y) * sw + x];
+                                gp.mesh_id = int16_t(100 + s);
+                                gp.is_glass = (s == 6 || s == 9) ? 1u : 0u;
+                            }
+                        }
+                    }
+                    if (s == 6 || s == 9) {
+                        const int hx0 = std::max(0, cx_b[s] - r - 2), hx1 = std::min(sw - 1, cx_b[s] + r + 2);
+                        const int hy0 = std::max(0, cy_b[s] - r - 2), hy1 = std::min(sh - 1, cy_b[s] + r + 2);
+                        prev_rects[s] = {std::min(x0, hx0), std::max(x1, hx1), std::min(y0, hy0), std::max(y1, hy1)};
+                        for (int y = hy0; y <= hy1; ++y)
+                            for (int x = hx0; x <= hx1; ++x)
+                                if ((x - cx_b[s]) * (x - cx_b[s]) + (y - cy_b[s]) * (y - cy_b[s]) <= (r + 2) * (r + 2))
+                                    gbuf[size_t(y) * sw + x].is_glass = 1u;
+                    }
+                }
+                if (f > 0) {
+                    const size_t got_uncov = acg_svgf::disocclude_classify_rects(
+                        gbuf.data(), sw, old_rects, prev_rects, dis.data(), &dirty);
+                    size_t exp_uncov = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        const int pm = prev_oracle[i].mesh_id;
+                        const int cm = gbuf[i].mesh_id;
+                        std::uint8_t exp = 0u;
+                        if (pm >= 100 && cm < 100) {
+                            exp = acg_svgf::kDisGeoUncover;
+                            if (!gbuf[i].is_glass) ++exp_uncov;
+                        } else if (cm >= 100 && pm != cm) {
+                            exp = acg_svgf::kDisGeoChange;
+                        }
+                        if (dis[i] != exp) {
+                            std::fprintf(stderr, "Geo disocclusion mismatch at f=%d i=%zu (pm=%d cm=%d): got=0x%02x exp=0x%02x\n",
+                                         f, i, pm, cm, unsigned(dis[i]), unsigned(exp));
+                            return 1;
+                        }
+                    }
+                    if (got_uncov != exp_uncov) {
+                        std::fprintf(stderr, "Geo uncover count mismatch at f=%d: got=%zu exp=%zu\n", f, got_uncov, exp_uncov);
+                        return 1;
+                    }
+                    // Also test wake dirty-rect clearing by injecting wake bits in a rect and pushing it.
+                    const acg_svgf::BallStampRect wrc{5, 25, 4, 20};
+                    dirty.push(wrc);
+                    for (int y = wrc.y0; y <= wrc.y1; ++y)
+                        for (int x = wrc.x0; x <= wrc.x1; ++x)
+                            dis[size_t(y) * sw + x] |= acg_svgf::kDisWakeArea | acg_svgf::kDisLighten;
+                }
+            }
+        }
+
+        // (6) Deterministic <= 0.03*W*H budget cap stepping.
+        {
+            const size_t N720 = 1280u * 720u; // cap = 27648
+            const auto b_off  = acg_svgf::compute_disocclude_budget(0, 2, N720, 2600, 14500);
+            const auto b_norm = acg_svgf::compute_disocclude_budget(2, 2, N720, 2600, 14500);
+            const auto b_step = acg_svgf::compute_disocclude_budget(2, 2, N720, 4000, 18000);
+            const auto b_busy = acg_svgf::compute_disocclude_budget(2, 2, N720, 10000, 25000);
+            const auto b_huge = acg_svgf::compute_disocclude_budget(2, 2, N720, 100000, 100000);
+            if (b_off.uncover_spp != 0 || b_off.wake_spp != 0 ||
+                b_norm.uncover_spp != 4 || b_norm.wake_spp != 2 ||
+                b_step.uncover_spp != 3 || b_step.wake_spp != 2 ||
+                b_busy.uncover_spp != 3 || b_busy.wake_spp != 0 ||
+                b_huge.uncover_spp != 0 || b_huge.wake_spp != 0) {
+                std::fprintf(stderr, "Disocclude budget cap stepping unexpected: norm=(%d,%d) step=(%d,%d) busy=(%d,%d) huge=(%d,%d)\n",
+                             b_norm.uncover_spp, b_norm.wake_spp, b_step.uncover_spp, b_step.wake_spp,
+                             b_busy.uncover_spp, b_busy.wake_spp, b_huge.uncover_spp, b_huge.wake_spp);
+                return 1;
+            }
+        }
+    }
+    std::puts("Zero-lag disocclusion, closed-form shadow-wake quadratic, and asymmetric SVGF clamp passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
     std::puts("Inline binary32 Cody-Waite sincos passed.");
