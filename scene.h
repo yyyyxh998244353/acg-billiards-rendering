@@ -644,6 +644,89 @@ static constexpr OrderedTree wide_interior=promote_children(interior_tree);
 static constexpr auto packed_interior=pack_tree<wide_interior.size>(wide_interior.n);
 static constexpr OrderedTree wide_table=promote_children(host_table_tree);
 static constexpr auto packed_table=pack_tree<wide_table.size>(wide_table.n);
+#if !defined(ACG_NO_FAST_HOTPATH)
+// Shape-grouped 4-wide NEON table filter (Slate -> 4 Rails -> 6 Cushions -> 6 Wells)
+// with compile-time shared-Y-interval certification and prim_idx tie-breaking.
+struct alignas(16) PackedTable4 {
+    int slate_idx = -1;
+    int rail_count = 0, cushion_count = 0, well_count = 0;
+    uint32_t rail_mask = 0, cushion_mask = 0, well_mask = 0;
+    bool valid = false;
+    float rail_ay = 0.f, rail_by = 0.f;
+    float cush_ay = 0.f, cush_by = 0.f;
+    float well_ay = 0.f, well_by = 0.f;
+    int rail_idx[4]{};
+    int cushion_idx[8]{};
+    int well_idx[8]{};
+    float rail_ax[4]{}, rail_az[4]{}, rail_bx[4]{}, rail_bz[4]{};
+    float cush_ax[8]{}, cush_az[8]{}, cush_bx[8]{}, cush_bz[8]{};
+    float well_ax[8]{}, well_az[8]{}, well_bx[8]{}, well_bz[8]{};
+};
+
+constexpr PackedTable4 make_packed_table4(const StaticScene& s) {
+    PackedTable4 t{};
+    for(int i=0;i<s.size;++i) {
+        const Prim& p=s.p[i];
+        if(p.shape==Screen || (p.shape==Block && outside_room(p.box))) continue;
+        if(p.side==2) return {};
+        const Box b=p.box;
+        if(p.shape==BoredBlock) {
+            if(t.slate_idx>=0) return {};
+            t.slate_idx=i;
+        } else if(p.shape==RailX || p.shape==RailZ) {
+            if(t.rail_count>=4) return {};
+            const int k=t.rail_count++;
+            if(k==0) { t.rail_ay=b.a.y; t.rail_by=b.b.y; }
+            else if(b.a.y!=t.rail_ay || b.b.y!=t.rail_by) return {};
+            t.rail_idx[k]=i;
+            t.rail_ax[k]=b.a.x; t.rail_az[k]=b.a.z;
+            t.rail_bx[k]=b.b.x; t.rail_bz[k]=b.b.z;
+        } else if(p.shape==CushionX || p.shape==CushionZ) {
+            if(t.cushion_count>=8) return {};
+            const int k=t.cushion_count++;
+            if(k==0) { t.cush_ay=b.a.y; t.cush_by=b.b.y; }
+            else if(b.a.y!=t.cush_ay || b.b.y!=t.cush_by) return {};
+            t.cushion_idx[k]=i;
+            t.cush_ax[k]=b.a.x; t.cush_az[k]=b.a.z;
+            t.cush_bx[k]=b.b.x; t.cush_bz[k]=b.b.z;
+        } else if(p.shape==Well) {
+            if(t.well_count>=8) return {};
+            const int k=t.well_count++;
+            if(k==0) { t.well_ay=b.a.y; t.well_by=b.b.y; }
+            else if(b.a.y!=t.well_ay || b.b.y!=t.well_by) return {};
+            t.well_idx[k]=i;
+            t.well_ax[k]=b.a.x; t.well_az[k]=b.a.z;
+            t.well_bx[k]=b.b.x; t.well_bz[k]=b.b.z;
+        } else {
+            return {};
+        }
+    }
+    if((t.cushion_count && t.cush_by!=t.rail_by) || (t.well_count && t.well_by!=t.rail_by)) return {};
+    t.rail_mask=t.rail_count?((1u<<t.rail_count)-1u):0u;
+    t.cushion_mask=t.cushion_count?((1u<<t.cushion_count)-1u):0u;
+    t.well_mask=t.well_count?((1u<<t.well_count)-1u):0u;
+    t.valid=(t.slate_idx>=0 && t.rail_count>0);
+    return t;
+}
+
+static constexpr PackedTable4 host_packed_table4=make_packed_table4(host_room);
+
+inline uint32_t slab_mask4_xz(const float* ax,const float* az,
+                              const float* bx,const float* bz,
+                              float32x4_t ox,float32x4_t oz,
+                              float32x4_t ix,float32x4_t iz,
+                              float32x4_t t0v,float32x4_t t1v) {
+    const float32x4_t lx=vmulq_f32(vsubq_f32(vld1q_f32(ax),ox),ix);
+    const float32x4_t hx=vmulq_f32(vsubq_f32(vld1q_f32(bx),ox),ix);
+    const float32x4_t lz=vmulq_f32(vsubq_f32(vld1q_f32(az),oz),iz);
+    const float32x4_t hz=vmulq_f32(vsubq_f32(vld1q_f32(bz),oz),iz);
+    const float32x4_t tmin=vmaxq_f32(t0v,vmaxq_f32(vminq_f32(lx,hx),vminq_f32(lz,hz)));
+    const float32x4_t tmax=vminq_f32(t1v,vminq_f32(vmaxq_f32(lx,hx),vmaxq_f32(lz,hz)));
+    const uint32x4_t hit=vcleq_f32(tmin,tmax);
+    const uint32x4_t bits={1,2,4,8};
+    return vaddvq_u32(vandq_u32(hit,bits));
+}
+#endif
 static constexpr OrderedTree grouped_room=[] {
     Node leaves[host_room.size]{};
     int count=0;
@@ -1161,6 +1244,51 @@ void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h) {
     }
 }
 
+template<bool NeedNormal=true,bool TieRank=false>
+ACG_HD inline void intersect_rail_or_cushion(const Prim &p,Ray r,Vec inv,float t0,Hit &h,
+                                             int rank=0,int* best_rank=nullptr) {
+    const BoxCrossings crossings=box_crossings(p.box,r,inv);
+    if constexpr(TieRank) {
+        if(crossings.exit<crossings.entry || crossings.exit<=t0 || crossings.entry>h.t) return;
+    } else {
+        if(span_rejected(crossings,t0,h.t)) return;
+    }
+    Span s={crossings.entry,crossings.exit,{},{}};
+    if constexpr(NeedNormal) {
+        s.na=box_face<false>(crossings.near,inv);
+        s.nb=box_face<true>(crossings.far,inv);
+    }
+    if(!clip_table_part<NeedNormal>(s,r,p)) return;
+    for(int k=0;k<2;++k) {
+        const float t=k?s.b:s.a;
+        if constexpr(TieRank) {
+            if(t<=t0 || t>h.t || (t==h.t && rank>=*best_rank)) continue;
+        } else {
+            if(t<=t0 || t>=h.t) continue;
+        }
+        if(pocket_cutout(r.o+r.d*t)) continue;
+        record(h,t,NeedNormal?unit(k?s.nb:s.na):Vec{},p.mat,p.shape);
+        if constexpr(TieRank) *best_rank=rank;
+        break;
+    }
+}
+
+template<bool NeedNormal=true>
+ACG_HD inline void intersect_bored_block(const Prim &p,Ray r,Vec inv,float t0,Hit &h) {
+    const Box b=p.box;
+    const BoxCrossings crossings=box_crossings(b,r,inv);
+    if(span_rejected(crossings,t0,h.t)) return;
+    for(int k=0;k<2;++k) {
+        const float t=k?crossings.exit:crossings.entry; if(t<=t0 || t>=h.t) continue;
+        Vec point=r.o+r.d*t;
+        point.y=lo(point.y,b.b.y);
+        if(pocket_cutout(point)) continue;
+        const Vec n=NeedNormal?(k?box_face<true>(crossings.far,inv):box_face<false>(crossings.near,inv)):Vec{};
+        record(h,t,n,p.mat,p.shape);
+        break;
+    }
+}
+
 template<bool NeedNormal=true>
 ACG_HD inline void primitive(const Prim &p,Ray r,Vec inv,float t0,Hit &h) {
     const Box b=p.box;
@@ -1490,6 +1618,61 @@ ACG_HD ACG_NOINLINE void intersect_static_fallback(const StaticScene& s,Ray r,Ve
 template<bool NeedNormal>
 ACG_HD ACG_NOINLINE void intersect_table_static(const StaticScene& s,Ray r,Vec inv,int stage,float t0,
                                                 Hit &h,bool packed_ray) {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    if constexpr(host_packed_table4.valid) {
+        if(packed_ray) {
+            const PackedTable4& pt=host_packed_table4;
+            int best_rank=-1;
+            const float incoming_t=h.t;
+            intersect_bored_block<NeedNormal>(s.p[pt.slate_idx],r,inv,t0,h);
+            if(h.t<incoming_t) best_rank=pt.slate_idx;
+            const float32x4_t ox=vdupq_n_f32(r.o.x), oz=vdupq_n_f32(r.o.z);
+            const float32x4_t ix=vdupq_n_f32(inv.x), iz=vdupq_n_f32(inv.z);
+            const float ty_top=(pt.rail_by-r.o.y)*inv.y;
+            {
+                const float ty0=(pt.rail_ay-r.o.y)*inv.y;
+                const float ya=hi(t0,lo(ty0,ty_top)), yb=lo(h.t,hi(ty0,ty_top));
+                if(ya<=yb) {
+                    uint32_t rm=slab_mask4_xz(pt.rail_ax,pt.rail_az,pt.rail_bx,pt.rail_bz,
+                                              ox,oz,ix,iz,vdupq_n_f32(ya),vdupq_n_f32(yb)) & pt.rail_mask;
+                    for(; rm; rm&=rm-1) {
+                        const int pidx=pt.rail_idx[__builtin_ctz(rm)];
+                        intersect_rail_or_cushion<NeedNormal,true>(s.p[pidx],r,inv,t0,h,pidx,&best_rank);
+                    }
+                }
+            }
+            {
+                const float ty0=(pt.cush_ay-r.o.y)*inv.y;
+                const float ya=hi(t0,lo(ty0,ty_top)), yb=lo(h.t,hi(ty0,ty_top));
+                if(ya<=yb) {
+                    const float32x4_t yav=vdupq_n_f32(ya), ybv=vdupq_n_f32(yb);
+                    uint32_t cm=(slab_mask4_xz(pt.cush_ax,pt.cush_az,pt.cush_bx,pt.cush_bz,ox,oz,ix,iz,yav,ybv) |
+                                (slab_mask4_xz(pt.cush_ax+4,pt.cush_az+4,pt.cush_bx+4,pt.cush_bz+4,ox,oz,ix,iz,yav,ybv)<<4))
+                                & pt.cushion_mask;
+                    for(; cm; cm&=cm-1) {
+                        const int pidx=pt.cushion_idx[__builtin_ctz(cm)];
+                        intersect_rail_or_cushion<NeedNormal,true>(s.p[pidx],r,inv,t0,h,pidx,&best_rank);
+                    }
+                }
+            }
+            {
+                const float ty0=(pt.well_ay-r.o.y)*inv.y;
+                const float ya=hi(t0,lo(ty0,ty_top)), yb=lo(h.t,hi(ty0,ty_top));
+                if(ya<=yb) {
+                    const float32x4_t yav=vdupq_n_f32(ya), ybv=vdupq_n_f32(yb);
+                    uint32_t wm=(slab_mask4_xz(pt.well_ax,pt.well_az,pt.well_bx,pt.well_bz,ox,oz,ix,iz,yav,ybv) |
+                                (slab_mask4_xz(pt.well_ax+4,pt.well_az+4,pt.well_bx+4,pt.well_bz+4,ox,oz,ix,iz,yav,ybv)<<4))
+                                & pt.well_mask;
+                    for(; wm; wm&=wm-1) {
+                        const Prim& wp=s.p[pt.well_idx[__builtin_ctz(wm)]];
+                        intersect_well<NeedNormal>(wp.box,r,inv,t0,h);
+                    }
+                }
+            }
+            return;
+        }
+    } else
+#endif
 #ifdef ACG_PACKED_ROOM
     if(packed_ray) {
         const PackedSlabs slabs{r.o,inv,t0};
@@ -2071,17 +2254,25 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
             const bool cushion=h.mat==CushionCloth;
             const bool end=cushion && h.id==CushionZ;
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
-            const Vec yarn=end?Vec{p.z,p.y,p.x}:p;
-            const Vec yn=end?Vec{h.normal.z,h.normal.y,h.normal.x}:h.normal;
-            constexpr Vec fw={495,240,188}, ff={171,260,-540};
-            const Vec tw=fw-yn*dot(fw,yn), tf=ff-yn*dot(ff,yn);
-            const float bw=texture_band((fabsf(tw.x)+fabsf(tw.y)+fabsf(tw.z))*footprint);
-            const float bf=texture_band((fabsf(tf.x)+fabsf(tf.y)+fabsf(tf.z))*footprint);
-            const SinCos4 sc=fast_sincos_rad_bounded4(float32x4_t{dot(yarn,fw),dot(yarn,ff),12.f*p.z,0.f});
-            const float wh=bw*vgetq_lane_f32(sc.s,0), fh=bf*vgetq_lane_f32(sc.s,1);
-            const Vec wslope=fw*(bw*.00032f*vgetq_lane_f32(sc.c,0))+ff*(bf*.00024f*vgetq_lane_f32(sc.c,1));
-            const Relief weave={.62f*wh+.38f*fh,end?Vec{wslope.z,wslope.y,wslope.x}:wslope};
-            const float nap=.035f*fast_sin_rad_bounded(39.f*p.x+17.f*p.z+.8f*vgetq_lane_f32(sc.s,2));
+            // Bounded Cody-Waite phase range check (|dot(yarn, fw/ff)| <= 16384 for |p| <= 20 m).
+            Relief weave;
+            float nap;
+            if(fabsf(p.x)<=20.f && fabsf(p.y)<=20.f && fabsf(p.z)<=20.f) {
+                const Vec yarn=end?Vec{p.z,p.y,p.x}:p;
+                const Vec yn=end?Vec{h.normal.z,h.normal.y,h.normal.x}:h.normal;
+                constexpr Vec fw={495,240,188}, ff={171,260,-540};
+                const Vec tw=fw-yn*dot(fw,yn), tf=ff-yn*dot(ff,yn);
+                const float bw=texture_band((fabsf(tw.x)+fabsf(tw.y)+fabsf(tw.z))*footprint);
+                const float bf=texture_band((fabsf(tf.x)+fabsf(tf.y)+fabsf(tf.z))*footprint);
+                const SinCos4 sc=fast_sincos_rad_bounded4(float32x4_t{dot(yarn,fw),dot(yarn,ff),12.f*p.z,0.f});
+                const float wh=bw*vgetq_lane_f32(sc.s,0), fh=bf*vgetq_lane_f32(sc.s,1);
+                const Vec wslope=fw*(bw*.00032f*vgetq_lane_f32(sc.c,0))+ff*(bf*.00024f*vgetq_lane_f32(sc.c,1));
+                weave={.62f*wh+.38f*fh,end?Vec{wslope.z,wslope.y,wslope.x}:wslope};
+                nap=.035f*fast_sin_rad_bounded(39.f*p.x+17.f*p.z+.8f*vgetq_lane_f32(sc.s,2));
+            } else {
+                weave=cloth_weave(p,end,footprint,h.normal);
+                nap=.035f*fast_sin_rad(39.f*p.x+17.f*p.z+.8f*fast_sin_rad(12.f*p.z));
+            }
 #else
             const Relief weave=cloth_weave(p,end,footprint,h.normal);
 #if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
@@ -2364,6 +2555,60 @@ ACG_HD ACG_ALWAYS_INLINE float visibility_room_screen(Ray r,Vec inv,float t0,flo
 }
 
 ACG_HD ACG_NOINLINE inline bool any_hit_table_dispatch(const StaticScene& s,Ray r,Vec inv,float limit,bool packed_ray) {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    if constexpr(host_packed_table4.valid) {
+        if(packed_ray) {
+            const PackedTable4& pt=host_packed_table4;
+            Hit h; h.t=limit;
+            intersect_bored_block<false>(s.p[pt.slate_idx],r,inv,eps,h);
+            if(h.t<limit) return true;
+            const float32x4_t ox=vdupq_n_f32(r.o.x), oz=vdupq_n_f32(r.o.z);
+            const float32x4_t ix=vdupq_n_f32(inv.x), iz=vdupq_n_f32(inv.z);
+            const float ty_top=(pt.rail_by-r.o.y)*inv.y;
+            {
+                const float ty0=(pt.rail_ay-r.o.y)*inv.y;
+                const float ya=hi(eps,lo(ty0,ty_top)), yb=lo(limit,hi(ty0,ty_top));
+                if(ya<=yb) {
+                    uint32_t rm=slab_mask4_xz(pt.rail_ax,pt.rail_az,pt.rail_bx,pt.rail_bz,
+                                              ox,oz,ix,iz,vdupq_n_f32(ya),vdupq_n_f32(yb)) & pt.rail_mask;
+                    for(; rm; rm&=rm-1) {
+                        intersect_rail_or_cushion<false>(s.p[pt.rail_idx[__builtin_ctz(rm)]],r,inv,eps,h);
+                        if(h.t<limit) return true;
+                    }
+                }
+            }
+            {
+                const float ty0=(pt.cush_ay-r.o.y)*inv.y;
+                const float ya=hi(eps,lo(ty0,ty_top)), yb=lo(limit,hi(ty0,ty_top));
+                if(ya<=yb) {
+                    const float32x4_t yav=vdupq_n_f32(ya), ybv=vdupq_n_f32(yb);
+                    uint32_t cm=(slab_mask4_xz(pt.cush_ax,pt.cush_az,pt.cush_bx,pt.cush_bz,ox,oz,ix,iz,yav,ybv) |
+                                (slab_mask4_xz(pt.cush_ax+4,pt.cush_az+4,pt.cush_bx+4,pt.cush_bz+4,ox,oz,ix,iz,yav,ybv)<<4))
+                                & pt.cushion_mask;
+                    for(; cm; cm&=cm-1) {
+                        intersect_rail_or_cushion<false>(s.p[pt.cushion_idx[__builtin_ctz(cm)]],r,inv,eps,h);
+                        if(h.t<limit) return true;
+                    }
+                }
+            }
+            {
+                const float ty0=(pt.well_ay-r.o.y)*inv.y;
+                const float ya=hi(eps,lo(ty0,ty_top)), yb=lo(limit,hi(ty0,ty_top));
+                if(ya<=yb) {
+                    const float32x4_t yav=vdupq_n_f32(ya), ybv=vdupq_n_f32(yb);
+                    uint32_t wm=(slab_mask4_xz(pt.well_ax,pt.well_az,pt.well_bx,pt.well_bz,ox,oz,ix,iz,yav,ybv) |
+                                (slab_mask4_xz(pt.well_ax+4,pt.well_az+4,pt.well_bx+4,pt.well_bz+4,ox,oz,ix,iz,yav,ybv)<<4))
+                                & pt.well_mask;
+                    for(; wm; wm&=wm-1) {
+                        intersect_well<false>(s.p[pt.well_idx[__builtin_ctz(wm)]].box,r,inv,eps,h);
+                        if(h.t<limit) return true;
+                    }
+                }
+            }
+            return false;
+        }
+    } else
+#endif
 #ifdef ACG_PACKED_ROOM
     if(packed_ray) {
         const PackedSlabs slabs{r.o,inv,eps};
@@ -2476,6 +2721,8 @@ constexpr float shadow_column_margin=.001f;
 constexpr bool shadow_column_clear=clear_slate_column(point_light_position.y+shadow_column_margin);
 #endif
 
+// Fast zero-sqrt conservative check for stage-2 fill-light occlusion by the overhead area lamp.
+// Assumes room-scale coordinates (|org|, |source| <= 16 m); inset of 1 mm covers float32 rounding.
 ACG_HD inline bool occluded_by_lamp_fast(Vec org,Vec source) {
     if(!(source.y>light_y+4.f*eps && org.y<light_y-2.f*eps)) return false;
     const float dy=source.y-org.y;

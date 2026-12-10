@@ -89,7 +89,7 @@ int main() {
 #endif
     }
 #endif
-#if defined(ACG_BSDF_LUT) || defined(ACG_LENS_RADIAL) || (defined(ACG_LENS_LUT) && !defined(ACG_PINHOLE))
+#if defined(ACG_BSDF_LUT) || defined(ACG_LENS_RADIAL) || !defined(ACG_NO_FAST_HOTPATH) || (defined(ACG_LENS_LUT) && !defined(ACG_PINHOLE))
     {
         for(int stage:{1,2}) for(unsigned i=0;i<64;++i) {
             constexpr int x=177,y=106,w=384,h=216;
@@ -1442,7 +1442,7 @@ int main() {
             const Vec n=unit(n_raw);
             const BrdfView view=prepare_brdf_view(m,n,wo);
             constexpr int N=32768;
-            double sum_ref=0, sum_ana=0, sq_diff=0, sq_ref=0, sq_ana=0;
+            double sum_ref=0, sum_ana=0, sq_diff=0;
             for(int k=0;k<N;++k) {
                 Rng rng={hash32(uint32_t(k)+0x51a7c3d9u)};
                 const float u=rng.next(), v=rng.next();
@@ -1454,7 +1454,6 @@ int main() {
                     return 1;
                 }
                 sum_ref+=ref.y; sum_ana+=ana.y;
-                sq_ref+=double(ref.y)*ref.y; sq_ana+=double(ana.y)*ana.y;
                 const double d=double(ana.y)-double(ref.y);
                 sq_diff+=d*d;
             }
@@ -1984,6 +1983,40 @@ int main() {
                                  st_m5.accept_rate, st_m5.clamp_rate, im5[t_idx]);
                     return 1;
                 }
+                // Verify kernel=5 levels=1 (Radius=2, FuseRemod=true) and tiny dimensions (3x3, 5x5)
+                // plus uniform demodulate=1 vs demodulate=0 vst3q_f32 paths and levels=1 unremodulated history.
+                for(int dim:{3,5,12}) {
+                    for(int ksz:{3,5}) {
+                        for(std::uint8_t dm:{std::uint8_t(0),std::uint8_t(1)}) {
+                            std::vector<acg_svgf::GBufferPixel> gd(size_t(dim)*dim);
+                            std::vector<float> id(size_t(dim)*dim*3, 0.4f);
+                            for(auto& gp:gd) {
+                                gp.mesh_id=0; gp.ny=1.f; gp.depth=1.5f;
+                                gp.ar=0.5f; gp.ag=0.25f; gp.ab=0.8f; gp.demodulate=dm;
+                            }
+                            acg_svgf::FilterState sd;
+                            sd.reset(dim,dim);
+                            sd.process(id.data(), gd.data(), zero_d, zero_d, 2, 1, ksz);
+                            const size_t ci=(size_t(dim/2)*dim+dim/2)*3;
+                            if(!(std::fabs(id[ci+0]-0.4f)<1e-3f && std::fabs(id[ci+1]-0.4f)<1e-3f &&
+                                 std::fabs(id[ci+2]-0.4f)<1e-3f)) {
+                                std::fprintf(stderr,"SVGF FuseRemod constant-field drift (dim=%d k=%d dm=%d): %.5f %.5f %.5f\n",
+                                             dim,ksz,int(dm),id[ci+0],id[ci+1],id[ci+2]);
+                                return 1;
+                            }
+                            // Frame 2 must receive unremodulated history from frame 1 (levels=1 write_history)
+                            // so a constant 0.4f field stays 0.4f without double-albedo scaling.
+                            std::fill(id.begin(), id.end(), 0.4f);
+                            sd.process(id.data(), gd.data(), zero_d, zero_d, 2, 1, ksz);
+                            if(!(std::fabs(id[ci+0]-0.4f)<1e-3f && std::fabs(id[ci+1]-0.4f)<1e-3f &&
+                                 std::fabs(id[ci+2]-0.4f)<1e-3f)) {
+                                std::fprintf(stderr,"SVGF levels=1 write_history double-remod drift (dim=%d k=%d dm=%d): %.5f\n",
+                                             dim,ksz,int(dm),id[ci+0]);
+                                return 1;
+                            }
+                        }
+                    }
+                }
             }
         }
         // Verify intersect_primary_static + screen-AABB ball stamping matches intersect_primary
@@ -2255,12 +2288,13 @@ int main() {
                 mc_balls.c[3],                                                          // glossy ball
                 mc_balls.c[glass_ball_slot]+Vec{0.55f*radius,0.f,0.35f*radius},         // off-center glass refraction
             };
-            const PathControl ctrls[3]={{1,2},{0,2},{1,1}};
-            const bool use_hybrid[3]={false,true,false};
+            const PathControl ctrls[4]={{1,2},{0,2},{1,1},{0,2}};
+            const AnalyticMode modes[4]={AnalyticMode::Off,AnalyticMode::Hybrid,AnalyticMode::Off,AnalyticMode::Penumbra};
             constexpr int N_mc=16384;
-            for(int ci=0;ci<3;++ci) {
+            for(int ci=0;ci<4;++ci) {
                 PenumbraHint ph{};
-                if(use_hybrid[ci]) ph.mode=AnalyticMode::Hybrid;
+                ph.mode=modes[ci];
+                const bool use_an=(modes[ci]!=AnalyticMode::Off);
                 for(int ti=0;ti<3;++ti) {
                     const Vec pt=targets[ti];
                     const float sx=pt.x;
@@ -2273,7 +2307,7 @@ int main() {
                         const Vec c0=trace_felt_pass<FeltPass::Full,2>(
                             r,mc_balls,2,0.f,r0,false,-1.f,{},mc_fp,{},{},{},{3,0});
                         const Vec c1=trace_felt_pass<FeltPass::Full,2>(
-                            r,mc_balls,2,0.f,r1,use_hybrid[ci],-1.f,{},mc_fp,{},ph,{},ctrls[ci]);
+                            r,mc_balls,2,0.f,r1,use_an,-1.f,{},mc_fp,{},ph,{},ctrls[ci]);
                         const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
                         for(int ch=0;ch<3;++ch) {
                             sum_base[ch]+=a0[ch]; sq_base[ch]+=double(a0[ch])*a0[ch];
@@ -2367,6 +2401,101 @@ int main() {
                 const bool u2=(c_fast[ci].static_clear && c_fast[ci].blocker_mask==0 && c_fast[ci].contact_mask==0);
                 if(u1!=u2) {
                     std::fprintf(stderr,"update_penumbra_balls fast vs full unoccluded mismatch at cell %zu\n",ci);
+                    return 1;
+                }
+            }
+            // Verify AnalyticMode::Off with certified unoccluded PenumbraHint matches unhinted lighting() bit-exactly
+            // even under steep relief normal (n.y < 0.7).
+            PenumbraGridView gv{c_fast.data(),gx,gy,cell_px,AnalyticMode::Off};
+            for(int y=0;y<ph;y+=11) for(int x=0;x<pw;x+=17) {
+                const PenumbraHint phint=lookup_penumbra_hint(gv,x,y);
+                if(!(phint.certified_cell && phint.blocker_mask==0 && phint.contact_mask==0)) continue;
+                const Ray cam=camera_guide(camera_plane(x+0.5f,y+0.5f,pw,ph,ppitch),2);
+                const Vec p=camera_receiver(cam);
+                if(!(p.x>=phint.rx0 && p.x<=phint.rx1 && p.z>=phint.rz0 && p.z<=phint.rz1)) continue;
+                const Hit hh{1.2f,{0,1,0},Felt,BoredBlock};
+                const Material m={{0.03f,0.24f,0.14f},grey(0.022f),0.78f};
+                const Vec wo=-cam.d, org=p+Vec{0,eps,0};
+                for(const Vec n_raw:std::array<Vec,2>{{{0,1,0},{0.75f,0.60f,0.28f}}}) {
+                    const Vec n=unit(n_raw);
+                    const BrdfView vw=prepare_brdf_view(m,n,wo);
+                    Rng ra{hash32(uint32_t(y*pw+x)+91u)}, rb=ra;
+                    const Vec ca=lighting(p,n,wo,m,vw,balls,2,ra,hh,{0,1,0},org,false,-1.f,true,{},phint);
+                    const Vec cb=lighting(p,n,wo,m,vw,balls,2,rb,hh,{0,1,0},org,false,-1.f,true,{},{});
+                    if(ca.x!=cb.x || ca.y!=cb.y || ca.z!=cb.z || ra.s!=rb.s) {
+                        std::fprintf(stderr,"AnalyticMode::Off unoccluded PenumbraHint parity failed at (%d,%d)\n",x,y);
+                        return 1;
+                    }
+                }
+            }
+        }
+        // Targeted 1 mm lamp-rim fuzzing for occluded_by_lamp_fast (zero false positives) and
+        // PackedTable4 vs table_bvh() brute-force oracle on featherstrip seams, miters, and pocket mouths.
+        {
+            const StaticScene& sc=room();
+            const OrderedTree& tt=table_bvh();
+            // 1. 2000 lamp-rim rays within +/-2 mm of all 4 lamp edges
+            for(int i=0;i<2000;++i) {
+                const int edge=i&3;
+                const float jitter=lerpf(-0.002f,0.002f,rng.next());
+                const float along=lerpf(-1.05f,1.05f,rng.next());
+                const Vec rim=(edge==0)?Vec{-light_hx+jitter,light_y,light_z+along*light_hz}
+                             :(edge==1)?Vec{ light_hx+jitter,light_y,light_z+along*light_hz}
+                             :(edge==2)?Vec{along*light_hx,light_y,light_z-light_hz+jitter}
+                                       :Vec{along*light_hx,light_y,light_z+light_hz+jitter};
+                const float scale=lerpf(0.2f,6.5f,rng.next());
+                const Vec org=point_light_position+(rim-point_light_position)*scale;
+                if(!inside_room_point(org)) continue;
+                if(occluded_by_lamp_fast(org,point_light_position)) {
+                    const float vr=brute_visibility(org,point_light_position,2);
+                    if(vr!=0.f) {
+                        std::fprintf(stderr,"occluded_by_lamp_fast rim false positive at i=%d vr=%.6f\n",i,vr);
+                        return 1;
+                    }
+                }
+            }
+            // 2. 4000 targeted table rays aimed at rails, featherstrip seams, corner miters, and pocket mouths.
+            for(int i=0;i<4000;++i) {
+                Vec aim{};
+                const int mode=i%4;
+                if(mode==0) { // featherstrip seam (exact Cushion/Rail tie at y=rail_top)
+                    const float s=(i&4)?1.f:-1.f;
+                    if(i&8) aim={lerpf(-1.2f,1.2f,rng.next()),rail_top,s*(table_nose_z+featherstrip+lerpf(-0.002f,0.002f,rng.next()))};
+                    else    aim={s*(table_nose_x+featherstrip+lerpf(-0.002f,0.002f,rng.next())),rail_top,lerpf(-0.6f,0.6f,rng.next())};
+                } else if(mode==1) { // corner miter & rail bevels
+                    const float sx=(i&4)?1.f:-1.f, sz=(i&8)?1.f:-1.f;
+                    aim={sx*(rail_x+lerpf(-0.09f,0.09f,rng.next())),lerpf(0.f,rail_top,rng.next()),sz*(rail_z+lerpf(-0.09f,0.09f,rng.next()))};
+                } else if(mode==2) { // all 6 pocket mouths & interior tapers
+                    const int col=(i/4)%3-1;
+                    const float sz=(i&16)?1.f:-1.f;
+                    aim={col*pocket_x+lerpf(-pocket_bound,pocket_bound,rng.next()),
+                         lerpf(pocket_floor_y,pocket_top,rng.next()),
+                         sz*(col?pocket_z:side_pocket_z)+lerpf(-pocket_bound,pocket_bound,rng.next())};
+                } else { // random table bounding box target
+                    aim={lerpf(-1.46f,1.46f,rng.next()),lerpf(-0.16f,0.05f,rng.next()),lerpf(-0.83f,0.83f,rng.next())};
+                }
+                const Vec org={lerpf(-2.0f,2.0f,rng.next()),
+                               (i%5==0)?lerpf(-0.5f,0.04f,rng.next()):lerpf(0.05f,1.4f,rng.next()),
+                               lerpf(-1.5f,1.5f,rng.next())};
+                const Vec dir=unit(aim-org);
+                const Ray r={org,dir};
+                const Vec inv=invdir(dir);
+                Hit h_fast{}, h_ref{};
+                h_fast.t=h_ref.t=far_t;
+                intersect_table_static<true>(sc,r,inv,2,eps,h_fast,true);
+                intersect_static<true>(sc.p,tt.n,tt.size,r,inv,2,eps,h_ref,ScalarSlabs{r,inv,eps});
+                if(h_fast.t!=h_ref.t || (h_fast.t<far_t && (h_fast.mat!=h_ref.mat || h_fast.id!=h_ref.id ||
+                   h_fast.normal.x!=h_ref.normal.x || h_fast.normal.y!=h_ref.normal.y || h_fast.normal.z!=h_ref.normal.z))) {
+                    std::fprintf(stderr,"PackedTable4 closest-hit mismatch at i=%d mode=%d t=%.8f/%.8f mat=%d/%d\n",
+                                 i,mode,h_fast.t,h_ref.t,int(h_fast.mat),int(h_ref.mat));
+                    return 1;
+                }
+                const float lim=lerpf(0.05f,2.5f,rng.next());
+                const bool a_fast=any_hit_table_dispatch(sc,r,inv,lim,true);
+                const bool a_ref=any_hit_table_static(sc.p,tt.n,tt.size,r,inv,eps,lim,ScalarSlabs{r,inv,eps});
+                if(a_fast!=a_ref) {
+                    std::fprintf(stderr,"PackedTable4 any-hit mismatch at i=%d mode=%d fast=%d ref=%d\n",
+                                 i,mode,int(a_fast),int(a_ref));
                     return 1;
                 }
             }
