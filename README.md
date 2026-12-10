@@ -172,6 +172,6 @@ ffmpeg -v error -xerror -nostdin -i outputs/break-hevc444-encode.mp4 \
 - 两帧同场景对照中，48 spp 相比 24 spp 的全图 sRGB RMSE 约低 **21%**，参考为独立随机种子的 128 spp 图像；试过的轻量双边滤波使全图误差略升，未用于成片。
 - 在较早的 H100 高采样对照中，逐帧重建球体 BVH 比线扫的配对整帧耗时低约 **9–12%**（1080p、8 spp），两种方法的对照帧逐字节一致。这个对照与成片使用的是不同版本。
 
-详见 [H100 实验与成片记录](.agents/docs/h100-hybrid-sampling.md)、[早期基线](EXPERIMENTS.md) 和 [项目设计计划](PLAN.md)。实验记录中的 `outputs/` 是本地生成目录，不随仓库分发。
+详见 [中期蓝图算法优化与消融报告](.agents/docs/blueprint-optimizations.md)、[H100 实验与成片记录](.agents/docs/h100-hybrid-sampling.md)、[早期基线](EXPERIMENTS.md) 和 [项目设计计划](PLAN.md)。实验记录中的 `outputs/` 是本地生成目录，不随仓库分发。
 
 本仓库公开供查看，未附带开源许可证。

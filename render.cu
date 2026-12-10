@@ -554,8 +554,9 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
             temporal_access = {temporal_pixel_vis + static_cast<size_t>(s),
                                temporal_state, temporal_cell, temporal_hits, temporal_misses, temporal_stores};
         }
+        const bool use_analytic=(FixedAnalytic==0)?false:(sampling.penumbra.mode!=AnalyticMode::Off);
         const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
-            ray,balls[pose],stage,0.f,rng,FixedAnalytic==0?false:analytic_shadow,cached,{},footprint,light,penumbra_hint,temporal_access);
+            ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,temporal_access);
         r += v.x; g += v.y; b += v.z;
     }
     const float inv = 1.0f / spp;
@@ -597,7 +598,7 @@ __global__ void pilot_pixel_stats(float2* out_stats,size_t count,int w,int h,flo
             const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sampling.primary_sobol};
             const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
             const Vec v=trace_felt_pass<FeltPass::Full,2>(
-                ray,device_balls[0],stage,0.f,rng,analytic_shadow,cache?cache[i]:-1.f,{},footprint,light,penumbra_hint);
+                ray,device_balls[0],stage,0.f,rng,sampling.penumbra.mode!=AnalyticMode::Off,cache?cache[i]:-1.f,{},footprint,light,penumbra_hint);
             const float dr=cuda_linear_to_display_unit(v.x);
             const float dg=cuda_linear_to_display_unit(v.y);
             const float db=cuda_linear_to_display_unit(v.z);
@@ -998,8 +999,8 @@ int main(int argc, char** argv) try {
         if(spp<=adaptive_pilot_spp)
             throw std::runtime_error("ACG_ADAPTIVE_MODE requires spp > ACG_ADAPTIVE_PILOT_SPP");
         if(sampling.local_spp || sampling.background_spp || sampling.glass_spp || sampling.bed_spp ||
-           sampling.rail_spp || filter_preview || std::getenv("ACG_FELT_CACHE"))
-            throw std::runtime_error("ACG_ADAPTIVE_MODE cannot be combined with static region budgets or felt cache");
+           sampling.rail_spp || sampling.rail_sobol || filter_preview || std::getenv("ACG_FELT_CACHE"))
+            throw std::runtime_error("ACG_ADAPTIVE_MODE cannot be combined with static region budgets, rail Sobol, or felt cache");
     }
     const int adaptive_tx=(w+adaptive_tile_px-1)/adaptive_tile_px;
     const int adaptive_ty=(h+adaptive_tile_px-1)/adaptive_tile_px;
@@ -1019,6 +1020,9 @@ int main(int argc, char** argv) try {
     if(temporal_window>1) {
         if(stage!=2 || poses!=1 || std::getenv("ACG_FELT_CACHE"))
             throw std::runtime_error("ACG_TEMPORAL_SHADOW_WINDOW requires single-pose stage 2 and no felt cache");
+        if(sampling.local_sobol || sampling.glass_spp || sampling.bed_spp || filter_preview ||
+           (sampling.rail_sobol && sampling.local_spp))
+            throw std::runtime_error("ACG_TEMPORAL_SHADOW_WINDOW cannot be combined with pose-dependent Sobol switching");
     }
     const int temporal_cached_spp=temporal_window>1?std::min(spp,32):0;
     const size_t temporal_pixel_stride=static_cast<size_t>(temporal_cached_spp);
@@ -1323,8 +1327,12 @@ int main(int argc, char** argv) try {
         if(!device_trees) CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_trees),poses*sizeof(BallBVH)));
         CUDA_CHECK(cudaMemcpy(device_trees,trees,poses*sizeof(BallBVH),cudaMemcpyHostToDevice));
     }
-    for(unsigned i=0;i<poses;++i) prepared[i].tree=use_tree?device_trees+i:nullptr;
-    CUDA_CHECK(cudaMemcpy(device_balls,prepared,poses*sizeof(Balls),cudaMemcpyHostToDevice));
+    Balls device_upload[64];
+    for(unsigned i=0;i<poses;++i) {
+        device_upload[i]=prepared[i];
+        device_upload[i].tree=use_tree?device_trees+i:nullptr;
+    }
+    CUDA_CHECK(cudaMemcpy(device_balls,device_upload,poses*sizeof(Balls),cudaMemcpyHostToDevice));
     if(filter_preview)
         CUDA_CHECK(cudaMemcpy(device_preview_mask,preview_mask.get(),count,cudaMemcpyHostToDevice));
     if(use_penumbra_grid)
