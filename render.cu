@@ -79,6 +79,7 @@ struct Sampling {
     int felt_preview_odd_spp=2;
     bool felt_preview_sparse=false;
     unsigned char felt_preview_feather=0;
+    acg_scene_detail::PenumbraGridView penumbra{};
 };
 
 RENDER_HD constexpr bool in_rail_budget_band(float abs_x,float abs_z) {
@@ -432,7 +433,7 @@ RENDER_HD inline unsigned char display_byte(float linear) {
     return display_reference(linear);
 }
 
-template<bool SinglePose=false,int FixedStage=-1>
+template<bool SinglePose=false,int FixedStage=-1,int FixedAnalytic=-1>
 RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int requested_stage,int spp,const Balls* balls,unsigned poses,
                                   RowSeed row,float cached,Sampling sampling) {
     // No dependency on launch order, stage, spp budget or time. Matching pixels
@@ -518,6 +519,12 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         }
     }
     const u32 light_key=mix_bits(first^0x9e764389u);
+    PenumbraHint penumbra_hint{};
+    if constexpr (FixedAnalytic != 0) {
+        penumbra_hint=lookup_penumbra_hint(sampling.penumbra,x,y);
+        if constexpr (FixedAnalytic > 0)
+            penumbra_hint.mode=static_cast<AnalyticMode>(FixedAnalytic);
+    }
     float r = 0, g = 0, b = 0;
     for (int s = 0; s < spp; ++s) {
         const u32 seed = mix_bits(first + static_cast<u32>(s));
@@ -527,7 +534,7 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sobol};
         const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
         const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
-            ray,balls[pose],stage,0.f,rng,analytic_shadow,cached,{},footprint,light);
+            ray,balls[pose],stage,0.f,rng,FixedAnalytic==0?false:analytic_shadow,cached,{},footprint,light,penumbra_hint);
         r += v.x; g += v.y; b += v.z;
     }
     const float inv = 1.0f / spp;
@@ -814,6 +821,27 @@ int main(int argc, char** argv) try {
             }
         } else if(filter_preview>=2) sampling.felt_preview_even_spp=5-filter_preview;
     }
+    acg_scene_detail::AnalyticMode analytic_mode=analytic_shadow?
+        acg_scene_detail::AnalyticMode::All:acg_scene_detail::AnalyticMode::Off;
+    if(const char* am=std::getenv("ACG_ANALYTIC_MODE")) {
+        if(std::strcmp(am,"off")==0) analytic_mode=acg_scene_detail::AnalyticMode::Off;
+        else if(std::strcmp(am,"all")==0) analytic_mode=acg_scene_detail::AnalyticMode::All;
+        else if(std::strcmp(am,"penumbra")==0) analytic_mode=acg_scene_detail::AnalyticMode::Penumbra;
+        else if(std::strcmp(am,"hybrid")==0) analytic_mode=acg_scene_detail::AnalyticMode::Hybrid;
+        else throw std::runtime_error("ACG_ANALYTIC_MODE must be off, all, penumbra or hybrid");
+    }
+    int penumbra_cell_px=8;
+    if(const char* pg=std::getenv("ACG_PENUMBRA_GRID")) {
+        if(analytic_mode==acg_scene_detail::AnalyticMode::Off)
+            throw std::runtime_error("ACG_PENUMBRA_GRID requires ACG_ANALYTIC_MODE!=off");
+        penumbra_cell_px=integer(pg,2,64,"penumbra grid cell size");
+    }
+    const bool use_penumbra_grid=stage==2 && poses==1 && analytic_mode!=acg_scene_detail::AnalyticMode::Off;
+    if((analytic_mode==acg_scene_detail::AnalyticMode::Penumbra ||
+        analytic_mode==acg_scene_detail::AnalyticMode::Hybrid) && (stage!=2 || poses!=1))
+        throw std::runtime_error("ACG_ANALYTIC_MODE=penumbra|hybrid requires single-pose stage 2");
+    sampling.penumbra.mode=analytic_mode;
+    sampling.penumbra.cell_px=penumbra_cell_px;
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
     if(felt_local && !felt_setting) throw std::runtime_error("ACG_FELT_LOCAL_SPP requires ACG_FELT_CACHE");
@@ -822,7 +850,8 @@ int main(int argc, char** argv) try {
 #else
     const int requested_anchors=felt_setting?integer(felt_setting,1,imax,"felt anchor spp"):0;
     const int felt_spp=felt_local?integer(felt_local,1,spp,"local felt spp"):std::max(1,spp/2);
-    if(requested_anchors && (stage!=2 || poses!=1 || w>8192 || h>8192 || analytic_shadow ||
+    if(requested_anchors && (stage!=2 || poses!=1 || w>8192 || h>8192 ||
+                             analytic_mode!=acg_scene_detail::AnalyticMode::Off ||
                              std::getenv("ACG_INTERPOLATE")))
         throw std::runtime_error("ACG_FELT_CACHE requires single-pose stage 2, dimensions <=8192 and no shadow cache");
     const int anchor_spp=acg_scene_detail::overhead_slate_clear && !acg_scene_detail::surface_relief_enabled?
@@ -865,6 +894,14 @@ int main(int argc, char** argv) try {
     if(sampling.far_rail_filter && !far_rail_filter.span_count)
         throw std::runtime_error("ACG_FAR_RAIL_FILTER found no certified far-rail span");
     std::vector<float> cache;
+    std::vector<acg_scene_detail::PenumbraCell> penumbra_cells;
+    if(use_penumbra_grid) {
+        sampling.penumbra.gx=(w+penumbra_cell_px-1)/penumbra_cell_px;
+        sampling.penumbra.gy=(h+penumbra_cell_px-1)/penumbra_cell_px;
+        penumbra_cells.resize(size_t(sampling.penumbra.gx)*sampling.penumbra.gy);
+        acg_scene_detail::init_penumbra_static(penumbra_cells.data(),w,h,penumbra_cell_px,footprint);
+        sampling.penumbra.cells=penumbra_cells.data();
+    }
 #ifdef __CUDACC__
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -873,6 +910,12 @@ int main(int argc, char** argv) try {
     float* device_cache=nullptr;
     Balls* device_balls=nullptr;
     unsigned char* device_preview_mask=nullptr;
+    acg_scene_detail::PenumbraCell* device_penumbra=nullptr;
+    if(use_penumbra_grid) {
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_penumbra),
+                              penumbra_cells.size()*sizeof(acg_scene_detail::PenumbraCell)));
+        sampling.penumbra.cells=device_penumbra;
+    }
     if(filter_preview) {
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_preview_mask),count));
         sampling.felt_preview_mask=device_preview_mask;
@@ -945,6 +988,14 @@ int main(int argc, char** argv) try {
         preview_bounds=build_felt_preview_mask(preview_mask.get(),w,h,prepared[0],
                                                filter_preview>=4?4:(filter_preview==3?2:1),
                                                sampling.felt_preview_feather);
+    double penumbra_ms=0.0;
+    acg_scene_detail::PenumbraStats penumbra_stats{};
+    if(use_penumbra_grid) {
+        const auto pen_start=Clock::now();
+        penumbra_stats=acg_scene_detail::update_penumbra_balls(
+            penumbra_cells.data(),sampling.penumbra.gx,sampling.penumbra.gy,prepared[0]);
+        penumbra_ms=elapsed_ms(pen_start);
+    }
     const double prepare_ms=elapsed_ms(total_start);
     std::cerr << "balls=" << (query?query:"scan") << " prepare_ms=" << prepare_ms;
     if(auto_bvh) {
@@ -954,6 +1005,12 @@ int main(int argc, char** argv) try {
                   << " bvh_overlap_before=" << bvh_overlap_before
                   << " bvh_overlap_after=" << bvh_overlap_after
                   << " bvh_rebuilds=" << bvh_rebuilds;
+    }
+    if(use_penumbra_grid) {
+        std::cerr << " penumbra_ms=" << penumbra_ms
+                  << " penumbra_cells=" << penumbra_stats.penumbra_cells
+                  << " unoccluded_cells=" << penumbra_stats.unoccluded_cells
+                  << " fallback_cells=" << penumbra_stats.fallback_cells;
     }
     std::cerr << '\n';
     const auto cache_start=Clock::now();
@@ -991,6 +1048,10 @@ int main(int argc, char** argv) try {
     CUDA_CHECK(cudaMemcpy(device_balls,prepared,poses*sizeof(Balls),cudaMemcpyHostToDevice));
     if(filter_preview)
         CUDA_CHECK(cudaMemcpy(device_preview_mask,preview_mask.get(),count,cudaMemcpyHostToDevice));
+    if(use_penumbra_grid)
+        CUDA_CHECK(cudaMemcpy(device_penumbra,penumbra_cells.data(),
+                              penumbra_cells.size()*sizeof(acg_scene_detail::PenumbraCell),
+                              cudaMemcpyHostToDevice));
     if(!cache.empty()) {
         if(!device_cache) CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_cache),count*sizeof(float)));
         CUDA_CHECK(cudaMemcpy(device_cache,cache.data(),count*sizeof(float),cudaMemcpyHostToDevice));
@@ -1046,9 +1107,10 @@ int main(int argc, char** argv) try {
 #endif
     RGB8* const pixels = image.get();
     const float* const shadow_cache = cache.empty()?nullptr:cache.data();
-    const auto render_rows = [&](auto single_pose,auto fixed_stage) {
+    const auto render_rows = [&](auto single_pose,auto fixed_stage,auto fixed_analytic) {
         constexpr bool single = decltype(single_pose)::value;
         constexpr int specialized_stage=decltype(fixed_stage)::value;
+        constexpr int specialized_analytic=decltype(fixed_analytic)::value;
 #ifdef _OPENMP
         // Shrink chunks near the end to balance expensive rows across workers.
         #pragma omp parallel for schedule(guided, 1)
@@ -1066,14 +1128,26 @@ int main(int argc, char** argv) try {
             }
 #endif
             for (int x = 0; x < w; ++x)
-                row[x] = render_pixel<single,specialized_stage>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
+                row[x] = render_pixel<single,specialized_stage,specialized_analytic>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
                                                               shadows?shadows[x]:-1.f,sampling);
         }
     };
     using DynamicStage=std::integral_constant<int,-1>;
-    if(stage==2 && poses==1) render_rows(std::true_type{},std::integral_constant<int,2>{});
-    else if(poses==1) render_rows(std::true_type{},DynamicStage{});
-    else render_rows(std::false_type{},DynamicStage{});
+    auto dispatch_analytic = [&](auto single_pose,auto fixed_stage) {
+        switch(analytic_mode) {
+            case acg_scene_detail::AnalyticMode::Off:
+                render_rows(single_pose,fixed_stage,std::integral_constant<int,0>{}); break;
+            case acg_scene_detail::AnalyticMode::All:
+                render_rows(single_pose,fixed_stage,std::integral_constant<int,1>{}); break;
+            case acg_scene_detail::AnalyticMode::Penumbra:
+                render_rows(single_pose,fixed_stage,std::integral_constant<int,2>{}); break;
+            case acg_scene_detail::AnalyticMode::Hybrid:
+                render_rows(single_pose,fixed_stage,std::integral_constant<int,3>{}); break;
+        }
+    };
+    if(stage==2 && poses==1) dispatch_analytic(std::true_type{},std::integral_constant<int,2>{});
+    else if(poses==1) dispatch_analytic(std::true_type{},DynamicStage{});
+    else dispatch_analytic(std::false_type{},DynamicStage{});
     const double render_ms = elapsed_ms(render_start), d2h_ms = 0.0;
 #ifdef ACG_COUNT_TRAVERSAL
     const auto& counters=acg_scene_detail::ball_counters;
@@ -1127,6 +1201,7 @@ int main(int argc, char** argv) try {
     if(device_trees) CUDA_CHECK(cudaFree(device_trees));
     if(device_cache) CUDA_CHECK(cudaFree(device_cache));
     if(device_preview_mask) CUDA_CHECK(cudaFree(device_preview_mask));
+    if(device_penumbra) CUDA_CHECK(cudaFree(device_penumbra));
     if(anchor_spp) {
         CUDA_CHECK(cudaEventDestroy(felt_end));
         CUDA_CHECK(cudaFree(coarse));

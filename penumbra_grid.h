@@ -1,0 +1,180 @@
+#ifndef ACG_PENUMBRA_GRID_H_INCLUDED
+#define ACG_PENUMBRA_GRID_H_INCLUDED
+
+// Coarse 2D raster classifier for penumbra-gated analytic area-light visibility.
+// Included inside acg_scene_detail after camera_plane, camera_guide and camera_receiver.
+struct PenumbraCell {
+    float rx0, rx1, rz0, rz1; // Conservative y=0 felt footprint for primary rays in this cell.
+    uint16_t blocker_mask;    // Superset of spheres whose bounds overlap the cell->lamp hull.
+    uint16_t contact_mask;    // Superset of spheres within (r_i + 4*eps) of the cell footprint.
+    uint8_t static_clear;     // 1 iff cell->lamp hull clears every static room primitive.
+    uint8_t valid_rect;       // 1 iff primary cell footprint is bounded on the felt plane.
+    uint16_t pad;
+};
+
+struct PenumbraGridView {
+    const PenumbraCell* cells = nullptr;
+    int gx = 0, gy = 0, cell_px = 8;
+    AnalyticMode mode = AnalyticMode::Off;
+};
+
+// Test whether the 3D convex hull of all segments from horizontal rectangle
+// [rx0,rx1] x [rz0,rz1] at y=eps to the rectangular emitter at y=lamp.y overlaps `box`.
+// Uses the same pad = 0.25*eps as soft_beam_overlaps for exact consistency.
+inline bool rect_beam_overlaps(double rx0, double rx1, double rz0, double rz1,
+                               Box box, SoftEmitter lamp = soft_lamp) {
+    const double org_y = double(eps);
+    const double h = double(lamp.y) - org_y;
+    if (!(h > 4.0 * eps)) return true;
+    const double pad = 0.25 * double(eps);
+    const double y0 = fmax(0.0, double(box.a.y) - pad - org_y);
+    const double y1 = fmin(h, double(box.b.y) + pad - org_y);
+    if (y0 > y1) return false;
+    const double inv_h = 1.0 / h;
+    const double t0 = y0 * inv_h, t1 = y1 * inv_h;
+    const double lx0 = -double(lamp.hx), lx1 = double(lamp.hx);
+    const double lz0 = double(lamp.z) - double(lamp.hz), lz1 = double(lamp.z) + double(lamp.hz);
+    const double xlo0 = (1.0 - t0) * rx0 + t0 * lx0;
+    const double xlo1 = (1.0 - t1) * rx0 + t1 * lx0;
+    const double xhi0 = (1.0 - t0) * rx1 + t0 * lx1;
+    const double xhi1 = (1.0 - t1) * rx1 + t1 * lx1;
+    if (fmin(xlo0, xlo1) > double(box.b.x) + pad || fmax(xhi0, xhi1) < double(box.a.x) - pad)
+        return false;
+    const double zlo0 = (1.0 - t0) * rz0 + t0 * lz0;
+    const double zlo1 = (1.0 - t1) * rz0 + t1 * lz0;
+    const double zhi0 = (1.0 - t0) * rz1 + t0 * lz1;
+    const double zhi1 = (1.0 - t1) * rz1 + t1 * lz1;
+    return fmin(zlo0, zlo1) <= double(box.b.z) + pad && fmax(zhi0, zhi1) >= double(box.a.z) - pad;
+}
+
+inline bool rect_static_clear(double rx0, double rx1, double rz0, double rz1,
+                              SoftEmitter lamp = soft_lamp) {
+    const StaticScene& r = room();
+    for (int i = 0; i < r.nodes;) {
+        const Node& node = r.n[i];
+        if (!rect_beam_overlaps(rx0, rx1, rz0, rz1, node.box, lamp)) {
+            i = node.escape;
+            continue;
+        }
+        for (int j = node.first; j < node.first + node.count; ++j)
+            if (rect_beam_overlaps(rx0, rx1, rz0, rz1, r.p[j].box, lamp)) return false;
+        ++i;
+    }
+    return true;
+}
+
+struct PenumbraStats {
+    int total_cells = 0;
+    int static_clear_cells = 0;
+    int penumbra_cells = 0;
+    int unoccluded_cells = 0;
+    int fallback_cells = 0;
+};
+
+// Build static geometry classification once per resolution.
+// Uses conservative lens-aperture + subpixel bounds on the y=0 felt plane.
+inline void init_penumbra_static(PenumbraCell* cells, int w, int h, int cell_px, float pitch,
+                                 SoftEmitter lamp = soft_lamp) {
+    const int gx = (w + cell_px - 1) / cell_px;
+    const int gy = (h + cell_px - 1) / cell_px;
+    // Conservative aperture margin at y=0 (focus plane is y=radius, camera tilt 12 deg).
+    const float aperture_pad = camera_aperture / camera_cos + 0.002f;
+    for (int cy = 0; cy < gy; ++cy) {
+        const int y0 = cy * cell_px;
+        const int y1 = (cy + 1) * cell_px < h ? (cy + 1) * cell_px : h;
+        for (int cx = 0; cx < gx; ++cx) {
+            const int x0 = cx * cell_px;
+            const int x1 = (cx + 1) * cell_px < w ? (cx + 1) * cell_px : w;
+            PenumbraCell& cell = cells[cy * gx + cx];
+            cell = {};
+            const Vec p00 = camera_receiver(camera_guide(camera_plane(float(x0), float(y0), w, h, pitch), 2));
+            const Vec p11 = camera_receiver(camera_guide(camera_plane(float(x1), float(y1), w, h, pitch), 2));
+            if (!(isfinite(p00.x) && isfinite(p00.z) && isfinite(p11.x) && isfinite(p11.z))) continue;
+            const float rx0 = lo(p00.x, p11.x) - aperture_pad;
+            const float rx1 = hi(p00.x, p11.x) + aperture_pad;
+            const float rz0 = lo(p00.z, p11.z) - aperture_pad;
+            const float rz1 = hi(p00.z, p11.z) + aperture_pad;
+            cell.rx0 = rx0;
+            cell.rx1 = rx1;
+            cell.rz0 = rz0;
+            cell.rz1 = rz1;
+            cell.valid_rect = 1;
+            // Only cells overlapping the felt table bounds can hit y=0 felt.
+            if (rx1 < -table_nose_x || rx0 > table_nose_x || rz1 < -table_nose_z || rz0 > table_nose_z) {
+                cell.static_clear = 0;
+                continue;
+            }
+            cell.static_clear = rect_static_clear(rx0, rx1, rz0, rz1, lamp) ? 1 : 0;
+        }
+    }
+}
+
+// Per-frame ball classification: computes exact conservative blocker_mask & contact_mask per cell.
+inline PenumbraStats update_penumbra_balls(PenumbraCell* cells, int gx, int gy,
+                                           const Balls& balls, SoftEmitter lamp = soft_lamp) {
+    static_assert(BallBVH::slot_count <= 16, "Penumbra masks fit in 16 bits");
+    PenumbraStats stats{};
+    stats.total_cells = gx * gy;
+    const double org_y = double(eps);
+    const double h = double(lamp.y) - org_y;
+    Box ball_boxes[16];
+    double ball_safe[16];
+    for (int i = 0; i < 16; ++i) {
+        const float r_i = hi(radius, ball_surface_radius(i, 2));
+        const float pad_i = r_i + 4.f * eps;
+        ball_safe[i] = double(pad_i);
+        ball_boxes[i] = {balls.c[i] - grey(pad_i), balls.c[i] + grey(pad_i)};
+    }
+    for (int idx = 0; idx < stats.total_cells; ++idx) {
+        PenumbraCell& cell = cells[idx];
+        cell.blocker_mask = 0;
+        cell.contact_mask = 0;
+        if (!cell.static_clear) {
+            ++stats.fallback_cells;
+            continue;
+        }
+        ++stats.static_clear_cells;
+        const double rx0 = double(cell.rx0), rx1 = double(cell.rx1);
+        const double rz0 = double(cell.rz0), rz1 = double(cell.rz1);
+        uint16_t blockers = 0, contacts = 0;
+        for (int i = 0; i < 16; ++i) {
+            const Vec c = balls.c[i];
+            const double safe = ball_safe[i];
+            const double dx = c.x < rx0 ? rx0 - double(c.x) : (c.x > rx1 ? double(c.x) - rx1 : 0.0);
+            const double dz = c.z < rz0 ? rz0 - double(c.z) : (c.z > rz1 ? double(c.z) - rz1 : 0.0);
+            const double dy = double(c.y) - org_y;
+            if (dx * dx + dy * dy + dz * dz <= safe * safe || dy + safe >= h) {
+                contacts |= uint16_t(1u << i);
+                blockers |= uint16_t(1u << i);
+                continue;
+            }
+            if (rect_beam_overlaps(rx0, rx1, rz0, rz1, ball_boxes[i], lamp))
+                blockers |= uint16_t(1u << i);
+        }
+        cell.blocker_mask = blockers;
+        cell.contact_mask = contacts;
+        if (blockers) ++stats.penumbra_cells;
+        else ++stats.unoccluded_cells;
+    }
+    return stats;
+}
+
+ACG_HD inline PenumbraHint lookup_penumbra_hint(const PenumbraGridView& grid, int x, int y) {
+    PenumbraHint hint{};
+    hint.mode = grid.mode;
+    if (grid.mode == AnalyticMode::Off || !grid.cells || grid.cell_px <= 0) return hint;
+    const int cx = x / grid.cell_px, cy = y / grid.cell_px;
+    if (cx < 0 || cx >= grid.gx || cy < 0 || cy >= grid.gy) return hint;
+    const PenumbraCell& cell = grid.cells[cy * grid.gx + cx];
+    if (!cell.valid_rect || !cell.static_clear) return hint;
+    hint.certified_cell = true;
+    hint.blocker_mask = cell.blocker_mask;
+    hint.contact_mask = cell.contact_mask;
+    hint.rx0 = cell.rx0;
+    hint.rx1 = cell.rx1;
+    hint.rz0 = cell.rz0;
+    hint.rz1 = cell.rz1;
+    return hint;
+}
+
+#endif // ACG_PENUMBRA_GRID_H_INCLUDED

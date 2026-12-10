@@ -66,7 +66,8 @@ ACG_HD inline double soft_cosine_integral(double a,double b,double h2,double s2,
 // false means unsupported configuration (fall back), NOT a black sample.
 template<bool StageTwoBallRadii=false>
 ACG_HD inline bool soft_slice(Vec p,const Vec centers[16],double z,SoftSlice &out,
-                              SoftEmitter lamp=soft_lamp,double rad=radius,float shadow_dy=0) {
+                              SoftEmitter lamp=soft_lamp,double rad=radius,float shadow_dy=0,
+                              uint32_t blocker_mask=0xffffu) {
     out.count=0; out.geometry=0;
     const float org_y=p.y+shadow_dy; // same float addition as p+n*eps
     const double h=double(lamp.y)-p.y, dy=double(lamp.y)-org_y, dz=z-p.z;
@@ -75,7 +76,16 @@ ACG_HD inline bool soft_slice(Vec p,const Vec centers[16],double z,SoftSlice &ou
     const double xmin=-double(lamp.hx)-p.x, xmax=double(lamp.hx)-p.x;
     // Use the output array as sorted blocker scratch, in receiver-relative X.
     int nblocked=0;
-    for(int i=0;i<16;++i) {
+    for(uint32_t mask=blocker_mask&0xffffu;mask;mask&=mask-1) {
+#if defined(__CUDA_ARCH__)
+        const int i=__ffs(static_cast<int>(mask))-1;
+#elif defined(_MSC_VER)
+        unsigned long idx;
+        _BitScanForward(&idx,mask);
+        const int i=int(idx);
+#else
+        const int i=__builtin_ctz(mask);
+#endif
         const double ball_radius=StageTwoBallRadii?double(ball_surface_radius(i,2)):rad;
         const double cy=double(centers[i].y)-org_y, cz=double(centers[i].z)-p.z;
         const double perp=cy*ez-cz*ey, r2=(ball_radius-perp)*(ball_radius+perp);
@@ -128,25 +138,40 @@ ACG_HD inline bool soft_beam_overlaps(const SoftBeam &b,Box box) {
            b.org.z+fmax(y0*b.zhi,y1*b.zhi)>=box.a.z-pad;
 }
 
-// Certify the whole rectangle once per shading point, before drawing samples.
-// Only the front of the flat felt slate qualifies. Query the actual static BVH
-// (including cushions, pocket wells, the alpha card and optional glass); no
-// assumption that the off-axis lamp is contained by the table footprint.
-ACG_HD inline bool soft_eligible(int stage,const Hit &hit,Vec p,Vec n,const Vec centers[16],
-                                 SoftEmitter lamp=soft_lamp,double rad=radius) {
-    if(stage!=2 || hit.mat!=Felt || hit.normal.y!=1 || n.x!=0 || n.y!=1 || n.z!=0 ||
-       fabsf(p.y)>.25f*eps || !(lamp.hx>0 && lamp.hz>0 && rad>=0)) return false;
-    Vec org=p+n*eps;
+// Check contact clearance against a subset of spheres (default all 16).
+ACG_HD inline bool soft_contact_clear(Vec org,const Vec centers[16],uint32_t mask=0xffffu,
+                                      SoftEmitter lamp=soft_lamp,double rad=radius) {
     const double h=double(lamp.y)-org.y;
     if(!(h>4*eps)) return false;
-    // The interval solve uses open geometric segments. Do not use it where
-    // direct_sample's t_min or shortened t_max might discard a ball hit.
     const double safe=rad+4*eps;
-    for(int i=0;i<16;++i) {
+    for(uint32_t m=mask&0xffffu;m;m&=m-1) {
+#if defined(__CUDA_ARCH__)
+        const int i=__ffs(static_cast<int>(m))-1;
+#elif defined(_MSC_VER)
+        unsigned long idx;
+        _BitScanForward(&idx,m);
+        const int i=int(idx);
+#else
+        const int i=__builtin_ctz(m);
+#endif
         const double x=double(centers[i].x)-org.x, y=double(centers[i].y)-org.y;
         const double z=double(centers[i].z)-org.z;
         if(x*x+y*y+z*z<=safe*safe || y+safe>=h) return false;
     }
+    return true;
+}
+
+// Certify the whole rectangle once per shading point, before drawing samples.
+// Only the front of the flat felt slate qualifies. Query the actual static BVH
+// (including cushions, pocket wells, the alpha card and optional glass); no
+// assumption that the off-axis lamp is contained by the table footprint.
+ACG_HD inline bool soft_eligible_common(int stage,const Hit &hit,Vec p,Vec geometric,const Vec centers[16],
+                                        SoftEmitter lamp=soft_lamp,double rad=radius) {
+    if(stage!=2 || hit.mat!=Felt || hit.normal.y!=1 || geometric.x!=0 || geometric.y!=1 || geometric.z!=0 ||
+       fabsf(p.y)>.25f*eps || !(lamp.hx>0 && lamp.hz>0 && rad>=0)) return false;
+    Vec org=p+geometric*eps;
+    const double h=double(lamp.y)-org.y;
+    if(!soft_contact_clear(org,centers,0xffffu,lamp,rad)) return false;
     SoftBeam beam={org,h,(-double(lamp.hx)-org.x)/h,(double(lamp.hx)-org.x)/h,
                    (double(lamp.z)-lamp.hz-org.z)/h,(double(lamp.z)+lamp.hz-org.z)/h};
     const StaticScene &r=room();
@@ -158,6 +183,21 @@ ACG_HD inline bool soft_eligible(int stage,const Hit &hit,Vec p,Vec n,const Vec 
         ++i;
     }
     return true;
+}
+
+ACG_HD inline bool soft_eligible(int stage,const Hit &hit,Vec p,Vec n,const Vec centers[16],
+                                 SoftEmitter lamp=soft_lamp,double rad=radius) {
+    if(n.x!=0 || n.y!=1 || n.z!=0) return false;
+    return soft_eligible_common(stage,hit,p,n,centers,lamp,rad);
+}
+
+// Relief-aware eligibility: geometric plane must be flat felt (0,1,0) at y=0,
+// and shading normal n must stay near vertical (n.y >= 0.7) so the horizontal
+// control variate reduces variance without introducing bias.
+ACG_HD inline bool soft_eligible_relief(int stage,const Hit &hit,Vec p,Vec geometric,Vec n,
+                                        const Vec centers[16],SoftEmitter lamp=soft_lamp,double rad=radius) {
+    if(!(n.y>=0.7f)) return false;
+    return soft_eligible_common(stage,hit,p,geometric,centers,lamp,rad);
 }
 
 // Unbiased integration with scene.h's *existing* MIS partition:
@@ -178,5 +218,15 @@ ACG_HD inline bool soft_eligible(int stage,const Hit &hit,Vec p,Vec n,const Vec 
 // Keep the complementary BSDF-sampled lamp-hit weight (same N and lp),
 // point light, indirect bounces and delta hits unchanged. No extra area NEE
 // sample on top. Ineligible vertices use the original shadow-ray estimator.
+
+enum class AnalyticMode : int { Off = 0, All = 1, Penumbra = 2, Hybrid = 3 };
+
+struct PenumbraHint {
+    AnalyticMode mode = AnalyticMode::Off;
+    uint16_t blocker_mask = 0xffffu;
+    uint16_t contact_mask = 0xffffu;
+    bool certified_cell = false;
+    float rx0 = 0.f, rx1 = 0.f, rz0 = 0.f, rz1 = 0.f;
+};
 
 #endif
