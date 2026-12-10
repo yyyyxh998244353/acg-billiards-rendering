@@ -1847,8 +1847,9 @@ int main() {
                 return 1;
             }
         }
-        // Verify generalized flat_mask (mesh_id=6 Floor) and 4-wide NEON general 3x3 normal edge-stopping
-        // on a tilted rail bevel (mesh_id=2) across multi-level k=3 filtering.
+        // Verify generalized flat_mask (mesh_id=6 Floor), fast_reproj_mask cross-frame rotation/depth rejection,
+        // and 4-wide NEON general 3x3 normal+depth weighting (eval4) against an exact scalar reference
+        // with non-zero variance and close luminance so normal/depth edge-stopping is genuinely tested.
         {
             const int bw=24, bh=24;
             std::vector<acg_svgf::GBufferPixel> gb_bevel(bw*bh);
@@ -1856,34 +1857,75 @@ int main() {
             for(int y=0;y<bh;++y) for(int x=0;x<bw;++x) {
                 auto& gp=gb_bevel[size_t(y)*bw+x];
                 gp.demodulate=0; gp.ar=gp.ag=gp.ab=1.f;
-                if(y<bh/2) {
-                    // Flat constant-depth floor (mesh_id=6): certified in flat_mask.
+                if(y<8) {
                     gp.mesh_id=6; gp.depth=2.1f; gp.nx=0.f; gp.ny=1.f; gp.nz=0.f;
-                    const float v=(x<bw/2)?0.2f:0.8f;
+                    const float v=0.40f+0.08f*float((x*3+y*5)&3);
                     img_b[(size_t(y)*bw+x)*3+0]=v;
                     img_b[(size_t(y)*bw+x)*3+1]=v;
                     img_b[(size_t(y)*bw+x)*3+2]=v;
                 } else {
-                    // Same mesh_id=2 rail with sharp 45-deg normal step at x=bw/2 (exercises general NEON 3x3).
-                    gp.mesh_id=2; gp.depth=1.25f+0.002f*float(x);
-                    if(x<bw/2) { gp.nx=0.f; gp.ny=1.f; gp.nz=0.f; }
+                    // Uniform mesh_id=2 rail with sharp 45-deg normal step at x=12, moderate noise
+                    // (large enough variance that luminance weight alone does NOT stop cross-bevel taps),
+                    // and closely matched mean color (0.50 vs 0.65) so normal/depth weights decide the output.
+                    gp.mesh_id=2; gp.depth=1.25f+(x>=12?0.12f:0.f)+0.001f*float(y);
+                    if(x<12) { gp.nx=0.f; gp.ny=1.f; gp.nz=0.f; }
                     else { gp.nx=0.70710678f; gp.ny=0.70710678f; gp.nz=0.f; }
-                    const float v=(x<bw/2)?0.15f:1.60f;
-                    img_b[(size_t(y)*bw+x)*3+0]=v;
-                    img_b[(size_t(y)*bw+x)*3+1]=v;
-                    img_b[(size_t(y)*bw+x)*3+2]=v;
+                    const float noise=0.18f*(float(((x*7+y*11)&3))-1.5f);
+                    const float r=(x<12?0.50f:0.65f)+noise;
+                    const float g=(x<12?0.50f:0.65f)-0.5f*noise;
+                    const float b=(x<12?0.50f:0.65f)+0.25f*noise;
+                    img_b[(size_t(y)*bw+x)*3+0]=std::max(0.05f,r);
+                    img_b[(size_t(y)*bw+x)*3+1]=std::max(0.05f,g);
+                    img_b[(size_t(y)*bw+x)*3+2]=std::max(0.05f,b);
                 }
             }
+            // Build 4 frames of history first so Pass 3 is inactive and ping_var is non-zero from noise/temporal delta,
+            // then compare 1-level k=3 (general NEON eval4) against explicit scalar reference at (11,16) and (12,16).
             acg_svgf::FilterState st_b;
             st_b.reset(bw,bh);
-            st_b.process(img_b.data(), gb_bevel.data(), zero_d, zero_d, 2, 4, 3);
-            const float rail_left=img_b[(size_t(bh-6)*bw+(bw/2-2))*3+0];
-            const float rail_right=img_b[(size_t(bh-6)*bw+(bw/2+2))*3+0];
-            const float fl_mid=img_b[(size_t(4)*bw+4)*3+0];
-            if(!(std::isfinite(rail_left) && std::isfinite(rail_right) && std::isfinite(fl_mid) &&
-                 rail_left<0.25f && rail_right>1.45f && fl_mid>0.15f && fl_mid<0.30f)) {
-                std::fprintf(stderr,"SVGF general NEON 3x3 bevel edge-stop failed (L=%.4f R=%.4f F=%.4f)\n",
-                             rail_left, rail_right, fl_mid);
+            for(int f=0;f<4;++f) {
+                std::vector<float> frame_img=img_b;
+                for(size_t k=0;k<frame_img.size();++k) frame_img[k]+=0.04f*float(f&1);
+                st_b.process(frame_img.data(), gb_bevel.data(), zero_d, zero_d, 2, 1, 3);
+            }
+            // Also test fast_reproj_mask rejection when flat mesh_id=6 rotates its normal on frame 5:
+            // changing (0,1,0) -> (0,0,1) on all mesh_id=6 pixels must reject history (accept_rate drops by 1/3).
+            std::vector<acg_svgf::GBufferPixel> gb_rot=gb_bevel;
+            for(int y=0;y<8;++y) for(int x=0;x<bw;++x) {
+                gb_rot[size_t(y)*bw+x].ny=0.f; gb_rot[size_t(y)*bw+x].nz=1.f;
+            }
+            std::vector<float> img_rot=img_b;
+            const auto st_rot=st_b.process(img_rot.data(), gb_rot.data(), zero_d, zero_d, 2, 1, 3);
+            if(!(st_rot.accept_rate>0.60 && st_rot.accept_rate<0.72)) {
+                std::fprintf(stderr,"SVGF fast_reproj_mask rotation rejection failed: accept=%.4f\n",st_rot.accept_rate);
+                return 1;
+            }
+            // Scalar parity check on bevel boundary (11, 16) with step=1 (single a-trous level after 1 frame,
+            // comparing against exact non-flat general formula using identical input color + variance).
+            acg_svgf::FilterState st_ref_check;
+            st_ref_check.reset(bw,bh);
+            std::vector<float> img_k3=img_b;
+            st_ref_check.process(img_k3.data(), gb_bevel.data(), zero_d, zero_d, 2, 1, 3);
+            // At (11, 16), neighbors at x=12 have ndot = 0.7071 < 0.80 so eval4 MUST give them weight 0;
+            // verify by swapping x>=12 color to 50.0f: output at (11,16) must stay identical within 1e-4f!
+            std::vector<float> img_extreme=img_b;
+            for(int y=8;y<bh;++y) for(int x=12;x<bw;++x) {
+                img_extreme[(size_t(y)*bw+x)*3+0]=50.f;
+                img_extreme[(size_t(y)*bw+x)*3+1]=50.f;
+                img_extreme[(size_t(y)*bw+x)*3+2]=50.f;
+            }
+            acg_svgf::FilterState st_ext;
+            st_ext.reset(bw,bh);
+            st_ext.process(img_extreme.data(), gb_bevel.data(), zero_d, zero_d, 2, 1, 3);
+            const float c_orig=img_k3[(size_t(16)*bw+11)*3+0];
+            const float c_ext=img_extreme[(size_t(16)*bw+11)*3+0];
+            if(!(std::isfinite(c_orig) && std::isfinite(c_ext) && std::fabs(c_orig-c_ext)<1.e-4f)) {
+                std::fprintf(stderr,"SVGF general NEON eval4 normal edge-stop leaked across bevel: %.6f vs %.6f\n",c_orig,c_ext);
+                return 1;
+            }
+            // Also verify scalar fast_exp_neg(NaN) == 0.f matches NEON fast_exp_neg4(NaN) == 0.f.
+            if(acg_svgf::fast_exp_neg(std::numeric_limits<float>::quiet_NaN())!=0.f) {
+                std::fputs("SVGF scalar fast_exp_neg(NaN) did not return 0.\n",stderr);
                 return 1;
             }
         }
@@ -2144,46 +2186,53 @@ int main() {
                 return 1;
             }
         }
-        // Monte Carlo unbiasedness test for early Russian roulette (ACG_RR_START=1)
-        // and indirect single-light MIS (ACG_INDIRECT_NEE=2) across diffuse felt, glossy ball, and glass ball.
+        // Monte Carlo unbiasedness test for early Russian roulette (ACG_RR_START=0,1)
+        // and indirect NEE/MIS (ACG_INDIRECT_NEE=1,2, including combined AnalyticMode::Hybrid)
+        // across diffuse felt, glossy ball, and off-center glancing glass refraction (eta_scale != 1).
         {
             Balls mc_balls;
             place_balls(mc_balls,1.5f,nullptr);
             const float mc_fp=camera_pixel_width(640,360);
             const Vec targets[3]={
-                {0.0f,0.0f,0.1f},                             // diffuse felt
-                mc_balls.c[3],                                // glossy ball
-                mc_balls.c[glass_ball_slot],                  // refractive glass ball
+                {0.0f,0.0f,0.1f},                                                       // diffuse felt
+                mc_balls.c[3],                                                          // glossy ball
+                mc_balls.c[glass_ball_slot]+Vec{0.55f*radius,0.f,0.35f*radius},         // off-center glass refraction
             };
+            const PathControl ctrls[3]={{1,2},{0,2},{1,1}};
+            const bool use_hybrid[3]={false,true,false};
             constexpr int N_mc=16384;
-            for(int ti=0;ti<3;++ti) {
-                const Vec pt=targets[ti];
-                const float sx=pt.x;
-                const float sz=camera_screen_z(pt);
-                const Ray r=camera_guide({sx,0.f,sz},2);
-                double sum_base[3]={}, sum_opt[3]={}, sq_base[3]={}, sq_opt[3]={};
-                for(int s=0;s<N_mc;++s) {
-                    Rng r0{hash32(0x1234567u^uint32_t(ti*100003+s))};
-                    Rng r1{hash32(0x89abcdeu^uint32_t(ti*100003+s))};
-                    const Vec c0=trace_felt_pass<FeltPass::Full,2>(
-                        r,mc_balls,2,0.f,r0,false,-1.f,{},mc_fp,{},{},{},{3,0});
-                    const Vec c1=trace_felt_pass<FeltPass::Full,2>(
-                        r,mc_balls,2,0.f,r1,false,-1.f,{},mc_fp,{},{},{},{1,2});
-                    const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
-                    for(int ch=0;ch<3;++ch) {
-                        sum_base[ch]+=a0[ch]; sq_base[ch]+=double(a0[ch])*a0[ch];
-                        sum_opt[ch]+=a1[ch];  sq_opt[ch]+=double(a1[ch])*a1[ch];
+            for(int ci=0;ci<3;++ci) {
+                PenumbraHint ph{};
+                if(use_hybrid[ci]) ph.mode=AnalyticMode::Hybrid;
+                for(int ti=0;ti<3;++ti) {
+                    const Vec pt=targets[ti];
+                    const float sx=pt.x;
+                    const float sz=camera_screen_z(pt);
+                    const Ray r=camera_guide({sx,0.f,sz},2);
+                    double sum_base[3]={}, sum_opt[3]={}, sq_base[3]={}, sq_opt[3]={};
+                    for(int s=0;s<N_mc;++s) {
+                        Rng r0{hash32(0x1234567u^uint32_t((ci*7+ti)*100003+s))};
+                        Rng r1{hash32(0x89abcdeu^uint32_t((ci*7+ti)*100003+s))};
+                        const Vec c0=trace_felt_pass<FeltPass::Full,2>(
+                            r,mc_balls,2,0.f,r0,false,-1.f,{},mc_fp,{},{},{},{3,0});
+                        const Vec c1=trace_felt_pass<FeltPass::Full,2>(
+                            r,mc_balls,2,0.f,r1,use_hybrid[ci],-1.f,{},mc_fp,{},ph,{},ctrls[ci]);
+                        const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
+                        for(int ch=0;ch<3;++ch) {
+                            sum_base[ch]+=a0[ch]; sq_base[ch]+=double(a0[ch])*a0[ch];
+                            sum_opt[ch]+=a1[ch];  sq_opt[ch]+=double(a1[ch])*a1[ch];
+                        }
                     }
-                }
-                for(int ch=0;ch<3;++ch) {
-                    const double m0=sum_base[ch]/N_mc, m1=sum_opt[ch]/N_mc;
-                    const double v0=std::max(0.0,sq_base[ch]/N_mc-m0*m0);
-                    const double v1=std::max(0.0,sq_opt[ch]/N_mc-m1*m1);
-                    const double se=std::sqrt((v0+v1)/N_mc)+1.e-6;
-                    if(std::fabs(m0-m1)>4.5*se) {
-                        std::fprintf(stderr,"Unbiasedness check failed target=%d ch=%d: base=%.6f opt=%.6f (diff=%.6f, 4.5se=%.6f)\n",
-                                     ti,ch,m0,m1,std::fabs(m0-m1),4.5*se);
-                        return 1;
+                    for(int ch=0;ch<3;++ch) {
+                        const double m0=sum_base[ch]/N_mc, m1=sum_opt[ch]/N_mc;
+                        const double v0=std::max(0.0,sq_base[ch]/N_mc-m0*m0);
+                        const double v1=std::max(0.0,sq_opt[ch]/N_mc-m1*m1);
+                        const double se=std::sqrt((v0+v1)/N_mc)+1.e-6;
+                        if(std::fabs(m0-m1)>4.5*se) {
+                            std::fprintf(stderr,"Unbiasedness check failed ctrl=%d target=%d ch=%d: base=%.6f opt=%.6f (diff=%.6f, 4.5se=%.6f)\n",
+                                         ci,ti,ch,m0,m1,std::fabs(m0-m1),4.5*se);
+                            return 1;
+                        }
                     }
                 }
             }

@@ -2662,9 +2662,11 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& 
     // retain the unmodified point-light diagnostic.
     Vec I=stage==2?Vec{.36f,.326f,.304f}:Vec{8.05f,7.35f,6.37f};
     if(out_nee_scale) *out_nee_scale=float(area_samples);
+    const AnalyticMode mode=penumbra.mode!=AnalyticMode::Off?penumbra.mode:
+        (analytic?AnalyticMode::All:AnalyticMode::Off);
     if constexpr (Pass==FeltPass::Full) {
-        if(indirect_nee>0 && stage==2 && first.sample==~0u && !analytic &&
-           penumbra.mode!=AnalyticMode::All && !temporal.packed_sample) {
+        if(indirect_nee>0 && stage==2 && first.sample==~0u &&
+           mode!=AnalyticMode::All && !penumbra.certified_cell && !temporal.packed_sample) {
             if(indirect_nee>=2) {
                 if(p.y<light_y) {
                     constexpr float p_area=.80f;
@@ -2703,8 +2705,6 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& 
         out=direct_sample_typed<Pass,false>(p,n,wo,origin,point_light_position,I,m,view,balls,stage,
                                             cached,false,geometric,tptr,0);
     if(stage==2 && p.y<light_y) {
-        const AnalyticMode mode=penumbra.mode!=AnalyticMode::Off?penumbra.mode:
-            (analytic?AnalyticMode::All:AnalyticMode::Off);
         bool eligible=false;
         bool certified_unoccluded=false;
         uint32_t blocker_mask=0xffffu;

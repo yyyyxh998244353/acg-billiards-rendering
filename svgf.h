@@ -8,8 +8,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
+#if defined(_MSC_VER) && !defined(__CUDACC__)
+#include <intrin.h>
+#endif
 
 #if defined(_OPENMP) && !defined(__CUDACC__)
 #include <omp.h>
@@ -67,12 +72,22 @@ inline float pow128(float x) {
     return x;
 }
 
-// Fast inline exp(-x) for x >= 0 (returns 0 for x >= 16).
+inline int ctz32(std::uint32_t mask) {
+#if defined(_MSC_VER) && !defined(__CUDACC__)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, mask);
+    return static_cast<int>(idx);
+#else
+    return __builtin_ctz(mask);
+#endif
+}
+
+// Fast inline exp(-x) for x >= 0 (returns 0 for x >= 16 or NaN, matching fast_exp_neg4).
 // Uses exact base-2 range reduction exp(-x) = 2^(-k) * 2^(-f), f in [0, 1),
 // with a degree-4 minimax polynomial for 2^(-f). Max relative error < 2e-4.
 inline float fast_exp_neg(float x) {
-    if (!(x > 0.f)) return 1.f;
-    if (x >= 16.f) return 0.f;
+    if (!(x < 16.f)) return 0.f;
+    if (x <= 0.f) return 1.f;
     const float y = x * 1.4426950408889634f; // x / ln(2)
     const int k = static_cast<int>(y);
     const float f = y - static_cast<float>(k);
@@ -240,7 +255,7 @@ public:
             {
                 g_invalid |= l_invalid;
                 for (std::uint32_t bits = l_seen & ~g_invalid; bits; bits &= bits - 1u) {
-                    const int m = __builtin_ctz(bits);
+                    const int m = ctz32(bits);
                     const std::uint32_t bit = 1u << m;
                     if (!(g_seen & bit)) {
                         g_seen |= bit;
@@ -262,7 +277,7 @@ public:
                 flat_mask = g_seen & ~g_invalid;
                 std::uint32_t same_n = 0u;
                 for (std::uint32_t bits = flat_mask & prev_flat_mask_; bits; bits &= bits - 1u) {
-                    const int m = __builtin_ctz(bits);
+                    const int m = ctz32(bits);
                     if (g_nx[m] == prev_flat_nx_[m] && g_ny[m] == prev_flat_ny_[m] &&
                         g_nz[m] == prev_flat_nz_[m]) {
                         same_n |= (1u << m);
@@ -668,7 +683,7 @@ public:
                 std::swap(src_col, dst_col);
                 std::swap(src_var, dst_var);
             }
-            if (levels == 0) {
+            if (levels <= 0) {
 #if defined(_OPENMP) && !defined(__CUDACC__)
                 #pragma omp for schedule(static)
 #endif
