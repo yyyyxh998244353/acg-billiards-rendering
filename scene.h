@@ -343,53 +343,57 @@ ACG_HD constexpr StaticScene make_room() {
 }
 static constexpr StaticScene host_room=make_room<1>();
 
-constexpr Box room_interior={{-3.6f,-.82f,-2.65f},{3.6f,2.55f,3.65f}};
+constexpr float room_min_x=-3.6f, room_max_x=3.6f;
+constexpr float room_min_y=-.82f, room_max_y=2.55f;
+constexpr float room_min_z=-2.65f, room_max_z=3.65f;
+constexpr Box room_interior={{room_min_x,room_min_y,room_min_z},{room_max_x,room_max_y,room_max_z}};
 
 ACG_HD constexpr bool outside_room(Box box) {
-    return box.b.x<=room_interior.a.x || box.a.x>=room_interior.b.x ||
-           box.b.y<=room_interior.a.y || box.a.y>=room_interior.b.y ||
-           box.b.z<=room_interior.a.z || box.a.z>=room_interior.b.z;
+    return box.b.x<=room_min_x || box.a.x>=room_max_x ||
+           box.b.y<=room_min_y || box.a.y>=room_max_y ||
+           box.b.z<=room_min_z || box.a.z>=room_max_z;
 }
 
 ACG_HD constexpr bool strictly_inside_room(Box box) {
-    return box.a.x>room_interior.a.x && box.b.x<room_interior.b.x &&
-           box.a.y>room_interior.a.y && box.b.y<room_interior.b.y &&
-           box.a.z>room_interior.a.z && box.b.z<room_interior.b.z;
+    return box.a.x>room_min_x && box.b.x<room_max_x &&
+           box.a.y>room_min_y && box.b.y<room_max_y &&
+           box.a.z>room_min_z && box.b.z<room_max_z;
 }
 
 // Compile-time partition of StaticScene into:
 //   1) 6 flush outer room walls/floor/ceiling (exact O(1) interior box exit),
 //   2) at most one floating Screen strictly above pocket_top,
 //   3) opaque table geometry with box.b.y <= pocket_top.
+// Kept trivially constructible (no default member initializers) for CUDA __constant__ safety.
 struct RoomDecomposition {
-    bool valid=false;
-    bool has_screen=false;
-    bool has_table=false;
-    Prim screen{};
-    Box table_box{};
-    float interior_max_y=room_interior.a.y;
+    bool valid;
+    bool has_screen;
+    bool has_table;
+    Prim screen;
+    Box table_box;
+    float interior_max_y;
     // Primitive order indices in StaticScene::p[] for exact corner tie-breaking:
     // 0: -X wall, 1: +X wall, 2: -Y floor, 3: +Y ceiling, 4: -Z wall, 5: +Z wall.
-    int face_rank[6]={-1,-1,-1,-1,-1,-1};
+    int face_rank[6];
 };
 
 ACG_HD constexpr RoomDecomposition analyze_room(const StaticScene& s) {
-    RoomDecomposition d{};
+    RoomDecomposition d={false,false,false,{},{},room_min_y,{-1,-1,-1,-1,-1,-1}};
     for(int i=0;i<s.size;++i) {
         const Prim& p=s.p[i];
         const Box b=p.box;
         if(p.shape==Block && outside_room(b)) {
             if(p.side!=0) return {};
             int face=-1;
-            const bool span_x=b.a.x<=room_interior.a.x && b.b.x>=room_interior.b.x;
-            const bool span_y=b.a.y<=room_interior.a.y && b.b.y>=room_interior.b.y;
-            const bool span_z=b.a.z<=room_interior.a.z && b.b.z>=room_interior.b.z;
-            if(b.b.x==room_interior.a.x && b.a.x<b.b.x && span_y && span_z && p.mat==Wall) face=0;
-            else if(b.a.x==room_interior.b.x && b.a.x<b.b.x && span_y && span_z && p.mat==Wall) face=1;
-            else if(b.b.y==room_interior.a.y && b.a.y<b.b.y && span_x && span_z && p.mat==Floor) face=2;
-            else if(b.a.y==room_interior.b.y && b.a.y<b.b.y && span_x && span_z && p.mat==Ceiling) face=3;
-            else if(b.b.z==room_interior.a.z && b.a.z<b.b.z && span_x && span_y && p.mat==Wall) face=4;
-            else if(b.a.z==room_interior.b.z && b.a.z<b.b.z && span_x && span_y && p.mat==Wall) face=5;
+            const bool span_x=b.a.x<=room_min_x && b.b.x>=room_max_x;
+            const bool span_y=b.a.y<=room_min_y && b.b.y>=room_max_y;
+            const bool span_z=b.a.z<=room_min_z && b.b.z>=room_max_z;
+            if(b.b.x==room_min_x && b.a.x<b.b.x && span_y && span_z && p.mat==Wall) face=0;
+            else if(b.a.x==room_max_x && b.a.x<b.b.x && span_y && span_z && p.mat==Wall) face=1;
+            else if(b.b.y==room_min_y && b.a.y<b.b.y && span_x && span_z && p.mat==Floor) face=2;
+            else if(b.a.y==room_max_y && b.a.y<b.b.y && span_x && span_z && p.mat==Ceiling) face=3;
+            else if(b.b.z==room_min_z && b.a.z<b.b.z && span_x && span_y && p.mat==Wall) face=4;
+            else if(b.a.z==room_max_z && b.a.z<b.b.z && span_x && span_y && p.mat==Wall) face=5;
             if(face<0 || d.face_rank[face]>=0) return {};
             d.face_rank[face]=i;
         } else if(p.shape==Screen) {
@@ -418,9 +422,10 @@ static constexpr bool room_has_table=host_room_decomp.has_table;
 static constexpr float room_interior_max_y=host_room_decomp.interior_max_y;
 
 // Group surviving leaves by surface area without changing their bounds or order.
+// Kept trivially constructible for CUDA __constant__ safety.
 struct OrderedTree {
-    Node n[sizeof(host_room.n)/sizeof(Node)]{};
-    int size=0;
+    Node n[sizeof(host_room.n)/sizeof(Node)];
+    int size;
 
     ACG_HD static constexpr float half_area(Box box) {
         const Vec extent=box.b-box.a;
@@ -452,22 +457,22 @@ struct OrderedTree {
     }
 };
 
+ACG_HD constexpr bool is_table_excluded(const Prim& p) {
+    return p.shape==Screen || (p.shape==Block && outside_room(p.box));
+}
+
 ACG_HD constexpr OrderedTree make_table_tree(const StaticScene& src) {
     Node leaves[static_scene_capacity]{};
     int count=0;
-    const auto excluded=[&](int idx) {
-        const Prim& p=src.p[idx];
-        return p.shape==Screen || (p.shape==Block && outside_room(p.box));
-    };
     for(int i=0;i<src.nodes;++i) {
         const Node& leaf=src.n[i];
         if(!leaf.count) continue;
         int j=leaf.first;
         const int end=leaf.first+leaf.count;
         while(j<end) {
-            while(j<end && excluded(j)) ++j;
+            while(j<end && is_table_excluded(src.p[j])) ++j;
             const int start=j;
-            while(j<end && !excluded(j)) ++j;
+            while(j<end && !is_table_excluded(src.p[j])) ++j;
             if(j>start) {
                 Box b=src.p[start].box;
                 for(int k=start+1;k<j;++k) b=unite(b,src.p[k].box);
@@ -475,7 +480,7 @@ ACG_HD constexpr OrderedTree make_table_tree(const StaticScene& src) {
             }
         }
     }
-    OrderedTree tree{};
+    OrderedTree tree={};
     if(count) tree.build(leaves,count);
     return tree;
 }
@@ -488,21 +493,21 @@ ACG_HD inline bool inside_slab(float origin,float inverse,float lo_b,float hi_b,
 
 ACG_HD inline bool inside_room(Vec origin,Vec inverse,float limit) {
     // Use the same signed reciprocal and slab arithmetic as intersection.
-    return inside_slab(origin.x,inverse.x,room_interior.a.x,room_interior.b.x,limit) &&
-           inside_slab(origin.y,inverse.y,room_interior.a.y,room_interior.b.y,limit) &&
-           inside_slab(origin.z,inverse.z,room_interior.a.z,room_interior.b.z,limit);
+    return inside_slab(origin.x,inverse.x,room_min_x,room_max_x,limit) &&
+           inside_slab(origin.y,inverse.y,room_min_y,room_max_y,limit) &&
+           inside_slab(origin.z,inverse.z,room_min_z,room_max_z,limit);
 }
 
 ACG_HD inline bool inside_room_point(Vec p) {
-    return p.x>room_interior.a.x && p.x<room_interior.b.x &&
-           p.y>room_interior.a.y && p.y<room_interior.b.y &&
-           p.z>room_interior.a.z && p.z<room_interior.b.z;
+    return p.x>room_min_x && p.x<room_max_x &&
+           p.y>room_min_y && p.y<room_max_y &&
+           p.z>room_min_z && p.z<room_max_z;
 }
 
 ACG_HD inline bool inside_room_point_inset(Vec p,float margin) {
-    return p.x>room_interior.a.x+margin && p.x<room_interior.b.x-margin &&
-           p.y>room_interior.a.y+margin && p.y<room_interior.b.y-margin &&
-           p.z>room_interior.a.z+margin && p.z<room_interior.b.z-margin;
+    return p.x>room_min_x+margin && p.x<room_max_x-margin &&
+           p.y>room_min_y+margin && p.y<room_max_y-margin &&
+           p.z>room_min_z+margin && p.z<room_max_z-margin;
 }
 
 // Certify that every interior primitive extending above the slate (up to pocket_top)
@@ -1349,9 +1354,9 @@ ACG_HD inline bool intersect_room_shell(Ray r,Vec inv,float t0,Hit &h) {
     const int fx=inv.x>0?1:0;
     const int fy=inv.y>0?3:2;
     const int fz=inv.z>0?5:4;
-    const float tx=((fx?room_interior.b.x:room_interior.a.x)-r.o.x)*inv.x;
-    const float ty=((fy==3?room_interior.b.y:room_interior.a.y)-r.o.y)*inv.y;
-    const float tz=((fz==5?room_interior.b.z:room_interior.a.z)-r.o.z)*inv.z;
+    const float tx=((fx?room_max_x:room_min_x)-r.o.x)*inv.x;
+    const float ty=((fy==3?room_max_y:room_min_y)-r.o.y)*inv.y;
+    const float tz=((fz==5?room_max_z:room_min_z)-r.o.z)*inv.z;
     const int rx=d.face_rank[fx];
     const int ry=d.face_rank[fy];
     const int rz=d.face_rank[fz];
@@ -1830,7 +1835,7 @@ ACG_HD inline float marble_vein(float phase,float footprint) {
 struct Material { Vec diffuse,f0; float rough; Vec gradient={}; };
 ACG_HD inline Material varnish(Vec c,float rough,Vec gradient={}) { return {c,grey(.044f),rough,gradient}; }
 #include "ball_finishes.h"
-ACG_HD ACG_NOINLINE Material material_ball(Hit h,const Balls &balls,float t,int stage,float ball_footprint) {
+ACG_HD ACG_NOINLINE inline Material material_ball(Hit h,const Balls &balls,float t,int stage,float ball_footprint) {
     const int num=balls.from_snapshot?h.id:number_for(h.id);
     if(stage==2 && num!=0 && num!=8 && !is_glass_ball(h.id)) {
         Material finish=optical_finish(num,finish_local(h.normal,h.id,balls,t),ball_footprint);
@@ -1883,7 +1888,7 @@ ACG_HD ACG_NOINLINE Material material_ball(Hit h,const Balls &balls,float t,int 
     return varnish(enamel(num,n,base),rough,slope);
 }
 
-ACG_HD ACG_NOINLINE Material material_timber(Hit h,Vec p,float footprint) {
+ACG_HD ACG_NOINLINE inline Material material_timber(Hit h,Vec p,float footprint) {
     const float joint=(fabsf(p.x)-rail_x)-(fabsf(p.z)-rail_z);
     const bool end=h.id==RailZ;
     const Vec wood=end?Vec{p.z+.27f,p.y,p.x}:p;
@@ -1908,7 +1913,7 @@ ACG_HD ACG_NOINLINE Material material_timber(Hit h,Vec p,float footprint) {
     return varnish(c,.24f+.14f*figure.height,slope);
 }
 
-ACG_HD ACG_NOINLINE Material material_floor(Vec p,float footprint) {
+ACG_HD ACG_NOINLINE inline Material material_floor(Vec p,float footprint) {
     float row=floorf(p.z/.155f),u=fract(p.x/1.07f+row*.38197f),v=fract(p.z/.155f);
     const Vec plank={p.x,p.y+row,p.z};
     const Relief grooves=relief_wave(p,{32,0,415},footprint,.00014f);
@@ -1917,7 +1922,7 @@ ACG_HD ACG_NOINLINE Material material_floor(Vec p,float footprint) {
     return varnish(c*(joints*(1+.07f*grooves.height)),.45f+.08f*grooves.height,grooves.gradient);
 }
 
-ACG_HD ACG_NOINLINE Material material_detail(Hit h,Vec p,float footprint) {
+ACG_HD ACG_NOINLINE inline Material material_detail(Hit h,Vec p,float footprint) {
     if(h.mat==Brass || h.mat==Grille) {
         const Relief brushing=relief_wave(p,{77,480,515},footprint,.00008f);
         const float tone=.94f+.06f*brushing.height;
@@ -2054,7 +2059,7 @@ ACG_HD inline BrdfView prepare_brdf_view(const Material& m,Vec n,Vec wo) {
             (alpha_squared*inv_pi)*pdf_view_factor,m.diffuse*inv_pi};
 }
 #ifndef ACG_NO_FAST_HOTPATH
-ACG_HD ACG_NOINLINE Vec brdf_grazing_fallback(const Material& m,Vec n,Vec wo,Vec wi,const BrdfView& view,
+ACG_HD ACG_NOINLINE inline Vec brdf_grazing_fallback(const Material& m,Vec n,Vec wo,Vec wi,const BrdfView& view,
                                               float denom_b,float &pdf) {
     const Vec h_raw=wo+wi;
     const float inv_h=1.f/sqrtf(dot(h_raw,h_raw));
@@ -2234,7 +2239,7 @@ ACG_HD ACG_ALWAYS_INLINE float visibility_room_screen(Ray r,Vec inv,float t0,flo
     return 1.f;
 }
 
-ACG_HD ACG_NOINLINE bool any_hit_table_dispatch(const StaticScene& s,Ray r,Vec inv,float limit,bool packed_ray) {
+ACG_HD ACG_NOINLINE inline bool any_hit_table_dispatch(const StaticScene& s,Ray r,Vec inv,float limit,bool packed_ray) {
 #ifdef ACG_PACKED_ROOM
     if(packed_ray) {
         const PackedSlabs slabs{r.o,inv,eps};
@@ -2248,7 +2253,7 @@ ACG_HD ACG_NOINLINE bool any_hit_table_dispatch(const StaticScene& s,Ray r,Vec i
     return any_hit_table_static(s.p,tt.n,tt.size,r,inv,eps,limit,ScalarSlabs{r,inv,eps});
 }
 
-ACG_HD ACG_NOINLINE float visibility_static_fallback(const StaticScene& s,Ray r,Vec inv,int stage,float limit,
+ACG_HD ACG_NOINLINE inline float visibility_static_fallback(const StaticScene& s,Ray r,Vec inv,int stage,float limit,
                                                      bool interior,bool ordered_interval,bool packed_ray) {
 #if defined(ACG_PACKED_ROOM)
     if(ordered_interval && (interior || packed_ray)) {
@@ -2424,7 +2429,7 @@ ACG_HD inline Vec area_brdf(Vec f,const Material& m) {
     return f;
 }
 
-ACG_HD ACG_NOINLINE float temporal_light_visibility(Vec p,Vec org,Vec source,bool area,const Balls& balls,
+ACG_HD ACG_NOINLINE inline float temporal_light_visibility(Vec p,Vec org,Vec source,bool area,const Balls& balls,
                                                     int stage,const TemporalShadowAccess& temporal,int light_idx) {
     if(temporal.state->store_frame) {
         const float vis=visibility_to_light(org,source,balls,stage);

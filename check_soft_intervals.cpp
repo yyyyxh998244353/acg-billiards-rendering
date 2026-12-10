@@ -1723,6 +1723,54 @@ int main() {
             std::fputs("SVGF 3x3 compact kernel test failed.\n",stderr);
             return 1;
         }
+#ifdef ACG_SVGF_NEON
+        // Directly verify NEON fast_exp_neg4 against scalar fast_exp_neg across [0, 18].
+        for(int k=0;k<48;++k) {
+            const float xs[4]={-0.5f+0.4f*k, 0.1f+0.35f*k, 0.25f*k, 0.45f*k};
+            const float32x4_t v=acg_svgf::fast_exp_neg4(vld1q_f32(xs));
+            float out4[4];
+            vst1q_f32(out4,v);
+            for(int lane=0;lane<4;++lane) {
+                const float ref_e=acg_svgf::fast_exp_neg(xs[lane]);
+                if(fabsf(out4[lane]-ref_e)>2.e-5f) {
+                    std::fprintf(stderr,"SVGF fast_exp_neg4 drift at x=%.3f: %.6f vs %.6f\n",xs[lane],out4[lane],ref_e);
+                    return 1;
+                }
+            }
+        }
+#endif
+        // Exercise flat-felt multi-level (step=1,2,4,8) k=3 kernel on a non-constant gradient + sharp step.
+        {
+            const int fw=48, fh=36;
+            std::vector<acg_svgf::GBufferPixel> gf(fw*fh);
+            std::vector<float> img_f(fw*fh*3);
+            for(int y=0;y<fh;++y) for(int x=0;x<fw;++x) {
+                const size_t idx=size_t(y)*fw+x;
+                auto& gp=gf[idx];
+                gp.ny=1.f; gp.depth=1.277925f; gp.mesh_id=0; gp.demodulate=1;
+                gp.ar=0.03f; gp.ag=0.24f; gp.ab=0.14f;
+                const float lum=(x<fw/2)?(0.10f+0.02f*((x+y)&1)):(1.80f+0.05f*((x^y)&1));
+                img_f[3*idx+0]=lum*gp.ar; img_f[3*idx+1]=lum*gp.ag; img_f[3*idx+2]=lum*gp.ab;
+            }
+            acg_svgf::FilterState st_flat;
+            st_flat.reset(fw,fh);
+            st_flat.process(img_f.data(),gf.data(),zero_d,zero_d,2,4,3);
+            // Edge between dark (0.10) and bright (1.80) halves must stay sharp while smooth regions average cleanly.
+            const float dark_mid=img_f[(size_t(fh/2)*fw+8)*3+1]/0.24f;
+            const float bright_mid=img_f[(size_t(fh/2)*fw+(fw-8))*3+1]/0.24f;
+            if(!(std::isfinite(dark_mid) && std::isfinite(bright_mid) &&
+                 dark_mid>0.08f && dark_mid<0.16f && bright_mid>1.65f && bright_mid<1.95f)) {
+                std::fprintf(stderr,"SVGF flat-felt multi-level k=3 failed (dark=%.4f bright=%.4f)\n",dark_mid,bright_mid);
+                return 1;
+            }
+            // NaN felt depth or tilted normal on mesh_id==0 must safely disable flat_felt certification.
+            gf[0].depth=std::numeric_limits<float>::quiet_NaN();
+            st_flat.process(img_f.data(),gf.data(),zero_d,zero_d,2,2,3);
+            if(!std::isfinite(img_f[(size_t(fh/2)*fw+12)*3+1])) {
+                std::fputs("SVGF NaN depth guard failed.\n",stderr);
+                return 1;
+            }
+        }
         // Verify constant-depth flat-felt certification and varying-depth felt fallback.
         std::vector<acg_svgf::GBufferPixel> g_var(nw*nh);
         std::vector<float> img_var(nw*nh*3,0.5f);
@@ -1741,34 +1789,63 @@ int main() {
             std::fprintf(stderr,"SVGF varying-depth felt edge-stop failed (left=%.4f right=%.4f)\n",left_v,right_v);
             return 1;
         }
-        // Verify intersect_primary_static + ball sphere stamping matches intersect_primary bit-exact.
+        // Verify intersect_primary_static + screen-AABB ball stamping matches intersect_primary
+        // including balls tucked against rails/pockets and overlapping in 12-deg projection.
         Balls b_gb;
         place_balls(b_gb,2.5f,nullptr);
+        // Move slot 0 tight against the far cushion and slot 1 adjacent to overlap in projection.
+        b_gb.c[0]={0.15f,radius,-table_nose_z+radius};
+        b_gb.c[1]={0.15f,radius,-table_nose_z+radius+2.05f*radius};
+        b_gb.box={b_gb.c[0],b_gb.c[0]};
+        for(int slot=1;slot<16;++slot) b_gb.box=unite(b_gb.box,{b_gb.c[slot],b_gb.c[slot]});
+        b_gb.box.a=b_gb.box.a-grey(radius+eps); b_gb.box.b=b_gb.box.b+grey(radius+eps);
         const int gw=160, gh=90;
         const float gfp=camera_pixel_width(gw,gh);
+        const float inv_gfp=1.f/gfp;
         for(int st_id=0;st_id<=2;++st_id) {
+            std::vector<Hit> h_stamp(size_t(gw)*gh);
+            std::vector<uint8_t> f_stamp(size_t(gw)*gh,0);
             for(int y=0;y<gh;++y) for(int x=0;x<gw;++x) {
                 const Ray ray=camera_guide(camera_plane(x+0.5f,y+0.5f,gw,gh,gfp),st_id);
-                Hit h_full{}, h_stat{};
-                const bool f_full=intersect_primary(ray,b_gb,st_id,eps,far_t,h_full);
-                const bool f_stat=intersect_primary_static(ray,st_id,eps,far_t,h_stat);
-                Hit h_stamp=h_stat;
-                bool f_stamp=f_stat;
-                for(int slot=0;slot<16;++slot) {
-                    const float tmax=(!f_stamp)?far_t:(h_stamp.mat!=Ball?std::nextafter(h_stamp.t,far_t):h_stamp.t);
+                const size_t idx=size_t(y)*gw+x;
+                f_stamp[idx]=intersect_primary_static(ray,st_id,eps,far_t,h_stamp[idx])?1:0;
+            }
+            // Apply the exact screen-space AABB ball stamping bounds used by render.cu.
+            for(int slot=0;slot<16;++slot) {
+                const Vec c=b_gb.c[slot];
+                const float r_surf=ball_surface_radius(slot,st_id);
+                const float cx_px=c.x*inv_gfp+0.5f*float(gw);
+                const float cz_w=(st_id==2)?camera_screen_z(c):c.z;
+                const float cy_px=cz_w*inv_gfp+0.5f*float(gh);
+                const float rad_px=r_surf*inv_gfp+2.f;
+                const int x0=std::max(0,int(std::floor(cx_px-rad_px)));
+                const int x1=std::min(gw-1,int(std::ceil(cx_px+rad_px)));
+                const int y0=std::max(0,int(std::floor(cy_px-rad_px)));
+                const int y1=std::min(gh-1,int(std::ceil(cy_px+rad_px)));
+                for(int y=y0;y<=y1;++y) for(int x=x0;x<=x1;++x) {
+                    const size_t idx=size_t(y)*gw+x;
+                    const Ray ray=camera_guide(camera_plane(x+0.5f,y+0.5f,gw,gh,gfp),st_id);
+                    const float tmax=(!f_stamp[idx])?far_t
+                        :(h_stamp[idx].mat!=Ball?std::nextafter(h_stamp[idx].t,far_t):h_stamp[idx].t);
                     float tb;
-                    if(sphere_t(ray,b_gb.c[slot],ball_surface_radius(slot,st_id),eps,tmax,tb)) {
-                        record(h_stamp,tb,unit((ray.o-b_gb.c[slot])+ray.d*tb),Ball,slot);
-                        f_stamp=true;
+                    if(sphere_t(ray,c,r_surf,eps,tmax,tb)) {
+                        record(h_stamp[idx],tb,unit((ray.o-c)+ray.d*tb),Ball,slot);
+                        f_stamp[idx]=1;
                     }
                 }
-                if(f_full!=f_stamp || (f_full && (fabsf(h_full.t-h_stamp.t)>1.e-6f || h_full.mat!=h_stamp.mat ||
-                   (h_full.mat!=Felt && h_full.id!=h_stamp.id) ||
-                   fabsf(h_full.normal.x-h_stamp.normal.x)>1.e-5f ||
-                   fabsf(h_full.normal.y-h_stamp.normal.y)>1.e-5f ||
-                   fabsf(h_full.normal.z-h_stamp.normal.z)>1.e-5f))) {
+            }
+            for(int y=0;y<gh;++y) for(int x=0;x<gw;++x) {
+                const size_t idx=size_t(y)*gw+x;
+                const Ray ray=camera_guide(camera_plane(x+0.5f,y+0.5f,gw,gh,gfp),st_id);
+                Hit h_full{};
+                const bool f_full=intersect_primary(ray,b_gb,st_id,eps,far_t,h_full);
+                if(f_full!=(f_stamp[idx]!=0) || (f_full && (fabsf(h_full.t-h_stamp[idx].t)>1.e-6f ||
+                   h_full.mat!=h_stamp[idx].mat || (h_full.mat!=Felt && h_full.id!=h_stamp[idx].id) ||
+                   fabsf(h_full.normal.x-h_stamp[idx].normal.x)>1.e-5f ||
+                   fabsf(h_full.normal.y-h_stamp[idx].normal.y)>1.e-5f ||
+                   fabsf(h_full.normal.z-h_stamp[idx].normal.z)>1.e-5f))) {
                     std::fprintf(stderr,"Primary static+stamp G-buffer mismatch at (%d,%d) stage=%d full=(%d,%d,%.9g) stamp=(%d,%d,%.9g)\n",
-                                 x,y,st_id,int(h_full.mat),h_full.id,h_full.t,int(h_stamp.mat),h_stamp.id,h_stamp.t);
+                                 x,y,st_id,int(h_full.mat),h_full.id,h_full.t,int(h_stamp[idx].mat),h_stamp[idx].id,h_stamp[idx].t);
                     return 1;
                 }
             }
@@ -1837,15 +1914,96 @@ int main() {
             return 0.f;
         };
         Rng rng{0x51a7f31du};
-        // Exact corner-tie rays and grazing near-wall rays.
+        // Exact corner-tie rays, grazing near-wall rays (< eps from wall), and exterior origins.
         const Ray corner_rays[]={
             {{0.f,0.f,0.f},unit({3.6f,2.55f,3.65f})},
             {{0.f,0.f,0.f},unit({-3.6f,-.82f,-2.65f})},
             {{3.5999f,2.5499f,3.6499f},unit({1.f,1.f,1.f})},
             {{-3.5999f,-.8199f,-2.6499f},unit({-1.f,-1.f,-1.f})},
+            {{3.6f-0.5f*eps,1.0f,0.f},{1.f,0.f,0.f}},  // < eps from +X wall -> best_t <= t0 fallback
             {{4.5f,1.0f,0.f},unit({-1.f,-0.2f,0.1f})}, // exterior origin
             {{0.75f,0.18f,-0.5f},{0.f,0.f,-1.f}},      // straight through Screen
         };
+        // Also verify scan + PackedBalls mode alongside BVH mode, downward straddles_lamp,
+        // and source at room_interior inset boundary.
+        Balls balls_scan=balls;
+        balls_scan.tree=nullptr;
+#ifdef ACG_PACKED_ROOM
+        PackedBalls packed_test{};
+        prepare_packed_balls(balls_scan,packed_test);
+#endif
+        const Vec extra_vis_pairs[][2]={
+            {{0.f,1.80f,-0.5f},{0.f,1.00f,-0.5f}},             // downward straddles_lamp (hit lamp)
+            {{2.0f,1.80f,1.0f},{2.0f,1.00f,1.0f}},             // downward straddles_lamp (miss lamp)
+            {{0.f,0.50f,0.f},{3.6f-0.0005f,0.50f,0.f}},        // source inside inset margin (< 1 mm from wall)
+            {{0.f,0.50f,0.f},{0.f,2.55f-0.0005f,0.f}},         // source < 1 mm from ceiling
+        };
+        for(const auto& pair:extra_vis_pairs) {
+            for(int stage=0;stage<=2;++stage) {
+                const float vf_bvh=visibility_to_light(pair[0],pair[1],balls,stage);
+                const float vf_scan=visibility_to_light(pair[0],pair[1],balls_scan,stage);
+                const float vr=brute_visibility(pair[0],pair[1],stage);
+                if(fabsf(vf_bvh-vr)>1.e-6f || fabsf(vf_scan-vr)>1.e-6f) {
+                    std::fprintf(stderr,"Extra visibility boundary mismatch stage=%d bvh=%.6f scan=%.6f ref=%.6f\n",
+                                 stage,vf_bvh,vf_scan,vr);
+                    return 1;
+                }
+            }
+        }
+        // Verify NEON invdir() bit-for-bit against scalar recip() on special binary32 values.
+        const float special_vals[]={0.f,-0.f,1.e-25f,-1.e-25f,1.e-20f,-1.e-20f,1.f,-1.f,
+                                    std::numeric_limits<float>::infinity(),-std::numeric_limits<float>::infinity(),
+                                    std::numeric_limits<float>::quiet_NaN()};
+        for(size_t si=0;si<sizeof(special_vals)/sizeof(special_vals[0]);++si) {
+            const float a=special_vals[si];
+            const float b=special_vals[(si+3)%(sizeof(special_vals)/sizeof(special_vals[0]))];
+            const float c=special_vals[(si+7)%(sizeof(special_vals)/sizeof(special_vals[0]))];
+            const Vec iv=invdir({a,b,c});
+            const Vec rv={recip(a),recip(b),recip(c)};
+            if(std::memcmp(&iv,&rv,sizeof(Vec))!=0) {
+                std::fprintf(stderr,"invdir bit-level mismatch at special index %zu\n",si);
+                return 1;
+            }
+        }
+        // Verify brdf_grazing_fallback (h2 <= 1e-6f), low roughness (0.075f), and grain() zero-band early exit.
+        {
+            const Material low_r={{0.2f,0.3f,0.4f},grey(0.044f),0.075f};
+            const Vec n={0,1,0};
+            const Vec wo=unit({1.f,2.e-4f,0.f});
+            const Vec wi=unit({-1.f,2.e-4f,0.f}); // h_raw = {0, 4e-4, 0}, h2 = 1.6e-7 <= 1e-6f!
+            const BrdfView vw=prepare_brdf_view(low_r,n,wo);
+            float pdf_g=0.f;
+            const Vec fg=brdf(low_r,n,wo,wi,wi.y,vw,pdf_g);
+            if(!(std::isfinite(pdf_g) && pdf_g>0.f && std::isfinite(fg.x) && fg.x>=0.f)) {
+                std::fputs("brdf_grazing_fallback failed on h2 <= 1e-6f.\n",stderr);
+                return 1;
+            }
+            const Vec wo2=unit({0.4f,0.85f,0.34f}), wi2=unit({-0.35f,0.88f,-0.32f});
+            const BrdfView vw2=prepare_brdf_view(low_r,n,wo2);
+            float pdf2=0.f;
+            const Vec f2=brdf(low_r,n,wo2,wi2,wi2.y,vw2,pdf2);
+            const Vec h2_ref=unit(wo2+wi2);
+            const double a2_ref=double(0.075f*0.075f)*double(0.075f*0.075f);
+            const double nh_ref=dot(n,h2_ref);
+            const double d_ref=1.0-(1.0-a2_ref)*nh_ref*nh_ref;
+            const double D_ref=a2_ref/(pi*d_ref*d_ref);
+            const double sd_o=wo2.y+std::sqrt(a2_ref+(1.0-a2_ref)*wo2.y*wo2.y);
+            const double sd_i=wi2.y+std::sqrt(a2_ref+(1.0-a2_ref)*wi2.y*wi2.y);
+            const double vd_ref=D_ref*0.5/sd_o;
+            const double pdf_ref=(1.0-vw2.specular_probability)*wi2.y/pi+vw2.specular_probability*vd_ref;
+            const double x_f=1.0-double(dot(wi2,h2_ref));
+            const double F_ref=0.044+(1.0-0.044)*(x_f*x_f*x_f*x_f*x_f);
+            const double fx_ref=(1.0-F_ref)*0.2/pi+F_ref*vd_ref*(2.0/sd_i);
+            if(std::fabs(double(pdf2)-pdf_ref)/pdf_ref>1.e-4 || std::fabs(double(f2.x)-fx_ref)/fx_ref>1.e-4) {
+                std::fprintf(stderr,"Low-roughness 1-fdiv BRDF drift: pdf %.8g vs %.8g, fx %.8g vs %.8g\n",
+                             double(pdf2),pdf_ref,double(f2.x),fx_ref);
+                return 1;
+            }
+            if(grain({1.23f,0.45f,-0.67f},0.05f)!=0.53f) {
+                std::fputs("grain() zero-band early exit failed.\n",stderr);
+                return 1;
+            }
+        }
         for(const Ray& r:corner_rays) {
             for(int stage=0;stage<=2;++stage) {
                 for(float t0:{eps, 0.5f, 15.f}) {

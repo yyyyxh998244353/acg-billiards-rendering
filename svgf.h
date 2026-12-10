@@ -145,11 +145,12 @@ public:
         const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
 
         // 1. Demodulate linear radiance, pack compact geometry/mesh tables, compute depth gradient,
-        //    and certify whether flat felt (mesh_id == 0) has a constant orthographic depth.
+        //    and certify whether flat felt (mesh_id == 0) has a constant finite depth and (0,1,0) normal.
         float felt_z_min = 1.e30f;
         float felt_z_max = -1.e30f;
+        int felt_invalid = 0;
 #if defined(_OPENMP) && !defined(__CUDACC__)
-        #pragma omp parallel for schedule(static) reduction(min:felt_z_min) reduction(max:felt_z_max)
+        #pragma omp parallel for schedule(static) reduction(min:felt_z_min) reduction(max:felt_z_max) reduction(|:felt_invalid)
 #endif
         for (int y = 0; y < h; ++y) {
             for (int x = 0; x < w; ++x) {
@@ -169,8 +170,12 @@ public:
                 mesh_id_[i] = g.mesh_id;
                 flags_[i] = static_cast<std::uint8_t>((g.demodulate ? 1u : 0u) | (g.is_glass ? 2u : 0u));
                 if (g.mesh_id == 0) {
-                    if (g.depth < felt_z_min) felt_z_min = g.depth;
-                    if (g.depth > felt_z_max) felt_z_max = g.depth;
+                    if (!std::isfinite(g.depth) || g.nx != 0.f || g.ny != 1.f || g.nz != 0.f) {
+                        felt_invalid = 1;
+                    } else {
+                        if (g.depth < felt_z_min) felt_z_min = g.depth;
+                        if (g.depth > felt_z_max) felt_z_max = g.depth;
+                    }
                 }
                 float gz = 0.f;
                 if (x + 1 < w && gbuf[i + 1].mesh_id == g.mesh_id)
@@ -184,7 +189,7 @@ public:
                 grad_z_[i] = gz;
             }
         }
-        const bool flat_felt = (felt_z_min == felt_z_max);
+        const bool flat_felt = (!felt_invalid && felt_z_min == felt_z_max);
         const std::int16_t* const mids_all = mesh_id_.data();
         const AtrousColor* const irrad_all = irrad_.data();
 
