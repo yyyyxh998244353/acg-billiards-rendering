@@ -222,6 +222,24 @@ ACG_HD inline bool any_hit(const BallBVH &tree,const Balls &balls,Ray r,int stag
     }
     return false;
 }
+#ifdef ACG_PACKED_ROOM
+template<bool NeedNormal>
+ACG_HD ACG_NOINLINE inline bool intersect_scalar(const BallBVH &tree,const Balls &balls,
+                                                 const Ray &r,Vec inv,int stage,float t0,Hit &h) {
+    return intersect<NeedNormal>(tree,balls,r,stage,t0,h,
+        [&](const auto& bounds,float best) {
+            return overlaps(load_box(bounds),r,inv,t0,best);
+        });
+}
+
+ACG_HD ACG_NOINLINE inline bool any_hit_scalar(const BallBVH &tree,const Balls &balls,
+                                               const Ray &r,Vec inv,int stage,float t0,float limit) {
+    return any_hit(tree,balls,r,stage,t0,limit,
+        [&](const auto& bounds,float best) {
+            return overlaps(load_box(bounds),r,inv,t0,best);
+        });
+}
+#endif
 } // namespace ball_bvh_detail
 
 // inv=invdir(r.d); r.d is unit length as required by sphere_t. Return true
@@ -240,11 +258,13 @@ ACG_HD inline bool intersect_ball_bvh(const BallBVH &tree,const Balls &balls,Ray
         if(packed_full_ray(r.o,inv) && !isnan(t0) && !isnan(h.t))
             return ball_bvh_detail::intersect<NeedNormal>(tree,balls,r,stage,t0,h,PackedSlabs{r.o,inv,t0});
     }
-#endif
+    return ball_bvh_detail::intersect_scalar<NeedNormal>(tree,balls,r,inv,stage,t0,h);
+#else
     return ball_bvh_detail::intersect<NeedNormal>(tree,balls,r,stage,t0,h,
         [&](const auto& bounds,float best) {
             return overlaps(ball_bvh_detail::load_box(bounds),r,inv,t0,best);
         });
+#endif
 }
 
 ACG_HD inline bool any_hit_ball_bvh(const BallBVH &tree,const Balls &balls,Ray r,Vec inv,
@@ -260,11 +280,13 @@ ACG_HD inline bool any_hit_ball_bvh(const BallBVH &tree,const Balls &balls,Ray r
         if(packed_full_ray(r.o,inv) && !isnan(t0) && !isnan(limit))
             return ball_bvh_detail::any_hit(tree,balls,r,stage,t0,limit,PackedSlabs{r.o,inv,t0});
     }
-#endif
+    return ball_bvh_detail::any_hit_scalar(tree,balls,r,inv,stage,t0,limit);
+#else
     return ball_bvh_detail::any_hit(tree,balls,r,stage,t0,limit,
         [&](const auto& bounds,float best) {
             return overlaps(ball_bvh_detail::load_box(bounds),r,inv,t0,best);
         });
+#endif
 }
 
 #endif // ACG_BALL_BVH_H_INCLUDED

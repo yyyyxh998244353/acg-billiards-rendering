@@ -8388,8 +8388,294 @@ int main() {
                     }
                 }
             }
+            // Wave-4C: brute-force & exact bit-parity tests for bounce traversal, room shell tie-breaks,
+            // screen & emitter NEON predicates, pocket well mouth/across culls, visibility_to_area_light,
+            // balls-only fast paths, and brdf_eval_sp.
+            {
+                Balls balls{};
+                float positions[32];
+                for (int i = 0; i < 16; ++i) {
+                    positions[2 * i] = -.65f + .085f * float(i);
+                    positions[2 * i + 1] = -.28f + .035f * float((i * 5) % 11);
+                }
+                place_balls(balls, 0, positions);
+#ifdef ACG_PACKED_ROOM
+                PackedBalls packed{};
+                prepare_packed_balls(balls, packed);
+#endif
+                BallBVH tree{};
+                build_ball_bvh(tree, balls);
+                balls.tree = &tree;
+
+                const StaticScene& s = room();
+                const RoomDecomposition& rd = room_decomposition();
+                const auto brute_intersect_stage2 = [&](const Ray& r, float t0, Hit& h) -> bool {
+                    const Vec inv = invdir(r.d);
+                    h = {};
+                    h.t = far_t;
+                    for (int i = 0; i < 16; ++i)
+                        intersect_ball_slot<true>(balls, r, i, 2, t0, h);
+                    intersect_static<true>(s.p, s.n, s.nodes, r, inv, 2, t0, h, ScalarSlabs{r, inv, t0});
+                    const float et = emitter_hit(r, inv.y, t0, h.t);
+                    if (et < h.t) record(h, et, {0, -1, 0}, Lamp);
+                    return h.t < far_t;
+                };
+                const auto hits_equal = [](const Hit& a, const Hit& b) -> bool {
+                    return a.t == b.t && a.mat == b.mat && a.id == b.id &&
+                           a.normal.x == b.normal.x && a.normal.y == b.normal.y && a.normal.z == b.normal.z;
+                };
+                const auto check_ray_parity = [&](const Ray& r, float t0, const char* tag) -> bool {
+                    Hit ref{}, got_iwi{};
+                    const bool ok_ref = brute_intersect_stage2(r, t0, ref);
+                    const bool ok_iwi = intersect_with_inverse<true>(r, invdir(r.d), balls, 2, t0, far_t, got_iwi);
+                    if (ok_ref != ok_iwi || (ok_ref && !hits_equal(ref, got_iwi))) {
+                        std::fprintf(stderr, "Wave-4C intersect_with_inverse mismatch (%s): ref=(%d,%.9g,%d,%d) got=(%d,%.9g,%d,%d)\n",
+                                     tag, int(ok_ref), ref.t, int(ref.mat), ref.id, int(ok_iwi), got_iwi.t, int(got_iwi.mat), got_iwi.id);
+                        return false;
+                    }
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                    Hit got_b2{};
+                    const bool ok_b2 = intersect_bounce_stage2(r, balls, t0, got_b2);
+                    if (ok_ref != ok_b2 || (ok_ref && !hits_equal(ref, got_b2))) {
+                        std::fprintf(stderr, "Wave-4C intersect_bounce_stage2 mismatch (%s): ref=(%d,%.9g,%d,%d) got=(%d,%.9g,%d,%d)\n",
+                                     tag, int(ok_ref), ref.t, int(ref.mat), ref.id, int(ok_b2), got_b2.t, int(got_b2.mat), got_b2.id);
+                        return false;
+                    }
+#endif
+                    return true;
+                };
+
+                // 1) Upward bounce rays (r.o.y >= 0 && r.d.y > 0): felt center, cross wings, cushion-adjacent,
+                //    above pocket_top, grazing upward toward rails/balls/lamp/screen/walls.
+                Rng wrng{0x4c202601u};
+                const Vec upward_origins[] = {
+                    {0.f, eps, 0.f},
+                    {table_nose_x - .05f, eps, 0.f},           // cross X-wing outside center rect
+                    {-table_nose_x + .05f, eps, .08f},         // cross X-wing
+                    {0.f, eps, table_nose_z - .05f},           // cross Z-wing outside center rect
+                    {0.12f, eps, -table_nose_z + .04f},        // near side cushion
+                    {table_nose_x - .02f, .001f, table_nose_z - .02f}, // corner pocket adjacent
+                    {0.f, pocket_top, 0.f},                    // exact pocket_top
+                    {0.4f, pocket_top + .02f, -0.3f},          // above pocket_top
+                    {balls.c[3].x, balls.c[3].y + radius + eps, balls.c[3].z}, // ball top -> balls-only / ceiling
+                };
+                for (const Vec& orig : upward_origins) {
+                    for (int k = 0; k < 256; ++k) {
+                        const float dx = 2.f * wrng.next() - 1.f;
+                        const float dz = 2.f * wrng.next() - 1.f;
+                        const float dy = (k < 64) ? (1.e-4f + .08f * wrng.next()) : (.05f + 1.5f * wrng.next());
+                        const Ray r{orig, unit({dx, dy, dz})};
+                        if (!check_ray_parity(r, eps, "upward_bounce")) return 1;
+                    }
+                }
+
+                // 2) Downward timber-top, rail miters, cushion noses, and grazing rails.
+                constexpr float tbl_outer_x = rail_x + rail_half_width;
+                constexpr float tbl_outer_z = rail_z + rail_half_width;
+                for (int k = 0; k < 512; ++k) {
+                    const Vec orig{
+                        (2.f * wrng.next() - 1.f) * (tbl_outer_x + .25f),
+                        rail_top + .01f + 1.4f * wrng.next(),
+                        (2.f * wrng.next() - 1.f) * (tbl_outer_z + .25f)
+                    };
+                    const Vec target{
+                        (2.f * wrng.next() - 1.f) * (tbl_outer_x + .05f),
+                        -.02f + (rail_top + .04f) * wrng.next(),
+                        (2.f * wrng.next() - 1.f) * (tbl_outer_z + .05f)
+                    };
+                    const Vec d = target - orig;
+                    if (dot(d, d) < 1.e-6f) continue;
+                    if (!check_ray_parity({orig, unit(d)}, eps, "downward_timber_rail")) return 1;
+                }
+
+                // 3) Pocket rims, mouth half-space, across-width boundaries & unculled intersect_well oracle.
+                for (int pi = 0; pi < s.size; ++pi) {
+                    if (s.p[pi].shape != Well) continue;
+                    const Box b = s.p[pi].box;
+                    const PocketFrame pf = pocket_at((b.a + b.b) * .5f);
+                    for (int k = 0; k < 384; ++k) {
+                        const float mouth_off = (k < 128)
+                            ? ((float((k % 9) - 4)) * 2.5e-4f)
+                            : (-.06f + .16f * wrng.next());
+                        const float across_off = (k >= 128 && k < 256)
+                            ? ((k & 1 ? 1.f : -1.f) * (bore + (float(((k >> 1) % 9) - 4)) * 2.5e-4f))
+                            : ((2.f * wrng.next() - 1.f) * (bore + .03f));
+                        const float ty = (k >= 256 && k < 320)
+                            ? ((float((k % 9) - 4)) * 1.e-4f)
+                            : (pocket_floor_y - .02f + (pocket_mouth_y - pocket_floor_y + .04f) * wrng.next());
+                        const float base_out = pf.mouth - dot(pf.center, pf.out);
+                        const Vec aim = pf.center + pf.out * (base_out + mouth_off) + pf.across * across_off + Vec{0, ty, 0};
+                        const Vec dir = unit({2.f * wrng.next() - 1.f, 2.f * wrng.next() - 1.f, 2.f * wrng.next() - 1.f});
+                        const Vec orig = aim - dir * (.08f + .35f * wrng.next());
+                        if (!inside_room_point(orig)) continue;
+                        const Ray r{orig, dir};
+                        if (!check_ray_parity(r, eps, "pocket_rim")) return 1;
+                        // Unculled oracle: scaling r.d by 4x bypasses the |r.d.x|<=2 && |r.d.z|<=2 cull guard.
+                        Hit h_culled{}, h_unculled{};
+                        h_culled.t = far_t;
+                        h_unculled.t = far_t;
+                        const Vec inv = invdir(r.d);
+                        intersect_well<true>(b, r, inv, eps, h_culled);
+                        const Ray r4{r.o, r.d * 4.f};
+                        intersect_well<true>(b, r4, inv * .25f, eps * .25f, h_unculled);
+                        const bool hit_c = h_culled.t < far_t;
+                        const bool hit_u = h_unculled.t < far_t;
+                        // Allow boundary epsilon only if grazing within 1e-6 of box/t0; never miss a solid hit.
+                        if (hit_c != hit_u) {
+                            const float t_chk = hit_u ? (h_unculled.t * 4.f) : h_culled.t;
+                            const Vec pt = r.o + r.d * t_chk;
+                            const float depth = dot(pt, pf.out) - pf.mouth;
+                            const float ac = fabsf(dot(pt - pf.center, pf.across));
+                            if (depth > 1.e-5f && ac < bore - 1.e-5f && t_chk > eps + 1.e-5f) {
+                                std::fprintf(stderr, "Wave-4C intersect_well cull false reject/accept: pi=%d k=%d hit_c=%d hit_u=%d depth=%.6g ac=%.6g\n",
+                                             pi, k, int(hit_c), int(hit_u), depth, ac);
+                                return 1;
+                            }
+                        } else if (hit_c && fabsf(h_culled.t - h_unculled.t * 4.f) > 5.e-5f) {
+                            std::fprintf(stderr, "Wave-4C intersect_well t mismatch: pi=%d k=%d c=%.9g u=%.9g\n",
+                                         pi, k, h_culled.t, h_unculled.t * 4.f);
+                            return 1;
+                        }
+                    }
+                    // Also check negative t0 safely disables the finite-coord cull guard without crash/mismatch.
+                    {
+                        const Vec center = (b.a + b.b) * .5f;
+                        const Ray rn{center + Vec{0, .05f, 0}, {0, -1, 0}};
+                        Hit hneg{};
+                        hneg.t = far_t;
+                        intersect_well<true>(b, rn, invdir(rn.d), -.05f, hneg);
+                        if (!(hneg.t < far_t)) {
+                            std::fprintf(stderr, "Wave-4C intersect_well negative t0 missed pocket floor.\n");
+                            return 1;
+                        }
+                    }
+                }
+
+                // 4) Exact room corners, edges (tie-break via d.face_rank), axis-aligned rays, and screen grazing.
+                const Vec shell_orig{0.f, .6f, 0.f};
+                for (int sx : {0, 1}) for (int sy : {0, 1}) for (int sz : {0, 1}) {
+                    const Vec corner{sx ? room_max_x : room_min_x, sy ? room_max_y : room_min_y, sz ? room_max_z : room_min_z};
+                    // Exact corner tie (tx == ty == tz) using unnormalized delta so ratios are exact binary values.
+                    const Vec dc = corner - shell_orig;
+                    if (!check_ray_parity({shell_orig, unit(dc)}, eps, "room_corner_unit")) return 1;
+                    // Exact symmetric cube-corner origin so tx == ty == tz bitwise!
+                    const Vec sym_o{
+                        (sx ? room_max_x : room_min_x) + (sx ? -.5f : .5f),
+                        (sy ? room_max_y : room_min_y) + (sy ? -.5f : .5f),
+                        (sz ? room_max_z : room_min_z) + (sz ? -.5f : .5f)
+                    };
+                    if (inside_room_point(sym_o)) {
+                        const Vec sym_d{sx ? 1.f : -1.f, sy ? 1.f : -1.f, sz ? 1.f : -1.f};
+                        if (!check_ray_parity({sym_o, sym_d}, eps, "room_corner_exact_tie")) return 1;
+                    }
+                }
+                const Vec axis_dirs[] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+                for (const Vec& ad : axis_dirs) {
+                    if (!check_ray_parity({shell_orig, ad}, eps, "room_axis")) return 1;
+                }
+                if constexpr (room_has_screen) {
+                    const Box sb = rd.screen.box;
+                    const Vec scr_orig{0.5f * (sb.a.x + sb.b.x), 0.5f * (sb.a.y + sb.b.y), sb.b.z + .5f};
+                    for (float sx : {sb.a.x - 1.e-4f, sb.a.x, sb.b.x, sb.b.x + 1.e-4f}) {
+                        for (float sy : {sb.a.y - 1.e-4f, sb.a.y, sb.b.y, sb.b.y + 1.e-4f}) {
+                            const Ray r{scr_orig, unit(Vec{sx, sy, sb.b.z} - scr_orig)};
+                            if (!check_ray_parity(r, eps, "screen_edge")) return 1;
+                        }
+                    }
+                    // |r.d.z| < 1e-12f grazing parallel to screen plane
+                    for (float dz : {0.f, 5.e-13f, -5.e-13f, 2.e-12f}) {
+                        const Ray r{{0.f, 0.5f * (sb.a.y + sb.b.y), sb.b.z + 1.e-6f}, {1.f, 0.f, dz}};
+                        if (!check_ray_parity(r, eps, "screen_parallel_dz")) return 1;
+                    }
+                }
+
+                // 5) visibility_to_area_light exact 0-bit parity vs visibility_to_light (including balls-only,
+                //    screen edges, out-of-lamp fallbacks, short/long distances, and NaN safety).
+#if !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                for (int k = 0; k < 512; ++k) {
+                    const Vec orig{
+                        (2.f * wrng.next() - 1.f) * (tbl_outer_x + .35f),
+                        (k < 128) ? eps : ((k < 256) ? (balls.c[k % 16].y - .01f) : (-.1f + (light_y + .2f) * wrng.next())),
+                        (2.f * wrng.next() - 1.f) * (tbl_outer_z + .35f)
+                    };
+                    const Vec src{
+                        (2.f * wrng.next() - 1.f) * light_hx,
+                        light_y,
+                        light_z + (2.f * wrng.next() - 1.f) * light_hz
+                    };
+                    const float v_ref = visibility_to_light(orig, src, balls, 2);
+                    const float v_fast = visibility_to_area_light(orig, src, balls);
+                    if (v_ref != v_fast) {
+                        std::fprintf(stderr, "Wave-4C visibility_to_area_light mismatch k=%d ref=%.9g fast=%.9g\n", k, v_ref, v_fast);
+                        return 1;
+                    }
+                }
+                {
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const Vec edge_cases[][2] = {
+                        {{0, eps, 0}, {light_hx, light_y, light_z + light_hz}},
+                        {{0, eps, 0}, {-light_hx, light_y, light_z - light_hz}},
+                        {{0, eps, 0}, {light_hx + .1f, light_y, light_z}},
+                        {{0, eps, 0}, {0, light_y + .05f, light_z}},
+                        {{0, light_y - .5f * eps, light_z}, {0, light_y, light_z}},
+                        {{0, light_y + .1f, light_z}, {0, light_y, light_z}},
+                        {{room_max_x + .5f, .5f, 0}, {0, light_y, light_z}},
+                        {{0, eps, 0}, {qnan, light_y, light_z}},
+                        {{0, eps, 0}, {0, light_y, qnan}},
+                    };
+                    for (size_t i = 0; i < sizeof(edge_cases) / sizeof(edge_cases[0]); ++i) {
+                        const float v_ref = visibility_to_light(edge_cases[i][0], edge_cases[i][1], balls, 2);
+                        const float v_fast = visibility_to_area_light(edge_cases[i][0], edge_cases[i][1], balls);
+                        if (v_ref != v_fast && !(isnan(v_ref) && isnan(v_fast))) {
+                            std::fprintf(stderr, "Wave-4C visibility_to_area_light edge mismatch i=%zu ref=%.9g fast=%.9g\n", i, v_ref, v_fast);
+                            return 1;
+                        }
+                    }
+                }
+#endif
+
+                // 6) brdf_eval_sp<true/false> exact 0-bit parity vs brdf_eval<true/false> (and scalar fresnel).
+#if !defined(ACG_NO_FAST_HOTPATH)
+                const Material test_mats[] = {
+                    {grey(.35f), grey(0.f), .8f},
+                    {{.04f, .25f, .15f}, grey(.04f), .82f},
+                    {{.28f, .14f, .06f}, {.05f, .04f, .03f}, .32f},
+                    {grey(0.f), {.95f, .64f, .54f}, .18f},
+                    {grey(.2f), grey(.2f), 1.f},
+                };
+                for (const Material& m : test_mats) {
+                    const Vec n = unit({.11f, .98f, -.16f});
+                    const Vec wo_list[] = {n, unit({.8f, .55f, -.22f}), unit({.99999f, 1.e-4f, 0.f})};
+                    for (const Vec& wo : wo_list) {
+                        const BrdfView vw = prepare_brdf_view(m, n, wo);
+                        const ShadePoint sp{{0, 0, 0}, n, wo, n, n * eps};
+                        // Include normal, negative-cosine, and exact antiparallel grazing (h2 <= 1e-6f -> fallback)
+                        const Vec wi_list[] = {
+                            n,
+                            unit({-.4f, .7f, .58f}),
+                            unit({.9f, .02f, .43f}),
+                            unit({-wo.x, 1.e-4f, -wo.z}),
+                            Vec{0, -1, 0},
+                        };
+                        for (const Vec& wi : wi_list) {
+                            const float b = dot(n, wi);
+                            const BrdfEval r_t = brdf_eval<true>(m, n, wo, wi, b, vw);
+                            const BrdfEval s_t = brdf_eval_sp<true>(m, sp, wi, b, vw);
+                            const BrdfEval r_f = brdf_eval<false>(m, n, wo, wi, b, vw);
+                            const BrdfEval s_f = brdf_eval_sp<false>(m, sp, wi, b, vw);
+                            if (r_t.f.x != s_t.f.x || r_t.f.y != s_t.f.y || r_t.f.z != s_t.f.z || r_t.pdf != s_t.pdf ||
+                                r_f.f.x != s_f.f.x || r_f.f.y != s_f.f.y || r_f.f.z != s_f.f.z || r_f.pdf != s_f.pdf) {
+                                std::fprintf(stderr, "Wave-4C brdf_eval_sp bit-parity mismatch\n");
+                                return 1;
+                            }
+                        }
+                    }
+                }
+#endif
+            }
         }
     }
+    std::puts("Wave-4C bounce traversal, room shell tie-breaks, pocket well culls, area visibility, and BRDF parity passed.");
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");
     std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, GPU-SVGF, dirty G-buffer, and fused RGB8 parity passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
