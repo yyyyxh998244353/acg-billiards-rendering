@@ -2270,6 +2270,46 @@ ACG_HD inline float primary_slate_depth(Ray r,float inverse_y,float t0,float t1)
     return t;
 }
 
+ACG_HD inline float primary_slate_depth_lazy(Ray r,float t0,float t1) {
+    constexpr float x=table_clear_x-.001f,z=table_clear_z-.001f;
+    if(!primary_slate_clear || !(r.d.y<-.9f && r.d.y>=-1.01f &&
+         r.o.y>0 && r.o.y<=primary_slate_height && t0>0 &&
+         fabsf(r.o.x)<x && fabsf(r.o.z)<z)) return t1;
+    // r.d.y in [-1.01, -0.9) guarantees |r.d.y| >> 1e-20, so 1.f/r.d.y matches recip(r.d.y) bit-for-bit.
+    const float t=(0.f-r.o.y)*(1.f/r.d.y);
+    if(!(t>t0 && t<t1 && fabsf(r.o.x+r.d.x*t)<x && fabsf(r.o.z+r.d.z*t)<z))
+        return t1;
+    return t;
+}
+
+ACG_HD inline int acg_ctz32(uint32_t m) {
+#if defined(__CUDA_ARCH__)
+    return __ffs(static_cast<int>(m)) - 1;
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctz(m);
+#elif defined(_MSC_VER)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, m);
+    return static_cast<int>(idx);
+#else
+    int i = 0;
+    while ((m & 1u) == 0u) { m >>= 1; ++i; }
+    return i;
+#endif
+}
+
+ACG_HD inline int acg_popcount32(uint32_t m) {
+#if defined(__CUDA_ARCH__)
+    return __popc(m);
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcount(m);
+#else
+    int n = 0;
+    for (; m; m &= m - 1u) ++n;
+    return n;
+#endif
+}
+
 #ifdef ACG_PRIMARY_ROOT_REJECT
 // For a camera ray with a certified slate hit, project the ball root's
 // height interval onto the slate. The inset covers binary32 slab rounding.
@@ -2287,42 +2327,6 @@ ACG_HD inline bool misses_primary_ball_root(Ray ray,float depth,float inverse_y,
     return z<box.a.z-margin_z || z>box.b.z+margin_z;
 }
 #endif
-
-ACG_HD inline bool intersect_primary(Ray r,const Balls &balls,int stage,float t0,float t1,Hit &h) {
-#ifndef ACG_NO_PRIMARY_SLATE
-    if(stage==2) {
-#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
-        const Vec inv=invdir(r.d);
-        const float inverse_y=inv.y;
-        const float depth=primary_slate_depth(r,inverse_y,t0,t1);
-#ifdef ACG_PRIMARY_ROOT_REJECT
-        if(depth<t1 && misses_primary_ball_root(r,depth,inverse_y,balls)) {
-            record(h,depth,{0,1,0},Felt,BoredBlock);
-            return true;
-        }
-#endif
-#else
-        const float inverse_y=recip(r.d.y);
-        const float depth=primary_slate_depth(r,inverse_y,t0,t1);
-#ifdef ACG_PRIMARY_ROOT_REJECT
-        if(depth<t1 && misses_primary_ball_root(r,depth,inverse_y,balls)) {
-            record(h,depth,{0,1,0},Felt,BoredBlock);
-            return true;
-        }
-#endif
-        const Vec inv={recip(r.d.x),inverse_y,recip(r.d.z)};
-#endif
-        if(depth<t1) {
-            h.t=t1;
-            intersect_balls(r,inv,balls,stage,t0,h);
-            if(depth<h.t) record(h,depth,{0,1,0},Felt,BoredBlock);
-            return true;
-        }
-        return intersect_with_inverse(r,inv,balls,stage,t0,t1,h);
-    }
-#endif
-    return intersect(r,balls,stage,t0,t1,h);
-}
 
 ACG_HD inline bool intersect_primary_static(Ray r,int stage,float t0,float t1,Hit &h) {
     const Vec inv=invdir(r.d);
@@ -2382,6 +2386,163 @@ ACG_HD inline bool intersect_primary_static(Ray r,int stage,float t0,float t1,Hi
         if(t<h.t) record(h,t,{0,-1,0},Lamp);
     }
     return h.t<t1;
+}
+
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+ACG_HD ACG_NOINLINE inline bool intersect_primary_table_tail(const Ray& r,Vec inv,int stage,float t0,float t1,
+                                                             Hit &h,bool packed_ray) {
+    intersect_table_static<true>(room(),r,inv,stage,t0,h,packed_ray);
+    return h.t<t1;
+}
+
+ACG_HD ACG_NOINLINE inline bool intersect_primary_static_fallback(const Ray& r,int stage,float t0,float t1,Hit &h) {
+    return intersect_primary_static(r,stage,t0,t1,h);
+}
+
+// Ball-free primary static intersection for tiles certified empty by PrimaryBallTileGrid.
+// Structured as a 0-stack-frame leaf via tail calls, matching intersect_with_inverse<true>.
+ACG_HD ACG_NOINLINE inline bool intersect_primary_static_fast(Ray r,Vec inv,int stage,float t0,float t1,Hit &h) {
+    if constexpr(room_decomp_valid) {
+        const bool ordered_interval=!isnan(t0) && !isnan(t1);
+        if(!ACG_UNLIKELY(!ordered_interval || !(t0>0) || !inside_room_point(r.o))) {
+            h.t=t1;
+            if(!ACG_UNLIKELY(!intersect_room_shell<true>(r,inv,t0,h))) {
+                const RoomDecomposition& d=room_decomposition();
+                if constexpr(room_has_screen) {
+                    if(stage!=0) intersect_room_screen<true>(d.screen.box,r,inv,t0,h);
+                }
+                if(ACG_UNLIKELY(stage==2 && !(r.o.y<light_y && r.d.y<=0.f))) {
+                    const float t=emitter_hit(r,inv.y,t0,h.t);
+                    if(t<h.t) record(h,t,{0,-1,0},Lamp);
+                }
+                if constexpr(room_has_table) {
+                    if(!(inv.y>0 && (r.o.y>=pocket_top || (r.o.y>=0 && clears_table_center(r.o,inv,h.t))))) {
+#ifdef ACG_PACKED_ROOM
+                        const bool pr=packed_full_ray(r.o,inv);
+                        const bool hit_table=pr ? overlaps_finite(d.table_box,r.o,inv,t0,h.t)
+                                                : overlaps(d.table_box,r,inv,t0,h.t);
+#else
+                        const bool pr=false;
+                        const bool hit_table=overlaps(d.table_box,r,inv,t0,h.t);
+#endif
+                        if(hit_table) {
+                            float analytic_slate_t=0.f;
+                            if(downward_hits_clear_slate(r.o,inv,t0,h.t,analytic_slate_t)) {
+                                record(h,analytic_slate_t,{0,1,0},Felt,BoredBlock);
+                                return true;
+                            }
+                            return intersect_primary_table_tail(r,inv,stage,t0,t1,h,pr);
+                        }
+                    }
+                }
+                return h.t<t1;
+            }
+        }
+    }
+    return intersect_primary_static_fallback(r,stage,t0,t1,h);
+}
+#endif
+
+ACG_HD inline bool intersect_primary_masked(Ray r,const Balls &balls,int stage,float t0,float t1,Hit &h,
+                                            uint32_t primary_ball_mask) {
+#if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+    if(primary_ball_mask==0u) {
+#ifndef ACG_NO_PRIMARY_SLATE
+        if(stage==2) {
+            const float depth=primary_slate_depth_lazy(r,t0,t1);
+            if(depth<t1) {
+                record(h,depth,{0,1,0},Felt,BoredBlock);
+                return true;
+            }
+            const Vec inv=invdir(r.d);
+#ifndef ACG_NO_FAST_ROOM
+            return intersect_primary_static_fast(r,inv,stage,t0,t1,h);
+#else
+            (void)inv;
+            return intersect_primary_static(r,stage,t0,t1,h);
+#endif
+        }
+#endif
+        const Vec inv=invdir(r.d);
+#if !defined(__CUDACC__) && !defined(__CUDA__)
+        if constexpr(overhead_slate_clear) {
+            constexpr float inset=.02f;
+            if(r.d.y<-min_overhead_downward_speed && r.d.y>=-1.01f &&
+               r.o.y>0 && r.o.y<=camera_height && t0>0) {
+                const float depth=(0.f-r.o.y)*inv.y;
+                const bool clear=fabsf(r.d.x)<=max_overhead_lateral_speed &&
+                    fabsf(r.d.z)<=max_overhead_lateral_speed &&
+                    fabsf(r.o.x)<table_clear_x-inset && fabsf(r.o.z)<table_clear_z-inset;
+                if(clear && depth>t0 && depth<t1) {
+                    record(h,depth,{0,1,0},Felt);
+                    return true;
+                }
+            }
+        }
+#endif
+#ifndef ACG_NO_FAST_ROOM
+        return intersect_primary_static_fast(r,inv,stage,t0,t1,h);
+#else
+        return intersect_primary_static(r,stage,t0,t1,h);
+#endif
+    }
+#endif
+#ifndef ACG_NO_PRIMARY_SLATE
+    if(stage==2) {
+#if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+        if(primary_ball_mask!=0xffffu) {
+            const float depth=primary_slate_depth_lazy(r,t0,t1);
+            if(depth<t1) {
+                h.t=t1;
+                if(acg_popcount32(primary_ball_mask)<=4) {
+                    for(uint32_t m=primary_ball_mask;m;m&=m-1u)
+                        intersect_ball_slot<true>(balls,r,acg_ctz32(m),stage,t0,h);
+                } else {
+                    const Vec inv=invdir(r.d);
+                    intersect_balls(r,inv,balls,stage,t0,h);
+                }
+                if(depth<h.t) record(h,depth,{0,1,0},Felt,BoredBlock);
+                return true;
+            }
+            const Vec inv=invdir(r.d);
+            return intersect_with_inverse(r,inv,balls,stage,t0,t1,h);
+        }
+#endif
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+        const Vec inv=invdir(r.d);
+        const float inverse_y=inv.y;
+        const float depth=primary_slate_depth(r,inverse_y,t0,t1);
+#ifdef ACG_PRIMARY_ROOT_REJECT
+        if(depth<t1 && misses_primary_ball_root(r,depth,inverse_y,balls)) {
+            record(h,depth,{0,1,0},Felt,BoredBlock);
+            return true;
+        }
+#endif
+#else
+        const float inverse_y=recip(r.d.y);
+        const float depth=primary_slate_depth(r,inverse_y,t0,t1);
+#ifdef ACG_PRIMARY_ROOT_REJECT
+        if(depth<t1 && misses_primary_ball_root(r,depth,inverse_y,balls)) {
+            record(h,depth,{0,1,0},Felt,BoredBlock);
+            return true;
+        }
+#endif
+        const Vec inv={recip(r.d.x),inverse_y,recip(r.d.z)};
+#endif
+        if(depth<t1) {
+            h.t=t1;
+            intersect_balls(r,inv,balls,stage,t0,h);
+            if(depth<h.t) record(h,depth,{0,1,0},Felt,BoredBlock);
+            return true;
+        }
+        return intersect_with_inverse(r,inv,balls,stage,t0,t1,h);
+    }
+#endif
+    return intersect(r,balls,stage,t0,t1,h);
+}
+
+ACG_HD inline bool intersect_primary(Ray r,const Balls &balls,int stage,float t0,float t1,Hit &h) {
+    return intersect_primary_masked(r,balls,stage,t0,t1,h,0xffffu);
 }
 
 // Original openwork motif, evaluated identically on camera, bounce and shadow
@@ -2613,7 +2774,7 @@ ACG_HD inline float marble_vein(float phase,float footprint) {
 struct Material { Vec diffuse,f0; float rough; Vec gradient={}; };
 ACG_HD inline Material varnish(Vec c,float rough,Vec gradient={}) { return {c,grey(.044f),rough,gradient}; }
 #include "ball_finishes.h"
-ACG_HD ACG_NOINLINE inline Material material_ball(Hit h,const Balls &balls,float t,int stage,float ball_footprint) {
+ACG_HD ACG_NOINLINE inline Material material_ball(const Hit& h,const Balls &balls,float t,int stage,float ball_footprint) {
     const int num=balls.from_snapshot?h.id:number_for(h.id);
     if(stage==2 && num!=0 && num!=8 && !is_glass_ball(h.id)) {
         Material finish=optical_finish(num,finish_local(h.normal,h.id,balls,t),ball_footprint);
@@ -2666,7 +2827,7 @@ ACG_HD ACG_NOINLINE inline Material material_ball(Hit h,const Balls &balls,float
     return varnish(enamel(num,n,base),rough,slope);
 }
 
-ACG_HD ACG_NOINLINE inline Material material_timber(Hit h,Vec p,float footprint) {
+ACG_HD ACG_NOINLINE inline Material material_timber(const Hit& h,Vec p,float footprint) {
     const float joint=(fabsf(p.x)-rail_x)-(fabsf(p.z)-rail_z);
     const bool end=h.id==RailZ;
     const Vec wood=end?Vec{p.z+.27f,p.y,p.x}:p;
@@ -2726,7 +2887,7 @@ ACG_HD ACG_NOINLINE inline Material material_floor(Vec p,float footprint) {
     return varnish(c*(joints*(1+.07f*grooves.height)),.45f+.08f*grooves.height,grooves.gradient);
 }
 
-ACG_HD ACG_NOINLINE inline Material material_detail(Hit h,Vec p,float footprint) {
+ACG_HD ACG_NOINLINE inline Material material_detail(const Hit& h,Vec p,float footprint) {
     if(h.mat==Brass || h.mat==Grille) {
         const Relief brushing=relief_wave(p,{77,480,515},footprint,.00008f);
         const float tone=.94f+.06f*brushing.height;
@@ -2760,7 +2921,125 @@ ACG_HD ACG_NOINLINE inline Material material_cloth_far(Vec p,Vec normal,bool cus
     return {base*(tone*binding),grey(.022f),.78f+.10f*weave.height,weave.gradient};
 }
 
-ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage,float footprint=0,
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+// 4-float ARM64 HFA leaf for top-slate Felt (normal == {0,1,0}, |p| <= 16 m).
+// Returns (tone, rough, gx, gz) in s0..s3 with zero stack frame and 0-ULP parity with material(Felt).
+struct FeltSlateEval { float tone, rough, gx, gz; };
+ACG_NOINLINE inline FeltSlateEval eval_felt_slate(Vec p,float footprint) {
+    constexpr Vec fw={495,240,188}, ff={171,260,-540};
+    const float bw=texture_band(683.f*footprint);
+    const float bf=texture_band(711.f*footprint);
+    const SinCos4 sc=fast_sincos_rad_bounded4(float32x4_t{dot(p,fw),dot(p,ff),12.f*p.z,0.f});
+    const float wh=bw*vgetq_lane_f32(sc.s,0), fh=bf*vgetq_lane_f32(sc.s,1);
+    const float weave_h=.62f*wh+.38f*fh;
+    const float cw=bw*.00032f*vgetq_lane_f32(sc.c,0);
+    const float cf=bf*.00024f*vgetq_lane_f32(sc.c,1);
+    const float gwx=495.f*cw, gfx=171.f*cf;
+    const float gwz=188.f*cw, gfz=(-540.f)*cf;
+#if defined(__clang__)
+    float gx, gz;
+    {
+#pragma clang fp contract(off)
+        gx=gwx+gfx;
+        gz=gwz+gfz;
+    }
+#else
+    const float gx=gwx+gfx;
+    const float gz=gwz+gfz;
+#endif
+    const float nap=.035f*fast_sin_rad_bounded(39.f*p.x+17.f*p.z+.8f*vgetq_lane_f32(sc.s,2));
+    return {.94f+nap+.16f*weave_h, .78f+.10f*weave_h, gx, gz};
+}
+
+inline float32x4_t texture_band4(float32x4_t phw) {
+    const float32x4_t t0=vmulq_n_f32(vsubq_f32(vdupq_n_f32(pi),phw),1.5f/pi);
+    const float32x4_t t=vminnmq_f32(vmaxnmq_f32(t0,vdupq_n_f32(0.f)),vdupq_n_f32(1.f));
+    return vmulq_f32(vmulq_f32(t,t),vfmaq_f32(vdupq_n_f32(3.f),vdupq_n_f32(-2.f),t));
+}
+
+inline float32x4_t fast_sin_rad_bounded4_cw(float32x4_t phase) {
+    const float32x4_t y=vmulq_n_f32(phase,0.63661977236758134f);
+    const float32x4_t kf=vrndaq_f32(y);
+    const int32x4_t q=vcvtq_s32_f32(kf);
+    float32x4_t x=vfmsq_n_f32(phase,kf,1.5703125f);
+    x=vfmsq_n_f32(x,kf,4.837512969970703e-4f);
+    x=vfmsq_n_f32(x,kf,7.549789948768648e-8f);
+    const float32x4_t x2=vmulq_f32(x,x);
+    float32x4_t ps=vfmaq_f32(vdupq_n_f32(-1.98412698e-4f),x2,vdupq_n_f32(2.75573192e-6f));
+    ps=vfmaq_f32(vdupq_n_f32(8.33333333e-3f),x2,ps);
+    ps=vfmaq_f32(vdupq_n_f32(-1.66666667e-1f),x2,ps);
+    const float32x4_t s=vfmaq_f32(x,vmulq_f32(x,x2),ps);
+    float32x4_t pc=vfmaq_f32(vdupq_n_f32(-1.38888889e-3f),x2,vdupq_n_f32(2.48015873e-5f));
+    pc=vfmaq_f32(vdupq_n_f32(4.16666667e-2f),x2,pc);
+    pc=vfmaq_f32(vdupq_n_f32(-0.5f),x2,pc);
+    const float32x4_t c=vfmaq_f32(vdupq_n_f32(1.f),x2,pc);
+    const uint32x4_t q_u=vreinterpretq_u32_s32(q);
+    const uint32x4_t odd=vtstq_u32(q_u,vdupq_n_u32(1u));
+    const float32x4_t sv=vbslq_f32(odd,c,s);
+    const uint32x4_t sign_flip=vshlq_n_u32(vandq_u32(q_u,vdupq_n_u32(2u)),30);
+    return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(sv),sign_flip));
+}
+
+inline float32x4_t fast_sin_rad_bounded4_scalar_exact(float32x4_t phase) {
+    const float32x4_t y=vmulq_n_f32(phase,0.63661977236758134f);
+    const float32x4_t adj=vbslq_f32(vcgeq_f32(y,vdupq_n_f32(0.f)),vdupq_n_f32(0.5f),vdupq_n_f32(-0.5f));
+    const int32x4_t q=vcvtq_s32_f32(vaddq_f32(y,adj));
+    const float32x4_t kf=vcvtq_f32_s32(q);
+    float32x4_t x=vfmsq_n_f32(phase,kf,1.5703125f);
+    x=vfmsq_n_f32(x,kf,4.837512969970703e-4f);
+    x=vfmsq_n_f32(x,kf,7.549789948768648e-8f);
+    const float32x4_t x2=vmulq_f32(x,x);
+    float32x4_t ps=vfmaq_f32(vdupq_n_f32(-1.98412698e-4f),x2,vdupq_n_f32(2.75573192e-6f));
+    ps=vfmaq_f32(vdupq_n_f32(8.33333333e-3f),x2,ps);
+    ps=vfmaq_f32(vdupq_n_f32(-1.66666667e-1f),x2,ps);
+    ps=vfmaq_f32(vdupq_n_f32(1.f),x2,ps);
+    const float32x4_t s=vmulq_f32(x,ps);
+    float32x4_t pc=vfmaq_f32(vdupq_n_f32(-1.38888889e-3f),x2,vdupq_n_f32(2.48015873e-5f));
+    pc=vfmaq_f32(vdupq_n_f32(4.16666667e-2f),x2,pc);
+    pc=vfmaq_f32(vdupq_n_f32(-0.5f),x2,pc);
+    const float32x4_t c=vfmaq_f32(vdupq_n_f32(1.f),x2,pc);
+    const uint32x4_t q_u=vreinterpretq_u32_s32(q);
+    const uint32x4_t odd=vtstq_u32(q_u,vdupq_n_u32(1u));
+    const float32x4_t sv=vbslq_f32(odd,c,s);
+    const uint32x4_t sign_flip=vshlq_n_u32(vandq_u32(q_u,vdupq_n_u32(2u)),30);
+    return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(sv),sign_flip));
+}
+
+// 4-lane ARM64 NEON evaluator for four top-slate Felt hits (0-ULP parity with eval_felt_slate).
+ACG_NOINLINE inline void eval_felt_slate4(float32x4_t px,float32x4_t py,float32x4_t pz,float32x4_t fp,
+                                          FeltSlateEval out[4]) {
+    const float32x4_t bw=texture_band4(vmulq_n_f32(fp,683.f));
+    const float32x4_t bf=texture_band4(vmulq_n_f32(fp,711.f));
+    const float32x4_t phw=vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(py,240.f),px,495.f),pz,188.f);
+    const float32x4_t phf=vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(py,260.f),px,171.f),pz,-540.f);
+    const SinCos4 scw=fast_sincos_rad_bounded4(phw);
+    const SinCos4 scf=fast_sincos_rad_bounded4(phf);
+    const float32x4_t sz=fast_sin_rad_bounded4_cw(vmulq_n_f32(pz,12.f));
+    const float32x4_t phn=vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(pz,17.f),px,39.f),sz,.8f);
+    const float32x4_t sn=fast_sin_rad_bounded4_scalar_exact(phn);
+    const float32x4_t wh=vmulq_f32(bw,scw.s), fh=vmulq_f32(bf,scf.s);
+    const float32x4_t weave_h=vfmaq_n_f32(vmulq_n_f32(fh,.38f),wh,.62f);
+    const float32x4_t cw=vmulq_f32(vmulq_n_f32(bw,.00032f),scw.c);
+    const float32x4_t cf=vmulq_f32(vmulq_n_f32(bf,.00024f),scf.c);
+    const float32x4_t gwx=vmulq_n_f32(cw,495.f), gfx=vmulq_n_f32(cf,171.f);
+    const float32x4_t gwz=vmulq_n_f32(cw,188.f), gfz=vmulq_n_f32(cf,-540.f);
+    float32x4_t gx, gz;
+    {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        gx=vaddq_f32(gwx,gfx);
+        gz=vaddq_f32(gwz,gfz);
+    }
+    const float32x4_t nap=vmulq_n_f32(sn,.035f);
+    const float32x4_t tone=vfmaq_n_f32(vaddq_f32(vdupq_n_f32(.94f),nap),weave_h,.16f);
+    const float32x4_t rough=vfmaq_n_f32(vdupq_n_f32(.78f),weave_h,.10f);
+    float32x4x4_t inter={tone,rough,gx,gz};
+    vst4q_f32(&out[0].tone,inter);
+}
+#endif
+
+ACG_HD inline Material material(const Hit& h,Vec p,const Balls &balls,float t,int stage,float footprint=0,
                                 float ball_footprint=0) {
     if(stage==0) {
         Vec c;
@@ -4234,7 +4513,15 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
         } else {
             const float footprint=half_pixel/hi(.20f,fabsf(normal_cosine));
             const float ball_footprint=hit.mat==Ball?lo(.30f,footprint/radius):0.f;
-            const Material m=material(hit,p,balls,t,stage,footprint,ball_footprint);
+            Material m;
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+            if(stage!=0 && hit.mat==Felt && hit.normal.x==0.f && hit.normal.y==1.f && hit.normal.z==0.f &&
+               fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f) {
+                const FeltSlateEval fe=eval_felt_slate(p,footprint);
+                m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+            } else
+#endif
+                m=material(hit,p,balls,t,stage,footprint,ball_footprint);
             const Vec n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
             const bool continue_path=stage!=0 && depth+1<max_hits;
             next_origin=p+geometric*eps;
@@ -4405,29 +4692,66 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
 #endif
 #endif
 #if !defined(ACG_NO_FAST_HOTPATH)
-    Hit hit; float t0=eps;
+    Hit hit;
+    Vec p, wo, geometric, n;
+    Material m;
+    float vis;
+    bool front;
     constexpr bool felt=Pass!=FeltPass::Full;
-    if constexpr(felt) record(hit,-ray.o.y/ray.d.y,{0,1,0},Felt);
-    else for(;;) {
-        if(!intersect_primary(ray,balls,stage,t0,far_t,hit)) return {};
-        if(hit.mat!=Grille || rng.next()<coverage(ray.o+ray.d*hit.t)) break;
-        t0=hit.t+eps;
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_COUNT_TRAVERSAL)
+    const float direct_depth=(!felt && stage==2 && penumbra.primary_ball_mask==0u)
+        ? primary_slate_depth_lazy(ray,eps,far_t) : far_t;
+    if(direct_depth<far_t) {
+        record(hit,direct_depth,{0,1,0},Felt,BoredBlock);
+        p=ray.o+ray.d*direct_depth;
+        wo=-ray.d;
+        front=true;
+        geometric={0,1,0};
+        const float half_pixel=hi(.5f*pixel_width,0.f);
+        const float footprint=half_pixel/wo.y;
+        const FeltSlateEval fe=eval_felt_slate(p,footprint);
+        m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+        if constexpr(surface_relief_enabled) {
+            if(fe.gx*fe.gx+fe.gz*fe.gz==0.f) n={0,1,0};
+            else {
+                const Vec shifted={0.f-fe.gx,1.f,0.f-fe.gz};
+                n=dot(shifted,wo)>0.f?unit(shifted):Vec{0,1,0};
+            }
+        } else n={0,1,0};
+        vis=fabsf(p.y)<eps?cached:-1.f;
+    } else
+#endif
+    {
+        float t0=eps;
+        if constexpr(felt) record(hit,-ray.o.y/ray.d.y,{0,1,0},Felt);
+        else for(;;) {
+            if(!intersect_primary_masked(ray,balls,stage,t0,far_t,hit,penumbra.primary_ball_mask)) return {};
+            if(hit.mat!=Grille || rng.next()<coverage(ray.o+ray.d*hit.t)) break;
+            t0=hit.t+eps;
+        }
+        p=ray.o+ray.d*hit.t; wo=-ray.d;
+        const float normal_cosine=dot(wo,hit.normal);
+        front=normal_cosine>0;
+        geometric=front?hit.normal:-hit.normal;
+        if(hit.mat==Lamp) return front?emission():Vec{};
+        if(ACG_UNLIKELY(stage==2 && hit.mat==Ball && is_glass_ball(hit.id))) {
+            return trace_primary_glass<FixedStage>(ray,p,geometric,front,hit.id,balls,stage,t,rng,
+                                                   analytic,pixel_width,first,penumbra.mode,control);
+        }
+        const float half_pixel=hi(.5f*pixel_width,0.f);
+        const float footprint=half_pixel/hi(.20f,fabsf(normal_cosine));
+        const float ball_footprint=hit.mat==Ball?lo(.30f,footprint/radius):0.f;
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+        if(stage!=0 && hit.mat==Felt && hit.normal.x==0.f && hit.normal.y==1.f && hit.normal.z==0.f &&
+           fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f) {
+            const FeltSlateEval fe=eval_felt_slate(p,footprint);
+            m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+        } else
+#endif
+            m=material(hit,p,balls,t,stage,footprint,ball_footprint);
+        n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
+        vis=hit.mat==Felt && geometric.y==1 && fabsf(p.y)<eps?cached:-1.f;
     }
-    const Vec p=ray.o+ray.d*hit.t, wo=-ray.d;
-    const float normal_cosine=dot(wo,hit.normal);
-    const bool front=normal_cosine>0;
-    const Vec geometric=front?hit.normal:-hit.normal;
-    if(hit.mat==Lamp) return front?emission():Vec{};
-    if(ACG_UNLIKELY(stage==2 && hit.mat==Ball && is_glass_ball(hit.id))) {
-        return trace_primary_glass<FixedStage>(ray,p,geometric,front,hit.id,balls,stage,t,rng,
-                                               analytic,pixel_width,first,penumbra.mode,control);
-    }
-    const float half_pixel=hi(.5f*pixel_width,0.f);
-    const float footprint=half_pixel/hi(.20f,fabsf(normal_cosine));
-    const float ball_footprint=hit.mat==Ball?lo(.30f,footprint/radius):0.f;
-    const Material m=material(hit,p,balls,t,stage,footprint,ball_footprint);
-    const Vec n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
-    const float vis=hit.mat==Felt && geometric.y==1 && fabsf(p.y)<eps?cached:-1.f;
     const bool continue_path=stage!=0 && 1<ordinary_max_hits;
     const Vec next_origin=p+geometric*eps;
     const BrdfView view=prepare_brdf_view(m,n,wo);
@@ -4496,7 +4820,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
 #if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
             if(medium>=0 && intersect_glass_exit(ray,balls,medium,hit)) break;
 #endif
-            const bool found=depth==0?intersect_primary(ray,balls,stage,t0,far_t,hit):
+            const bool found=depth==0?intersect_primary_masked(ray,balls,stage,t0,far_t,hit,penumbra.primary_ball_mask):
                                       intersect(ray,balls,stage,t0,far_t,hit);
             if(!found) return out;
             if(hit.mat!=Grille || rng.next()<coverage(ray.o+ray.d*hit.t)) break;
@@ -4680,6 +5004,71 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     return out;
 #endif
 }
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+// Specialized depth-0 slate path consuming pre-evaluated 4-lane FeltSlateEval (0-ULP parity with trace_felt_pass).
+ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
+    Ray ray,float direct_depth,const FeltSlateEval& fe,
+    const Balls &balls,float t,Rng &rng,
+    bool analytic,float cached,float pixel_width,
+    FirstSample first,const PenumbraHint& penumbra,
+    const TemporalShadowAccess& temporal,const PathControl& control) {
+    Hit hit;
+    record(hit,direct_depth,{0,1,0},Felt,BoredBlock);
+    const Vec p=ray.o+ray.d*direct_depth, wo=-ray.d;
+    const Vec geometric={0,1,0};
+    const Material m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+    Vec n;
+    if constexpr(surface_relief_enabled) {
+        if(fe.gx*fe.gx+fe.gz*fe.gz==0.f) n={0,1,0};
+        else {
+            const Vec shifted={0.f-fe.gx,1.f,0.f-fe.gz};
+            n=dot(shifted,wo)>0.f?unit(shifted):Vec{0,1,0};
+        }
+    } else n={0,1,0};
+    const float vis=fabsf(p.y)<eps?cached:-1.f;
+    constexpr int ordinary_max_hits=ACG_MAX_HITS;
+    constexpr bool continue_path=1<ordinary_max_hits;
+    const Vec next_origin=p+geometric*eps;
+    const BrdfView view=prepare_brdf_view(m,n,wo);
+    float next_area_scale=float(area_samples);
+    const ShadePoint sp{p,n,wo,geometric,next_origin};
+    Vec out;
+    if(control.primary_nee>0) {
+        out=lighting_primary_nee_sp(sp,m,view,balls,2,rng,hit,
+                                    analytic,vis,continue_path,first,
+                                    penumbra,temporal,&next_area_scale,control.primary_nee);
+    } else {
+        out=lighting_sp(sp,m,view,balls,2,rng,hit,
+                        analytic,vis,continue_path,first,
+                        penumbra,temporal,0,&next_area_scale);
+    }
+    if(!continue_path) return out;
+    float beta_scale=1.f;
+    if(control.rr_start<=0) {
+        const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+        const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+        const float q=clamp(refl,.08f,.95f);
+        float u_rr;
+        if(ACG_UNLIKELY(first.stbn && first.sample!=~0u)) {
+            rng.advance();
+            u_rr=primary_stbn_sample(first,StbnRR);
+        } else {
+            u_rr=rng.next();
+        }
+        if(u_rr>=q) return out;
+        beta_scale=1.f/q;
+    }
+#if defined(ACG_FELT_GLASS_HITS) && !defined(ACG_NO_REFRACTION)
+    const bool primary_felt=fabsf(p.y)<eps;
+#else
+    constexpr bool primary_felt=false;
+#endif
+    const uint32_t cont_flags=2u | (analytic?4u:0u) | (static_cast<uint32_t>(penumbra.mode)<<3) | (primary_felt?32u:0u);
+    return trace_primary_continue<FeltPass::Full,2>(sp,m,view,out,beta_scale,next_area_scale,first,
+                                                    balls,rng,control,t,hi(.5f*pixel_width,.0015f),cont_flags);
+}
+#endif
+
 ACG_HD inline Vec trace(Ray ray,const Balls &balls,int stage,float t,Rng &rng,bool analytic=false,float cached=-1,
                        float pixel_width=0,FirstSample first={}) {
     return trace_felt_pass<FeltPass::Full>(ray,balls,stage,t,rng,analytic,cached,{},pixel_width,first);
@@ -4766,6 +5155,153 @@ ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,float pitch,Rng &rng,
 #else
     return {guide.o+lens,unit(guide.d*focus-lens)};
 #endif
+}
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_NO_AA) && !defined(ACG_PINHOLE) && !defined(ACG_LENS_LUT)
+inline SinCos4 fast_sincos_turn4(float32x4_t turn) {
+    const float32x4_t t=vmulq_n_f32(turn,4.f);
+    const int32x4_t q=vcvtq_s32_f32(vaddq_f32(t,vdupq_n_f32(0.5f)));
+    const float32x4_t x=vmulq_n_f32(vsubq_f32(t,vcvtq_f32_s32(q)),1.5707963267948966f);
+    const float32x4_t x2=vmulq_f32(x,x);
+    float32x4_t ps=vfmaq_f32(vdupq_n_f32(-1.98412698e-4f),x2,vdupq_n_f32(2.75573192e-6f));
+    ps=vfmaq_f32(vdupq_n_f32(8.33333333e-3f),x2,ps);
+    ps=vfmaq_f32(vdupq_n_f32(-1.66666667e-1f),x2,ps);
+    ps=vfmaq_f32(vdupq_n_f32(1.f),x2,ps);
+    const float32x4_t s=vmulq_f32(x,ps);
+    float32x4_t pc=vfmaq_f32(vdupq_n_f32(-1.38888889e-3f),x2,vdupq_n_f32(2.48015873e-5f));
+    pc=vfmaq_f32(vdupq_n_f32(4.16666667e-2f),x2,pc);
+    pc=vfmaq_f32(vdupq_n_f32(-0.5f),x2,pc);
+    const float32x4_t c=vfmaq_f32(vdupq_n_f32(1.f),x2,pc);
+    const uint32x4_t q_u=vreinterpretq_u32_s32(q);
+    const uint32x4_t odd=vtstq_u32(q_u,vdupq_n_u32(1u));
+    const float32x4_t sv=vbslq_f32(odd,c,s);
+    const float32x4_t cv=vbslq_f32(odd,vnegq_f32(s),c);
+    const uint32x4_t sign_flip=vshlq_n_u32(vandq_u32(q_u,vdupq_n_u32(2u)),30);
+    return {vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(sv),sign_flip)),
+            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(cv),sign_flip))};
+}
+
+// 4-lane ARM64 NEON stage-2 thin-lens camera generator (0-ULP parity with camera(..., stage=2)).
+ACG_NOINLINE inline void camera_stage2_batch4(
+    float32x4_t fx_plus_jx,float32x4_t fy_plus_jy,
+    float32x4_t u_rad,float32x4_t phase,
+    int w,int h,float pitch,Ray out[4]) {
+    const float32x4_t rx=vmulq_n_f32(vsubq_f32(fx_plus_jx,vdupq_n_f32(0.5f*float(w))),pitch);
+    const float32x4_t rz=vmulq_n_f32(vsubq_f32(fy_plus_jy,vdupq_n_f32(0.5f*float(h))),pitch);
+    constexpr float y_cam=camera_height;
+    constexpr float sin_yr=camera_sin*(y_cam-radius);
+    const float32x4_t gz=vdivq_f32(vaddq_f32(rz,vdupq_n_f32(sin_yr)),vdupq_n_f32(camera_cos));
+    const float32x4_t rad=vmulq_n_f32(vsqrtq_f32(u_rad),camera_aperture);
+    const SinCos4 sc=fast_sincos_turn4(phase);
+    const float32x4_t u=vmulq_f32(rad,sc.c);
+    const float32x4_t v=vmulq_f32(rad,sc.s);
+    const float32x4_t ly=vmulq_n_f32(v,-camera_sin);
+    const float32x4_t lz=vmulq_n_f32(v,camera_cos);
+    const float32x4_t ox=vaddq_f32(rx,u);
+    const float32x4_t oy=vaddq_f32(vdupq_n_f32(y_cam),ly);
+    const float32x4_t oz=vaddq_f32(gz,lz);
+    constexpr float focus_stage2=(camera_height-radius)/camera_cos;
+    constexpr float inverse_stage2=(1.f/(camera_height-radius))*camera_cos;
+    constexpr float gdy_f=-camera_cos*focus_stage2;
+    constexpr float gdz_f=-camera_sin*focus_stage2;
+    const float32x4_t ar=vmulq_n_f32(rad,inverse_stage2);
+    const float32x4_t corr=vfmsq_f32(vdupq_n_f32(1.f),vmulq_n_f32(ar,0.5f),ar);
+    const float32x4_t scale=vmulq_n_f32(corr,inverse_stage2);
+    const float32x4_t dx=vmulq_f32(vsubq_f32(vdupq_n_f32(0.f),u),scale);
+    const float32x4_t dy=vmulq_f32(vsubq_f32(vdupq_n_f32(gdy_f),ly),scale);
+    const float32x4_t dz=vmulq_f32(vsubq_f32(vdupq_n_f32(gdz_f),lz),scale);
+    out[0]={{vgetq_lane_f32(ox,0),vgetq_lane_f32(oy,0),vgetq_lane_f32(oz,0)},
+            {vgetq_lane_f32(dx,0),vgetq_lane_f32(dy,0),vgetq_lane_f32(dz,0)}};
+    out[1]={{vgetq_lane_f32(ox,1),vgetq_lane_f32(oy,1),vgetq_lane_f32(oz,1)},
+            {vgetq_lane_f32(dx,1),vgetq_lane_f32(dy,1),vgetq_lane_f32(dz,1)}};
+    out[2]={{vgetq_lane_f32(ox,2),vgetq_lane_f32(oy,2),vgetq_lane_f32(oz,2)},
+            {vgetq_lane_f32(dx,2),vgetq_lane_f32(dy,2),vgetq_lane_f32(dz,2)}};
+    out[3]={{vgetq_lane_f32(ox,3),vgetq_lane_f32(oy,3),vgetq_lane_f32(oz,3)},
+            {vgetq_lane_f32(dx,3),vgetq_lane_f32(dy,3),vgetq_lane_f32(dz,3)}};
+}
+#endif
+
+// Exact conservative 8x8 screen-space tile bitmask of balls reachable by primary camera() rays.
+// Orthographic + thin-lens DoF projection guarantees:
+//   hypot(raster.x - c.x, raster.z - screen_z(c)) <= r_i + max(|1 - u|) * camera_aperture + rounding.
+struct PrimaryBallTileGrid {
+    static constexpr int tile_px = 8;
+    const uint16_t* masks = nullptr;
+    int gx = 0, gy = 0;
+};
+
+ACG_HD inline uint16_t lookup_primary_ball_mask(const PrimaryBallTileGrid& grid, int x, int y) {
+    if (!grid.masks) return 0xffffu;
+    const int tx = x >> 3, ty = y >> 3;
+    if (tx < 0 || tx >= grid.gx || ty < 0 || ty >= grid.gy) return 0xffffu;
+    return grid.masks[static_cast<uint64_t>(ty) * static_cast<uint64_t>(grid.gx) + static_cast<uint64_t>(tx)];
+}
+
+inline void build_primary_ball_tile_mask(uint16_t* masks, int w, int h, float pitch, int stage,
+                                         const Balls& balls) {
+    static_assert(BallBVH::slot_count <= 16, "Primary ball tile mask fits in 16 bits");
+    const int gx = (w + 7) >> 3;
+    const int gy = (h + 7) >> 3;
+    if (!masks || gx <= 0 || gy <= 0 || !(pitch > 0.f) || !isfinite(pitch)) return;
+    const uint64_t total = static_cast<uint64_t>(gx) * static_cast<uint64_t>(gy);
+    for (uint64_t k = 0; k < total; ++k) masks[k] = 0u;
+    const float inv_pitch = 1.f / pitch;
+    const float half_w = 0.5f * float(w);
+    const float half_h = 0.5f * float(h);
+    const float round_pad = (float(w) + float(h)) * 0x1p-21f * pitch;
+    constexpr float denom_min = camera_height - radius - camera_aperture;
+    static_assert(denom_min > 0.5f, "Camera must remain well above ball focus plane");
+    for (int slot = 0; slot < 16; ++slot) {
+        const uint16_t bit = static_cast<uint16_t>(1u << slot);
+        const Vec c = balls.c[slot];
+        if (!(isfinite(c.x) && isfinite(c.y) && isfinite(c.z))) {
+            for (uint64_t k = 0; k < total; ++k) masks[k] |= bit;
+            continue;
+        }
+        const float r_i = hi(radius, ball_surface_radius(slot, stage));
+        const float sy = (stage == 2) ? camera_screen_z(c) : c.z;
+        float aperture_pad = 0.f;
+        if (stage != 0) {
+            const float max_one_minus_u = (fabsf(c.y - radius) + r_i) / denom_min;
+            aperture_pad = max_one_minus_u * camera_aperture;
+        }
+        const float dir_err = (fabsf(c.y - camera_height) + r_i) * 1.e-5f;
+        const float support = r_i + aperture_pad + round_pad + dir_err + 0.0005f;
+        const float cx_px = c.x * inv_pitch + half_w;
+        const float cy_px = sy * inv_pitch + half_h;
+        const float rad_px = support * inv_pitch;
+        if (!(isfinite(sy) && isfinite(support) && isfinite(cx_px) && isfinite(cy_px) && isfinite(rad_px))) {
+            for (uint64_t k = 0; k < total; ++k) masks[k] |= bit;
+            continue;
+        }
+        const float ftx0 = floorf((cx_px - rad_px) * 0.125f) - 1.f;
+        const float ftx1 = floorf((cx_px + rad_px) * 0.125f) + 1.f;
+        const float fty0 = floorf((cy_px - rad_px) * 0.125f) - 1.f;
+        const float fty1 = floorf((cy_px + rad_px) * 0.125f) + 1.f;
+        if (ftx1 < 0.f || ftx0 >= float(gx) || fty1 < 0.f || fty0 >= float(gy)) continue;
+        const int tx0 = ftx0 <= 0.f ? 0 : static_cast<int>(ftx0);
+        const int tx1 = ftx1 >= float(gx - 1) ? (gx - 1) : static_cast<int>(ftx1);
+        const int ty0 = fty0 <= 0.f ? 0 : static_cast<int>(fty0);
+        const int ty1 = fty1 >= float(gy - 1) ? (gy - 1) : static_cast<int>(fty1);
+        const double support2 = double(support) * double(support);
+        for (int ty = ty0; ty <= ty1; ++ty) {
+            const int py0 = ty << 3;
+            const int py1 = (py0 + 8 < h) ? (py0 + 8) : h;
+            const double rz0 = (double(py0) - double(half_h)) * double(pitch);
+            const double rz1 = (double(py1) - double(half_h)) * double(pitch);
+            const double dz = double(sy) < rz0 ? (rz0 - double(sy)) : (double(sy) > rz1 ? (double(sy) - rz1) : 0.0);
+            const double dz2 = dz * dz;
+            if (dz2 > support2) continue;
+            uint16_t* const row = masks + static_cast<uint64_t>(ty) * static_cast<uint64_t>(gx);
+            for (int tx = tx0; tx <= tx1; ++tx) {
+                const int px0 = tx << 3;
+                const int px1 = (px0 + 8 < w) ? (px0 + 8) : w;
+                const double rx0 = (double(px0) - double(half_w)) * double(pitch);
+                const double rx1 = (double(px1) - double(half_w)) * double(pitch);
+                const double dx = double(c.x) < rx0 ? (rx0 - double(c.x)) : (double(c.x) > rx1 ? (double(c.x) - rx1) : 0.0);
+                if (dx * dx + dz2 <= support2) row[tx] |= bit;
+            }
+        }
+    }
 }
 #include "penumbra_grid.h"
 } // namespace acg_scene_detail

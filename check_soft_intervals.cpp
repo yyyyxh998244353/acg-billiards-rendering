@@ -4375,6 +4375,298 @@ int main() {
             }
         }
     }
+    {
+        // W2-B R1: Exact 8x8 primary-ray ball tile mask brute-force oracle across stages 0/1/2,
+        // scan & BVH, non-divisible resolutions, DoF aperture jitter, and adversarial ball positions.
+        auto fbits = [](float f) {
+            std::uint32_t u = 0;
+            std::memcpy(&u, &f, sizeof(u));
+            return u;
+        };
+        auto hit_equal = [&](bool ok_a, const Hit& a, bool ok_b, const Hit& b) {
+            if (ok_a != ok_b) return false;
+            if (!ok_a) return true;
+            return fbits(a.t) == fbits(b.t) && a.mat == b.mat && a.id == b.id &&
+                   fbits(a.normal.x) == fbits(b.normal.x) &&
+                   fbits(a.normal.y) == fbits(b.normal.y) &&
+                   fbits(a.normal.z) == fbits(b.normal.z);
+        };
+        auto recompute_balls_meta = [](Balls& b) {
+            b.box = {{1.e9f, 1.e9f, 1.e9f}, {-1.e9f, -1.e9f, -1.e9f}};
+            b.inside_room = true;
+            for (int i = 0; i < 16; ++i) {
+                if (std::isfinite(b.c[i].x) && std::isfinite(b.c[i].y) && std::isfinite(b.c[i].z)) {
+                    const Box bb = {b.c[i] - grey(radius + eps), b.c[i] + grey(radius + eps)};
+                    b.box = unite(b.box, bb);
+                    if (!inside_room_point(bb.a) || !inside_room_point(bb.b)) b.inside_room = false;
+                } else {
+                    b.inside_room = false;
+                }
+            }
+        };
+
+        struct ResCase { int w, h; };
+        constexpr ResCase res_cases[] = {{160, 90}, {157, 89}, {13, 11}};
+        for (const ResCase rc : res_cases) {
+            const float pitch = camera_pixel_width(rc.w, rc.h);
+            const int gx = (rc.w + 7) >> 3, gy = (rc.h + 7) >> 3;
+            std::vector<uint16_t> masks(static_cast<size_t>(gx) * static_cast<size_t>(gy), 0xffffu);
+            const PrimaryBallTileGrid grid{masks.data(), gx, gy};
+
+            // 3 ball layouts: resting rack (t=0), scattered (t=2.5), and adversarial (edge/pocket/elevated/tie).
+            for (int layout = 0; layout < 3; ++layout) {
+                Balls b_scan{};
+                if (layout == 0) {
+                    place_balls(b_scan, 0.f, nullptr);
+                } else if (layout == 1) {
+                    place_balls(b_scan, 2.5f, nullptr);
+                } else {
+                    place_balls(b_scan, 1.8f, nullptr);
+                    const float half_x = 0.5f * float(rc.w) * pitch;
+                    const float half_z = 0.5f * float(rc.h) * pitch;
+                    // Edge-of-screen & half-off-screen balls
+                    b_scan.c[0] = {-half_x + 0.005f, radius, 0.0f};
+                    b_scan.c[1] = { half_x - 0.002f, radius, half_z - 0.01f};
+                    b_scan.c[2] = {-half_x - 0.015f, radius, -half_z + 0.01f};
+                    // Pocketed ball (below slate) & elevated balls (closer to lens)
+                    b_scan.c[3] = {0.20f, -0.10f, 0.15f};
+                    b_scan.c[4] = {-0.30f, 1.05f, -0.10f};
+                    b_scan.c[5] = {0.40f, 1.22f, 0.25f};
+                    // Exact-distance tie-break pair (slot 7 < slot 11 at identical center!)
+                    b_scan.c[7] = {0.0f, radius, 0.0f};
+                    b_scan.c[11] = {0.0f, radius, 0.0f};
+                    // Glass & amber balls near cushions/pockets
+                    b_scan.c[glass_ball_slot] = {table_clear_x - 0.004f, radius, 0.10f};
+                    b_scan.c[amber_ball_slot] = {-table_clear_x + 0.003f, radius, -table_clear_z + 0.004f};
+                    recompute_balls_meta(b_scan);
+                }
+                BallBVH tree{};
+                build_ball_bvh(tree, b_scan);
+#ifdef ACG_PACKED_ROOM
+                PackedBalls packed{};
+                prepare_packed_balls(b_scan, packed);
+#endif
+                Balls b_bvh = b_scan;
+                b_bvh.tree = &tree;
+#ifdef ACG_PACKED_ROOM
+                b_bvh.packed = nullptr;
+#endif
+                for (int stage = 0; stage <= 2; ++stage) {
+                    build_primary_ball_tile_mask(masks.data(), rc.w, rc.h, pitch, stage, b_scan);
+                    // Verify tile mask actually culls the vast majority of empty tiles at 160x90.
+                    if (rc.w == 160 && layout == 1 && stage == 2) {
+                        int empty_tiles = 0;
+                        for (uint16_t m : masks) if (m == 0u) ++empty_tiles;
+                        if (empty_tiles < int(masks.size()) / 2) {
+                            std::fprintf(stderr, "Tile ball mask too loose: empty=%d / %zu\n",
+                                         empty_tiles, masks.size());
+                            return 1;
+                        }
+                    }
+                    Rng rng{0x13579bdfu ^ uint32_t(rc.w * 31 + layout * 7 + stage)};
+                    const int samples_per_case = (rc.w == 13) ? 800 : 1200;
+                    for (int k = 0; k < samples_per_case; ++k) {
+                        const int px = int(rng.next() * float(rc.w));
+                        const int py = int(rng.next() * float(rc.h));
+                        const int x = px < rc.w ? px : rc.w - 1;
+                        const int y = py < rc.h ? py : rc.h - 1;
+                        Rng rcopy = rng;
+                        const Ray ray = camera(x, y, rc.w, rc.h, stage, pitch, rcopy);
+                        rng.advance();
+                        const uint16_t mask = lookup_primary_ball_mask(grid, x, y);
+                        // Check both scan and BVH equivalence against unmasked full intersection.
+                        for (int use_bvh = 0; use_bvh < 2; ++use_bvh) {
+                            const Balls& bcur = use_bvh ? b_bvh : b_scan;
+                            Hit h_ref{}, h_msk{};
+                            const bool ok_ref = intersect_primary(ray, bcur, stage, eps, far_t, h_ref);
+                            const bool ok_msk = intersect_primary_masked(ray, bcur, stage, eps, far_t, h_msk, mask);
+                            if (!hit_equal(ok_ref, h_ref, ok_msk, h_msk)) {
+                                std::fprintf(stderr,
+                                    "Tile mask mismatch (%dx%d layout=%d stage=%d bvh=%d px=%d,%d mask=0x%04x): "
+                                    "ref=(%d t=%.7g mat=%d id=%d) msk=(%d t=%.7g mat=%d id=%d)\n",
+                                    rc.w, rc.h, layout, stage, use_bvh, x, y, unsigned(mask),
+                                    int(ok_ref), h_ref.t, int(h_ref.mat), h_ref.id,
+                                    int(ok_msk), h_msk.t, int(h_msk.mat), h_msk.id);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Adversarial non-finite / extreme ball centers: must fall back conservatively with zero UB.
+        {
+            const int w = 64, h = 40;
+            const float pitch = camera_pixel_width(w, h);
+            const int gx = (w + 7) >> 3, gy = (h + 7) >> 3;
+            std::vector<uint16_t> masks(static_cast<size_t>(gx) * static_cast<size_t>(gy), 0u);
+            Balls b_bad{};
+            place_balls(b_bad, 0.f, nullptr);
+            b_bad.c[3] = {std::numeric_limits<float>::quiet_NaN(), radius, 0.f};
+            b_bad.c[5] = {std::numeric_limits<float>::infinity(), radius, 0.f};
+            b_bad.c[9] = {1.e38f, radius, -1.e38f};   // overflows cx_px to +inf -> conservative fallback
+            b_bad.c[10] = {1.e20f, radius, -1.e20f};  // finite off-screen extreme -> cleanly culled, no UB
+            build_primary_ball_tile_mask(masks.data(), w, h, pitch, 2, b_bad);
+            const uint16_t required = uint16_t((1u << 3) | (1u << 5) | (1u << 9));
+            for (size_t i = 0; i < masks.size(); ++i) {
+                if ((masks[i] & required) != required || (masks[i] & uint16_t(1u << 10)) != 0u) {
+                    std::fprintf(stderr, "Non-finite/extreme ball fallback failed at tile %zu: 0x%04x\n",
+                                 i, unsigned(masks[i]));
+                    return 1;
+                }
+            }
+        }
+
+        // W2-B R2: Felt slate HFA leaf + 4-lane NEON eval_felt_slate4 + trace_primary_felt_precomputed
+        // + camera_stage2_batch4 parity tests.
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+        {
+            Balls dummy{};
+            place_balls(dummy, 2.0f, nullptr);
+            PackedBalls packed{};
+            prepare_packed_balls(dummy, packed);
+            Rng rng{0x9e3779b9u};
+            for (int i = 0; i < 1000; ++i) {
+                float px[4], py[4], pz[4], fp[4];
+                FeltSlateEval s1[4], s4[4];
+                Material mref[4];
+                for (int k = 0; k < 4; ++k) {
+                    px[k] = (rng.next() - 0.5f) * 2.4f;
+                    py[k] = (i < 500) ? 0.f : (rng.next() - 0.5f) * 1.e-5f;
+                    pz[k] = (rng.next() - 0.5f) * 1.1f;
+                    fp[k] = 0.0002f + rng.next() * 0.009f;
+                    Hit h{};
+                    h.t = 1.25f; h.normal = {0, 1, 0}; h.mat = Felt; h.id = BoredBlock;
+                    mref[k] = material(h, {px[k], py[k], pz[k]}, dummy, 0.f, 2, fp[k], 0.f);
+                    s1[k] = eval_felt_slate({px[k], py[k], pz[k]}, fp[k]);
+                }
+                eval_felt_slate4(vld1q_f32(px), vld1q_f32(py), vld1q_f32(pz), vld1q_f32(fp), s4);
+                for (int k = 0; k < 4; ++k) {
+                    const Vec d1 = Vec{.026f, .236f, .139f} * s1[k].tone;
+                    const Vec d4 = Vec{.026f, .236f, .139f} * s4[k].tone;
+                    if (py[k] == 0.f) {
+                        if (fbits(d1.x) != fbits(mref[k].diffuse.x) ||
+                            fbits(d1.y) != fbits(mref[k].diffuse.y) ||
+                            fbits(d1.z) != fbits(mref[k].diffuse.z) ||
+                            fbits(s1[k].rough) != fbits(mref[k].rough) ||
+                            fbits(s1[k].gx) != fbits(mref[k].gradient.x) ||
+                            fbits(s1[k].gz) != fbits(mref[k].gradient.z) ||
+                            fbits(s4[k].tone) != fbits(s1[k].tone) ||
+                            fbits(s4[k].rough) != fbits(s1[k].rough) ||
+                            fbits(s4[k].gx) != fbits(s1[k].gx) ||
+                            fbits(s4[k].gz) != fbits(s1[k].gz)) {
+                            std::fprintf(stderr, "Felt slate bit-exact parity failed at i=%d k=%d\n", i, k);
+                            return 1;
+                        }
+                    } else {
+                        if (std::fabs(d1.y - mref[k].diffuse.y) > 1.e-5f ||
+                            std::fabs(d4.y - mref[k].diffuse.y) > 1.e-5f ||
+                            std::fabs(s4[k].rough - mref[k].rough) > 1.e-5f ||
+                            std::fabs(s4[k].gx - mref[k].gradient.x) > 1.e-4f ||
+                            std::fabs(s4[k].gz - mref[k].gradient.z) > 1.e-4f) {
+                            std::fprintf(stderr, "Felt slate non-zero y parity failed at i=%d k=%d\n", i, k);
+                            return 1;
+                        }
+                    }
+                }
+            }
+#if !defined(ACG_NO_AA) && !defined(ACG_PINHOLE) && !defined(ACG_LENS_LUT)
+            {
+                const int w = 1280, h = 720;
+                const float pitch = camera_pixel_width(w, h);
+                for (int i = 0; i < 1000; ++i) {
+                    float fxa[4], fya[4], ura[4], pha[4];
+                    Ray ref_rays[4], vec_rays[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const int x = int(rng.next() * float(w));
+                        const int y = int(rng.next() * float(h));
+                        const int cx = x < w ? x : w - 1, cy = y < h ? y : h - 1;
+                        Rng r_ref = rng;
+                        Rng r_vec = rng;
+                        rng.advance();
+                        const FirstSample fs{(i & 1) ? 0u : ~0u, hash32(uint32_t(i * 4 + k)), (i & 2) != 0};
+                        ref_rays[k] = camera(cx, cy, w, h, 2, pitch, r_ref, fs);
+                        float jx, jy;
+                        if (fs.sobol || (fs.stbn && fs.sample != ~0u)) {
+                            r_vec.advance_pair();
+                            jx = primary_sobol(fs, RasterX);
+                            jy = primary_sobol(fs, RasterY);
+                        } else {
+                            jx = r_vec.next();
+                            jy = r_vec.next();
+                        }
+                        fxa[k] = float(cx) + jx;
+                        fya[k] = float(cy) + jy;
+                        ura[k] = r_vec.next();
+                        pha[k] = r_vec.next();
+                        if (r_ref.s != r_vec.s) {
+                            std::fprintf(stderr, "camera_stage2_batch4 RNG state mismatch at i=%d k=%d\n", i, k);
+                            return 1;
+                        }
+                    }
+                    camera_stage2_batch4(vld1q_f32(fxa), vld1q_f32(fya), vld1q_f32(ura), vld1q_f32(pha),
+                                         w, h, pitch, vec_rays);
+                    for (int k = 0; k < 4; ++k) {
+                        if (fbits(ref_rays[k].o.x) != fbits(vec_rays[k].o.x) ||
+                            fbits(ref_rays[k].o.y) != fbits(vec_rays[k].o.y) ||
+                            fbits(ref_rays[k].o.z) != fbits(vec_rays[k].o.z) ||
+                            fbits(ref_rays[k].d.x) != fbits(vec_rays[k].d.x) ||
+                            fbits(ref_rays[k].d.y) != fbits(vec_rays[k].d.y) ||
+                            fbits(ref_rays[k].d.z) != fbits(vec_rays[k].d.z)) {
+                            std::fprintf(stderr, "camera_stage2_batch4 bit-exact mismatch at i=%d k=%d\n", i, k);
+                            return 1;
+                        }
+                    }
+                }
+            }
+#endif
+#if !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_COUNT_TRAVERSAL)
+            {
+                // Direct trace_primary_felt_precomputed vs trace_felt_pass<Full, 2> parity.
+                const int w = 320, h = 180;
+                const float pitch = camera_pixel_width(w, h);
+                const int gx = (w + 7) >> 3, gy = (h + 7) >> 3;
+                std::vector<uint16_t> masks(static_cast<size_t>(gx) * static_cast<size_t>(gy), 0xffffu);
+                build_primary_ball_tile_mask(masks.data(), w, h, pitch, 2, dummy);
+                const PrimaryBallTileGrid grid{masks.data(), gx, gy};
+                int tested = 0;
+                for (int i = 0; i < 400 && tested < 128; ++i) {
+                    const int x = 40 + int(rng.next() * float(w - 80));
+                    const int y = 30 + int(rng.next() * float(h - 60));
+                    if (lookup_primary_ball_mask(grid, x, y) != 0u) continue;
+                    Rng r_cam = rng;
+                    const Ray ray = camera(x, y, w, h, 2, pitch, r_cam);
+                    const float d = primary_slate_depth_lazy(ray, eps, far_t);
+                    if (!(d < far_t)) continue;
+                    const Vec pt = ray.o + ray.d * d;
+                    const float fp = hi(0.5f * pitch, 0.f) / (-ray.d.y);
+                    const FeltSlateEval fe = eval_felt_slate(pt, fp);
+                    PenumbraHint ph{};
+                    ph.primary_ball_mask = 0u;
+                    const PathControl pc{tested & 1 ? 0 : 3, 0, tested % 3, 0};
+                    Rng r_a = r_cam, r_b = r_cam;
+                    const Vec va = trace_felt_pass<FeltPass::Full, 2>(
+                        ray, dummy, 2, 0.f, r_a, false, -1.f, {}, pitch, FirstSample{}, ph, TemporalShadowAccess{}, pc);
+                    const Vec vb = trace_primary_felt_precomputed(
+                        ray, d, fe, dummy, 0.f, r_b, false, -1.f, pitch, FirstSample{}, ph, TemporalShadowAccess{}, pc);
+                    if (fbits(va.x) != fbits(vb.x) || fbits(va.y) != fbits(vb.y) || fbits(va.z) != fbits(vb.z) ||
+                        r_a.s != r_b.s) {
+                        std::fprintf(stderr, "trace_primary_felt_precomputed mismatch at tested=%d\n", tested);
+                        return 1;
+                    }
+                    ++tested;
+                }
+                if (tested < 64) {
+                    std::fprintf(stderr, "Insufficient empty slate samples tested: %d\n", tested);
+                    return 1;
+                }
+            }
+#endif
+        }
+#endif
+    }
+    std::puts("Primary 8x8 tile ball mask oracle and 4-lane Felt/camera NEON parity passed.");
     std::puts("SVGF static-certified clamp bypass and amortized sampling passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");

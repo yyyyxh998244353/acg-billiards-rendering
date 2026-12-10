@@ -82,6 +82,7 @@ struct Sampling {
     bool felt_preview_sparse=false;
     unsigned char felt_preview_feather=0;
     acg_scene_detail::PenumbraGridView penumbra{};
+    acg_scene_detail::PrimaryBallTileGrid ball_tiles{};
     const int* adaptive_tile_spp=nullptr;
     int adaptive_tile_px=16, adaptive_tx=0;
     acg_scene_detail::PathControl path_control{};
@@ -555,6 +556,10 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         if constexpr (FixedAnalytic > 0)
             penumbra_hint.mode=static_cast<AnalyticMode>(FixedAnalytic);
     }
+    if constexpr (SinglePose) {
+        if (sampling.ball_tiles.masks)
+            penumbra_hint.primary_ball_mask=lookup_primary_ball_mask(sampling.ball_tiles,x,y);
+    }
     const TemporalCellMask* temporal_cell=(temporal_pixel_vis && temporal_state && temporal_state->active)
         ? lookup_temporal_cell(*temporal_state,x,y) : nullptr;
     const bool temporal_active=(temporal_pixel_vis && temporal_state && temporal_state->active);
@@ -604,6 +609,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     constexpr std::int16_t svgf_mesh_cushion = static_cast<std::int16_t>(1 + static_cast<int>(CushionCloth));
     const bool has_pen=(sampling.penumbra.cells!=nullptr && sampling.penumbra.cell_px>0);
     const int pcell=has_pen?sampling.penumbra.cell_px:w;
+    const uint16_t* const ball_tile_row=(sampling.ball_tiles.masks && y>=0 && (y>>3)<sampling.ball_tiles.gy)
+        ? (sampling.ball_tiles.masks + static_cast<size_t>(y>>3)*static_cast<size_t>(sampling.ball_tiles.gx))
+        : nullptr;
     const bool sobol=sampling.primary_sobol;
     const bool random_light=sampling.random_light;
     const bool use_analytic=(FixedAnalytic==0)?false:(sampling.penumbra.mode!=AnalyticMode::Off);
@@ -611,16 +619,144 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     const TemporalShadowAccess empty_temporal{};
     const float inv_spp=1.0f/spp;
     std::uint64_t samples_total=0;
-    for(int x0=0;x0<w;x0+=pcell) {
-        const int x1=(x0+pcell<w)?(x0+pcell):w;
-        PenumbraHint ph{};
+    PenumbraHint ph{};
+    for(int x0=0;x0<w;) {
+        const int next_ball=ball_tile_row?((x0&~7)+8):w;
+        const int next_pen=has_pen?((x0/pcell)+1)*pcell:w;
+        const int x1=std::min(w,std::min(next_ball,next_pen));
         if(has_pen) {
             ph=lookup_penumbra_hint(sampling.penumbra,x0,y);
             if constexpr(FixedAnalytic>0)
                 ph.mode=static_cast<AnalyticMode>(FixedAnalytic);
         }
+        if(ball_tile_row) ph.primary_ball_mask=ball_tile_row[x0>>3];
         const bool unocc_cell=RtAdapt?(ph.certified_cell && ph.blocker_mask==0 && ph.contact_mask==0):false;
-        for(int x=x0;x<x1;++x) {
+        int x=x0;
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+        if constexpr(FixedStage==2) {
+            if(ph.primary_ball_mask==0u && (spp==1 || (RtAdapt && unocc_cell))) {
+                const float half_px=hi(.5f*footprint,0.f);
+                int bx[4];
+                Rng brngs[4];
+                FirstSample blights[4];
+                int nbatch=0;
+                auto flush_batch=[&]() {
+                    if(nbatch==4) {
+                        Ray brays[4];
+#if !defined(ACG_NO_AA) && !defined(ACG_PINHOLE) && !defined(ACG_LENS_LUT)
+                        float bfx[4], bfy[4], bura[4], bpha[4];
+                        for(int k=0;k<4;++k) {
+                            float jx, jy;
+                            if(blights[k].sobol || (blights[k].stbn && blights[k].sample!=~0u)) {
+                                brngs[k].advance_pair();
+                                jx=primary_sobol(blights[k],RasterX);
+                                jy=primary_sobol(blights[k],RasterY);
+                            } else {
+                                jx=brngs[k].next();
+                                jy=brngs[k].next();
+                            }
+                            bfx[k]=float(bx[k])+jx; bfy[k]=float(y)+jy;
+                            bura[k]=brngs[k].next(); bpha[k]=brngs[k].next();
+                        }
+                        camera_stage2_batch4(vld1q_f32(bfx),vld1q_f32(bfy),vld1q_f32(bura),vld1q_f32(bpha),w,h,footprint,brays);
+#else
+                        for(int k=0;k<4;++k) brays[k]=camera(bx[k],y,w,h,2,footprint,brngs[k],blights[k]);
+#endif
+                        float bdepths[4], bpx[4], bpy[4], bpz[4], bfp[4];
+                        bool all_slate=true;
+                        for(int k=0;k<4;++k) {
+                            bdepths[k]=primary_slate_depth_lazy(brays[k],eps,far_t);
+                            if(bdepths[k]<far_t) {
+                                const Vec pt=brays[k].o+brays[k].d*bdepths[k];
+                                bpx[k]=pt.x; bpy[k]=pt.y; bpz[k]=pt.z;
+                                bfp[k]=half_px/(-brays[k].d.y);
+                            } else all_slate=false;
+                        }
+                        if(all_slate) {
+                            FeltSlateEval fes[4];
+                            eval_felt_slate4(vld1q_f32(bpx),vld1q_f32(bpy),vld1q_f32(bpz),vld1q_f32(bfp),fes);
+                            for(int k=0;k<4;++k) {
+                                const int px=bx[k];
+                                const float cv=shadows?shadows[px]:-1.f;
+                                const Vec v=trace_primary_felt_precomputed(
+                                    brays[k],bdepths[k],fes[k],b0,0.f,brngs[k],use_analytic,cv,
+                                    footprint,blights[k],ph,empty_temporal,path_control);
+                                if constexpr(SvGFOut) {
+                                    float* const dst=lin_row + 3*static_cast<size_t>(px);
+                                    dst[0]=v.x; dst[1]=v.y; dst[2]=v.z;
+                                } else {
+                                    row[px]={display_byte(v.x), display_byte(v.y), display_byte(v.z)};
+                                }
+                            }
+                        } else {
+                            for(int k=0;k<4;++k) {
+                                const int px=bx[k];
+                                const float cv=shadows?shadows[px]:-1.f;
+                                const Vec v=trace_felt_pass<FeltPass::Full,2>(
+                                    brays[k],b0,2,0.f,brngs[k],use_analytic,cv,{},footprint,blights[k],ph,
+                                    empty_temporal,path_control);
+                                if constexpr(SvGFOut) {
+                                    float* const dst=lin_row + 3*static_cast<size_t>(px);
+                                    dst[0]=v.x; dst[1]=v.y; dst[2]=v.z;
+                                } else {
+                                    row[px]={display_byte(v.x), display_byte(v.y), display_byte(v.z)};
+                                }
+                            }
+                        }
+                    } else {
+                        for(int k=0;k<nbatch;++k) {
+                            const int px=bx[k];
+                            const float cv=shadows?shadows[px]:-1.f;
+                            const Ray r1=camera(px,y,w,h,2,footprint,brngs[k],blights[k]);
+                            const Vec v=trace_felt_pass<FeltPass::Full,2>(
+                                r1,b0,2,0.f,brngs[k],use_analytic,cv,{},footprint,blights[k],ph,
+                                empty_temporal,path_control);
+                            if constexpr(SvGFOut) {
+                                float* const dst=lin_row + 3*static_cast<size_t>(px);
+                                dst[0]=v.x; dst[1]=v.y; dst[2]=v.z;
+                            } else {
+                                row[px]={display_byte(v.x), display_byte(v.y), display_byte(v.z)};
+                            }
+                        }
+                    }
+                    nbatch=0;
+                };
+                for(;x<x1;++x) {
+                    if constexpr(RtAdapt && SvGFOut) {
+                        if(static_safe_row && (((x ^ y ^ frame_parity) & 1) == 0) &&
+                           static_safe_row[x] && prev_hist_row[x].history_len >= 12.f) {
+                            float* const dst=lin_row + 3*static_cast<size_t>(x);
+                            dst[0]=-1.f; dst[1]=0.f; dst[2]=0.f;
+                            continue;
+                        }
+                    }
+                    if constexpr(RtAdapt) {
+                        const acg_svgf::GBufferPixel& gb=gb_row[x];
+                        const std::int16_t mid=gb.mesh_id;
+                        const bool low_var=(mid==svgf_mesh_floor) || (mid==svgf_mesh_felt && unocc_cell) ||
+                            (rt_adaptive>=2 && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
+                        const int px_spp=low_var?1:spp;
+                        if(px_spp!=1 || (gb.is_glass && rt_glass_spp>0)) {
+                            if(nbatch) flush_batch();
+                            break;
+                        }
+                        samples_total+=1u;
+                    }
+                    const auto col=static_cast<u32>(x);
+                    const u32 fst=mix_bits(seed.sample_key ^ col);
+                    const u32 pk=seed.path_key ^ hash32(col + 0x9e3779b9u);
+                    const u32 lk=mix_bits(fst ^ 0x9e764389u);
+                    const u32 ss=mix_bits(fst);
+                    bx[nbatch]=x;
+                    brngs[nbatch]={hash32((ss?ss:base_seed) ^ pk)};
+                    blights[nbatch]=make_first_sample(random_light,0,lk,sobol,sampling,x,y);
+                    if(++nbatch==4) flush_batch();
+                }
+                if(nbatch) flush_batch();
+            }
+        }
+#endif
+        for(;x<x1;++x) {
             if constexpr(RtAdapt && SvGFOut) {
                 if(static_safe_row && (((x ^ y ^ frame_parity) & 1) == 0) &&
                    static_safe_row[x] && prev_hist_row[x].history_len >= 12.f) {
@@ -653,7 +789,74 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             const u32 light_key=mix_bits(first ^ 0x9e764389u);
             const float cached=shadows?shadows[x]:-1.f;
             float r=0, g=0, b=0;
-            for(int s=0;s<px_spp;++s) {
+            int s=0;
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+            if constexpr(FixedStage==2) {
+                if(ph.primary_ball_mask==0u && px_spp>=4) {
+                    const float half_px=hi(.5f*footprint,0.f);
+                    for(;s+3<px_spp;s+=4) {
+                        Rng rngs[4];
+                        FirstSample lights[4];
+                        Ray rays[4];
+#if !defined(ACG_NO_AA) && !defined(ACG_PINHOLE) && !defined(ACG_LENS_LUT)
+                        float fxa[4], fya[4], ura[4], pha[4];
+                        for(int k=0;k<4;++k) {
+                            const u32 sseed=mix_bits(first + static_cast<u32>(s+k));
+                            rngs[k]={hash32((sseed?sseed:base_seed) ^ path_key)};
+                            lights[k]=make_first_sample(random_light,s+k,light_key,px_sobol,sampling,x,y);
+                            float jx, jy;
+                            if(lights[k].sobol || (lights[k].stbn && lights[k].sample!=~0u)) {
+                                rngs[k].advance_pair();
+                                jx=primary_sobol(lights[k],RasterX);
+                                jy=primary_sobol(lights[k],RasterY);
+                            } else {
+                                jx=rngs[k].next();
+                                jy=rngs[k].next();
+                            }
+                            fxa[k]=float(x)+jx; fya[k]=float(y)+jy;
+                            ura[k]=rngs[k].next(); pha[k]=rngs[k].next();
+                        }
+                        camera_stage2_batch4(vld1q_f32(fxa),vld1q_f32(fya),vld1q_f32(ura),vld1q_f32(pha),w,h,footprint,rays);
+#else
+                        for(int k=0;k<4;++k) {
+                            const u32 sseed=mix_bits(first + static_cast<u32>(s+k));
+                            rngs[k]={hash32((sseed?sseed:base_seed) ^ path_key)};
+                            lights[k]=make_first_sample(random_light,s+k,light_key,px_sobol,sampling,x,y);
+                            rays[k]=camera(x,y,w,h,2,footprint,rngs[k],lights[k]);
+                        }
+#endif
+                        float depths[4], pxa[4], pya[4], pza[4], fpa[4];
+                        bool all_slate=true;
+                        for(int k=0;k<4;++k) {
+                            depths[k]=primary_slate_depth_lazy(rays[k],eps,far_t);
+                            if(depths[k]<far_t) {
+                                const Vec pt=rays[k].o+rays[k].d*depths[k];
+                                pxa[k]=pt.x; pya[k]=pt.y; pza[k]=pt.z;
+                                fpa[k]=half_px/(-rays[k].d.y);
+                            } else all_slate=false;
+                        }
+                        if(all_slate) {
+                            FeltSlateEval fes[4];
+                            eval_felt_slate4(vld1q_f32(pxa),vld1q_f32(pya),vld1q_f32(pza),vld1q_f32(fpa),fes);
+                            for(int k=0;k<4;++k) {
+                                const Vec v=trace_primary_felt_precomputed(
+                                    rays[k],depths[k],fes[k],b0,0.f,rngs[k],use_analytic,cached,
+                                    footprint,lights[k],ph,empty_temporal,px_pc);
+                                r+=v.x; g+=v.y; b+=v.z;
+                            }
+                        } else {
+                            for(int k=0;k<4;++k) {
+                                const Vec v=trace_felt_pass<FeltPass::Full,2>(
+                                    rays[k],b0,2,0.f,rngs[k],use_analytic,cached,{},footprint,lights[k],ph,
+                                    empty_temporal,px_pc);
+                                r+=v.x; g+=v.y; b+=v.z;
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+            for(;s<px_spp;++s) {
                 const u32 sseed=mix_bits(first + static_cast<u32>(s));
                 Rng rng={hash32((sseed?sseed:base_seed) ^ path_key)};
                 const FirstSample light=make_first_sample(random_light,s,light_key,px_sobol,sampling,x,y);
@@ -673,6 +876,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 row[x]={display_byte(r*inv), display_byte(g*inv), display_byte(b*inv)};
             }
         }
+        x0=x1;
     }
     return samples_total;
 }
@@ -1522,6 +1726,11 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("ACG_FAR_RAIL_FILTER found no certified far-rail span");
     std::vector<float> cache;
     std::vector<acg_scene_detail::PenumbraCell> penumbra_cells;
+#ifndef __CUDACC__
+    const int primary_ball_gx=(w+7)>>3, primary_ball_gy=(h+7)>>3;
+    std::vector<uint16_t> primary_ball_tiles;
+    if(poses==1) primary_ball_tiles.resize(static_cast<size_t>(primary_ball_gx)*static_cast<size_t>(primary_ball_gy),0xffffu);
+#endif
     std::vector<acg_adaptive::TileStats> adaptive_tiles;
     std::vector<int> adaptive_tile_spp;
     if(adaptive_mode!=acg_adaptive::Mode::Off) {
@@ -1682,6 +1891,15 @@ int main(int argc, char** argv) try {
         }
         state.tree=trees+i;
     }
+#ifndef __CUDACC__
+    if(poses==1 && !primary_ball_tiles.empty()) {
+        acg_scene_detail::build_primary_ball_tile_mask(
+            primary_ball_tiles.data(),w,h,footprint,stage,prepared[0]);
+        sampling.ball_tiles={primary_ball_tiles.data(),primary_ball_gx,primary_ball_gy};
+    } else {
+        sampling.ball_tiles={};
+    }
+#endif
     FeltPreviewBounds preview_bounds{};
     if(filter_preview)
         preview_bounds=build_felt_preview_mask(preview_mask.get(),w,h,prepared[0],
@@ -1948,7 +2166,9 @@ int main(int argc, char** argv) try {
                     const u32 first=mix_bits(rseed.sample_key^column);
                     const u32 path_key=rseed.path_key^hash32(column+0x9e3779b9u);
                     const u32 light_key=mix_bits(first^0x9e764389u);
-                    const PenumbraHint penumbra_hint=lookup_penumbra_hint(sampling.penumbra,x,y);
+                    PenumbraHint penumbra_hint=lookup_penumbra_hint(sampling.penumbra,x,y);
+                    if(sampling.ball_tiles.masks)
+                        penumbra_hint.primary_ball_mask=lookup_primary_ball_mask(sampling.ball_tiles,x,y);
                     const float cached_v=shadows?shadows[x]:-1.f;
                     float mr=0.f, mg=0.f, mb=0.f, m2=0.f, lsum=0.f;
                     for(int s=0;s<adaptive_pilot_spp;++s) {
