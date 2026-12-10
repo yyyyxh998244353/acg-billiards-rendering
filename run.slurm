@@ -27,7 +27,7 @@ printf 'job_dir=%s\njob_id=%s\nnode=%s\nstart_utc=%s\ncuda_visible_devices=%s\n'
     "$job_dir" "$SLURM_JOB_ID" "$(hostname)" "$(date -u +%FT%TZ)" "${CUDA_VISIBLE_DEVICES:-unset}"
 printf 'width=%s height=%s spp=%s scene_time=%s\n' "$width" "$height" "$spp" "$time"
 printf '%s\n' 'exposure=1 tonemap=per-channel-Reinhard encoding=sRGB/P6 seed_base=0x63d83595'
-sources=(render.cu scene.h ball_finishes.h primary_sampling.h felt_pyramid.h ball_bvh.h sequence.h interpolate.h adaptive_sampling.h temporal_shadow.h svgf.h soft_intervals.h penumbra_grid.h far_rail_filter.h physics.py)
+sources=(render.cu scene.h ball_finishes.h primary_sampling.h felt_pyramid.h ball_bvh.h sequence.h interpolate.h adaptive_sampling.h temporal_shadow.h svgf.h launch_map.h svgf_cuda.cuh soft_intervals.h penumbra_grid.h far_rail_filter.h physics.py)
 for source in "${sources[@]}"; do cp -- "$src/$source" .; done
 cp -- "$0" run.slurm
 sha256sum "${sources[@]}" run.slurm > sources.sha256
@@ -58,7 +58,7 @@ names=(point materials area)
 for stage in 0 1 2; do
     for snapshot in before after; do
         stem="stage${stage}_${names[$stage]}_${snapshot}"
-        cmd=(env -u ACG_TIMING_ONLY -u ACG_SAMPLE_SEED -u ACG_LOCAL_SPP -u ACG_LOCAL_CORE_SPP -u ACG_GLASS_SPP -u ACG_GLASS_HALO_SPP -u ACG_BACKGROUND_SPP -u ACG_RANDOM_LIGHT -u ACG_LOCAL_SOBOL -u ACG_RAIL_SOBOL -u ACG_BED_SPP -u ACG_FELT_CACHE -u ACG_FELT_LOCAL_SPP -u ACG_INTERPOLATE -u ACG_BVH -u ACG_PRIMARY_SOBOL -u ACG_FELT_PREVIEW_FILTER -u ACG_RAIL_SPP -u ACG_FAR_RAIL_SPP -u ACG_FAR_RAIL_FILTER -u ACG_BVH_OVERLAP_THRESHOLD -u ACG_ANALYTIC_MODE -u ACG_PENUMBRA_GRID -u ACG_ADAPTIVE_MODE -u ACG_ADAPTIVE_PILOT_SPP -u ACG_ADAPTIVE_TILE -u ACG_ADAPTIVE_DUMP -u ACG_TEMPORAL_SHADOW_WINDOW -u ACG_TEMPORAL_SHADOW_BATCH -u ACG_TEMPORAL_SEED_ROTATE -u ACG_SVGF -u ACG_SVGF_LEVELS -u ACG_SVGF_KERNEL -u ACG_RR_START -u ACG_INDIRECT_NEE -u ACG_PRIMARY_NEE -u ACG_RT_ADAPTIVE -u ACG_RT_GLASS_SPP -u ACG_GLASS_SPLIT -u ACG_RT_GLASS_HALO -u ACG_AREA_STRATIFY -u ACG_FLUX_NEE -u ACG_STBN -u ACG_SVGF_FP16 -u ACG_SVGF_SEPARABLE -u ACG_SVGF_STEP_BASE -u ACG_SVGF_STATIC_CAP -u ACG_SVGF_GLASS_TEMPORAL -u ACG_RT_AMORTIZE -u ACG_RT_DISOCCLUDE
+        cmd=(env -u ACG_TIMING_ONLY -u ACG_CUDA_TIMING -u ACG_SAMPLE_SEED -u ACG_LOCAL_SPP -u ACG_LOCAL_CORE_SPP -u ACG_GLASS_SPP -u ACG_GLASS_HALO_SPP -u ACG_BACKGROUND_SPP -u ACG_RANDOM_LIGHT -u ACG_LOCAL_SOBOL -u ACG_RAIL_SOBOL -u ACG_BED_SPP -u ACG_FELT_CACHE -u ACG_FELT_LOCAL_SPP -u ACG_INTERPOLATE -u ACG_BVH -u ACG_PRIMARY_SOBOL -u ACG_FELT_PREVIEW_FILTER -u ACG_RAIL_SPP -u ACG_FAR_RAIL_SPP -u ACG_FAR_RAIL_FILTER -u ACG_BVH_OVERLAP_THRESHOLD -u ACG_ANALYTIC_MODE -u ACG_PENUMBRA_GRID -u ACG_ADAPTIVE_MODE -u ACG_ADAPTIVE_PILOT_SPP -u ACG_ADAPTIVE_TILE -u ACG_ADAPTIVE_DUMP -u ACG_TEMPORAL_SHADOW_WINDOW -u ACG_TEMPORAL_SHADOW_BATCH -u ACG_TEMPORAL_SEED_ROTATE -u ACG_SVGF -u ACG_SVGF_LEVELS -u ACG_SVGF_KERNEL -u ACG_RR_START -u ACG_INDIRECT_NEE -u ACG_PRIMARY_NEE -u ACG_RT_ADAPTIVE -u ACG_RT_GLASS_SPP -u ACG_GLASS_SPLIT -u ACG_RT_GLASS_HALO -u ACG_AREA_STRATIFY -u ACG_FLUX_NEE -u ACG_STBN -u ACG_SVGF_FP16 -u ACG_SVGF_SEPARABLE -u ACG_SVGF_STEP_BASE -u ACG_SVGF_STATIC_CAP -u ACG_SVGF_GLASS_TEMPORAL -u ACG_RT_AMORTIZE -u ACG_RT_DISOCCLUDE
              ./render "$stage" "$width" "$height" "$spp" "$stem.ppm" "$time" "$snapshot.txt")
         printf 'render:'; printf ' %q' "${cmd[@]}"; printf '\n'
         "${cmd[@]}" > "$stem.csv"

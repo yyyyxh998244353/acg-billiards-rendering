@@ -37,6 +37,10 @@ static_assert(std::is_trivially_copyable<acg_scene_detail::PathControl>::value,
 #include "interpolate.h"
 #include "adaptive_sampling.h"
 #include "svgf.h"
+#include "launch_map.h"
+#ifdef __CUDACC__
+#include "svgf_cuda.cuh"
+#endif
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -914,41 +918,131 @@ __device__ inline float cuda_linear_to_display_unit(float linear) {
     return t <= 0.0031308f ? 12.92f * t : 1.055f * powf(t, 1.0f / 2.4f) - 0.055f;
 }
 
-__global__ void pilot_pixel_stats(float2* out_stats,size_t count,int w,int h,float footprint,int stage,
-                                  int pilot_spp,const Balls* device_balls,u32 pilot_seed,const float* cache,
-                                  Sampling sampling) {
+inline acg_launch::CudaFrameParams make_cuda_frame_params(
+    RGB8* pixels, float2* pilot_stats, float* linear_hdr,
+    size_t count, int w, int h, float footprint, int stage, int spp,
+    const Balls* device_balls, unsigned poses, u32 sample_seed,
+    const float* cache, const Sampling& sampling, Grid felt = {},
+    std::uint8_t* temporal_vis = nullptr,
+    const acg_scene_detail::TemporalShadowState& temporal_state = {}) {
+    acg_launch::CudaFrameParams fp{};
+    fp.pixels = pixels;
+    fp.pilot_stats = pilot_stats;
+    fp.linear_hdr = linear_hdr;
+    fp.balls = device_balls;
+    fp.shadow_cache = cache;
+    fp.felt_preview_mask = sampling.felt_preview_mask;
+    fp.adaptive_tile_spp = sampling.adaptive_tile_spp;
+    fp.felt_values = felt.values;
+    fp.temporal_vis = temporal_vis;
+    fp.count = count;
+    fp.w = w;
+    fp.h = h;
+    fp.stage = stage;
+    fp.spp = spp;
+    fp.poses = poses;
+    fp.sample_seed = sample_seed;
+    fp.footprint = footprint;
+    fp.felt_w = felt.width;
+    fp.felt_h = felt.height;
+    fp.local_spp = sampling.local_spp;
+    fp.background_spp = sampling.background_spp;
+    fp.glass_spp = sampling.glass_spp;
+    fp.bed_spp = sampling.bed_spp;
+    fp.glass_halo_spp = sampling.glass_halo_spp;
+    fp.rail_spp = sampling.rail_spp;
+    fp.far_rail_spp = sampling.far_rail_spp;
+    fp.local_core_spp = sampling.local_core_spp;
+    fp.felt_preview_even_spp = sampling.felt_preview_even_spp;
+    fp.felt_preview_odd_spp = sampling.felt_preview_odd_spp;
+    fp.adaptive_tile_px = sampling.adaptive_tile_px;
+    fp.adaptive_tx = sampling.adaptive_tx;
+    fp.stbn_seed = sampling.stbn_seed;
+    fp.stbn_frame = sampling.stbn_frame;
+    fp.stbn = sampling.stbn;
+    fp.felt_preview_feather = sampling.felt_preview_feather;
+    fp.far_rail_filter = sampling.far_rail_filter ? 1u : 0u;
+    fp.random_light = sampling.random_light ? 1u : 0u;
+    fp.local_sobol = sampling.local_sobol ? 1u : 0u;
+    fp.rail_sobol = sampling.rail_sobol ? 1u : 0u;
+    fp.primary_sobol = sampling.primary_sobol ? 1u : 0u;
+    fp.felt_preview_sparse = sampling.felt_preview_sparse ? 1u : 0u;
+    fp.penumbra = sampling.penumbra;
+    fp.path_control = sampling.path_control;
+    fp.temporal_state = temporal_state;
+    return fp;
+}
+
+__device__ inline Sampling unpack_cuda_sampling(const acg_launch::CudaFrameParams& fp) {
+    Sampling s{};
+    s.local_spp = fp.local_spp;
+    s.background_spp = fp.background_spp;
+    s.glass_spp = fp.glass_spp;
+    s.bed_spp = fp.bed_spp;
+    s.glass_halo_spp = fp.glass_halo_spp;
+    s.rail_spp = fp.rail_spp;
+    s.far_rail_spp = fp.far_rail_spp;
+    s.far_rail_filter = fp.far_rail_filter != 0u;
+    s.local_core_spp = fp.local_core_spp;
+    s.random_light = fp.random_light != 0u;
+    s.local_sobol = fp.local_sobol != 0u;
+    s.rail_sobol = fp.rail_sobol != 0u;
+    s.primary_sobol = fp.primary_sobol != 0u;
+    s.felt_preview_mask = fp.felt_preview_mask;
+    s.felt_preview_even_spp = fp.felt_preview_even_spp;
+    s.felt_preview_odd_spp = fp.felt_preview_odd_spp;
+    s.felt_preview_sparse = fp.felt_preview_sparse != 0u;
+    s.felt_preview_feather = fp.felt_preview_feather;
+    s.penumbra = fp.penumbra;
+    s.adaptive_tile_spp = fp.adaptive_tile_spp;
+    s.adaptive_tile_px = fp.adaptive_tile_px;
+    s.adaptive_tx = fp.adaptive_tx;
+    s.path_control = fp.path_control;
+    s.stbn = fp.stbn;
+    s.stbn_seed = fp.stbn_seed;
+    s.stbn_frame = fp.stbn_frame;
+    return s;
+}
+
+__global__ ACG_LAUNCH_BOUNDS(128, 4)
+void pilot_pixel_stats(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
     using namespace acg_scene_detail;
-    const size_t stride=static_cast<size_t>(blockDim.x)*gridDim.x;
-    for(size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=stride) {
-        const int x=static_cast<int>(i%w), y=static_cast<int>(i/w);
-        const RowSeed row=row_seed(y,pilot_seed);
-        const auto column=static_cast<u32>(x);
-        const u32 first=mix_bits(row.sample_key^column);
-        const u32 path_key=row.path_key^hash32(column+0x9e3779b9u);
-        const u32 light_key=mix_bits(first^0x9e764389u);
-        const PenumbraHint penumbra_hint=lookup_penumbra_hint(sampling.penumbra,x,y);
-        float mr=0.f, mg=0.f, mb=0.f, m2=0.f, luma_sum=0.f;
-        for(int s=0;s<pilot_spp;++s) {
-            const u32 seed=mix_bits(first+static_cast<u32>(s));
-            Rng rng={hash32((seed?seed:base_seed)^path_key)};
-            const FirstSample light=make_first_sample(sampling.random_light,s,light_key,sampling.primary_sobol,
-                                                      sampling,x,y,mix_bits(sampling.stbn_seed^0x51a7c3d9u),true);
-            const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
-            const Vec v=trace_felt_pass<FeltPass::Full,2>(
-                ray,device_balls[0],stage,0.f,rng,sampling.penumbra.mode!=AnalyticMode::Off,cache?cache[i]:-1.f,{},
-                footprint,light,penumbra_hint,{},sampling.path_control);
-            const float dr=cuda_linear_to_display_unit(v.x);
-            const float dg=cuda_linear_to_display_unit(v.y);
-            const float db=cuda_linear_to_display_unit(v.z);
-            luma_sum+=0.2126f*dr+0.7152f*dg+0.0722f*db;
-            const float k=static_cast<float>(s+1);
-            const float xr=dr-mr, xg=dg-mg, xb=db-mb;
-            mr+=xr/k; mg+=xg/k; mb+=xb/k;
-            m2+=xr*(dr-mr)+xg*(dg-mg)+xb*(db-mb);
-        }
-        const float var=pilot_spp>1?m2/static_cast<float>(pilot_spp-1):0.f;
-        out_stats[i]=make_float2(luma_sum/static_cast<float>(pilot_spp),var);
+    int x = 0, y = 0;
+    acg_launch::acg_tile_pixel(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                               static_cast<int>(threadIdx.x), x, y);
+    if (x >= fp.w || y >= fp.h) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(fp.w) + static_cast<size_t>(x);
+    const Sampling sampling = unpack_cuda_sampling(fp);
+    const RowSeed row = row_seed(y, fp.sample_seed);
+    const auto column = static_cast<u32>(x);
+    const u32 first = mix_bits(row.sample_key ^ column);
+    const u32 path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
+    const u32 light_key = mix_bits(first ^ 0x9e764389u);
+    const PenumbraHint penumbra_hint = lookup_penumbra_hint(sampling.penumbra, x, y);
+    float mr = 0.f, mg = 0.f, mb = 0.f, m2 = 0.f, luma_sum = 0.f;
+    for (int s = 0; s < fp.spp; ++s) {
+        const u32 seed = mix_bits(first + static_cast<u32>(s));
+        Rng rng = {hash32((seed ? seed : base_seed) ^ path_key)};
+        const FirstSample light = make_first_sample(
+            sampling.random_light, s, light_key, sampling.primary_sobol,
+            sampling, x, y, mix_bits(sampling.stbn_seed ^ 0x51a7c3d9u), true);
+        const Ray ray = camera(x, y, fp.w, fp.h, fp.stage, fp.footprint, rng, light);
+        const Vec v = trace_felt_pass<FeltPass::Full, 2>(
+            ray, fp.balls[0], fp.stage, 0.f, rng, sampling.penumbra.mode != AnalyticMode::Off,
+            fp.shadow_cache ? fp.shadow_cache[i] : -1.f, {},
+            fp.footprint, light, penumbra_hint, {}, sampling.path_control);
+        const float dr = cuda_linear_to_display_unit(v.x);
+        const float dg = cuda_linear_to_display_unit(v.y);
+        const float db = cuda_linear_to_display_unit(v.z);
+        luma_sum += 0.2126f * dr + 0.7152f * dg + 0.0722f * db;
+        const float k = static_cast<float>(s + 1);
+        const float xr = dr - mr, xg = dg - mg, xb = db - mb;
+        mr += xr / k; mg += xg / k; mb += xb / k;
+        m2 += xr * (dr - mr) + xg * (dg - mg) + xb * (db - mb);
     }
+    const float var = fp.spp > 1 ? m2 / static_cast<float>(fp.spp - 1) : 0.f;
+    auto* const out_stats = static_cast<float2*>(fp.pilot_stats);
+    out_stats[i] = make_float2(luma_sum / static_cast<float>(fp.spp), var);
 }
 
 __global__ void sample_felt_anchors(Vec* values,int nx,int ny,int w,int h,float pixel_width,int spp,u32 seed,const Balls* balls,
@@ -1004,21 +1098,21 @@ __device__ inline RGB8 render_felt_pixel(int x,int y,int w,int h,float pixel_wid
 
 enum class PixelPass { Full, Felt, Fallback };
 
-constexpr unsigned threads=128;
-constexpr unsigned felt_tile_width=acg_felt::pitch;
-constexpr unsigned felt_tile_height=threads/felt_tile_width;
-static_assert(threads>=BallBVH::node_count);
-static_assert(threads%32==0 && 32%felt_tile_width==0 &&
-              acg_felt::pitch%(32/felt_tile_width)==0 && felt_tile_height%acg_felt::pitch==0,
-              "Each CUDA warp must stay within one felt cell.");
+constexpr unsigned threads = acg_launch::kTileBlockThreads;
+static_assert(threads == 128 && threads >= BallBVH::node_count);
+static_assert(acg_felt::pitch % acg_launch::kWarpTileW == 0 &&
+              acg_felt::pitch % acg_launch::kWarpTileH == 0 &&
+              acg_launch::kTileBlockW % acg_felt::pitch == 0 &&
+              acg_launch::kTileBlockH % acg_felt::pitch == 0,
+              "Each 8x4 CUDA warp tile must stay within one felt cell.");
 
-template<bool SharedPose,PixelPass Pass=PixelPass::Full>
-__global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,float footprint,int stage,int spp,const Balls* device_balls,
-                              unsigned poses,u32 sample_seed,const float* cache,Sampling sampling,Grid felt={},
-                              std::uint8_t* temporal_vis=nullptr,acg_scene_detail::TemporalShadowState temporal_state={},
-                              float* linear_hdr=nullptr) {
+template<bool SharedPose, PixelPass Pass = PixelPass::Full>
+__global__ ACG_LAUNCH_BOUNDS(128, 4)
+void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
+    const Balls* device_balls = fp.balls;
     if constexpr (SharedPose) {
         // The shared-tree launches always receive exactly one pose.
+        // All 128 threads participate before any out-of-bounds early return.
         __shared__ BallBVH block_tree;
         alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
         __shared__ const Balls* block_pose;
@@ -1035,31 +1129,39 @@ __global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,float footpr
         __syncthreads();
         device_balls = block_pose;
     }
-    if constexpr (Pass==PixelPass::Full) {
-        const size_t stride=static_cast<size_t>(blockDim.x)*gridDim.x;
-        const size_t tstride=temporal_state.active?static_cast<size_t>(temporal_state.cached_spp):0;
-        for(size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=stride) {
-            const int x=static_cast<int>(i%w),y=static_cast<int>(i/w);
-            pixels[i]=render_pixel<SharedPose>(x,y,w,h,footprint,stage,spp,device_balls,poses,row_seed(y,sample_seed),
-                                              cache?cache[i]:-1.f,sampling,
-                                              (temporal_vis && tstride)?(temporal_vis+i*tstride):nullptr,
-                                              temporal_state.active?&temporal_state:nullptr,
-                                              nullptr,nullptr,nullptr,
-                                              linear_hdr?(linear_hdr+3*i):nullptr);
-        }
+    int x = 0, y = 0;
+    acg_launch::acg_tile_pixel(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                               static_cast<int>(threadIdx.x), x, y);
+    if (x >= fp.w || y >= fp.h) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(fp.w) + static_cast<size_t>(x);
+    auto* const pixels = static_cast<RGB8*>(fp.pixels);
+    if constexpr (Pass == PixelPass::Full) {
+        const Sampling sampling = unpack_cuda_sampling(fp);
+        const size_t tstride = fp.temporal_state.active
+            ? static_cast<size_t>(fp.temporal_state.cached_spp) : 0;
+        pixels[i] = render_pixel<SharedPose>(
+            x, y, fp.w, fp.h, fp.footprint, fp.stage, fp.spp,
+            device_balls, fp.poses, row_seed(y, fp.sample_seed),
+            fp.shadow_cache ? fp.shadow_cache[i] : -1.f,
+            sampling,
+            (fp.temporal_vis && tstride) ? (fp.temporal_vis + i * tstride) : nullptr,
+            fp.temporal_state.active ? &fp.temporal_state : nullptr,
+            nullptr, nullptr, nullptr,
+            fp.linear_hdr ? (fp.linear_hdr + 3 * i) : nullptr);
     } else {
-        // Keep the mask decision uniform across each in-bounds warp.
-        const int x=blockIdx.x*felt_tile_width+threadIdx.x%felt_tile_width;
-        const int y=blockIdx.y*felt_tile_height+threadIdx.x/felt_tile_width;
-        if(x>=w || y>=h) return;
-        const size_t i=static_cast<size_t>(y)*w+x;
-        if constexpr (Pass==PixelPass::Felt) {
-            const Vec irradiance=acg_felt::bilinear(felt,x,y,acg_felt::pitch);
-            if(irradiance.x>=0)
-                pixels[i]=render_felt_pixel(x,y,w,h,footprint,spp,*device_balls,row_seed(y,sample_seed),
-                                            irradiance,sampling.random_light);
-        } else if(!acg_felt::valid_cell(felt,x,y,acg_felt::pitch)) {
-            pixels[i]=render_pixel<SharedPose>(x,y,w,h,footprint,stage,spp,device_balls,poses,row_seed(y,sample_seed),-1.f,sampling);
+        // Each 8x4 warp stays strictly inside one acg_felt::pitch cell.
+        const Grid felt{fp.felt_values, fp.felt_w, fp.felt_h};
+        if constexpr (Pass == PixelPass::Felt) {
+            const Vec irradiance = acg_felt::bilinear(felt, x, y, acg_felt::pitch);
+            if (irradiance.x >= 0)
+                pixels[i] = render_felt_pixel(
+                    x, y, fp.w, fp.h, fp.footprint, fp.spp, *device_balls,
+                    row_seed(y, fp.sample_seed), irradiance, fp.random_light != 0u);
+        } else if (!acg_felt::valid_cell(felt, x, y, acg_felt::pitch)) {
+            const Sampling sampling = unpack_cuda_sampling(fp);
+            pixels[i] = render_pixel<SharedPose>(
+                x, y, fp.w, fp.h, fp.footprint, fp.stage, fp.spp,
+                device_balls, fp.poses, row_seed(y, fp.sample_seed), -1.f, sampling);
         }
     }
 }
@@ -1594,6 +1696,12 @@ int main(int argc, char** argv) try {
     const bool sequence_mode=argc==8 && std::strcmp(argv[5],"--sequence")==0;
     const char* timing=std::getenv("ACG_TIMING_ONLY");
     const bool timing_only=timing && std::strcmp(timing,"1")==0;
+    bool cuda_timing=false;
+    if(const char* ct=std::getenv("ACG_CUDA_TIMING"))
+        cuda_timing=integer(ct,0,1,"CUDA timing breakdown")!=0;
+#ifndef __CUDACC__
+    (void)cuda_timing;
+#endif
     const auto frames=sequence_mode?sequence::read_manifest(argv[7]):std::vector<sequence::Frame>{};
     float balls[64 * 32];
     const unsigned poses=sequence_mode?1:argc-7;
@@ -2065,9 +2173,21 @@ int main(int argc, char** argv) try {
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_balls),poses*sizeof(Balls)));
     RGB8* device = nullptr;
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device), bytes));
+    const acg_launch::TileGrid tile_grid = acg_launch::acg_tile_grid(w, h);
+    if (tile_grid.gy > acg_launch::kMaxGridDimY)
+        throw std::length_error("image height exceeds CUDA 2D grid limit");
+    const dim3 tile_block(acg_launch::kTileBlockThreads);
+    const dim3 tile_grid_dim(static_cast<unsigned>(tile_grid.gx), static_cast<unsigned>(tile_grid.gy));
     cudaEvent_t begin, end;
     CUDA_CHECK(cudaEventCreate(&begin));
     CUDA_CHECK(cudaEventCreate(&end));
+    cudaEvent_t ev_upload_begin{}, ev_upload_end{}, ev_d2h_begin{}, ev_d2h_end{};
+    if (cuda_timing) {
+        CUDA_CHECK(cudaEventCreate(&ev_upload_begin));
+        CUDA_CHECK(cudaEventCreate(&ev_upload_end));
+        CUDA_CHECK(cudaEventCreate(&ev_d2h_begin));
+        CUDA_CHECK(cudaEventCreate(&ev_d2h_end));
+    }
     Vec *fine=nullptr,*coarse=nullptr;
     const int nx=(w-1)/acg_felt::pitch+1,ny=(h-1)/acg_felt::pitch+1;
     const int cx=(nx+1)/2,cy=(ny+1)/2;
@@ -2234,10 +2354,13 @@ int main(int argc, char** argv) try {
     }
 #ifdef __CUDACC__
     const auto upload_start=Clock::now();
-    if(use_tree) {
-        if(!device_trees) CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_trees),poses*sizeof(BallBVH)));
+    if(use_tree && !device_trees)
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_trees),poses*sizeof(BallBVH)));
+    if(!cache.empty() && !device_cache)
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_cache),count*sizeof(float)));
+    if(cuda_timing) CUDA_CHECK(cudaEventRecord(ev_upload_begin));
+    if(use_tree)
         CUDA_CHECK(cudaMemcpy(device_trees,trees,poses*sizeof(BallBVH),cudaMemcpyHostToDevice));
-    }
     Balls device_upload[64];
     for(unsigned i=0;i<poses;++i) {
         device_upload[i]=prepared[i];
@@ -2254,19 +2377,19 @@ int main(int argc, char** argv) try {
         CUDA_CHECK(cudaMemcpy(device_temporal_cells,temporal_cells.data(),
                               temporal_cells.size()*sizeof(acg_scene_detail::TemporalCellMask),
                               cudaMemcpyHostToDevice));
-    if(!cache.empty()) {
-        if(!device_cache) CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_cache),count*sizeof(float)));
+    if(!cache.empty())
         CUDA_CHECK(cudaMemcpy(device_cache,cache.data(),count*sizeof(float),cudaMemcpyHostToDevice));
-    }
+    if(cuda_timing) CUDA_CHECK(cudaEventRecord(ev_upload_end));
     const double upload_ms=elapsed_ms(upload_start);
-    const unsigned blocks = static_cast<unsigned>(std::min<size_t>((count - 1) / threads + 1, 65535));
     double pilot_ms=0.0, alloc_ms=0.0;
     acg_adaptive::AllocationSummary adaptive_summary{};
     if(adaptive_mode!=acg_adaptive::Mode::Off) {
         const auto pilot_start=Clock::now();
         const u32 pilot_seed=mix_bits(frame_seed^0x51a7c3d9u);
-        pilot_pixel_stats<<<blocks,threads>>>(device_pilot_stats,count,w,h,footprint,stage,
-                                              adaptive_pilot_spp,device_balls,pilot_seed,device_cache,sampling);
+        const acg_launch::CudaFrameParams pilot_fp = make_cuda_frame_params(
+            device, device_pilot_stats, nullptr, count, w, h, footprint, stage,
+            adaptive_pilot_spp, device_balls, poses, pilot_seed, device_cache, sampling);
+        pilot_pixel_stats<<<tile_grid_dim, tile_block>>>(pilot_fp);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaMemcpy(host_pilot_stats.data(),device_pilot_stats,count*sizeof(float2),cudaMemcpyDeviceToHost));
         pilot_ms=elapsed_ms(pilot_start);
@@ -2313,27 +2436,39 @@ int main(int argc, char** argv) try {
         blend_felt<<<fine_blocks,threads>>>(fine,nx,ny,coarse_grid);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(felt_end));
-        const dim3 felt_blocks((w-1)/felt_tile_width+1,(h-1)/felt_tile_height+1);
+        const acg_launch::CudaFrameParams felt_fp = make_cuda_frame_params(
+            device, nullptr, nullptr, count, w, h, footprint, stage, felt_spp,
+            device_balls, poses, frame_seed, nullptr, sampling, fine_grid);
+        const acg_launch::CudaFrameParams fallback_fp = make_cuda_frame_params(
+            device, nullptr, nullptr, count, w, h, footprint, stage, spp,
+            device_balls, poses, frame_seed, nullptr, sampling, fine_grid);
         // Separate the two paths so their shaders don't spill into a single
         // oversized kernel. Every pixel belongs to exactly one dispatch.
         if(use_tree) {
-            render_pixels<true,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,felt_spp,device_balls,poses,frame_seed,nullptr,sampling,fine_grid);
+            render_pixels<true,PixelPass::Felt><<<tile_grid_dim,tile_block>>>(felt_fp);
             CUDA_CHECK(cudaGetLastError());
-            render_pixels<true,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,nullptr,sampling,fine_grid);
+            render_pixels<true,PixelPass::Fallback><<<tile_grid_dim,tile_block>>>(fallback_fp);
         } else {
-            render_pixels<false,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,felt_spp,device_balls,poses,frame_seed,nullptr,sampling,fine_grid);
+            render_pixels<false,PixelPass::Felt><<<tile_grid_dim,tile_block>>>(felt_fp);
             CUDA_CHECK(cudaGetLastError());
-            render_pixels<false,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,nullptr,sampling,fine_grid);
+            render_pixels<false,PixelPass::Fallback><<<tile_grid_dim,tile_block>>>(fallback_fp);
         }
-    } else if (poses == 1 && use_tree)
-        render_pixels<true><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,device_cache,sampling,{},device_temporal_vis,temporal_state,device_linear_hdr);
-    else
-        render_pixels<false><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,device_cache,sampling,{},device_temporal_vis,temporal_state,device_linear_hdr);
+    } else {
+        const acg_launch::CudaFrameParams frame_fp = make_cuda_frame_params(
+            device, nullptr, device_linear_hdr, count, w, h, footprint, stage, spp,
+            device_balls, poses, frame_seed, device_cache, sampling, {},
+            device_temporal_vis, temporal_state);
+        if (poses == 1 && use_tree)
+            render_pixels<true><<<tile_grid_dim, tile_block>>>(frame_fp);
+        else
+            render_pixels<false><<<tile_grid_dim, tile_block>>>(frame_fp);
+    }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(end));
     CUDA_CHECK(cudaEventSynchronize(end));
     float render_ms;
     CUDA_CHECK(cudaEventElapsedTime(&render_ms, begin, end));
+    const float kernel_gpu_ms = render_ms;
     render_ms+=static_cast<float>(pilot_ms+alloc_ms);
     if(anchor_spp) {
         float felt_ms;
@@ -2341,10 +2476,25 @@ int main(int argc, char** argv) try {
         std::cerr << "felt_pyramid_ms=" << felt_ms << " pixel_ms=" << render_ms-felt_ms << '\n';
     }
     const auto copy_start = Clock::now();
+    if(cuda_timing) CUDA_CHECK(cudaEventRecord(ev_d2h_begin));
     if(svgf_mode)
         CUDA_CHECK(cudaMemcpy(svgf_linear.data(), device_linear_hdr, count*3*sizeof(float), cudaMemcpyDeviceToHost));
     else
         CUDA_CHECK(cudaMemcpy(image.get(), device, bytes, cudaMemcpyDeviceToHost));
+    if(cuda_timing) {
+        CUDA_CHECK(cudaEventRecord(ev_d2h_end));
+        CUDA_CHECK(cudaEventSynchronize(ev_d2h_end));
+        float gpu_upload_ms = 0.f, gpu_d2h_ms = 0.f;
+        CUDA_CHECK(cudaEventElapsedTime(&gpu_upload_ms, ev_upload_begin, ev_upload_end));
+        CUDA_CHECK(cudaEventElapsedTime(&gpu_d2h_ms, ev_d2h_begin, ev_d2h_end));
+        std::cerr << "cuda_timing=1 frame=" << frame
+                  << std::fixed << std::setprecision(3)
+                  << " upload_ms=" << gpu_upload_ms
+                  << " render_ms=" << kernel_gpu_ms
+                  << " d2h_ms=" << gpu_d2h_ms
+                  << " total_gpu_ms=" << (gpu_upload_ms + kernel_gpu_ms + gpu_d2h_ms)
+                  << '\n';
+    }
     const double d2h_ms = elapsed_ms(copy_start);
     constexpr const char* backend = "cuda";
 #else
@@ -2739,6 +2889,12 @@ int main(int argc, char** argv) try {
               << ',' << int(sampling.far_rail_filter) << ',' << far_filter_ms << '\n';
     }
 #ifdef __CUDACC__
+    if (cuda_timing) {
+        CUDA_CHECK(cudaEventDestroy(ev_d2h_end));
+        CUDA_CHECK(cudaEventDestroy(ev_d2h_begin));
+        CUDA_CHECK(cudaEventDestroy(ev_upload_end));
+        CUDA_CHECK(cudaEventDestroy(ev_upload_begin));
+    }
     CUDA_CHECK(cudaEventDestroy(end));
     CUDA_CHECK(cudaEventDestroy(begin));
     CUDA_CHECK(cudaFree(device));

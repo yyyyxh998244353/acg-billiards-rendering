@@ -4,6 +4,8 @@
 #include "felt_pyramid.h"
 #include "adaptive_sampling.h"
 #include "svgf.h"
+#include "launch_map.h"
+#include "svgf_cuda.cuh"
 #include <array>
 #include <cstdio>
 #include <initializer_list>
@@ -5780,6 +5782,631 @@ int main() {
             }
         }
     std::puts("SVGF velocity-adaptive glass temporal accumulation passed.");
+    // Wave 2D: CUDA H100 8x4 tile launch_map.h, CudaFrameParams layout, FP16 helper, and GPU-SVGF math parity.
+    {
+        // (1) acg_tile_pixel bijective coverage + exact 8x4 warp tile layout + felt-cell containment.
+        {
+            const int dims[][2] = {{1280, 720}, {1281, 721}, {1, 1}, {7, 3}, {17, 9}, {16, 8}, {15, 7}};
+            for (const auto& d : dims) {
+                const int w = d[0], h = d[1];
+                const acg_launch::TileGrid tg = acg_launch::acg_tile_grid(w, h);
+                if (tg.gx != (w + 15) / 16 || tg.gy != (h + 7) / 8) {
+                    std::fprintf(stderr, "acg_tile_grid mismatch for %dx%d: got (%d,%d)\n", w, h, tg.gx, tg.gy);
+                    return 1;
+                }
+                std::vector<int> hits(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
+                for (int by = 0; by < tg.gy; ++by) {
+                    for (int bx = 0; bx < tg.gx; ++bx) {
+                        for (int warp = 0; warp < 4; ++warp) {
+                            const int exp_wx0 = bx * 16 + ((warp & 1) << 3);
+                            const int exp_wy0 = by * 8 + ((warp >> 1) << 2);
+                            const int exp_cell_x = 2 * bx + (warp & 1);
+                            const int exp_cell_y = by;
+                            int min_px = 1e9, max_px = -1, min_py = 1e9, max_py = -1;
+                            for (int lane = 0; lane < 32; ++lane) {
+                                const int tid = (warp << 5) | lane;
+                                int px = -1, py = -1;
+                                acg_launch::acg_tile_pixel(bx, by, tid, px, py);
+                                const int exp_px = exp_wx0 + (lane & 7);
+                                const int exp_py = exp_wy0 + (lane >> 3);
+                                if (px != exp_px || py != exp_py) {
+                                    std::fprintf(stderr, "acg_tile_pixel layout mismatch (%d,%d,tid=%d): got (%d,%d) exp (%d,%d)\n",
+                                                 bx, by, tid, px, py, exp_px, exp_py);
+                                    return 1;
+                                }
+                                if ((px / 8) != exp_cell_x || (py / 8) != exp_cell_y) {
+                                    std::fprintf(stderr, "acg_tile_pixel warp crossed 8x8 cell at (%d,%d,tid=%d)\n",
+                                                 bx, by, tid);
+                                    return 1;
+                                }
+                                if (px < min_px) min_px = px;
+                                if (px > max_px) max_px = px;
+                                if (py < min_py) min_py = py;
+                                if (py > max_py) max_py = py;
+                                if (px >= 0 && px < w && py >= 0 && py < h) {
+                                    hits[static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px)] += 1;
+                                }
+                            }
+                            if ((max_px - min_px + 1) != 8 || (max_py - min_py + 1) != 4) {
+                                std::fprintf(stderr, "acg_tile_pixel warp tile is not 8x4 at (%d,%d,warp=%d)\n",
+                                             bx, by, warp);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const int c = hits[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)];
+                        if (c != 1) {
+                            std::fprintf(stderr, "acg_tile_pixel coverage failure on %dx%d at (%d,%d): hits=%d\n",
+                                         w, h, x, y, c);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            const acg_launch::TileGrid empty_g = acg_launch::acg_tile_grid(0, 0);
+            const acg_launch::TileGrid neg_g = acg_launch::acg_tile_grid(-3, 5);
+            if (empty_g.gx != 0 || empty_g.gy != 0 || neg_g.gx != 0 || neg_g.gy != 1) {
+                std::fputs("acg_tile_grid degenerate dimension check failed.\n", stderr);
+                return 1;
+            }
+        }
+
+        // (2) CudaFrameParams & CudaSvgfParams layout / static_assert / bitwise packing checks.
+        {
+            static_assert(std::is_trivially_copyable_v<acg_launch::CudaFrameParams>,
+                          "CudaFrameParams must be trivially copyable");
+            static_assert(alignof(acg_launch::CudaFrameParams) == 16,
+                          "CudaFrameParams must be 16-byte aligned");
+            static_assert(sizeof(acg_launch::CudaFrameParams) % 16 == 0,
+                          "CudaFrameParams sizeof must be a multiple of 16");
+            static_assert(sizeof(acg_launch::CudaFrameParams) <= 4096,
+                          "CudaFrameParams must fit in 4096-byte CUDA constant bank");
+            static_assert(std::is_trivially_copyable_v<acg_svgf_cuda::CudaSvgfParams>,
+                          "CudaSvgfParams must be trivially copyable");
+            static_assert(alignof(acg_svgf_cuda::CudaSvgfParams) == 16,
+                          "CudaSvgfParams must be 16-byte aligned");
+            static_assert(sizeof(acg_svgf_cuda::CudaSvgfParams) % 16 == 0,
+                          "CudaSvgfParams sizeof must be a multiple of 16");
+            static_assert(sizeof(acg_svgf_cuda::CudaSvgfParams) <= 4096,
+                          "CudaSvgfParams must fit in 4096-byte CUDA constant bank");
+
+            acg_launch::CudaFrameParams src{};
+            src.w = 1280;
+            src.h = 720;
+            src.stage = 2;
+            src.spp = 4;
+            src.poses = 1;
+            src.count = 1280u * 720u;
+            src.footprint = camera_pixel_width(1280, 720);
+            src.sample_seed = 0x12345678u;
+            src.stbn = 1u;
+            src.stbn_seed = 0x9abcdef0u;
+            src.stbn_frame = 42u;
+            src.primary_sobol = 1u;
+            src.path_control = PathControl{2, 1, 2, 1};
+            src.penumbra.gx = 160;
+            src.penumbra.gy = 90;
+            src.penumbra.cell_px = 8;
+            src.penumbra.mode = AnalyticMode::Hybrid;
+            src.temporal_state.active = true;
+            src.temporal_state.cached_spp = 4;
+            src.temporal_state.moved_mask = 0x0005u;
+
+            alignas(16) unsigned char raw_bytes[sizeof(acg_launch::CudaFrameParams)];
+            std::memcpy(raw_bytes, &src, sizeof(src));
+            acg_launch::CudaFrameParams dst{};
+            std::memcpy(&dst, raw_bytes, sizeof(dst));
+            if (dst.w != 1280 || dst.h != 720 || dst.stage != 2 || dst.spp != 4 ||
+                dst.poses != 1 || dst.count != 1280u * 720u || dst.footprint != src.footprint ||
+                dst.sample_seed != 0x12345678u || dst.stbn != 1u || dst.stbn_seed != 0x9abcdef0u ||
+                dst.stbn_frame != 42u || dst.primary_sobol != 1u ||
+                dst.path_control.rr_start != 2 || dst.path_control.indirect_nee != 1 ||
+                dst.path_control.primary_nee != 2 || dst.path_control.glass_split != 1 ||
+                dst.penumbra.gx != 160 || dst.penumbra.gy != 90 ||
+                dst.penumbra.mode != AnalyticMode::Hybrid ||
+                !dst.temporal_state.active || dst.temporal_state.cached_spp != 4 ||
+                dst.temporal_state.moved_mask != 0x0005u) {
+                std::fputs("CudaFrameParams bitwise round-trip failed.\n", stderr);
+                return 1;
+            }
+        }
+
+        // (3) Portable IEEE-754 binary16 helper exactness (subnormals, ties-to-even, clamps, specials).
+        {
+            const float pinf = std::numeric_limits<float>::infinity();
+            const float ninf = -std::numeric_limits<float>::infinity();
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float specials[] = {ninf, -10.f, -0.f, 0.f, qnan, pinf, 65000.f, 65504.f, 1.e9f,
+                                      0x1p-26f, 0x1p-25f, 0x1p-25f * 1.0001f, 0x1p-24f,
+                                      0x1p-15f, 0x1p-14f - 0x1p-25f, 0x1p-14f,
+                                      1.0f, 1.0f + 0x1p-11f, 1.0f + 3.f * 0x1p-11f,
+                                      0.25f, 0.33333334f, 12.75f, 4095.5f};
+            for (float v : specials) {
+                const std::uint16_t h = acg_svgf_cuda::gpu_float_to_fp16_clamped(v);
+                const float f = acg_svgf_cuda::gpu_fp16_to_float(h);
+                if (!std::isfinite(f) || f < 0.f || f > 65000.f) {
+                    std::fprintf(stderr, "gpu_float_to_fp16_clamped out-of-range for %.6g -> %.6g\n", v, f);
+                    return 1;
+                }
+#ifdef ACG_SVGF_HAS_FP16
+                const float hw = static_cast<float>(acg_svgf::to_fp16_clamped(v));
+                if (f != hw) {
+                    std::fprintf(stderr, "gpu_float_to_fp16_clamped vs ARM FP16 mismatch for %.9g: got %.9g hw %.9g\n",
+                                 v, f, hw);
+                    return 1;
+                }
+#endif
+            }
+            for (std::uint32_t code = 0u; code <= 0x7befu; ++code) {
+                const auto h0 = static_cast<std::uint16_t>(code);
+                const float f = acg_svgf_cuda::gpu_fp16_to_float(h0);
+                const std::uint16_t h1 = acg_svgf_cuda::gpu_float_to_fp16_clamped(f);
+                if (h1 != h0) {
+                    std::fprintf(stderr, "FP16 round-trip failed at code 0x%04x -> %.9g -> 0x%04x\n",
+                                 code, f, unsigned(h1));
+                    return 1;
+                }
+#ifdef ACG_SVGF_HAS_FP16
+                if (f != static_cast<float>(acg_svgf::to_fp16_clamped(f))) {
+                    std::fprintf(stderr, "FP16 ARM parity failed at code 0x%04x\n", code);
+                    return 1;
+                }
+#endif
+            }
+            if (acg_svgf_cuda::gpu_float_to_fp16_clamped(0x1p-25f) != 0u ||
+                acg_svgf_cuda::gpu_float_to_fp16_clamped(3.f * 0x1p-25f) != 2u ||
+                acg_svgf_cuda::gpu_float_to_fp16_clamped(1.f + 0x1p-11f) != 0x3c00u ||
+                acg_svgf_cuda::gpu_float_to_fp16_clamped(1.f + 3.f * 0x1p-11f) != 0x3c02u) {
+                std::fputs("FP16 round-to-nearest-even tie check failed.\n", stderr);
+                return 1;
+            }
+        }
+
+        // (4) GPU-SVGF pure ACG_HD building blocks parity vs CPU acg_svgf::FilterState across
+        //     flat felt, bevel edge, moving ball, glass bypass, miss, static_safe, amort -1.f,
+        //     k=3/k=5, step_base=2/3, levels=0/1/3, FP32/FP16, and odd dimensions.
+        {
+            struct DirectGpuSvgf {
+                int w = 0, h = 0;
+                bool has_prev = false;
+                std::vector<acg_svgf::AtrousGeom> geom, prev_geom;
+                std::vector<std::int16_t> mesh_id, prev_mesh_id;
+                std::vector<acg_svgf::HistoryPixel> prev_hist, next_hist;
+                std::vector<acg_svgf::AtrousColor> irrad, ping32, pong32;
+                std::vector<acg_svgf_cuda::GpuColor16> ping16, pong16;
+                std::vector<std::uint8_t> flags;
+                std::vector<float> grad_z, ping_var, pong_var, smooth_var;
+
+                void reset(int ww, int hh) {
+                    w = ww; h = hh; has_prev = false;
+                    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+                    geom.assign(n, {}); prev_geom.assign(n, {});
+                    mesh_id.assign(n, -1); prev_mesh_id.assign(n, -1);
+                    prev_hist.assign(n, {}); next_hist.assign(n, {});
+                    irrad.assign(n, {}); ping32.assign(n, {}); pong32.assign(n, {});
+                    ping16.assign(n, {0, 0, 0, 0}); pong16.assign(n, {0, 0, 0, 0});
+                    flags.assign(n, 0u); grad_z.assign(n, 0.f);
+                    ping_var.assign(n, 0.f); pong_var.assign(n, 0.f); smooth_var.assign(n, 0.f);
+                }
+
+                void run(bool use_fp16, float* rgb, const acg_svgf::GBufferPixel* gbuf,
+                         const float bdx[16], const float bdy[16],
+                         int mode, int levels, int kernel_size, int step_base,
+                         const std::uint8_t* static_safe, float static_alpha_min = 0.05f) {
+                    auto exec = [&](auto fp16_tag) {
+                        constexpr bool UseFp16 = decltype(fp16_tag)::value;
+                        using ColT = acg_svgf_cuda::GpuWorkingColor<UseFp16>;
+                        ColT* ping_col = nullptr;
+                        ColT* pong_col = nullptr;
+                        if constexpr (UseFp16) {
+                            ping_col = ping16.data();
+                            pong_col = pong16.data();
+                        } else {
+                            ping_col = ping32.data();
+                            pong_col = pong32.data();
+                        }
+                        for (int y = 0; y < h; ++y)
+                            for (int x = 0; x < w; ++x)
+                                acg_svgf_cuda::gpu_svgf_demod_pixel(
+                                    x, y, w, rgb, gbuf, static_safe, has_prev,
+                                    prev_mesh_id.data(), prev_hist.data(),
+                                    irrad.data(), geom.data(), mesh_id.data(), flags.data());
+                        for (int y = 0; y < h; ++y)
+                            for (int x = 0; x < w; ++x)
+                                acg_svgf_cuda::gpu_svgf_temporal_pixel<UseFp16>(
+                                    x, y, w, h, mode, has_prev, bdx, bdy,
+                                    irrad.data(), geom.data(), mesh_id.data(), flags.data(), grad_z.data(),
+                                    prev_geom.data(), prev_mesh_id.data(), prev_hist.data(), next_hist.data(),
+                                    ping_col, ping_var.data(), static_safe, static_alpha_min);
+                        for (int y = 0; y < h; ++y)
+                            for (int x = 0; x < w; ++x)
+                                acg_svgf_cuda::gpu_svgf_short_hist_pixel<UseFp16>(
+                                    x, y, w, h, next_hist.data(), geom.data(), mesh_id.data(),
+                                    flags.data(), grad_z.data(), ping_col, ping_var.data());
+                        int step = 1;
+                        for (int lvl = 0; lvl < levels; ++lvl) {
+                            const bool write_hist = (lvl == 0);
+                            const bool write_var = (lvl + 1 < levels);
+                            for (int y = 0; y < h; ++y)
+                                for (int x = 0; x < w; ++x)
+                                    acg_svgf_cuda::gpu_svgf_smooth_var_pixel(
+                                        x, y, w, h, ping_var.data(), mesh_id.data(), flags.data(), smooth_var.data());
+                            for (int y = 0; y < h; ++y) {
+                                for (int x = 0; x < w; ++x) {
+                                    if (kernel_size == 3) {
+                                        if (write_var)
+                                            acg_svgf_cuda::gpu_svgf_atrous_h_pixel<1, true, UseFp16>(
+                                                x, y, w, h, step, ping_col, pong_col, ping_var.data(), pong_var.data(),
+                                                smooth_var.data(), geom.data(), mesh_id.data(), flags.data(), grad_z.data());
+                                        else
+                                            acg_svgf_cuda::gpu_svgf_atrous_h_pixel<1, false, UseFp16>(
+                                                x, y, w, h, step, ping_col, pong_col, ping_var.data(), pong_var.data(),
+                                                smooth_var.data(), geom.data(), mesh_id.data(), flags.data(), grad_z.data());
+                                    } else {
+                                        if (write_var)
+                                            acg_svgf_cuda::gpu_svgf_atrous_h_pixel<2, true, UseFp16>(
+                                                x, y, w, h, step, ping_col, pong_col, ping_var.data(), pong_var.data(),
+                                                smooth_var.data(), geom.data(), mesh_id.data(), flags.data(), grad_z.data());
+                                        else
+                                            acg_svgf_cuda::gpu_svgf_atrous_h_pixel<2, false, UseFp16>(
+                                                x, y, w, h, step, ping_col, pong_col, ping_var.data(), pong_var.data(),
+                                                smooth_var.data(), geom.data(), mesh_id.data(), flags.data(), grad_z.data());
+                                    }
+                                }
+                            }
+                            for (int y = 0; y < h; ++y) {
+                                for (int x = 0; x < w; ++x) {
+                                    if (kernel_size == 3) {
+                                        if (write_var)
+                                            acg_svgf_cuda::gpu_svgf_atrous_v_pixel<1, true, false, UseFp16>(
+                                                x, y, w, h, step, pong_col, ping_col, pong_var.data(), ping_var.data(),
+                                                smooth_var.data(), geom.data(), mesh_id.data(), flags.data(), grad_z.data(),
+                                                write_hist, static_safe, next_hist.data(), rgb, gbuf);
+                                        else
+                                            acg_svgf_cuda::gpu_svgf_atrous_v_pixel<1, false, true, UseFp16>(
+                                                x, y, w, h, step, pong_col, ping_col, pong_var.data(), ping_var.data(),
+                                                smooth_var.data(), geom.data(), mesh_id.data(), flags.data(), grad_z.data(),
+                                                write_hist, static_safe, next_hist.data(), rgb, gbuf);
+                                    } else {
+                                        if (write_var)
+                                            acg_svgf_cuda::gpu_svgf_atrous_v_pixel<2, true, false, UseFp16>(
+                                                x, y, w, h, step, pong_col, ping_col, pong_var.data(), ping_var.data(),
+                                                smooth_var.data(), geom.data(), mesh_id.data(), flags.data(), grad_z.data(),
+                                                write_hist, static_safe, next_hist.data(), rgb, gbuf);
+                                        else
+                                            acg_svgf_cuda::gpu_svgf_atrous_v_pixel<2, false, true, UseFp16>(
+                                                x, y, w, h, step, pong_col, ping_col, pong_var.data(), ping_var.data(),
+                                                smooth_var.data(), geom.data(), mesh_id.data(), flags.data(), grad_z.data(),
+                                                write_hist, static_safe, next_hist.data(), rgb, gbuf);
+                                    }
+                                }
+                            }
+                            step *= step_base;
+                        }
+                        if (levels <= 0) {
+                            for (int y = 0; y < h; ++y)
+                                for (int x = 0; x < w; ++x)
+                                    acg_svgf_cuda::gpu_svgf_remod_pixel<UseFp16>(x, y, w, ping_col, gbuf, rgb);
+                        }
+                    };
+                    if (use_fp16) exec(std::true_type{});
+                    else exec(std::false_type{});
+                    prev_geom.swap(geom);
+                    prev_mesh_id.swap(mesh_id);
+                    prev_hist.swap(next_hist);
+                    has_prev = true;
+                }
+            };
+
+            auto build_mixed_frame = [](int w, int h, int frame,
+                                        std::vector<acg_svgf::GBufferPixel>& gb,
+                                        std::vector<float>& rgb,
+                                        float bdx[16], float bdy[16]) {
+                const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+                gb.assign(n, {});
+                rgb.assign(n * 3, 0.f);
+                for (int b = 0; b < 16; ++b) { bdx[b] = 0.f; bdy[b] = 0.f; }
+                bdx[0] = (frame > 0) ? 0.5f : 0.f;
+                bdy[0] = (frame > 0) ? 0.25f : 0.f;
+                const float bcx = 0.55f * float(w) + 0.5f * float(frame);
+                const float bcy = 0.45f * float(h) + 0.25f * float(frame);
+                const float gcx = 0.28f * float(w);
+                const float gcy = 0.55f * float(h);
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const size_t i = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                        acg_svgf::GBufferPixel g{};
+                        const float n0 = 0.04f * float(((x * 17 + y * 31 + frame * 13) % 11) - 5) / 5.f;
+                        if (w >= 5 && h >= 5 && x == 0 && y == 0) {
+                            g.mesh_id = -1;
+                            g.demodulate = 0u;
+                            rgb[3 * i + 0] = 0.09f; rgb[3 * i + 1] = 0.11f; rgb[3 * i + 2] = 0.13f;
+                        } else if (w >= 7 && h >= 5 &&
+                                   (float(x) - gcx) * (float(x) - gcx) + (float(y) - gcy) * (float(y) - gcy) <= 2.2f * 2.2f) {
+                            g.mesh_id = 101;
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f;
+                            g.depth = 1.85f;
+                            g.demodulate = 0u;
+                            g.is_glass = 1u;
+                            rgb[3 * i + 0] = 0.90f + 0.35f * float((x + y + frame) & 1);
+                            rgb[3 * i + 1] = 0.40f + 0.15f * float((x ^ y) & 1);
+                            rgb[3 * i + 2] = 0.12f;
+                        } else if (w >= 7 && h >= 5 &&
+                                   (float(x) - bcx) * (float(x) - bcx) + (float(y) - bcy) * (float(y) - bcy) <= 2.3f * 2.3f) {
+                            const float dx = (float(x) - bcx) / 3.f;
+                            const float dy = (float(y) - bcy) / 3.f;
+                            const float nz = std::sqrt(std::max(0.01f, 1.f - dx * dx - dy * dy));
+                            g.mesh_id = 100;
+                            g.nx = dx; g.ny = nz; g.nz = dy;
+                            g.depth = 1.80f - 0.05f * nz;
+                            g.demodulate = 0u;
+                            rgb[3 * i + 0] = 0.72f + n0;
+                            rgb[3 * i + 1] = 0.20f + 0.5f * n0;
+                            rgb[3 * i + 2] = 0.18f + 0.5f * n0;
+                        } else if (x >= (2 * w) / 3 && w >= 4) {
+                            const bool steep = (x >= (5 * w) / 6);
+                            g.mesh_id = 3;
+                            g.nx = steep ? 0.70710678f : 0.25881905f;
+                            g.ny = steep ? 0.70710678f : 0.96592583f;
+                            g.nz = 0.f;
+                            g.depth = 1.95f - 0.015f * float(x - (2 * w) / 3);
+                            g.ar = 0.45f; g.ag = 0.28f; g.ab = 0.16f;
+                            g.demodulate = 1u;
+                            const float base = steep ? 0.52f : 0.28f;
+                            rgb[3 * i + 0] = std::max(0.01f, (base + n0) * g.ar);
+                            rgb[3 * i + 1] = std::max(0.01f, (base + 0.8f * n0) * g.ag);
+                            rgb[3 * i + 2] = std::max(0.01f, (base + 0.6f * n0) * g.ab);
+                        } else {
+                            g.mesh_id = 0;
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f;
+                            g.depth = 2.0f;
+                            g.ar = 0.16f; g.ag = 0.52f; g.ab = 0.22f;
+                            g.demodulate = 1u;
+                            const float d2 = (float(x) - bcx) * (float(x) - bcx) + (float(y) - bcy) * (float(y) - bcy);
+                            const float shade = (d2 < 12.f) ? 0.22f : 0.65f;
+                            rgb[3 * i + 0] = std::max(0.01f, (shade + n0) * g.ar);
+                            rgb[3 * i + 1] = std::max(0.01f, (shade + n0) * g.ag);
+                            rgb[3 * i + 2] = std::max(0.01f, (shade + n0) * g.ab);
+                        }
+                        gb[i] = g;
+                    }
+                }
+            };
+
+            struct CaseCfg { int w, h, k, lvls, sb; bool fp16; };
+            const CaseCfg cfgs[] = {
+                {17, 9, 3, 3, 2, false},
+                {17, 9, 5, 3, 2, false},
+                {17, 9, 3, 2, 3, false},
+                {17, 9, 3, 1, 2, false},
+                {17, 9, 5, 1, 2, true},
+                {17, 9, 3, 0, 2, false},
+                {17, 9, 3, 2, 3, true},
+                {7,  3, 5, 2, 2, false},
+                {1,  1, 3, 2, 2, false}
+            };
+            for (const CaseCfg& cfg : cfgs) {
+                acg_svgf::FilterState cpu_st;
+                DirectGpuSvgf gpu_st;
+                cpu_st.reset(cfg.w, cfg.h);
+                gpu_st.reset(cfg.w, cfg.h);
+#ifdef ACG_CUDA_EMU
+                acg_svgf_cuda::EmuSvgfState emu_st;
+                emu_st.reset(cfg.w, cfg.h, cfg.fp16);
+#endif
+                for (int f = 0; f < 6; ++f) {
+                    std::vector<acg_svgf::GBufferPixel> gb;
+                    std::vector<float> rgb_raw;
+                    float bdx[16], bdy[16];
+                    build_mixed_frame(cfg.w, cfg.h, f, gb, rgb_raw, bdx, bdy);
+                    std::vector<float> rgb_cpu = rgb_raw;
+                    std::vector<float> rgb_gpu = rgb_raw;
+                    const acg_svgf::Options opts{cfg.fp16, true, cfg.sb, nullptr, 0.05f};
+                    cpu_st.process(rgb_cpu.data(), gb.data(), bdx, bdy, 2, cfg.lvls, cfg.k, opts);
+                    gpu_st.run(cfg.fp16, rgb_gpu.data(), gb.data(), bdx, bdy, 2, cfg.lvls, cfg.k, cfg.sb, nullptr);
+#ifdef ACG_CUDA_EMU
+                    std::vector<float> rgb_emu = rgb_raw;
+                    emu_st.process(rgb_emu.data(), gb.data(), bdx, bdy, 2, cfg.lvls, cfg.k, cfg.fp16, cfg.sb, nullptr);
+#endif
+                    const float tol = cfg.fp16
+#ifdef ACG_SVGF_HAS_FP16
+                        ? 5.e-4f
+#else
+                        ? 5.e-3f
+#endif
+                        : 1.e-4f;
+                    const size_t n = static_cast<size_t>(cfg.w) * static_cast<size_t>(cfg.h);
+                    for (size_t i = 0; i < n; ++i) {
+                        for (int c = 0; c < 3; ++c) {
+                            const float gval = rgb_gpu[3 * i + c];
+                            const float cval = rgb_cpu[3 * i + c];
+                            if (!std::isfinite(gval) || std::fabs(gval - cval) > tol) {
+                                std::fprintf(stderr, "GPU-SVGF vs CPU mismatch (%dx%d k=%d lv=%d sb=%d fp16=%d f=%d i=%zu c=%d): gpu=%.6f cpu=%.6f\n",
+                                             cfg.w, cfg.h, cfg.k, cfg.lvls, cfg.sb, int(cfg.fp16), f, i, c, gval, cval);
+                                return 1;
+                            }
+                            if (gb[i].is_glass && std::fabs(gval - rgb_raw[3 * i + c]) > (cfg.fp16 ? 2.e-3f : 1.e-6f)) {
+                                std::fprintf(stderr, "GPU-SVGF corrupted glass bypass pixel at i=%zu c=%d: got=%.6f raw=%.6f\n",
+                                             i, c, gval, rgb_raw[3 * i + c]);
+                                return 1;
+                            }
+#ifdef ACG_CUDA_EMU
+                            if (rgb_emu[3 * i + c] != gval) {
+                                std::fprintf(stderr, "EmuSvgfState vs DirectGpuSvgf mismatch at i=%zu c=%d: emu=%.6f gpu=%.6f\n",
+                                             i, c, rgb_emu[3 * i + c], gval);
+                                return 1;
+                            }
+#endif
+                        }
+                    }
+                }
+            }
+
+            // (4b) static_safe + amortized -1.f checkerboard sentinel + adversarial NaN/-Inf/+Inf parity on odd 19x11.
+            {
+                const int sw = 19, sh = 11;
+                const size_t n = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+                acg_svgf::FilterState cpu_st;
+                DirectGpuSvgf gpu_st;
+                cpu_st.reset(sw, sh);
+                gpu_st.reset(sw, sh);
+#ifdef ACG_CUDA_EMU
+                acg_svgf_cuda::EmuSvgfState emu_st;
+                emu_st.reset(sw, sh, false);
+#endif
+                std::vector<acg_svgf::GBufferPixel> gb(n);
+                std::vector<std::uint8_t> ssafe(n, 0u);
+                for (int y = 0; y < sh; ++y) {
+                    for (int x = 0; x < sw; ++x) {
+                        const size_t i = static_cast<size_t>(y) * static_cast<size_t>(sw) + static_cast<size_t>(x);
+                        gb[i].ny = 1.f; gb[i].depth = 2.0f;
+                        gb[i].ar = 0.25f; gb[i].ag = 0.50f; gb[i].ab = 0.30f;
+                        gb[i].mesh_id = 0; gb[i].demodulate = 1u;
+                        ssafe[i] = (x >= 2 && x + 2 < sw && y >= 2 && y + 2 < sh) ? 1u : 0u;
+                    }
+                }
+                const float z16[16]{};
+                for (int f = 0; f < 16; ++f) {
+                    std::vector<float> rgb_raw(n * 3);
+                    for (int y = 0; y < sh; ++y) {
+                        for (int x = 0; x < sw; ++x) {
+                            const size_t i = static_cast<size_t>(y) * static_cast<size_t>(sw) + static_cast<size_t>(x);
+                            if (f >= 12 && ssafe[i] && (((x ^ y ^ f) & 1) == 0)) {
+                                rgb_raw[3 * i + 0] = -1.f; rgb_raw[3 * i + 1] = 0.f; rgb_raw[3 * i + 2] = 0.f;
+                            } else {
+                                const float v = 0.20f + 0.06f * float(((x * 11 + y * 5 + f * 17) % 9)) / 8.f;
+                                rgb_raw[3 * i + 0] = v; rgb_raw[3 * i + 1] = v * 1.1f; rgb_raw[3 * i + 2] = v * 0.9f;
+                            }
+                        }
+                    }
+                    const std::uint8_t* ss_ptr = (f == 0) ? nullptr : ssafe.data();
+                    std::vector<acg_svgf::HistoryPixel> prev_gpu_hist;
+                    if (f == 12) prev_gpu_hist = gpu_st.prev_hist;
+                    std::vector<float> rgb_cpu = rgb_raw;
+                    std::vector<float> rgb_gpu = rgb_raw;
+                    const acg_svgf::Options opts{false, true, 3, ss_ptr, 0.05f};
+                    cpu_st.process(rgb_cpu.data(), gb.data(), z16, z16, 2, 2, 3, opts);
+                    gpu_st.run(false, rgb_gpu.data(), gb.data(), z16, z16, 2, 2, 3, 3, ss_ptr, 0.05f);
+#ifdef ACG_CUDA_EMU
+                    std::vector<float> rgb_emu = rgb_raw;
+                    emu_st.process(rgb_emu.data(), gb.data(), z16, z16, 2, 2, 3, false, 3, ss_ptr, 0.05f);
+#endif
+                    for (size_t i = 0; i < n; ++i) {
+                        for (int c = 0; c < 3; ++c) {
+                            if (!std::isfinite(rgb_gpu[3 * i + c]) ||
+                                std::fabs(rgb_gpu[3 * i + c] - rgb_cpu[3 * i + c]) > 1.e-4f) {
+                                std::fprintf(stderr, "GPU-SVGF static_safe/amort mismatch f=%d i=%zu c=%d: gpu=%.6f cpu=%.6f\n",
+                                             f, i, c, rgb_gpu[3 * i + c], rgb_cpu[3 * i + c]);
+                                return 1;
+                            }
+#ifdef ACG_CUDA_EMU
+                            if (rgb_emu[3 * i + c] != rgb_gpu[3 * i + c]) {
+                                std::fprintf(stderr, "EmuSvgfState static_safe mismatch f=%d i=%zu c=%d\n", f, i, c);
+                                return 1;
+                            }
+#endif
+                        }
+                        const auto& hc = cpu_st.prev_history()[i];
+                        const auto& hg = gpu_st.prev_hist[i];
+                        if (std::fabs(hc.r - hg.r) > 1.e-4f || std::fabs(hc.g - hg.g) > 1.e-4f ||
+                            std::fabs(hc.b - hg.b) > 1.e-4f || hc.history_len != hg.history_len) {
+                            std::fprintf(stderr, "GPU-SVGF history mismatch f=%d i=%zu: gpu_len=%.1f cpu_len=%.1f\n",
+                                         f, i, hg.history_len, hc.history_len);
+                            return 1;
+                        }
+                        if (f == 12) {
+                            const int x = static_cast<int>(i % static_cast<size_t>(sw));
+                            const int y = static_cast<int>(i / static_cast<size_t>(sw));
+                            if (ssafe[i] && (((x ^ y ^ f) & 1) == 0)) {
+                                if (hg.r != prev_gpu_hist[i].r || hg.g != prev_gpu_hist[i].g ||
+                                    hg.b != prev_gpu_hist[i].b || hg.m1 != prev_gpu_hist[i].m1 ||
+                                    hg.m2 != prev_gpu_hist[i].m2 || hg.history_len != prev_gpu_hist[i].history_len) {
+                                    std::fprintf(stderr, "GPU-SVGF amortized skipped pixel mutated history at i=%zu\n", i);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Adversarial frame-0 -1.f sentinel, ball/glass/mesh-change -1.f, NaN, -Inf, +Inf.
+                {
+                    const float pinf_a = std::numeric_limits<float>::infinity();
+                    const float ninf_a = -std::numeric_limits<float>::infinity();
+                    const float qnan_a = std::numeric_limits<float>::quiet_NaN();
+                    acg_svgf::FilterState cpu_adv;
+                    DirectGpuSvgf gpu_adv;
+                    cpu_adv.reset(sw, sh);
+                    gpu_adv.reset(sw, sh);
+#ifdef ACG_CUDA_EMU
+                    acg_svgf_cuda::EmuSvgfState emu_adv;
+                    emu_adv.reset(sw, sh, false);
+#endif
+                    std::vector<float> r0_cpu(n * 3, -1.f), r0_gpu(n * 3, -1.f);
+                    const acg_svgf::Options o0{false, true, 2, ssafe.data(), 0.05f};
+                    cpu_adv.process(r0_cpu.data(), gb.data(), z16, z16, 2, 0, 3, o0);
+                    gpu_adv.run(false, r0_gpu.data(), gb.data(), z16, z16, 2, 0, 3, 2, ssafe.data(), 0.05f);
+#ifdef ACG_CUDA_EMU
+                    std::vector<float> r0_emu(n * 3, -1.f);
+                    emu_adv.process(r0_emu.data(), gb.data(), z16, z16, 2, 0, 3, false, 2, ssafe.data(), 0.05f);
+#endif
+                    for (size_t k = 0; k < n * 3; ++k) {
+                        if (!std::isfinite(r0_gpu[k]) || r0_gpu[k] < 0.f || r0_gpu[k] != r0_cpu[k]) {
+                            std::fputs("GPU-SVGF frame-0 negative sentinel leaked or mismatched CPU.\n", stderr);
+                            return 1;
+                        }
+#ifdef ACG_CUDA_EMU
+                        if (r0_emu[k] != r0_gpu[k]) {
+                            std::fputs("EmuSvgfState frame-0 negative sentinel mismatched DirectGpuSvgf.\n", stderr);
+                            return 1;
+                        }
+#endif
+                    }
+                    auto gb_adv = gb;
+                    gb_adv[static_cast<size_t>(3) * sw + 4].mesh_id = 100;
+                    gb_adv[static_cast<size_t>(3) * sw + 5].is_glass = 1u;
+                    gb_adv[static_cast<size_t>(3) * sw + 6].mesh_id = 5;
+                    std::vector<float> r1_raw(n * 3, 0.25f);
+                    r1_raw[3 * (static_cast<size_t>(3) * sw + 4)] = -1.f;
+                    r1_raw[3 * (static_cast<size_t>(3) * sw + 5)] = -1.f;
+                    r1_raw[3 * (static_cast<size_t>(3) * sw + 6)] = -1.f;
+                    r1_raw[3 * (static_cast<size_t>(3) * sw + 7)] = ninf_a;
+                    r1_raw[3 * (static_cast<size_t>(3) * sw + 8)] = qnan_a;
+                    r1_raw[3 * (static_cast<size_t>(3) * sw + 9)] = pinf_a;
+                    std::vector<std::uint8_t> all_one(n, 1u);
+                    std::vector<float> r1_cpu = r1_raw, r1_gpu = r1_raw;
+                    const acg_svgf::Options o1{false, true, 2, all_one.data(), 0.05f};
+                    cpu_adv.process(r1_cpu.data(), gb_adv.data(), z16, z16, 2, 3, 3, o1);
+                    gpu_adv.run(false, r1_gpu.data(), gb_adv.data(), z16, z16, 2, 3, 3, 2, all_one.data(), 0.05f);
+#ifdef ACG_CUDA_EMU
+                    std::vector<float> r1_emu = r1_raw;
+                    emu_adv.process(r1_emu.data(), gb_adv.data(), z16, z16, 2, 3, 3, false, 2, all_one.data(), 0.05f);
+#endif
+                    for (size_t k = 0; k < n * 3; ++k) {
+                        if (!std::isfinite(r1_gpu[k]) || r1_gpu[k] < 0.f ||
+                            std::fabs(r1_gpu[k] - r1_cpu[k]) > 1.e-4f) {
+                            std::fprintf(stderr, "GPU-SVGF adversarial sentinel/NaN/Inf mismatch at k=%zu: gpu=%.6f cpu=%.6f\n",
+                                         k, r1_gpu[k], r1_cpu[k]);
+                            return 1;
+                        }
+#ifdef ACG_CUDA_EMU
+                        if (r1_emu[k] != r1_gpu[k]) {
+                            std::fprintf(stderr, "EmuSvgfState adversarial mismatch at k=%zu\n", k);
+                            return 1;
+                        }
+#endif
+                    }
+                    if (gpu_adv.prev_hist[static_cast<size_t>(3) * sw + 6].history_len != 1.f) {
+                        std::fputs("GPU-SVGF mesh-changed pixel wrongly reused history.\n", stderr);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, and GPU-SVGF parity passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
     std::puts("Inline binary32 Cody-Waite sincos passed.");
