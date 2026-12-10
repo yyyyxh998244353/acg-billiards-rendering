@@ -1738,6 +1738,20 @@ int main() {
                 }
             }
         }
+        {
+            const float pxs[8]={std::numeric_limits<float>::quiet_NaN(), -0.5f, 0.f, 0.80f, 0.92f, 0.985f, 1.0f, 1.1f};
+            for(int blk=0;blk<8;blk+=4) {
+                float po[4];
+                vst1q_f32(po, acg_svgf::pow128_4(vld1q_f32(pxs+blk)));
+                for(int lane=0;lane<4;++lane) {
+                    const float ref_p=acg_svgf::pow128(pxs[blk+lane]);
+                    if(!(std::isfinite(po[lane]) && std::fabs(po[lane]-ref_p)<1e-6f)) {
+                        std::fprintf(stderr,"SVGF pow128_4 drift at lane %d: %.6f vs %.6f\n",blk+lane,po[lane],ref_p);
+                        return 1;
+                    }
+                }
+            }
+        }
 #endif
         // Exercise flat-felt multi-level (step=1,2,4,8) k=3 kernel on a non-constant gradient + sharp step.
         {
@@ -1830,6 +1844,46 @@ int main() {
             if(!(st5.accept_rate > 0.99 && st5.clamp_rate > 0.99 && std::fabs(got_r - exp_r) < 1e-5f)) {
                 std::fprintf(stderr,"SVGF uniform-3x3 clamp/swap parity failed: got=%.6f exp=%.6f acc=%.3f cl=%.3f\n",
                              got_r, exp_r, st5.accept_rate, st5.clamp_rate);
+                return 1;
+            }
+        }
+        // Verify generalized flat_mask (mesh_id=6 Floor) and 4-wide NEON general 3x3 normal edge-stopping
+        // on a tilted rail bevel (mesh_id=2) across multi-level k=3 filtering.
+        {
+            const int bw=24, bh=24;
+            std::vector<acg_svgf::GBufferPixel> gb_bevel(bw*bh);
+            std::vector<float> img_b(bw*bh*3, 0.f);
+            for(int y=0;y<bh;++y) for(int x=0;x<bw;++x) {
+                auto& gp=gb_bevel[size_t(y)*bw+x];
+                gp.demodulate=0; gp.ar=gp.ag=gp.ab=1.f;
+                if(y<bh/2) {
+                    // Flat constant-depth floor (mesh_id=6): certified in flat_mask.
+                    gp.mesh_id=6; gp.depth=2.1f; gp.nx=0.f; gp.ny=1.f; gp.nz=0.f;
+                    const float v=(x<bw/2)?0.2f:0.8f;
+                    img_b[(size_t(y)*bw+x)*3+0]=v;
+                    img_b[(size_t(y)*bw+x)*3+1]=v;
+                    img_b[(size_t(y)*bw+x)*3+2]=v;
+                } else {
+                    // Same mesh_id=2 rail with sharp 45-deg normal step at x=bw/2 (exercises general NEON 3x3).
+                    gp.mesh_id=2; gp.depth=1.25f+0.002f*float(x);
+                    if(x<bw/2) { gp.nx=0.f; gp.ny=1.f; gp.nz=0.f; }
+                    else { gp.nx=0.70710678f; gp.ny=0.70710678f; gp.nz=0.f; }
+                    const float v=(x<bw/2)?0.15f:1.60f;
+                    img_b[(size_t(y)*bw+x)*3+0]=v;
+                    img_b[(size_t(y)*bw+x)*3+1]=v;
+                    img_b[(size_t(y)*bw+x)*3+2]=v;
+                }
+            }
+            acg_svgf::FilterState st_b;
+            st_b.reset(bw,bh);
+            st_b.process(img_b.data(), gb_bevel.data(), zero_d, zero_d, 2, 4, 3);
+            const float rail_left=img_b[(size_t(bh-6)*bw+(bw/2-2))*3+0];
+            const float rail_right=img_b[(size_t(bh-6)*bw+(bw/2+2))*3+0];
+            const float fl_mid=img_b[(size_t(4)*bw+4)*3+0];
+            if(!(std::isfinite(rail_left) && std::isfinite(rail_right) && std::isfinite(fl_mid) &&
+                 rail_left<0.25f && rail_right>1.45f && fl_mid>0.15f && fl_mid<0.30f)) {
+                std::fprintf(stderr,"SVGF general NEON 3x3 bevel edge-stop failed (L=%.4f R=%.4f F=%.4f)\n",
+                             rail_left, rail_right, fl_mid);
                 return 1;
             }
         }
