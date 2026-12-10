@@ -23,6 +23,57 @@ python3 physics.py outputs/first-look --seed 42 --fps 60 --frames 0 90
 
 完整材质回放使用原生 1920×1080、30 FPS、180 帧。渲染阶段设置 `ACG_LOCAL_SPP=64 ACG_GLASS_SPP=256 ACG_BACKGROUND_SPP=10 ACG_LOCAL_SOBOL=1 ACG_RAIL_SOBOL=1 ACG_BVH=rebuild ACG_SAMPLE_SEED=6035729`，常规区域使用 24 spp。玻璃的采样预算随球在镜头里的投影移动。
 
+低采样预览可设置 `ACG_PRIMARY_SOBOL=1 ACG_LOCAL_SPP=20`，并给 stage 2 渲染器传入 `12` spp。首跳使用 Sobol 对像素抖动、面灯和采样方向分层，球周仍追踪 20 个样本。`ACG_PRIMARY_SOBOL` 默认关闭，只用于单姿态 stage 2，不能与 `ACG_RANDOM_LIGHT=1` 或 `ACG_FELT_CACHE` 合用。
+
+单姿态 stage 2 可用 `ACG_LOCAL_SPP=12 ACG_LOCAL_CORE_SPP=16` 给近球区域分配两档采样。以像素中心在球心水平面上的投影计算，距最近球心不足 50 mm 用内圈预算，达到 50 mm 且不足 80 mm 用外圈预算。设置内圈预算时必须同时设置 `ACG_LOCAL_SPP`，并满足命令行 spp ≤ 外圈 spp ≤ 内圈 spp。省略内圈选项或将两档设为相同值时，球周使用统一预算。玻璃区仍可按原规则提高采样数。
+
+完整场景的首交会在已验证的中央台布区域跳过房间 BVH，球体仍参与最近交点查询。C++ 或 CUDA 编译时加 `-DACG_NO_PRIMARY_SLATE` 可关闭这条捷径，生成同采样对照。
+
+可用 `-DACG_PRIMARY_ROOT_REJECT` 在已认证的 stage 2 台布首交路径上，依据球体根盒的投影保守排除不会碰到球的主射线。可能命中根盒的射线沿用原求交。该选项默认关闭。
+
+720p 预览可用 `-DACG_MAX_HITS=2 -DACG_AREA_SAMPLES=1 -DACG_PRIMARY_GLASS_HITS=5` 编译。普通路径最多命中两次。stage 2 中相机首交玻璃球时，反射和折射路径最多命中五次，给光线留出穿过两层界面、看到台布的预算。玻璃上限的取值范围为 `ACG_MAX_HITS` 到 `14`，两端均可取。渲染时用 `ACG_PRIMARY_SOBOL=1 ACG_GLASS_SPP=24`，命令行给 8 spp。需要降低中央台布采样时，可再设 `ACG_BED_SPP=4`。
+
+`ACG_RAIL_SPP` 为 stage 2 的上部库边投影带指定采样预算。按球心水平面上的像素投影计算，带宽从库鼻外 35 毫米到约 190 毫米。近侧木轨的下缘在带外。采样数至少为命令行 spp。球周预算优先，玻璃区仍可按原规则提高预算。
+
+`ACG_FAR_RAIL_SPP` 单独指定镜头对侧长库边的预算，需要同时设置 `ACG_RAIL_SPP`，且取值不得低于它。用 `ACG_RAIL_SPP=8 ACG_FAR_RAIL_SPP=16` 可启用分侧采样。
+`ACG_FAR_RAIL_FILTER=1` 在认证的远侧长木轨顶面启用三点显示域重建。它要求同时设置 `ACG_RAIL_SPP` 和 `ACG_FAR_RAIL_SPP`，滤波组沿用输入图像的完全相同样本预算。口袋、屏幕、标记、球投影行和区域边界保留原像素。`far_rail_filter_ms` 会写入计时 CSV，且已包含在 `total_wall_ms` 中。
+
+预览可用 `-DACG_SOBOL_PREFIX` 启用 Sobol 查表。索引 0–255 直接查表。从索引 256 起复用同一张表计算低 8 位，仅对剩余的高位逐个异或方向数。采样坐标逐位一致。
+
+支持 binary32 的宿主构建可用 `-DACG_HOST_COLOR_LUT` 启用显示转换查表。该选项覆盖 CPU 像素输出和 CUDA 回读后的台布重建。表的每项占一个字节。低亮度和色阶边界附近的值用公式计算。Apple ARM64 的打包场景构建自动使用查表。
+
+预览构建可用 `-DACG_LENS_LUT`，以 256 段圆周线性插值近似光圈采样的正弦和余弦。此选项默认关闭。
+
+`-DACG_LENS_RADIAL` 用光圈半径和焦距近似相机射线方向的归一化因子，省去归一化时的平方根和除法。预览可与 `-DACG_LENS_LUT` 合用。默认关闭，近似可能改变少量像素。
+
+`-DACG_BSDF_LUT` 将同一圆周查表用于漫反射和 GGX 反弹方向，并修正插值造成的长度收缩。此选项默认关闭。
+
+用 `-DACG_GLASS_EXIT` 构建时，stage 2 会逐姿态识别与球桌及其他球有足够间隙的玻璃球。球内光线可直接计算同一颗球的内壁交点。间隙不足或无法确认有效的内壁交点时，沿用场景求交。该选项适用于启用折射的构建。
+
+`-DACG_GLASS_SHORT_ABSORPTION` 在球内光程不超过 62.5 mm 时，用三次多项式近似透明玻璃的吸收和琥珀玻璃的红光吸收。较长光程和琥珀玻璃的绿、蓝通道沿用指数公式。该选项默认关闭，适合预览对照。
+
+`-DACG_GLASS_LIGHT_SOBOL` 将面光源的 Sobol 采样延续到玻璃路径上的第一个非理想着色表面。它适用于启用折射且采用 Sobol 采样的路径。
+
+用 `-DACG_MAX_HITS=2 -DACG_FELT_GLASS_HITS=5` 构建，可以给直接命中台布表面、随后折射入球的路径增加命中预算，让光线有机会穿过玻璃并命中面灯。这个可选设置用于 stage 2 的完整路径，包括 CUDA 台布缓存的回退像素。启用折射时，`ACG_MAX_HITS` 至少为 2，新增上限介于 `max(4, ACG_MAX_HITS)` 与 14 之间。定义 `ACG_NO_REFRACTION` 时会忽略此设置。
+
+预览构建可在 `ACG_MAX_HITS=2` 和 `ACG_FELT_GLASS_HITS` 的基础上启用 `-DACG_FELT_GLASS_TRANSMISSION`。台布反弹射入玻璃时，以菲涅耳透射率加权追踪入射透射分支，减少随机选择入口分支造成的波动。
+
+`-DACG_SKIP_TERMINAL_GLASS` 在当前路径预算的末次玻璃命中处结束追踪，保留原来的随机数推进。仍可延长的台布入射路径会继续处理。
+
+可用 `-DACG_TIGHT_GLASS_FOOTPRINT` 缩小玻璃球的高采样区。长宽均不超过 8192 时，按相机焦平面和球半径计算光圈余量。用 `ACG_GLASS_SPP=48` 可复现本机的高采样对照。
+
+启用紧掩膜后，可设置 `ACG_GLASS_HALO_SPP=12`，给紧掩膜和原掩膜之间的外圈指定最低采样预算，减轻玻璃球旁台布半影的噪声。外圈预算须在命令行 spp 与 `ACG_GLASS_SPP` 之间，并沿用单姿态 stage 2 的限制。随机灯光关闭时，外圈也使用 Sobol，即使已有像素预算足够。画面任一边超过 8192 像素时，玻璃区使用原掩膜及 `ACG_GLASS_SPP`。
+
+在台布内区，`ACG_FELT_PREVIEW_FILTER=1` 交错使用 2 和 4 spp，并用五点滤波。`2` 交错使用 2 和 3 spp，并用九点滤波。`3` 使用 2 spp，并用 5×5 均值滤波。默认值为 0，关闭滤波。启用滤波需要 `ACG_BED_SPP=4` 和单姿态 stage 2。像素足迹上限为 1 厘米，对应宽度 308–8192、高度 173–8192 的画面。主机滤波耗时计入 `total_wall_ms`，CUDA 的 `render_ms` 记录设备侧耗时。
+
+滤波档 `4` 在台布内区交错使用 1 和 2 spp。它把 9×9 窗口的显示颜色近似还原到线性空间，再求平均并重新进行色调映射。较大的窗口会进一步软化台布纹理。
+
+滤波档 `5` 沿用 9×9 线性窗口。每个 2×2 台布像素块中，一个固定网格位置用 2 spp，其余用 1 spp。重建时这些网格位置权重为 5，其余为 1。窗口跨过掩膜边缘时，也按像素位置加权。
+
+滤波档 `6` 沿用档 5 的稀疏采样和权重。在掩膜内侧一像素宽的过渡带保留 4 spp，将该像素的颜色与 9×9 重建结果在线性空间各取一半。
+
+滤波档 `7` 在两个像素的足迹宽度合计不超过 5 毫米时使用两层过渡带。两层都使用 4 spp，重建值在混合中的权重从外层的约 58% 增至内层的约 82%。像素足迹较大时使用档 6 的单层过渡带。
+
 想看球滚动，可以安装 [Pillow](https://pillow.readthedocs.io/en/stable/installation/basic-installation.html) 后，生成一小段 WebP 动画，在浏览器里打开 `outputs/quick-replay/replay.webp`。每次使用一个新的输出目录。
 
 ```sh

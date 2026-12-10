@@ -1,4 +1,6 @@
 // Compile from the repository root: g++ -O2 -std=c++17 check_soft_intervals.cpp -o check_soft && ./check_soft
+// Add -DACG_LENS_LUT to exercise the optional lens interpolation and seeded camera rays.
+// Add -DACG_SOBOL_PREFIX to exercise the lookup across sample blocks.
 #include "felt_pyramid.h"
 #include <cstdio>
 #include <initializer_list>
@@ -8,6 +10,177 @@ int main() {
     using namespace acg_scene_detail;
     constexpr int samples=20000;
     const Vec p={0,0,0};
+    {
+        for(int draws:{1,2,3}) for(uint32_t seed:{0u,1u,0x80000000u,~0u}) {
+            Rng skipped={seed},stepped=skipped;
+            for(int i=0;i<256;++i) {
+                if(draws==1) skipped.advance();
+                else if(draws==2) skipped.advance_pair();
+                else skipped.advance_triple();
+                for(int n=0;n<draws;++n) stepped.next();
+                if(skipped.s!=stepped.s || skipped.next()!=stepped.next()) {
+                    std::fputs("Skipping discarded random draws changed the next draw.\n",stderr);
+                    return 1;
+                }
+            }
+        }
+    }
+#if defined(ACG_BSDF_LUT) || (defined(ACG_LENS_LUT) && !defined(ACG_PINHOLE))
+    {
+        const auto inside_error_bound=[](float phase) {
+            const auto direction=azimuth_direction(phase);
+            const double angle=phase*6.28318530717958647692;
+            const double dx=direction.x-cos(angle),dz=direction.z-sin(angle);
+            return dx*dx+dz*dz<=8.e-5*8.e-5 &&
+                   double(direction.x)*direction.x+double(direction.z)*direction.z<=1.000001;
+        };
+        for(unsigned i=0;i<65536;++i) {
+            if(!inside_error_bound(float(i)*0x1p-16f)) {
+                std::fputs("The lens interpolation exceeded its unit-circle error bound.\n",stderr);
+                return 1;
+            }
+        }
+        if(!inside_error_bound(nextafterf(1.f,0.f))) {
+            std::fputs("The lens interpolation failed at the periodic seam.\n",stderr);
+            return 1;
+        }
+#ifdef ACG_BSDF_LUT
+        const Vec n={0,1,0};
+        const auto basis=frame(n);
+        for(unsigned i=0;i<1024;++i) {
+            const FirstSample first={i,571963u,(i&1u)!=0};
+            Rng actual={hash32(i+18631u)},reference=actual;
+            float choice=reference.next(),u=reference.next(),v=reference.next();
+            if(first.sobol) {
+                choice=primary_sobol(first,Lobe);
+                u=primary_sobol(first,DirectionU);
+                v=primary_sobol(first,DirectionV);
+            }
+            const float phi=2*pi*v,rad=sqrtf(u);
+            const float dx=rad*cosf(phi),dy=rad*sinf(phi);
+            constexpr float rough=.4f,alpha=rough*rough;
+            const float specular=(i%3)*.5f;
+            const Vec wo=(i&2u)?unit(Vec{.99f,.12f,.04f}):n;
+            Vec expected;
+            if(choice>=specular) expected=world(basis,{dx,dy,sqrtf(1-u)});
+            else {
+                const Vec view=local(basis,wo),vh=unit({alpha*view.x,alpha*view.y,view.z});
+                const float l=vh.x*vh.x+vh.y*vh.y;
+                const Vec t1=l>1.e-15f?Vec{-vh.y,vh.x,0}*(1/sqrtf(l)):Vec{1,0,0};
+                const float s=.5f*(1+vh.z),y=(1-s)*sqrtf(hi(0,1-dx*dx))+s*dy;
+                const Vec half=t1*dx+cross(vh,t1)*y+vh*sqrtf(hi(0,1-dx*dx-y*y));
+                const Vec wh=world(basis,unit({alpha*half.x,alpha*half.y,hi(0,half.z)}));
+                expected=unit(wh*(2*dot(wo,wh))-wo);
+            }
+            const Vec sampled=sample_direction(n,wo,rough,specular,actual,first);
+            const Vec error=sampled-expected;
+            if(actual.s!=reference.s || !(dot(error,error)<=1.e-8f) ||
+               !(fabsf(dot(sampled,sampled)-1)<=1.e-6f) ||
+               (fabsf(dot(n,expected))>1.e-4f && (dot(n,sampled)>0)!=(dot(n,expected)>0))) {
+                std::fputs("The BSDF direction lookup exceeded its ray error or changed RNG order.\n",stderr);
+                return 1;
+            }
+        }
+#endif
+    }
+#endif
+#if defined(ACG_BSDF_LUT) || defined(ACG_LENS_RADIAL) || (defined(ACG_LENS_LUT) && !defined(ACG_PINHOLE))
+    {
+        for(int stage:{1,2}) for(unsigned i=0;i<64;++i) {
+            constexpr int x=177,y=106,w=384,h=216;
+            const FirstSample first={i,436573u,(i&1u)!=0};
+            Rng actual={hash32(i+18631u)},reference=actual;
+            float jx=reference.next(),jy=reference.next();
+            if(first.sobol) {
+                jx=primary_sobol(first,RasterX);
+                jy=primary_sobol(first,RasterY);
+            }
+#ifdef ACG_NO_AA
+            jx=jy=.5f;
+#endif
+            const auto guide=camera_guide(camera_plane(x+jx,y+jy,w,h,camera_pixel_width(w,h)),stage);
+#ifdef ACG_PINHOLE
+            reference.next();
+            reference.next();
+            const Vec lens={};
+#else
+            const float rad=camera_aperture*sqrtf(reference.next()),phi=2*pi*reference.next();
+            const float v=rad*sinf(phi);
+            const Vec lens={rad*cosf(phi),stage==2?-camera_sin*v:0.f,stage==2?camera_cos*v:v};
+#endif
+            const Vec direction=unit(guide.d*((camera_height-radius)/(-guide.d.y))-lens);
+            const Ray ray=camera(x,y,w,h,stage,camera_pixel_width(w,h),actual,first);
+            const Vec origin_error=ray.o-(guide.o+lens),direction_error=ray.d-direction;
+            constexpr float limit=8.e-7f;
+            if(actual.s!=reference.s || !(dot(origin_error,origin_error)<=limit*limit) ||
+               !(dot(direction_error,direction_error)<=limit*limit) ||
+               !(fabsf(dot(ray.d,ray.d)-1.f)<=5.e-7f)) {
+                std::fputs("The approximate camera ray changed its RNG order or exceeded its error bound.\n",stderr);
+                return 1;
+            }
+        }
+    }
+#endif
+    {
+        // Compare prefix reuse across block boundaries with a bit-by-bit walk.
+        const auto same_sample=[](uint32_t key,uint32_t sample) {
+            const uint32_t gray=sample^(sample>>1);
+            for(int dim=0;dim<PrimaryDimensions;++dim) {
+                uint32_t word=hash32(key^(0x9e3779b9u*(uint32_t(dim)+1)));
+                for(int bit=0;bit<32;++bit)
+                    if((gray>>bit)&1u) word^=primary_host.values[dim][bit];
+                if(primary_sobol({sample,key,true},PrimaryDimension(dim))!=float(word>>8)*0x1p-24f) {
+                    std::fputs("Sobol prefix or fallback changed the sample coordinates.\n",stderr);
+                    return false;
+                }
+            }
+            return true;
+        };
+        for(uint32_t key:{0u,571963u,~0u}) {
+            for(uint32_t sample=0;sample<=1024;++sample)
+                if(!same_sample(key,sample)) return 1;
+            for(uint32_t sample:{0x7fffffffu,0x80000000u,0x80000123u,0x55555555u,0xaaaaaaaau,~0u})
+                if(!same_sample(key,sample)) return 1;
+        }
+    }
+    {
+        const int sizes[][2]={{384,216},{1280,720},{8192,4608},{4096,8192},{8193,4608},{4096,8193}};
+        const Vec centers[]={{-.91f,radius,-.54f},{.87f,radius,.53f},{0,radius,0}};
+        for(const auto& size:sizes) {
+            const int w=size[0],h=size[1];
+            const float pitch=camera_pixel_width(w,h);
+            const float support=glass_screen_support(w,h,pitch);
+            const float legacy=radius+camera_aperture+(.7072f+(float(w)+float(h))*0x1p-22f)*pitch;
+#ifdef ACG_TIGHT_GLASS_FOOTPRINT
+            if(h<=8192 && w<=8192 ? !(support<legacy) : support!=legacy) {
+                std::fputs("The glass mask changed its resolution fallback.\n",stderr);
+                return 1;
+            }
+#else
+            if(support!=legacy) return 1;
+#endif
+            for(Vec center:centers) {
+                const float screen_z=camera_screen_z(center);
+                const int cx=int(.5f*w+center.x/pitch),cy=int(.5f*h+screen_z/pitch);
+                const int span=int(legacy/pitch)+2;
+                for(int y=cy-span;y<=cy+span;++y) for(int x=cx-span;x<=cx+span;++x) {
+                    const Vec point=camera_plane(x+.5f,y+.5f,w,h,pitch);
+                    const float dx=point.x-center.x,dz=point.z-screen_z;
+                    if(dx*dx+dz*dz<=support*support) continue;
+                    for(unsigned sample=0;sample<8;++sample) {
+                        const uint32_t key=hash32(uint32_t(x)^hash32(uint32_t(y)));
+                        Rng rng={hash32(key+sample)};
+                        const Ray ray=camera(x,y,w,h,2,pitch,rng,{sample,key,true});
+                        float hit;
+                        if(sphere_t(ray,center,radius,eps,far_t,hit)) {
+                            std::fputs("A primary glass hit escaped the sampling mask.\n",stderr);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
     {
         // Every 16x16 subpixel cell in the first two Sobol dimensions is hit
         // once in a 256-sample prefix, even after a pixel-dependent shift.
@@ -147,14 +320,15 @@ int main() {
             return 1;
         }
         const auto view=prepare_brdf_view(m,n,n);
+        const Vec origin=receiver+n*eps;
         Vec ray_sum{},interval_sum{},iid_sum{},sobol_sum{};
         constexpr unsigned count=8192;
         for(unsigned i=0;i<count;++i) {
             Rng a={hash32(i+3127819u)},b=a,c=a,d=a;
-            ray_sum=ray_sum+lighting(receiver,n,n,m,view,balls,2,a,hit,false,-1.f,false,{i,584013u});
-            interval_sum=interval_sum+lighting(receiver,n,n,m,view,balls,2,b,hit,true,-1.f,false,{i,584013u});
-            iid_sum=iid_sum+lighting(receiver,n,n,m,view,balls,2,c,hit,false,-1.f,false);
-            sobol_sum=sobol_sum+lighting(receiver,n,n,m,view,balls,2,d,hit,false,-1.f,false,{i,584013u,true});
+            ray_sum=ray_sum+lighting(receiver,n,n,m,view,balls,2,a,hit,n,origin,false,-1.f,false,{i,584013u});
+            interval_sum=interval_sum+lighting(receiver,n,n,m,view,balls,2,b,hit,n,origin,true,-1.f,false,{i,584013u});
+            iid_sum=iid_sum+lighting(receiver,n,n,m,view,balls,2,c,hit,n,origin,false,-1.f,false);
+            sobol_sum=sobol_sum+lighting(receiver,n,n,m,view,balls,2,d,hit,n,origin,false,-1.f,false,{i,584013u,true});
         }
         if(fabsf(ray_sum.y-interval_sum.y)>count*.0025f || fabsf(ray_sum.y-iid_sum.y)>count*.0035f ||
            fabsf(ray_sum.y-sobol_sum.y)>count*.0025f) {
@@ -228,7 +402,7 @@ int main() {
         const Vec wi=unit(delta);
         float pdf;
         const BrdfView view=prepare_brdf_view(m,n,n);
-        const Vec f=brdf(m,n,n,wi,view,pdf);
+        const Vec f=brdf(m,n,n,wi,dot(n,wi),view,pdf);
         const Vec expected=f*emission()*(wi.y*wi.y*light_area/(d2*area_samples));
         const Vec terminal=direct_sample(p,n,n,p+n*eps,q,emission(),true,m,view,balls,2,1,false);
         const auto close=[](double actual,double reference) { return fabs(actual-reference)<=1e-6; };
@@ -238,27 +412,70 @@ int main() {
             return 1;
         }
 
-        // At unit GGX roughness with wi=n, D=1/pi and G1(wi)=1. The
-        // specular term divided by Fresnel and the specular PDF then coincide.
+        // At unit roughness D=1/pi. Exercise the GGX denominator on both
+        // sides of the sample, including the exact horizon rejection.
         struct Lobes { float diffuse, f0, probability; };
         const Lobes lobes[]={{.3f,0,0},{.3f,.02f,.16f},{.3f,.2f,.4f},{.01f,.2f,.8f},{0,.2f,1}};
-        for(const Lobes lobe:lobes) for(float grazing:{0.f,0x1p-16f}) {
+        for(const Lobes lobe:lobes) for(float grazing:{0.f,0x1p-16f}) for(bool grazing_view:{false,true}) {
             const Material surface={grey(lobe.diffuse),grey(lobe.f0),1};
-            const Vec wo=unit({1,grazing,0});
+            const Vec tangent=unit({1,grazing,0});
+            const Vec wo=grazing_view?tangent:n, wi=grazing_view?n:tangent;
             float density;
-            const Vec value=brdf(surface,n,wo,n,prepare_brdf_view(surface,n,wo),density);
-            const double cosine=wo.y;
-            const double specular=1/(2*pi*(1+cosine));
+            const Vec value=brdf(surface,n,wo,wi,wi.y,prepare_brdf_view(surface,n,wo),density);
+            const double a=wo.y,b=wi.y;
+            const double specular=1/(pi*(1+a)*(1+b));
             const double fresnel_ref=lobe.f0==0?0:
-                lobe.f0+(1-lobe.f0)*pow(1-sqrt((1+cosine)*.5),5);
-            const double value_ref=cosine==0?0:
+                lobe.f0+(1-lobe.f0)*pow(1-sqrt((1+double(tangent.y))*.5),5);
+            const double value_ref=a==0 || b==0?0:
                 (1-fresnel_ref)*lobe.diffuse/pi+fresnel_ref*specular;
-            const double density_ref=cosine==0?0:(1-lobe.probability)/pi+lobe.probability*specular;
+            const double density_ref=a==0 || b==0?0:
+                (1-lobe.probability)*b/pi+lobe.probability/(2*pi*(1+a));
             if(!close(value.x,value_ref) || !close(value.y,value_ref) ||
                !close(value.z,value_ref) || !close(density,density_ref)) {
                 std::fputs("Grazing BRDF value or mixture PDF differs from the GGX reference\n",stderr);
                 return 1;
             }
+        }
+
+        // Both cosines are positive, but their binary32 product underflows.
+        // At unit roughness and wi=wo, near the horizon the limiting specular
+        // BRDF is F0/pi and the specular PDF is 1/(2*pi).
+        const Material grazing_surface={grey(.3f),grey(.2f),1};
+        const Vec grazing_ray={1,0x1p-100f,0};
+        float tiny_pdf;
+        const Vec tiny_value=brdf(grazing_surface,n,grazing_ray,grazing_ray,grazing_ray.y,
+                                  prepare_brdf_view(grazing_surface,n,grazing_ray),tiny_pdf);
+        const double tiny_ref=(.8*.3+.2)/pi;
+        if(!close(tiny_value.x,tiny_ref) || !close(tiny_value.y,tiny_ref) ||
+           !close(tiny_value.z,tiny_ref) || !close(tiny_pdf,.4/(2*pi))) {
+            std::fputs("Positive grazing cosines underflowed the GGX value or PDF\n",stderr);
+            return 1;
+        }
+
+        // The cosine-squared terms matter for polished surfaces. Compute
+        // the uncancelled reference in double precision at unequal angles.
+        const Material polished={grey(.3f),grey(.2f),.5f};
+        const Vec outgoing={.8f,.6f,0}, incoming={0,.8f,.6f};
+        const double a=outgoing.y,b=incoming.y;
+        const double hx=outgoing.x,hy=a+b,hz=incoming.z;
+        const double half_length=sqrt(hx*hx+hy*hy+hz*hz);
+        const double nh=hy/half_length,wh=(b*hy+double(incoming.z)*hz)/half_length;
+        constexpr double alpha_squared=1.0/16;
+        const double shape=1+(alpha_squared-1)*nh*nh;
+        const double distribution=alpha_squared/(pi*shape*shape);
+        const auto mask=[](double cosine) {
+            return 2*cosine/(cosine+sqrt(alpha_squared+(1-alpha_squared)*cosine*cosine));
+        };
+        const double reflection=.2+.8*pow(1-wh,5);
+        const double polished_ref=(1-reflection)*.3/pi+reflection*distribution*mask(a)*mask(b)/(4*a*b);
+        const double polished_pdf=.6*b/pi+.4*distribution*mask(a)/(4*a);
+        float measured_pdf;
+        const Vec measured=brdf(polished,n,outgoing,incoming,incoming.y,
+                                prepare_brdf_view(polished,n,outgoing),measured_pdf);
+        if(!close(measured.x,polished_ref) || !close(measured.y,polished_ref) ||
+           !close(measured.z,polished_ref) || !close(measured_pdf,polished_pdf)) {
+            std::fputs("Oblique GGX value or mixture PDF differs from the polished reference\n",stderr);
+            return 1;
         }
 
         const Vec lit={q.x,light_y-.75f,q.z};
@@ -275,6 +492,26 @@ int main() {
             std::fputs("Uncached area sample differs from the competing light estimate\n",stderr);
             return 1;
         }
+
+        // The first R2 sample for this key has Z = 0.5. After the half-step
+        // the second sample must land at the emitter's low-Z edge.
+        constexpr FirstSample seam_sample={0,0xd1faad8bu,false};
+        constexpr float strata_x=0x325aacu*0x1p-24f;
+        const Hit felt_hit={1,n,Felt,-1};
+        Rng light_rng={812983u};
+        const Vec wrapped=lighting<FeltPass::Basis>(lit,n,n,mixed,prepare_brdf_view(mixed,n,n),
+            balls,2,light_rng,felt_hit,n,lit+n*eps,false,1,false,seam_sample);
+        double expected_basis=0;
+        for(int i=0;i<area_samples;++i) {
+            const double light_x=light_hx*(2*(i+double(strata_x))/area_samples-1);
+            const double dz=(i==0?light_z:light_z-light_hz)-lit.z;
+            const double length2=light_x*light_x+distance*distance+dz*dz;
+            expected_basis+=double(light_area)*distance*distance/(pi*area_samples*length2*length2);
+        }
+        if(!close(wrapped.x,emission().x*expected_basis)) {
+            std::fputs("A half-step at the emitter seam selected the wrong edge.\n",stderr);
+            return 1;
+        }
     }
     {
         Balls balls{};
@@ -285,12 +522,20 @@ int main() {
         const Vec below_slate={0,-.05f,0};
         const Vec below_emitter={0,light_y-.1f,light_z};
         const Vec above_emitter={0,light_y+.1f,light_z};
+        const Vec lamp_sample={0,light_y,light_z};
+        const Vec inside_inset=lamp_sample+Vec{0,2*eps,0};
+        const Vec past_inset=lamp_sample+Vec{0,4*eps,0};
         const Vec column_below={0,below_emitter.y,point_light_position.z};
         const Vec column_above={0,above_emitter.y,point_light_position.z};
         const float column_visibility=fabsf(point_light_position.z-light_z)<light_hz?0.f:1.f;
         if(visibility_to_light(above_slate,point_light_position,balls,1)!=1 ||
            visibility_to_light(below_slate,point_light_position,balls,1)!=0 ||
            visibility_to_light(below_emitter,above_emitter,balls,2)!=0 ||
+           visibility_to_light(above_emitter,below_emitter,balls,2)!=0 ||
+           visibility_to_light(below_emitter,lamp_sample,balls,2)!=1 ||
+           visibility_to_light(above_emitter,lamp_sample,balls,2)!=1 ||
+           visibility_to_light(below_emitter,inside_inset,balls,2)!=1 ||
+           visibility_to_light(below_emitter,past_inset,balls,2)!=0 ||
            visibility_to_light(column_below,column_above,balls,2)!=column_visibility) {
             std::fputs("Point shadow changed slate or emitter occlusion.\n",stderr);
             return 1;
@@ -307,6 +552,20 @@ int main() {
 #endif
         if(!(fabsf(visibility_to_light(behind_grille,inside_column,balls,1)-grille_visibility)<1.e-6f)) {
             std::fputs("Point shadow lost grille attenuation.\n",stderr);
+            return 1;
+        }
+
+        // Cross the partially opaque center of a grille cell in stage 2.
+        const Vec grille_center={.658f,.141f,-.743f};
+        const Vec towards_lamp=lamp_sample-grille_center;
+        const Vec grille_receiver=grille_center-towards_lamp*.02f;
+        const Vec past_lamp=lamp_sample+towards_lamp*.01f;
+        const Vec outside_lamp={light_hx+.12f,light_y+.1f,light_z};
+        const Vec outside_receiver=grille_center-(outside_lamp-grille_center)*.02f;
+        if(fabsf(visibility_to_light(grille_receiver,lamp_sample,balls,2)-grille_visibility)>=1.e-6f ||
+           fabsf(visibility_to_light(outside_receiver,outside_lamp,balls,2)-grille_visibility)>=1.e-6f ||
+           (light_hz>4*eps && visibility_to_light(grille_receiver,past_lamp,balls,2)!=0)) {
+            std::fputs("Stage-2 shadow changed grille or lamp attenuation.\n",stderr);
             return 1;
         }
 
@@ -336,6 +595,72 @@ int main() {
             return 1;
         }
     }
+#if ACG_MAX_HITS <= 3 && !defined(ACG_NO_REFRACTION)
+    {
+        // Start under the ball, in its clearance above the felt. Both direct
+        // shadow rays are blocked. The lamp is reachable after transmission.
+        Balls balls{};
+        float positions[32];
+        for(auto& p:positions) p=3;
+        positions[2*glass_ball_slot]=0;
+        positions[2*glass_ball_slot+1]=light_z;
+        place_balls(balls,0,positions);
+        const Ray camera_ray={{0,2*eps,light_z},{0,-1,0}};
+        const auto radiance=[&](const Balls& pose,unsigned sample) {
+            Rng rng{hash32(sample)};
+            return trace(camera_ray,pose,2,0,rng);
+        };
+        float brightest=0;
+        for(unsigned sample=0;sample<128;++sample)
+            brightest=hi(brightest,peak(radiance(balls,sample)));
+#ifdef ACG_FELT_GLASS_HITS
+        const bool valid=brightest>.05f;
+#else
+        const bool valid=brightest==0.f;
+#endif
+        if(!valid) {
+            std::fputs("The felt-to-glass path reached the lamp with the wrong depth limit.\n",stderr);
+            return 1;
+        }
+#ifdef ACG_GLASS_EXIT
+        Balls certified=balls;
+        certify_glass_exits(certified);
+        if(!(certified.glass_exit_mask & (1u<<glass_ball_slot))) {
+            std::fputs("The isolated glass ball did not receive an exit certificate.\n",stderr);
+            return 1;
+        }
+        for(unsigned sample=0;sample<128;++sample) {
+            const Vec slow=radiance(balls,sample),fast=radiance(certified,sample);
+            if(fast.x!=slow.x || fast.y!=slow.y || fast.z!=slow.z) {
+                std::fputs("The certified exit changed felt-to-glass illumination.\n",stderr);
+                return 1;
+            }
+        }
+#endif
+        if constexpr(light_hz==.30f) {
+            // This path first contributes on hit five. The selected glass
+            // reflection returns to the slate and must retain the two-hit cap.
+            Rng five{hash32(area_samples==1?177u:49u)};
+            const float fifth=peak(trace(camera_ray,balls,2,0,five));
+#if defined(ACG_FELT_GLASS_HITS) && ACG_FELT_GLASS_HITS >= 5
+            const bool fifth_valid=fifth>.05f;
+#else
+            const bool fifth_valid=fifth==0.f;
+#endif
+            if(!fifth_valid) {
+                std::fputs("The felt-to-glass path ignored the configured hit limit.\n",stderr);
+                return 1;
+            }
+#if ACG_MAX_HITS == 2 && !(defined(ACG_FELT_GLASS_HITS) && defined(ACG_FELT_GLASS_TRANSMISSION))
+            Rng reflected{hash32(area_samples==1?3941u:378u)};
+            if(peak(trace(camera_ray,balls,2,0,reflected))!=0.f) {
+                std::fputs("A reflected felt-to-glass path exceeded the ordinary hit limit.\n",stderr);
+                return 1;
+            }
+#endif
+        }
+    }
+#endif
     {
         static_assert(overhead_slate_clear,"The static scene must leave the slate column clear.");
         Balls balls{};
@@ -372,11 +697,101 @@ int main() {
                 std::fputs("The glass ball failed to transmit through both interfaces.\n",stderr);
                 return 1;
             }
+#if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
+            certify_glass_exits(balls);
+            for(const Ray candidate:{inside,Ray{center,{0,-1,0}},
+                                      Ray{center+Vec{ball_surface_radius(slot,2)-1.5f*eps,0,0},{1,0,0}},
+                                      Ray{center+Vec{ball_surface_radius(slot,2)-eps,0,0},{0,0,1}}}) {
+                Hit fast,reference;
+                if(!intersect_glass_exit(candidate,balls,slot,fast) ||
+                   !intersect(candidate,balls,2,eps,far_t,reference) ||
+                   fast.t!=reference.t || fast.id!=reference.id || fast.mat!=reference.mat ||
+                   fast.normal.x!=reference.normal.x || fast.normal.y!=reference.normal.y ||
+                   fast.normal.z!=reference.normal.z) {
+                    std::fputs("The isolated glass exit changed the nearest intersection.\n",stderr);
+                    return 1;
+                }
+            }
+            Hit fallback;
+            if(intersect_glass_exit(ray,balls,slot,fallback)) {
+                std::fputs("The glass exit accepted an external origin.\n",stderr);
+                return 1;
+            }
+            const Ray short_chord={center+Vec{ball_surface_radius(slot,2)-.5f*eps,0,0},{1,0,0}};
+            if(intersect_glass_exit(short_chord,balls,slot,fallback) ||
+               !intersect(short_chord,balls,2,eps,far_t,fallback) ||
+               (fallback.mat==Ball && fallback.id==slot)) {
+                std::fputs("A sub-epsilon glass exit must fall back to the next scene hit.\n",stderr);
+                return 1;
+            }
+            Balls overlapping=balls;
+            positions[0]=center.x+1.9f*radius;
+            positions[1]=center.z;
+            place_balls(overlapping,0,positions);
+            positions[0]=balls.c[0].x;
+            positions[1]=balls.c[0].z;
+            const Ray toward_neighbor={center,{1,0,0}};
+            if(intersect_glass_exit(toward_neighbor,overlapping,slot,fallback)) {
+                std::fputs("Moving a ball must invalidate the previous glass certificate.\n",stderr);
+                return 1;
+            }
+            certify_glass_exits(overlapping);
+            Balls under_rail=balls;
+            positions[2*slot+1]=rail_z;
+            place_balls(under_rail,0,positions);
+            positions[2*slot+1]=z;
+            certify_glass_exits(under_rail);
+            if(intersect_glass_exit(inside,overlapping,slot,fallback) ||
+               intersect_glass_exit({under_rail.c[slot],{0,1,0}},under_rail,slot,fallback)) {
+                std::fputs("The glass exit accepted a ball near other geometry.\n",stderr);
+                return 1;
+            }
+            const Ray into_rail={under_rail.c[slot],{0,1,0}};
+            if(!intersect(into_rail,under_rail,2,eps,far_t,fallback) || fallback.mat!=Timber) {
+                std::fputs("The ordinary query must find the rail cap before the glass exit.\n",stderr);
+                return 1;
+            }
+            if(!intersect(toward_neighbor,overlapping,2,eps,far_t,fallback) ||
+               fallback.mat!=Ball || fallback.id!=0) {
+                std::fputs("The ordinary query must find the overlapping ball before the glass exit.\n",stderr);
+                return 1;
+            }
+#endif
             const Ray refracted={inside.o+through*exit.t+exit.normal*eps,outside};
             if(!intersect(refracted,balls,2,eps,far_t,slate) || slate.mat!=Felt || slate.normal.y<.99f) {
                 std::fputs("The moving glass ball failed to reveal the slate.\n",stderr);
                 return 1;
             }
+#if ACG_MAX_HITS == 2 && !defined(ACG_NO_REFRACTION)
+            // Force transmission at the first two interfaces. These paths
+            // need at least one more intersection to receive slate lighting.
+            Vec transmitted{};
+            for(unsigned i=0;i<64;++i) {
+                const FirstSample sample={i,794536u,true};
+                if(primary_sobol(sample,Lobe)<.5f || primary_sobol(sample,DirectionU)<.5f) continue;
+                Rng rng={hash32(i+78311u)};
+                transmitted=transmitted+trace(ray,balls,2,0,rng,false,-1.f,0,sample);
+            }
+#ifdef ACG_PRIMARY_GLASS_HITS
+            constexpr int glass_hits=ACG_PRIMARY_GLASS_HITS;
+#else
+            constexpr int glass_hits=ACG_MAX_HITS;
+#endif
+            if((glass_hits==2 && peak(transmitted)!=0) || (glass_hits>=5 && !(peak(transmitted)>0))) {
+                std::fputs("The preview did not respect the glass transmission budget.\n",stderr);
+                return 1;
+            }
+            if(slot==amber_ball_slot) {
+                // This seeded path first receives lighting at hit five.
+                const Ray internal=camera_guide({center.x+.002f,0,camera_screen_z(center)},2);
+                Rng rng={hash32(9624u+78311u)};
+                const float radiance=peak(trace(internal,balls,2,0,rng));
+                if(glass_hits>=5 ? !(radiance>0) : radiance!=0) {
+                    std::fputs("The preview did not respect the budget for internal reflections.\n",stderr);
+                    return 1;
+                }
+            }
+#endif
             const Ray contact={{center.x,center.y,center.z},{0,-1,0}};
             if(!intersect(contact,balls,2,eps,far_t,exit) || exit.mat!=Ball || exit.id!=slot ||
                !intersect({contact.o+contact.d*exit.t+exit.normal*eps,contact.d},balls,2,eps,far_t,slate) ||
@@ -410,6 +825,92 @@ int main() {
     }
     {
         Balls balls{};
+        place_balls(balls,.4f,nullptr);
+        BallBVH tree;
+        build_ball_bvh(tree,balls);
+        const Vec slate={-.20f,0,0};
+        const float slate_z=camera_screen_z(slate);
+        const Ray central=camera_guide({slate.x,0,slate_z},2);
+        const Vec inv=invdir(central.d);
+        const float slate_t=-central.o.y*inv.y;
+        if(primary_slate_depth(central,inv.y,eps,far_t)!=slate_t ||
+           primary_slate_depth(central,inv.y,slate_t,far_t)!=far_t) {
+            std::fputs("Primary slate certificate changed the lower endpoint.\n",stderr);
+            return 1;
+        }
+        const Ray enter={{0,camera_height,table_clear_z+.01f},central.d};
+        const Ray leave={{0,camera_height,-table_clear_z+.01f},central.d};
+        if(primary_slate_depth(enter,inv.y,eps,far_t)!=far_t ||
+           primary_slate_depth(leave,inv.y,eps,far_t)!=far_t) {
+            std::fputs("Primary slate certificate must check both ends of the ray.\n",stderr);
+            return 1;
+        }
+        const Ray lamp={{0,light_y+.01f,light_z},{0,-1,0}};
+        Hit lamp_hit;
+        if(!intersect_primary(lamp,balls,2,eps,far_t,lamp_hit) || lamp_hit.mat!=Lamp ||
+           lamp_hit.t!=lamp.o.y-light_y) {
+            std::fputs("Primary slate shortcut hid the lamp.\n",stderr);
+            return 1;
+        }
+        const auto camera_hits_match=[&] {
+#ifdef ACG_PRIMARY_ROOT_REJECT
+            int rejected=0;
+#endif
+            for(int y=0;y<60;++y) for(int x=0;x<110;++x) {
+                Rng rng={hash32(110u*y+x)};
+                const Ray ray=camera(x,y,110,60,2,camera_pixel_width(110,60),rng);
+                Hit expected,actual;
+                const Vec reciprocal=invdir(ray.d);
+#ifdef ACG_PRIMARY_ROOT_REJECT
+                const float depth=primary_slate_depth(ray,reciprocal.y,eps,far_t);
+                const bool root_miss=depth<far_t && misses_primary_ball_root(ray,depth,reciprocal.y,balls);
+                if(root_miss) {
+                    const Box root=balls.tree?ball_bvh_detail::load_box(balls.tree->box[0]):balls.box;
+                    if(overlaps(root,ray,reciprocal,eps,far_t)) return false;
+                    ++rejected;
+                }
+#endif
+                const bool hit=intersect_with_inverse(ray,reciprocal,balls,2,eps,far_t,expected);
+#if defined(ACG_PRIMARY_ROOT_REJECT) && defined(ACG_COUNT_TRAVERSAL) && !defined(ACG_NO_PRIMARY_SLATE)
+                const auto queries_before=ball_counters.rays;
+#endif
+                const bool actual_hit=intersect_primary(ray,balls,2,eps,far_t,actual);
+#if defined(ACG_PRIMARY_ROOT_REJECT) && defined(ACG_COUNT_TRAVERSAL) && !defined(ACG_NO_PRIMARY_SLATE)
+                if(root_miss && ball_counters.rays!=queries_before) return false;
+#endif
+                if(actual_hit!=hit ||
+                   (hit && (actual.t!=expected.t || actual.mat!=expected.mat || actual.id!=expected.id ||
+                            dot(actual.normal-expected.normal,actual.normal-expected.normal)>1.e-12f))) {
+                    return false;
+                }
+            }
+#ifdef ACG_PRIMARY_ROOT_REJECT
+            if(rejected==0) return false;
+#endif
+            return true;
+        };
+        bool scan_matches=camera_hits_match();
+#ifdef ACG_PACKED_ROOM
+        PackedBalls packed;
+        prepare_packed_balls(balls,packed);
+        scan_matches=balls.packed==&packed && camera_hits_match() && scan_matches;
+#endif
+        balls.tree=&tree;
+        if(!camera_hits_match() || !scan_matches) {
+            std::fputs("Primary slate shortcut changed the camera hit.\n",stderr);
+            return 1;
+        }
+#ifdef ACG_PRIMARY_ROOT_REJECT
+        place_balls(balls,2.f,nullptr);
+        refit_ball_bvh(tree,balls);
+        if(!camera_hits_match()) {
+            std::fputs("Primary root rejection changed a refitted pose.\n",stderr);
+            return 1;
+        }
+#endif
+    }
+    {
+        Balls balls{};
         float positions[32];
         for(auto& position:positions) position=3;
         place_balls(balls,0,positions);
@@ -422,6 +923,15 @@ int main() {
            !intersect(overhead,balls,2,camera_height,far_t,hit) ||
            hit.mat!=Felt || hit.t<=camera_height || hit.normal.y!=-1) {
             std::fputs("Overhead slate changed a hit or an interval endpoint.\n",stderr);
+            return 1;
+        }
+        const float after_slate=nextafterf(camera_height,far_t);
+        if(intersect_primary(overhead,balls,2,eps,camera_height,hit) ||
+           !intersect_primary(overhead,balls,2,eps,after_slate,hit) ||
+           hit.mat!=Felt || hit.t!=camera_height ||
+           !intersect_primary(overhead,balls,2,camera_height,far_t,hit) ||
+           hit.mat!=Felt || hit.t<=camera_height || hit.normal.y!=-1) {
+            std::fputs("Primary slate shortcut changed a strict interval endpoint.\n",stderr);
             return 1;
         }
         // Approach the edge of the clear column at nearly the maximum slope.
@@ -439,10 +949,13 @@ int main() {
         // The ball and slate both intersect this ray at the ball's exit.
         const Ray tied={{0,radius,0},{0,-1,0}};
         const auto tie_matches=[&] {
-            return intersect(tied,balls,2,eps,far_t,hit) && hit.mat==Ball &&
-                   hit.id==0 && hit.t==radius && fabsf(hit.normal.y+1)<1.e-6f &&
-                   hit.normal.x==0 && hit.normal.z==0 &&
-                   !intersect(tied,balls,2,eps,radius,hit);
+            const auto tied_hit=[&](auto query) {
+                return query(tied,balls,2,eps,far_t,hit) && hit.mat==Ball &&
+                       hit.id==0 && hit.t==radius && fabsf(hit.normal.y+1)<1.e-6f &&
+                       hit.normal.x==0 && hit.normal.z==0 &&
+                       !query(tied,balls,2,eps,radius,hit);
+            };
+            return tied_hit(intersect) && tied_hit(intersect_primary);
         };
         bool match=tie_matches();
 #ifdef ACG_PACKED_ROOM
@@ -455,6 +968,79 @@ int main() {
         balls.tree=&tree;
         if(!tie_matches() || !match) {
             std::fputs("Ball and slate tie changed the selected hit.\n",stderr);
+            return 1;
+        }
+        // Exercise the full ball and room traversal, including shared NEON slabs.
+        const Vec tied_inverse=invdir(tied.d);
+        if(!intersect_with_inverse(tied,tied_inverse,balls,2,eps,far_t,hit) ||
+           hit.mat!=Ball || hit.id!=0 || hit.t!=radius ||
+           hit.normal.x!=0 || fabsf(hit.normal.y+1)>1.e-6f || hit.normal.z!=0 ||
+           intersect_with_inverse(tied,tied_inverse,balls,2,eps,radius,hit)) {
+            std::fputs("Full traversal changed the ball and slate tie or its upper endpoint.\n",stderr);
+            return 1;
+        }
+    }
+    {
+        float positions[32];
+        for(auto& position:positions) position=3;
+        positions[0]=.25f;
+        positions[1]=positions[3]=.25f;
+        positions[2]=-.25f;
+        Balls balls{};
+        place_balls(balls,0,positions);
+        BallBVH tree;
+        build_ball_bvh(tree,balls);
+
+        // Slot 1 is visited first in this tree. After the refit both slots
+        // intersect at the same distance, so slot 0 must win.
+        positions[0]=positions[1]=positions[2]=positions[3]=0;
+        place_balls(balls,0,positions);
+        refit_ball_bvh(tree,balls);
+        const Ray ray={{-1,radius,0},{1,-0.f,0}};
+        const Vec inverse=invdir(ray.d);
+        Hit scan{far_t,{},Felt,-1},refitted=scan;
+        intersect_balls(ray,inverse,balls,2,eps,scan);
+        if(!intersect_ball_bvh(tree,balls,ray,inverse,2,eps,refitted) ||
+           refitted.mat!=Ball || refitted.id!=0 || refitted.t!=scan.t ||
+           dot(refitted.normal-scan.normal,refitted.normal-scan.normal)!=0) {
+            std::fputs("Refitted ball BVH changed the tied nearest hit.\n",stderr);
+            return 1;
+        }
+        Hit endpoint{scan.t,{0,1,0},Felt,7};
+        if(intersect_ball_bvh<false>(tree,balls,ray,inverse,2,eps,endpoint) ||
+           endpoint.t!=scan.t || endpoint.mat!=Felt || endpoint.id!=7 || endpoint.normal.y!=1) {
+            std::fputs("Refitted ball BVH accepted the upper endpoint or changed a miss.\n",stderr);
+            return 1;
+        }
+
+        // Direct callers may bypass snapshot parsing. A NaN in slot 1
+        // invalidates its pair's Z slab even when the root bounds are finite.
+        for(int slot=0;slot<16;++slot) {
+            positions[2*slot]=static_cast<float>(slot);
+            positions[2*slot+1]=0;
+        }
+        place_balls(balls,0,positions);
+        build_ball_bvh(tree,balls);
+        const Ray down={{0,1,0},{0,-1,0}};
+        const Vec down_inverse=invdir(down.d);
+        const auto hits_zero=[&] {
+            Hit hit{far_t,{},Felt,-1};
+            return intersect_ball_bvh<false>(tree,balls,down,down_inverse,2,eps,hit) &&
+                   hit.mat==Ball && hit.id==0;
+        };
+        positions[3]=std::numeric_limits<float>::quiet_NaN();
+        place_balls(balls,0,positions);
+        refit_ball_bvh(tree,balls);
+        Hit miss{far_t,{},Felt,-1};
+        if(intersect_ball_bvh<false>(tree,balls,down,down_inverse,2,eps,miss)) {
+            std::fputs("Ball BVH lost scalar rejection for a nonfinite child slab.\n",stderr);
+            return 1;
+        }
+        positions[3]=0;
+        place_balls(balls,0,positions);
+        refit_ball_bvh(tree,balls);
+        if(!hits_zero()) {
+            std::fputs("Ball BVH lost a hit after restoring a finite pose.\n",stderr);
             return 1;
         }
     }
@@ -541,6 +1127,19 @@ int main() {
                 }
             }
         }
+        {
+            // Each numerator equals the rounded endpoint product, but the
+            // corresponding division moves the crossing by one binary32 ULP.
+            constexpr float endpoint=0x1.8c6318p-4f;
+            constexpr Vec normal={1,0,0};
+            Span entry={endpoint,endpoint,{},{}},exit=entry;
+            if(clip(entry,{{},{-0x1.7bdef8p-1f,0,0}},normal,{},-0x1.2617fap-4f) ||
+               clip(exit,{{},{0x1.9ce73ap-1f,0,0}},normal,{},0x1.3faacp-4f)) {
+                std::fputs("A rounded half-space boundary kept an empty ray interval.\n",stderr);
+                return 1;
+            }
+        }
+
         for(int side:{-1,1}) {
             const Ray toward_nose={{.35f,cushion_nose_y,side*.585f},{0,0,float(side)}};
             Hit nose,shoulder;
@@ -640,10 +1239,11 @@ int main() {
             for(auto& value:positions) value=3;
             place_balls(balls,0,positions);
             Vec p;
+            constexpr float pixel_width=camera_pixel_width(1920,1080);
             const Vec off_center=camera_receiver(camera_guide(
-                camera_plane(512.5f,528.5f,1920,1080,camera_pixel_width(1920,1080)),2));
-            if(anchor(0,0,1920,1080,balls,p) || !anchor(512,528,1920,1080,balls,p) ||
-               p.x!=off_center.x || p.z!=off_center.z || !anchor(960,540,1920,1080,balls,p)) {
+                camera_plane(512.5f,528.5f,1920,1080,pixel_width),2));
+            if(anchor(0,0,1920,1080,pixel_width,balls,p) || !anchor(512,528,1920,1080,pixel_width,balls,p) ||
+               p.x!=off_center.x || p.z!=off_center.z || !anchor(960,540,1920,1080,pixel_width,balls,p)) {
                 std::fputs("Felt pyramid admitted a rail or rejected the open slate.\n",stderr);
                 return 1;
             }
@@ -651,7 +1251,7 @@ int main() {
             positions[0]=p.x+.06f; positions[1]=p.z;
             Balls contact{};
             place_balls(contact,0,positions);
-            if(anchor(960,540,1920,1080,contact,p)) {
+            if(anchor(960,540,1920,1080,pixel_width,contact,p)) {
                 std::fputs("Felt pyramid admitted a ball contact neighborhood.\n",stderr);
                 return 1;
             }
@@ -670,7 +1270,13 @@ int main() {
                     const Vec rebuilt=trace_felt_pass<FeltPass::Residual>(ray,balls,2,0,c,false,-1.f,basis,pixel_width,first);
                     const Vec error=rebuilt-f;
                     for(int j=0;j<3;++j) {
-                        const double v=axis(error,j); sum[j]+=v; squares[j]+=v*v;
+                        const double v=axis(error,j);
+                        if(!isfinite(v)) {
+                            std::fputs("Felt reconstruction produced a nonfinite radiance difference.\n",stderr);
+                            return 1;
+                        }
+                        sum[j]+=v;
+                        squares[j]+=v*v;
                     }
                 }
                 for(int j=0;j<3;++j) if(fabs(sum[j]/n)>5*sqrt(squares[j])/n+2.e-5) {

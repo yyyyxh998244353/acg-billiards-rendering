@@ -2,6 +2,8 @@
 /snapshots/
 /runs/
 /baselines/
+/.cache/
+/.agents/i1-archive/
 __pycache__/
 *.ppm
 render_cpu

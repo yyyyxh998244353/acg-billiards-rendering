@@ -18,9 +18,8 @@ struct Grid {
 
 // Each node certifies a square extending one fine pitch in every direction.
 // Four certified corners therefore cover the full support of either level.
-ACG_HD inline bool anchor(int x,int y,int w,int h,const Balls& balls,Vec& p) {
+ACG_HD inline bool anchor(int x,int y,int w,int h,float metres_per_pixel,const Balls& balls,Vec& p) {
     if constexpr(!clear_camera_segment) return false;
-    const float metres_per_pixel=camera_pixel_width(w,h);
     const Ray ray=camera_guide(camera_plane(x+.5f,y+.5f,w,h,metres_per_pixel),2);
     p=camera_receiver(ray);
     // Bound the support at both endpoints of the camera segment.

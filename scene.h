@@ -58,9 +58,18 @@ ACG_HD inline uint32_t hash32(uint32_t a) {
 }
 struct Rng {
     uint32_t s;
+    static constexpr uint32_t multiplier=747796405u,increment=2891336453u;
+    ACG_HD void advance() { s=s*multiplier+increment; }
+    ACG_HD void advance_pair() {
+        // Compose the two affine transitions modulo 2^32.
+        s=s*(multiplier*multiplier)+increment*(multiplier+1u);
+    }
+    ACG_HD void advance_triple() {
+        s=s*(multiplier*multiplier*multiplier)+increment*(multiplier*multiplier+multiplier+1u);
+    }
     ACG_HD float next() {
         // PCG RXS-M-XS; use exactly 24 bits so conversion cannot round to 1.
-        s=s*747796405u+2891336453u;
+        advance();
         uint32_t b=((s>>((s>>28u)+4u))^s)*277803737u;
         return float(((b>>22u)^b)>>8u)*0x1p-24f;
     }
@@ -173,6 +182,26 @@ ACG_HD constexpr float glass_ior(int slot) {
 }
 ACG_HD constexpr Vec glass_absorption(int slot) {
     return slot==amber_ball_slot?Vec{.18f,6.f,45.f}:Vec{.35f,.12f,.28f};
+}
+#ifdef ACG_GLASS_SHORT_ABSORPTION
+constexpr float glass_short_absorption_limit=.0625f;
+static_assert(2*radius<glass_short_absorption_limit);
+static_assert(peak(glass_absorption(glass_ball_slot))*glass_short_absorption_limit<.025f);
+static_assert(glass_absorption(amber_ball_slot).x*glass_short_absorption_limit<.025f);
+#endif
+ACG_HD inline Vec glass_attenuation(int slot,float distance) {
+    const Vec absorption=glass_absorption(slot);
+#ifdef ACG_GLASS_SHORT_ABSORPTION
+    if(distance>=0.f && distance<=glass_short_absorption_limit) {
+        // Clear-glass channels and amber red have exponent magnitude below .025.
+        const auto short_exp=[](float x) { return 1.f+x*(1.f+x*(.5f+x*(1.f/6.f))); };
+        const float red=short_exp(-absorption.x*distance);
+        if(slot==amber_ball_slot)
+            return {red,expf(-absorption.y*distance),expf(-absorption.z*distance)};
+        return {red,short_exp(-absorption.y*distance),short_exp(-absorption.z*distance)};
+    }
+#endif
+    return {expf(-absorption.x*distance),expf(-absorption.y*distance),expf(-absorption.z*distance)};
 }
 // Keep a numerical interface gap at the slate. Slot 6 retains its legacy
 // radius in the diagnostic stages. Physics and broad phase use the nominal radius.
@@ -390,7 +419,7 @@ struct PackedSlabs {
     inline bool operator()(const PackedNode& node,float t1) const {
         const float32x4_t a=vmulq_f32(vsubq_f32(vld1q_f32(node.lower),origin),inverse);
         const float32x4_t b=vmulq_f32(vsubq_f32(vld1q_f32(node.upper),origin),inverse);
-        // In lane four, b is t0 and a is t0 plus positive metadata.
+        // In lane four, b is t0 and a is t0 plus nonnegative metadata.
         // The minimum is t0. The maximum is replaced with the live upper limit.
         const float32x4_t low=vminq_f32(a,b);
         const float32x4_t high=vsetq_lane_f32(t1,vmaxq_f32(a,b),3);
@@ -466,11 +495,17 @@ struct Balls {
     Box box;
     const BallBVH* tree=nullptr;
     bool from_snapshot=false;
+#if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
+    unsigned glass_exit_mask=0;
+#endif
 #ifdef ACG_PACKED_ROOM
     const PackedBalls* packed=nullptr;
 #endif
 };
 ACG_HD inline void place_balls(Balls &balls,float t,const float *positions) {
+#if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
+    balls.glass_exit_mask=0;
+#endif
 #ifdef ACG_PACKED_ROOM
     balls.packed=nullptr;
 #endif
@@ -672,6 +707,11 @@ ACG_HD inline bool box_span(Box b,Ray r,Vec inv,float t0,float t1,Span &s) {
 ACG_HD inline bool clip(Span &s,Ray r,Vec n,Vec anchor,float offset) {
     float den=dot(n,r.d),num=offset-dot(n,r.o-anchor);
     if(fabsf(den)<1.e-12f) return num>=0;
+#ifdef ACG_PACKED_ROOM
+    // A strict comparison against the rounded product proves that num/den
+    // cannot tighten this endpoint. Divide on ties to preserve float rounding.
+    if(num>(den<0?s.a:s.b)*den) return s.a<=s.b;
+#endif
     float t=num/den;
     if(den<0 && t>s.a) { s.a=t; s.na=n; }
     if(den>0 && t<s.b) { s.b=t; s.nb=n; }
@@ -915,7 +955,47 @@ constexpr bool clear_slate_column(float height) {
     return have_slate;
 }
 static constexpr bool overhead_slate_clear=clear_slate_column(camera_height);
+constexpr float primary_slate_height=camera_height+.01f;
+constexpr bool primary_slate_clear=primary_slate_height<light_y && clear_slate_column(primary_slate_height);
 static_assert(light_hz>0,"Emitter half width must be positive");
+
+#if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
+inline void certify_glass_exits(Balls& balls) {
+    balls.glass_exit_mask=0;
+    if constexpr (!clear_slate_column(2*radius) || 2*radius>=light_y) return;
+    for(Vec c:balls.c)
+        if(!(c.y==radius && fabsf(c.x)<=4 && fabsf(c.z)<=4)) return;
+    constexpr float room_clearance=radius+.001f;
+    constexpr int glass_slots[]={glass_ball_slot,amber_ball_slot};
+    for(int slot:glass_slots) {
+        const Vec c=balls.c[slot];
+        if(!(fabsf(c.x)<table_clear_x-room_clearance &&
+             fabsf(c.z)<table_clear_z-room_clearance)) continue;
+        // Keep at least two ray epsilons between the two analytic surfaces.
+        const float separation=ball_surface_radius(slot,2)+radius+2*eps;
+        bool isolated=true;
+        for(int other=0;other<16;++other) {
+            if(other==slot) continue;
+            const Vec d=balls.c[other]-c;
+            if(dot(d,d)<=separation*separation) {
+                isolated=false;
+                break;
+            }
+        }
+        if(isolated) balls.glass_exit_mask|=1u<<slot;
+    }
+}
+
+ACG_HD inline bool intersect_glass_exit(Ray ray,const Balls& balls,int slot,Hit& hit) {
+    if(!(balls.glass_exit_mask&(1u<<slot))) return false;
+    const Vec offset=ray.o-balls.c[slot];
+    const float interior=ball_surface_radius(slot,2)-.25f*eps;
+    if(!(dot(offset,offset)<interior*interior)) return false;
+    hit.t=2*radius;
+    intersect_ball_slot(balls,ray,slot,2,eps,hit);
+    return hit.t<2*radius;
+}
+#endif
 constexpr float light_area=4*light_hx*light_hz;
 ACG_HD constexpr Vec emission() { return {6.7f,6.1f,5.3f}; }
 #include "soft_intervals.h"
@@ -961,13 +1041,21 @@ ACG_HD inline void intersect_static(const Prim* primitives,const TreeNode* nodes
 }
 
 template<bool NeedNormal=true,bool Overhead=false>
-ACG_HD inline void intersect_balls(Ray r,Vec inv,const Balls &balls,int stage,float t0,Hit &h) {
+ACG_HD inline void intersect_balls(Ray r,Vec inv,const Balls &balls,int stage,float t0,Hit &h
+#ifdef ACG_PACKED_ROOM
+                                  ,const PackedSlabs* shared=nullptr
+#endif
+                                  ) {
 #ifdef ACG_COUNT_TRAVERSAL
     ++ball_counters.rays;
     if(!balls.tree) ++ball_counters.boxes;
 #endif
     if(balls.tree) {
-        intersect_ball_bvh<NeedNormal>(*balls.tree,balls,r,inv,stage,t0,h);
+        intersect_ball_bvh<NeedNormal>(*balls.tree,balls,r,inv,stage,t0,h
+#ifdef ACG_PACKED_ROOM
+                                       ,shared
+#endif
+                                       );
     } else if(overlaps(balls.box,r,inv,t0,h.t)) {
 #ifdef ACG_PACKED_ROOM
         if(balls.packed && (Overhead || packed_ball_ray(r))) {
@@ -992,14 +1080,20 @@ ACG_HD inline float emitter_hit(Ray r,float inverse_y,float t0,float t1) {
 // Visibility needs the same nearest hit and material, but never reads its normal.
 template<bool NeedNormal=true>
 ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int stage,float t0,float t1,
-                                          Hit &h,bool interior=false,bool skip_static=false) {
+                                          Hit &h,bool interior=false,bool skip_static=false,bool test_emitter=true) {
     h.t=t1;
+#ifdef ACG_PACKED_ROOM
+    const bool ordered_interval=!isnan(t0) && !isnan(t1);
+    const bool packed_ray=ordered_interval && packed_full_ray(r.o,inv);
+    const PackedSlabs slabs{r.o,inv,t0};
+    intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h,packed_ray?&slabs:nullptr);
+#else
     intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+#endif
     if(skip_static) return h.t<t1;
     const StaticScene &s=room();
 #if defined(ACG_PACKED_ROOM)
-    if(!isnan(t0) && !isnan(t1) && (interior || packed_full_ray(r.o,inv))) {
-        const PackedSlabs slabs{r.o,inv,t0};
+    if(ordered_interval && (interior || packed_ray)) {
         if(interior && inv.y>0 && t0>0 &&
            (r.o.y>=pocket_top || clears_table_center(r.o,inv,h.t))) {
             intersect_static<NeedNormal>(s.p,packed_above_rails.data(),static_cast<int>(packed_above_rails.size()),
@@ -1021,7 +1115,7 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
 #else
     intersect_static<NeedNormal>(s.p,s.n,s.nodes,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
 #endif
-    if(stage==2) {
+    if(stage==2 && test_emitter) {
         const float t=emitter_hit(r,inv.y,t0,h.t);
         if(t<h.t) record(h,t,NeedNormal?Vec{0,-1,0}:Vec{},Lamp);
     }
@@ -1052,6 +1146,62 @@ ACG_HD inline bool intersect(Ray r,const Balls &balls,int stage,float t0,float t
     }
 #endif
     return intersect_with_inverse(r,inv,balls,stage,t0,t1,h);
+}
+
+// The certified volume is convex. If the origin and slate hit lie inside
+// it, there is no room geometry to test before the slate. The inset covers
+// floating-point error when reconstructing the endpoint.
+ACG_HD inline float primary_slate_depth(Ray r,float inverse_y,float t0,float t1) {
+    constexpr float x=table_clear_x-.001f,z=table_clear_z-.001f;
+    if(!primary_slate_clear || !(r.d.y<-.9f && r.d.y>=-1.01f &&
+         r.o.y>0 && r.o.y<=primary_slate_height && t0>0 &&
+         fabsf(r.o.x)<x && fabsf(r.o.z)<z)) return t1;
+    const float t=(0.f-r.o.y)*inverse_y;
+    if(!(t>t0 && t<t1 && fabsf(r.o.x+r.d.x*t)<x && fabsf(r.o.z+r.d.z*t)<z))
+        return t1;
+    return t;
+}
+
+#ifdef ACG_PRIMARY_ROOT_REJECT
+// For a camera ray with a certified slate hit, project the ball root's
+// height interval onto the slate. The inset covers binary32 slab rounding.
+ACG_HD inline bool misses_primary_ball_root(Ray ray,float depth,float inverse_y,const Balls& balls) {
+    const Box box=balls.tree?ball_bvh_detail::load_box(balls.tree->box[0]):balls.box;
+    constexpr float height=.060f;
+    if(!(box.a.y>=-height && box.b.y<=height &&
+         fabsf(ray.d.x)<=1.f && fabsf(ray.d.z)<=1.f)) return false;
+    const float reach=height*(-inverse_y);
+    const float x=ray.o.x+depth*ray.d.x;
+    const float margin_x=reach*fabsf(ray.d.x)+.001f;
+    if(x<box.a.x-margin_x || x>box.b.x+margin_x) return true;
+    const float z=ray.o.z+depth*ray.d.z;
+    const float margin_z=reach*fabsf(ray.d.z)+.001f;
+    return z<box.a.z-margin_z || z>box.b.z+margin_z;
+}
+#endif
+
+ACG_HD inline bool intersect_primary(Ray r,const Balls &balls,int stage,float t0,float t1,Hit &h) {
+#ifndef ACG_NO_PRIMARY_SLATE
+    if(stage==2) {
+        const float inverse_y=recip(r.d.y);
+        const float depth=primary_slate_depth(r,inverse_y,t0,t1);
+#ifdef ACG_PRIMARY_ROOT_REJECT
+        if(depth<t1 && misses_primary_ball_root(r,depth,inverse_y,balls)) {
+            record(h,depth,{0,1,0},Felt,BoredBlock);
+            return true;
+        }
+#endif
+        const Vec inv={recip(r.d.x),inverse_y,recip(r.d.z)};
+        if(depth<t1) {
+            h.t=t1;
+            intersect_balls(r,inv,balls,stage,t0,h);
+            if(depth<h.t) record(h,depth,{0,1,0},Felt,BoredBlock);
+            return true;
+        }
+        return intersect_with_inverse(r,inv,balls,stage,t0,t1,h);
+    }
+#endif
+    return intersect(r,balls,stage,t0,t1,h);
 }
 
 // Original openwork motif, evaluated identically on camera, bounce and shadow
@@ -1416,50 +1566,118 @@ ACG_HD inline float spec_prob(Material m) {
     if(s>0 && 8.f*s<=d) return min_probability;
     return clamp(s/(s+d),min_probability,.8f);
 }
-ACG_HD inline float smith_g1(float c,float a2) { return 2*c/(c+sqrtf(a2+(1-a2)*c*c)); }
+ACG_HD inline float smith_denominator(float c,float a2) {
+    return c+sqrtf(a2+(1-a2)*c*c);
+}
 // GGX terms shared by all direct-light samples and the continuation at a hit.
 struct BrdfView {
-    float cosine, specular_probability, alpha_squared, masking;
+    float cosine, specular_probability, alpha_squared, pdf_view_factor;
 };
 ACG_HD inline BrdfView prepare_brdf_view(Material m,Vec n,Vec wo) {
     const float cosine=dot(n,wo);
     const float specular_probability=spec_prob(m);
     const float alpha=m.rough*m.rough,alpha_squared=alpha*alpha;
-    const float masking=cosine<=0 || specular_probability==0?0.f:smith_g1(cosine,alpha_squared);
-    return {cosine,specular_probability,alpha_squared,masking};
+    // G1(wo) / (4 n.wo) with the common cosine cancelled.
+    const float pdf_view_factor=cosine<=0 || specular_probability==0
+        ?0.f:.5f/smith_denominator(cosine,alpha_squared);
+    return {cosine,specular_probability,alpha_squared,pdf_view_factor};
 }
 // The GGX sampler draws visible half-normals, so the specular reflection
 // density in solid angle is D(h) G1(wo) / (4 n.wo).
-ACG_HD inline Vec brdf(Material m,Vec n,Vec wo,Vec wi,const BrdfView& view,float &pdf) {
-    const float a=view.cosine,b=dot(n,wi);
+// Reuse the incoming cosine from the hemisphere test when available.
+ACG_HD inline Vec brdf(Material m,Vec n,Vec wo,Vec wi,float b,const BrdfView& view,float &pdf) {
+    const float a=view.cosine;
     pdf=0; if(a<=0 || b<=0) return grey(0);
     const float ps=view.specular_probability;
     pdf=(1-ps)*b/pi;
     if(ps==0) return m.diffuse*(1/pi);
     const Vec h=unit(wo+wi); const float nh=clamp(dot(n,h),0,1);
     const float a2=view.alpha_squared;
-    const float d=(1-nh*nh)+nh*nh*a2,D=a2/(pi*d*d),g=view.masking;
-    pdf+=ps*D*g/(4*a);
+    const float d=(1-nh*nh)+nh*nh*a2,D=a2/(pi*d*d);
+    const float visible_density=D*view.pdf_view_factor;
+    pdf+=ps*visible_density;
     const Vec F=fresnel(m.f0,dot(wi,h));
-    return (grey(1)-F)*m.diffuse*(1/pi)+F*(D*g*smith_g1(b,a2)/(4*a*b));
+    return (grey(1)-F)*m.diffuse*(1/pi)+F*(visible_density*(2.f/smith_denominator(b,a2)));
 }
 
-ACG_HD inline Vec sample_direction(Vec n,Vec wo,float rough,float specular_probability,Rng &rng,FirstSample first={}) {
-    Frame f=frame(n); float choice=rng.next(),u=rng.next(),v=rng.next();
-    if(first.sobol) {
-        choice=primary_sobol(first,Lobe); u=primary_sobol(first,DirectionU); v=primary_sobol(first,DirectionV);
+#if defined(ACG_BSDF_LUT) || (defined(ACG_LENS_LUT) && !defined(ACG_PINHOLE))
+struct AzimuthTable {
+    static constexpr unsigned steps=256;
+    struct Direction { float x,z; };
+    Direction values[steps+1];
+};
+
+constexpr AzimuthTable make_azimuth_table() {
+    AzimuthTable table{};
+    // sin and cos of 2 pi / 256. Use double precision for table generation.
+    constexpr double cosine=.99969881869620422012,sine=.024541228522912288032;
+    double x=1,z=0;
+    for(unsigned i=0;i<AzimuthTable::steps;++i) {
+        table.values[i]={float(x),float(z)};
+        const double next_x=x*cosine-z*sine;
+        z=z*cosine+x*sine;
+        x=next_x;
     }
-    float rad=sqrtf(u),ang=2*pi*v,dx=rad*cosf(ang),dy=rad*sinf(ang);
+    table.values[AzimuthTable::steps]=table.values[0];
+    return table;
+}
+
+static constexpr AzimuthTable azimuth_host=make_azimuth_table();
+#if defined(__CUDACC__) || defined(__CUDA__)
+static __device__ __constant__ AzimuthTable azimuth_device=make_azimuth_table();
+#endif
+
+ACG_HD inline AzimuthTable::Direction azimuth_direction(float phase) {
+    // The input is in [0,1). The extra entry closes the seam.
+#if defined(__CUDA_ARCH__)
+    const auto* circle=azimuth_device.values;
+#else
+    const auto* circle=azimuth_host.values;
+#endif
+    const float position=phase*AzimuthTable::steps;
+    const unsigned step=static_cast<unsigned>(position);
+    const float weight=position-step;
+    const auto a=circle[step],b=circle[step+1];
+    return {a.x+(b.x-a.x)*weight,a.z+(b.z-a.z)*weight};
+}
+#endif
+
+ACG_HD inline Vec sample_direction(Vec n,Vec wo,float rough,float specular_probability,Rng &rng,FirstSample first={}) {
+    const Frame f=frame(n);
+    float choice,u,v;
+    if(first.sobol) {
+        rng.advance_triple();
+        choice=primary_sobol(first,Lobe);
+        u=primary_sobol(first,DirectionU);
+        v=primary_sobol(first,DirectionV);
+    } else {
+        choice=rng.next();
+        u=rng.next();
+        v=rng.next();
+    }
+    const float rad=sqrtf(u);
+#ifdef ACG_BSDF_LUT
+    const auto circle=azimuth_direction(v);
+    // Chord interpolation shortens the vector. One Newton step restores
+    // its unit length to binary32 precision for the ray and BSDF PDFs.
+    const float scale=rad*(1.5f-.5f*(circle.x*circle.x+circle.z*circle.z));
+    const float dx=scale*circle.x,dy=scale*circle.z;
+#else
+    const float ang=2*pi*v;
+    const float dx=rad*cosf(ang),dy=rad*sinf(ang);
+#endif
     if(choice>=specular_probability) return world(f,{dx,dy,sqrtf(1-u)});
     float a=rough*rough; Vec view=local(f,wo),vh=unit({a*view.x,a*view.y,view.z});
     float l=vh.x*vh.x+vh.y*vh.y;
     Vec t1=l>1.e-15f?Vec{-vh.y,vh.x,0}*(1/sqrtf(l)):Vec{1,0,0};
-    float s=.5f*(1+vh.z); dy=(1-s)*sqrtf(hi(0,1-dx*dx))+s*dy;
-    Vec h=t1*dx+cross(vh,t1)*dy+vh*sqrtf(hi(0,1-dx*dx-dy*dy));
+    const float s=.5f*(1+vh.z);
+    const float visible_y=(1-s)*sqrtf(hi(0,1-dx*dx))+s*dy;
+    Vec h=t1*dx+cross(vh,t1)*visible_y+vh*sqrtf(hi(0,1-dx*dx-visible_y*visible_y));
     Vec wh=world(f,unit({a*h.x,a*h.y,hi(0,h.z)})); return unit(wh*(2*dot(wo,wh))-wo);
 }
 ACG_HD inline float power_weight(float a,float b) { return a*a/(a*a+b*b); }
-ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bool skip_static=false) {
+ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bool skip_static=false,
+                               bool test_emitter=true) {
     Hit h;
     const Vec inv=invdir(r.d);
 #if !defined(__CUDA_ARCH__)
@@ -1467,10 +1685,10 @@ ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bo
 #else
     constexpr bool interior=false;
 #endif
-    if(!intersect_with_inverse<false>(r,inv,balls,stage,eps,limit,h,interior,skip_static)) return 1;
+    if(!intersect_with_inverse<false>(r,inv,balls,stage,eps,limit,h,interior,skip_static,test_emitter)) return 1;
     if(h.mat!=Grille) return 0; // A thick refractor is not a straight shadow path.
     float through=1-coverage(r.o+r.d*h.t);
-    while(through!=0 && intersect_with_inverse<false>(r,inv,balls,stage,h.t+eps,limit,h,interior)) {
+    while(through!=0 && intersect_with_inverse<false>(r,inv,balls,stage,h.t+eps,limit,h,interior,false,test_emitter)) {
         if(h.mat!=Grille) return 0;
         through*=1-coverage(r.o+r.d*h.t);
     }
@@ -1489,8 +1707,17 @@ ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls
     const float limit=distance-3*eps;
     // When the opaque fixture is between a receiver and the room fill,
     // it settles visibility without traversing the ball or room BVH.
-    if(stage==2 && source.y>light_y && origin.y<light_y &&
-       emitter_hit(ray,recip(ray.d.y),eps,limit)<limit) return 0;
+    bool test_emitter=true;
+    if(stage==2 && source.y>light_y && origin.y<light_y) {
+        if(emitter_hit(ray,recip(ray.d.y),eps,limit)<limit) return 0;
+        test_emitter=false;
+    }
+#if !defined(__CUDACC__) && !defined(__CUDA__)
+    // At 16 m, binary32 rounding in the normalized plane depth and shadow
+    // limit costs under 5 micrometres, within the 3*eps endpoint inset.
+    if(source.y==light_y && distance>=eps && distance<=16.f)
+        test_emitter=false;
+#endif
     bool skip_static=false;
 #if !defined(__CUDACC__) && !defined(__CUDA__)
     if constexpr(shadow_column_clear) {
@@ -1504,7 +1731,7 @@ ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls
             origin.y>0 && source.y>origin.y && source.y<=point_light_position.y && limit>=eps;
     }
 #endif
-    return visibility(ray,limit,balls,stage,skip_static);
+    return visibility(ray,limit,balls,stage,skip_static,test_emitter);
 }
 #ifndef ACG_AREA_SAMPLES
 #define ACG_AREA_SAMPLES 2
@@ -1536,7 +1763,7 @@ ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intens
     float c=dot(n,wi); if(c<=0 || dot(geometric,wi)<0 || (area && wi.y<=0)) return grey(0);
     // Aim from the offset origin to the actual sample (including near grazing).
     float vis=cached>=0?cached:visibility_to_light(org,source,balls,stage); if(vis==0) return grey(0);
-    float pdf; const Vec f=brdf(m,n,wo,wi,view,pdf);
+    float pdf; const Vec f=brdf(m,n,wo,wi,c,view,pdf);
     if(!area) return f*intensity*(vis*c/d2); // radiant intensity, inverse square
     float lp=d2/(wi.y*light_area);
     return area_brdf<Pass>(f,m)*intensity*(vis*c*(compete?power_weight(area_samples*lp,pdf):1.f)/(lp*area_samples));
@@ -1553,7 +1780,7 @@ bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,Material m,const BrdfView& vi
     Vec sum=c*float(slice.geometry);
     if(soft_visible(slice,q.x)) {
         Vec d=q-p; float d2=dot(d,d); Vec wi=d*(1/sqrtf(d2));
-        float pdf; Vec f=brdf(m,n,wo,wi,view,pdf);
+        float pdf; Vec f=brdf(m,n,wo,wi,dot(n,wi),view,pdf);
         float lp=d2/(wi.y*light_area);
         sum=sum+(f*(compete?power_weight(area_samples*lp,pdf):1.f)-c)*(2*light_hx*wi.y*wi.y/d2);
     }
@@ -1571,12 +1798,11 @@ ACG_HD inline Vec first_light_r2(FirstSample first) {
 
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,const Balls &balls,int stage,
-                           Rng &rng,const Hit& hit,bool analytic,float cached,bool compete,FirstSample first={}) {
+                           Rng &rng,const Hit& hit,Vec geometric,Vec origin,bool analytic,float cached,bool compete,
+                           FirstSample first={}) {
     // Stage 2 uses a large key over the table and a weak fill. Stage 0/1
     // retain the unmodified point-light diagnostic.
     Vec I=stage==2?Vec{.36f,.326f,.304f}:Vec{8.05f,7.35f,6.37f};
-    const Vec geometric=dot(hit.normal,wo)>0?hit.normal:-hit.normal;
-    const Vec origin=p+geometric*eps;
     Vec out{};
     if constexpr (Pass!=FeltPass::Basis)
         out=direct_sample(p,n,wo,origin,point_light_position,I,false,m,view,balls,stage,cached,false,geometric);
@@ -1592,11 +1818,23 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,co
         const int flip=int(hash32(rng.s ^ 0x640f32d1u)>>31);
 #endif
         for(int i=0;i<area_samples;++i) {
-            float jx=rng.next(),v=rng.next();
+            float jx,v;
             if(r2) {
-                const float shift=float(i)/area_samples;
-                jx=eligible?fract(stratum.x+shift):stratum.x;
-                v=fract(stratum.z+shift);
+                rng.advance_pair();
+                // The stratum is in [0, 1). Only the second sample can wrap.
+                jx=stratum.x;
+                v=stratum.z;
+                if(i!=0) {
+                    if(eligible) {
+                        jx+=.5f;
+                        if(jx>=1.f) jx-=1.f;
+                    }
+                    v+=.5f;
+                    if(v>=1.f) v-=1.f;
+                }
+            } else {
+                jx=rng.next();
+                v=rng.next();
             }
 #ifdef ACG_STRATIFY_LIGHT_2D
             if(!eligible && !r2) v=((i^flip)+v)*.5f;
@@ -1615,19 +1853,39 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,co
     }
     return out;
 }
-ACG_HD inline bool glass_bounce(Vec d,Vec n,bool entering,float ior,float choice,Vec &dir,float &weight) {
+struct GlassInterface {
+    float eta, incident_cosine, transmitted_cosine, reflectance;
+};
+
+ACG_HD inline GlassInterface glass_interface(Vec d,Vec n,bool entering,float ior) {
     const float eta=entering?1/ior:ior,ci=clamp(-dot(d,n),0,1);
     float ct2=1-eta*eta*(1-ci*ci),ct=sqrtf(hi(0,ct2)),R=1;
     if(ct2>0) {
         float rs=(eta*ci-ct)/(eta*ci+ct),rp=(ci-eta*ct)/(ci+eta*ct); R=.5f*(rs*rs+rp*rp);
     }
-    if(choice<R) { dir=unit(d+n*(2*ci)); weight=1; return false; }
-    dir=unit(d*eta+n*(eta*ci-ct)); weight=eta*eta; return true;
+    return {eta,ci,ct,R};
 }
-template<FeltPass Pass>
-ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,Rng &rng,
+
+ACG_HD inline Vec glass_transmission_direction(Vec d,Vec n,GlassInterface optics) {
+    return unit(d*optics.eta+n*(optics.eta*optics.incident_cosine-optics.transmitted_cosine));
+}
+
+ACG_HD inline bool glass_bounce(Vec d,Vec n,bool entering,float ior,float choice,Vec &dir,float &weight) {
+    const GlassInterface optics=glass_interface(d,n,entering,ior);
+    if(choice<optics.reflectance) {
+        dir=unit(d+n*(2*optics.incident_cosine));
+        weight=1;
+        return false;
+    }
+    dir=glass_transmission_direction(d,n,optics);
+    weight=optics.eta*optics.eta;
+    return true;
+}
+template<FeltPass Pass,int FixedStage=-1>
+ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage,float t,Rng &rng,
                                   bool analytic=false,float cached=-1,Vec irradiance={},float pixel_width=0,
                                   FirstSample first={}) {
+    const int stage=FixedStage<0?requested_stage:FixedStage;
     Vec out={},beta=grey(1),prev={};
     float prev_pdf=0,eta_scale=1;
     bool delta=true;
@@ -1635,25 +1893,53 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
 #ifndef ACG_MAX_HITS
 #define ACG_MAX_HITS 14
 #endif
-    constexpr int max_hits=ACG_MAX_HITS;
-    static_assert(max_hits>=1 && max_hits<=14,"Invalid preview path depth");
+    constexpr int ordinary_max_hits=ACG_MAX_HITS;
+    static_assert(ordinary_max_hits>=1 && ordinary_max_hits<=14,"Invalid path depth");
+#ifdef ACG_PRIMARY_GLASS_HITS
+    constexpr int primary_glass_hits=ACG_PRIMARY_GLASS_HITS;
+    static_assert(primary_glass_hits>=ordinary_max_hits && primary_glass_hits<=14,
+                  "Primary glass depth must be between the ordinary path depth and 14");
+#endif
+#if defined(ACG_FELT_GLASS_HITS) && !defined(ACG_NO_REFRACTION)
+    constexpr int felt_glass_hits=ACG_FELT_GLASS_HITS;
+    static_assert(ordinary_max_hits>=2 && felt_glass_hits>=ordinary_max_hits &&
+                  felt_glass_hits>=4 && felt_glass_hits<=14,
+                  "Felt-to-glass paths need at least two ordinary hits and a total limit of 4 to 14");
+    bool primary_felt=false;
+#if defined(ACG_FELT_GLASS_TRANSMISSION)
+    static_assert(ordinary_max_hits==2,"Weighted felt-to-glass transmission requires a two-hit ordinary budget");
+#endif
+#endif
+#if defined(ACG_PRIMARY_GLASS_HITS) || (defined(ACG_FELT_GLASS_HITS) && !defined(ACG_NO_REFRACTION))
+    int max_hits=ordinary_max_hits;
+#else
+    constexpr int max_hits=ordinary_max_hits;
+#endif
     for(int depth=0;depth<max_hits;++depth) {
         Hit hit; float t0=eps;
         const bool felt=Pass!=FeltPass::Full && depth==0;
         // The caller certifies the entire camera footprint on the top slate.
         if(felt) record(hit,-ray.o.y/ray.d.y,{0,1,0},Felt);
         else for(;;) {
-            if(!intersect(ray,balls,stage,t0,far_t,hit)) return out;
+#if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
+            if(medium>=0 && intersect_glass_exit(ray,balls,medium,hit)) break;
+#endif
+            const bool found=depth==0?intersect_primary(ray,balls,stage,t0,far_t,hit):
+                                      intersect(ray,balls,stage,t0,far_t,hit);
+            if(!found) return out;
             if(hit.mat!=Grille || rng.next()<coverage(ray.o+ray.d*hit.t)) break;
             t0=hit.t+eps;
         }
         Vec p=ray.o+ray.d*hit.t,wo=-ray.d;
-        const bool front=dot(wo,hit.normal)>0;
+        const float normal_cosine=dot(wo,hit.normal);
+        const bool front=normal_cosine>0;
         const Vec geometric=front?hit.normal:-hit.normal;
-        if(medium>=0) {
-            const Vec absorption=glass_absorption(medium);
-            beta=beta*Vec{expf(-absorption.x*hit.t),expf(-absorption.y*hit.t),expf(-absorption.z*hit.t)};
+#if defined(ACG_FELT_GLASS_HITS) && !defined(ACG_NO_REFRACTION)
+        if constexpr(Pass==FeltPass::Full) {
+            if(depth==0) primary_felt=hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps;
         }
+#endif
+        if(medium>=0) beta=beta*glass_attenuation(medium,hit.t);
         if(hit.mat==Lamp) {
             if(front) {
                 float w=1;
@@ -1665,45 +1951,101 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
             }
             break;
         }
-        Vec wi;
+        Vec wi,next_origin;
         if(stage==2 && hit.mat==Ball && is_glass_ball(hit.id)) {
+#ifdef ACG_PRIMARY_GLASS_HITS
+            // A two-hit camera path through a sphere ends at the exit interface.
+            // Budget extra intersections only when the camera first sees glass.
+            if(depth==0) max_hits=primary_glass_hits;
+#endif
+#if defined(ACG_FELT_GLASS_HITS) && !defined(ACG_NO_REFRACTION)
+            const bool extend_from_felt=Pass==FeltPass::Full && depth==1 && primary_felt && front;
+#endif
+#ifdef ACG_SKIP_TERMINAL_GLASS
+            if(depth+1==max_hits
+#if defined(ACG_FELT_GLASS_HITS) && !defined(ACG_NO_REFRACTION)
+               && !extend_from_felt
+#endif
+            ) {
+                // Preserve the discarded Fresnel and roulette draws.
+#ifdef ACG_NO_REFRACTION
+                if(depth>=3) rng.advance();
+#else
+                if(depth>=3) rng.advance_pair();
+                else rng.advance();
+#endif
+                break;
+            }
+#endif
 #ifdef ACG_NO_REFRACTION
             wi=ray.d-geometric*(2*dot(ray.d,geometric));
 #else
             float w;
-            float choice=rng.next();
-            // A primary glass path has no lobe/direction draw before these interfaces.
-            if(first.sobol && (depth==0 || (depth==1 && medium==hit.id)))
-                choice=primary_sobol(first,depth==0?Lobe:DirectionU);
-            const bool transmit=glass_bounce(ray.d,geometric,front,glass_ior(hit.id),choice,wi,w);
+            const float ior=glass_ior(hit.id);
+            bool transmit;
+#if defined(ACG_FELT_GLASS_HITS) && defined(ACG_FELT_GLASS_TRANSMISSION)
+            if(extend_from_felt) {
+                // The two-hit ordinary budget gives reflection zero future radiance.
+                // Evaluate the transmitted branch with its Fresnel probability.
+                rng.advance();
+                const GlassInterface optics=glass_interface(ray.d,geometric,true,ior);
+                const float probability=1.f-optics.reflectance;
+                if(probability<=0.f) break;
+                wi=glass_transmission_direction(ray.d,geometric,optics);
+                w=optics.eta*optics.eta;
+                beta=beta*probability;
+                transmit=true;
+            } else
+#endif
+            {
+                float choice;
+                // These dimensions are unused before direct camera glass interfaces.
+                if(first.sobol && (depth==0 || (depth==1 && medium==hit.id))) {
+                    rng.advance();
+                    choice=primary_sobol(first,depth==0?Lobe:DirectionU);
+                } else choice=rng.next();
+                transmit=glass_bounce(ray.d,geometric,front,ior,choice,wi,w);
+            }
             if(transmit) {
+#ifdef ACG_FELT_GLASS_HITS
+                if(extend_from_felt) max_hits=felt_glass_hits;
+#endif
                 medium=front?hit.id:-1;
                 beta=beta*w;
                 eta_scale/=w;
             }
 #endif
             delta=true;
+            next_origin=p+geometric*(dot(wi,geometric)>0?eps:-eps);
         } else {
             const float half_pixel=hi(.5f*pixel_width,depth>0?.0015f:0.f);
-            const float footprint=half_pixel/hi(.20f,dot(geometric,wo));
+            const float footprint=half_pixel/hi(.20f,fabsf(normal_cosine));
             const float ball_footprint=hit.mat==Ball?lo(.30f,footprint/radius):0.f;
             Material m=material(hit,p,balls,t,stage,footprint,ball_footprint);
             const Vec n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
             const float vis=depth==0 && hit.mat==Felt && geometric.y==1 && fabsf(p.y)<eps?cached:-1.f;
             const bool continue_path=stage!=0 && depth+1<max_hits;
+            // Both shadow rays and an accepted non-delta bounce start here.
+            next_origin=p+geometric*eps;
             const BrdfView view=prepare_brdf_view(m,n,wo);
+            bool use_emitter_sample=depth==0;
+#if defined(ACG_GLASS_LIGHT_SOBOL) && !defined(ACG_NO_REFRACTION)
+            // Until the first non-delta bounce, the emitter dimensions are unused.
+            use_emitter_sample=use_emitter_sample || (first.sobol && prev_pdf==0.f);
+#endif
             if(felt)
-                out=out+lighting<Pass>(p,n,wo,m,view,balls,stage,rng,hit,false,-1.f,continue_path,first);
+                out=out+lighting<Pass>(p,n,wo,m,view,balls,stage,rng,hit,geometric,next_origin,
+                                       false,-1.f,continue_path,first);
             else
-                out=out+beta*lighting(p,n,wo,m,view,balls,stage,rng,hit,analytic,vis,continue_path,
-                                      depth==0?first:FirstSample{});
+                out=out+beta*lighting(p,n,wo,m,view,balls,stage,rng,hit,geometric,next_origin,
+                                      analytic,vis,continue_path,use_emitter_sample?first:FirstSample{});
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
             if(!continue_path) break;
             wi=sample_direction(n,wo,m.rough,view.specular_probability,rng,depth==0?first:FirstSample{});
-            const float c=dot(wi,n);
+            const float c=dot(n,wi);
             if(c<=0 || dot(wi,geometric)<=0) break;
-            Vec f=brdf(m,n,wo,wi,view,prev_pdf); if(prev_pdf<=0) break;
+            Vec f=brdf(m,n,wo,wi,c,view,prev_pdf); if(prev_pdf<=0) break;
             // Keep the same sampling PDF and both sides of the emitter MIS
             // partition for the basis and signed residual.
             if(felt) f=area_brdf<Pass>(f,m);
@@ -1712,7 +2054,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int stage,float t,R
         if(depth>=3) {
             float q=clamp(peak(beta)*eta_scale,.08f,.95f); if(rng.next()>=q) break; beta=beta*(1/q);
         }
-        ray={p+geometric*(dot(wi,geometric)>0?eps:-eps),wi};
+        ray={next_origin,wi};
     }
     return out;
 }
@@ -1730,6 +2072,19 @@ ACG_HD constexpr Vec camera_plane(float x,float y,int w,int h,float pitch) {
 }
 
 constexpr float camera_aperture=.004f;
+ACG_HD constexpr float glass_screen_support(int w,int h,float pitch,bool tight=true) {
+    float aperture_margin=camera_aperture;
+#ifdef ACG_TIGHT_GLASS_FOOTPRINT
+    if(tight && w<=8192 && h<=8192) {
+        // Ball centers lie on the focus plane y=radius. At the sphere's
+        // highest or lowest point the aperture offset is reduced by this ratio.
+        constexpr float lens_y_min=camera_height-radius-camera_aperture;
+        aperture_margin=camera_aperture*radius/lens_y_min+.00010f;
+    }
+#endif
+    const float rounding=(float(w)+float(h))*0x1p-22f;
+    return radius+aperture_margin+(.7072f+rounding)*pitch;
+}
 ACG_HD constexpr float camera_screen_z(Vec p) {
     return camera_cos*p.z-camera_sin*(p.y-radius);
 }
@@ -1742,23 +2097,47 @@ ACG_HD constexpr Ray camera_guide(Vec raster,int stage) {
 ACG_HD inline Vec camera_receiver(Ray ray) {
     return ray.o+ray.d*(-ray.o.y*recip(ray.d.y));
 }
-ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,Rng &rng,FirstSample first={}) {
-    const float pitch=camera_pixel_width(w,h);
-    float jx=rng.next(), jy=rng.next();
-    if(first.sobol) { jx=primary_sobol(first,RasterX); jy=primary_sobol(first,RasterY); }
+ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,float pitch,Rng &rng,FirstSample first={}) {
+    float jx,jy;
 #ifdef ACG_NO_AA
+    rng.advance_pair();
     jx=jy=.5f;
+#else
+    if(first.sobol) {
+        rng.advance_pair();
+        jx=primary_sobol(first,RasterX);
+        jy=primary_sobol(first,RasterY);
+    } else {
+        jx=rng.next();
+        jy=rng.next();
+    }
 #endif
     const Ray guide=camera_guide(camera_plane(float(x)+jx,float(y)+jy,w,h,pitch),stage);
     if(stage==0) return guide;
-    const float rad=camera_aperture*sqrtf(rng.next()),phi=2*pi*rng.next();
-    const float v=rad*sinf(phi);
-    Vec lens={rad*cosf(phi),stage==2?-camera_sin*v:0.f,stage==2?camera_cos*v:v};
+    const float rad=camera_aperture*sqrtf(rng.next()),phase=rng.next();
+#if defined(ACG_LENS_LUT) && !defined(ACG_PINHOLE)
+    const auto direction=azimuth_direction(phase);
+    const float u=rad*direction.x,v=rad*direction.z;
+#else
+    const float phi=2*pi*phase;
+    const float u=rad*cosf(phi),v=rad*sinf(phi);
+#endif
+    Vec lens={u,stage==2?-camera_sin*v:0.f,stage==2?camera_cos*v:v};
 #ifdef ACG_PINHOLE
     lens={0,0,0};
 #endif
     const float focus=(camera_height-radius)/(-guide.d.y);
+#if defined(ACG_LENS_RADIAL) && !defined(ACG_PINHOLE)
+    // The lens offset is perpendicular to the guide. Its maximum squared
+    // relative length is about 1e-5, so the first-order inverse norm is enough.
+    constexpr float inverse_focus=1.f/(camera_height-radius);
+    const float inverse=stage==2?inverse_focus*camera_cos:inverse_focus;
+    const float aperture_ratio=rad*inverse;
+    const float correction=1.f-.5f*aperture_ratio*aperture_ratio;
+    return {guide.o+lens,(guide.d*focus-lens)*(inverse*correction)};
+#else
     return {guide.o+lens,unit(guide.d*focus-lens)};
+#endif
 }
 } // namespace acg_scene_detail
 
@@ -1776,6 +2155,8 @@ ACG_HD inline Vec sample_pixel(int x,int y,int w,int h,int stage,unsigned seed,f
     float t=balls?0.f:(stage==0?time:time+(rng.next()-.5f)*(1.f/48));
     Balls poses; place_balls(poses,t,balls);
     poses.tree=tree;
-    Ray r=camera(x,y,w,h,stage,rng); return trace(r,poses,stage,t,rng,analytic,cached,camera_pixel_width(w,h));
+    const float pitch=camera_pixel_width(w,h);
+    Ray r=camera(x,y,w,h,stage,pitch,rng);
+    return trace(r,poses,stage,t,rng,analytic,cached,pitch);
 }
 #endif

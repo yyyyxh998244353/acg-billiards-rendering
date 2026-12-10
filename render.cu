@@ -16,6 +16,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
@@ -44,6 +45,7 @@ using u32 = std::uint32_t;
 constexpr u32 base_seed = 0x63d83595u;
 struct RGB8 { unsigned char r, g, b; };
 static_assert(sizeof(RGB8) == 3, "P6 needs packed RGB triplets");
+#include "far_rail_filter.h"
 
 RENDER_HD inline u32 mix_bits(u32 v) {
     v ^= v >> 16; v *= 0x7feb352du;
@@ -53,6 +55,9 @@ RENDER_HD inline u32 mix_bits(u32 v) {
 
 struct RowSeed {
     u32 sample_key, path_key;
+#if !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
+    u32 ball_candidates=0xffffu;
+#endif
 };
 
 RENDER_HD inline RowSeed row_seed(int y,u32 sample_seed) {
@@ -62,20 +67,310 @@ RENDER_HD inline RowSeed row_seed(int y,u32 sample_seed) {
 
 struct Sampling {
     int local_spp=0,background_spp=0,glass_spp=0,bed_spp=0;
+    int glass_halo_spp=0,rail_spp=0;
+    int far_rail_spp=0;
+    bool far_rail_filter=false;
+    int local_core_spp=0;
     bool random_light=false;
     bool local_sobol=false,rail_sobol=false;
+    bool primary_sobol=false;
+    const unsigned char* felt_preview_mask=nullptr;
+    int felt_preview_even_spp=4;
+    int felt_preview_odd_spp=2;
+    bool felt_preview_sparse=false;
+    unsigned char felt_preview_feather=0;
 };
-constexpr float ball_detail_radius=.080f;
 
-RENDER_HD inline bool near_ball_pixel(Vec point,const Balls& balls) {
+RENDER_HD constexpr bool in_rail_budget_band(float abs_x,float abs_z) {
+    using namespace acg_scene_detail;
+    constexpr float inner=.035f,outer=rail_width+.004f;
+    return abs_x<=table_nose_x+outer && abs_z<=table_nose_z+outer &&
+           (abs_x>table_nose_x+inner || abs_z>table_nose_z+inner);
+}
+
+struct FeltPreviewBounds {
+    int left,right,top,bottom;
+};
+
+RENDER_HD constexpr bool felt_preview_anchor(int x,int y) {
+    return ((x|y)&1)==0;
+}
+
+constexpr float felt_preview_x=1.10f,felt_preview_z=.48f,felt_sparse_reserve=.17f;
+constexpr float table_bed_margin=.035f,ball_detail_radius=.080f;
+constexpr float ball_detail_core_radius=.050f;
+constexpr unsigned char felt_preview_edge=1,felt_preview_inner_edge=2,felt_preview_core=3;
+constexpr int felt_min_width=308,felt_min_height=173,felt_max_dimension=8192;
+
+// Bounds for mode 6's accepted sizes and snapshot centers. Reserve 1 mm
+// for raster roundoff, including differences between host and device.
+// Pixel pitch is max(1.73 / h, 3.08 / w), up to rounding.
+constexpr float max_preview_pitch=
+    acg_scene_detail::camera_pixel_width(felt_min_width,felt_min_height)+.000001f;
+constexpr float max_preview_support=acg_scene_detail::camera_aperture+
+    (.7072f+2.f*felt_max_dimension*0x1p-22f)*max_preview_pitch;
+static_assert(max_preview_support<.02f);
+static_assert(felt_preview_x+.001f+max_preview_support<
+              acg_scene_detail::table_nose_x-table_bed_margin);
+static_assert(felt_preview_z+.001f+
+              (max_preview_support+acg_scene_detail::radius*acg_scene_detail::camera_sin)/
+              acg_scene_detail::camera_cos<acg_scene_detail::table_nose_z-table_bed_margin);
+static_assert((felt_sparse_reserve-.001f)*acg_scene_detail::camera_cos-
+              acg_scene_detail::radius*acg_scene_detail::camera_sin>ball_detail_radius);
+static_assert((felt_sparse_reserve-.001f)*acg_scene_detail::camera_cos-
+              acg_scene_detail::radius*acg_scene_detail::camera_sin>
+              acg_scene_detail::glass_screen_support(felt_max_dimension,felt_max_dimension,max_preview_pitch,false));
+static_assert(acg_scene_detail::glass_screen_support(felt_max_dimension,felt_max_dimension,max_preview_pitch)<=
+              acg_scene_detail::glass_screen_support(felt_max_dimension,felt_max_dimension,max_preview_pitch,false));
+
+// Mark only central felt, reserving room for the selected stencil.
+FeltPreviewBounds build_felt_preview_mask(unsigned char* mask,int w,int h,const Balls& balls,int border,
+                                          int feather=0) {
+    using namespace acg_scene_detail;
+    const float pitch=camera_pixel_width(w,h);
+    const auto index=[&](float coordinate,int size) {
+        return int(clamp(ceilf(coordinate/pitch+.5f*size-.5f),float(border),float(size-border)));
+    };
+    const int left=index(-felt_preview_x,w),right=index(felt_preview_x,w);
+    const int top=index(-felt_preview_z*camera_cos+radius*camera_sin,h);
+    const int bottom=index(felt_preview_z*camera_cos+radius*camera_sin,h);
+    std::fill_n(mask,size_t(w)*h,0);
+    const auto lower=[&](int y,int x0,int x1,unsigned char value) {
+        if(y<top || y>=bottom) return;
+        x0=std::max(left,x0);
+        x1=std::min(right,x1);
+        for(int x=x0;x<x1;++x) {
+            auto& label=mask[size_t(y)*w+x];
+            label=std::min(label,value);
+        }
+    };
+    for(int y=top;y<bottom;++y) {
+        auto* row=mask+size_t(y)*w;
+        const int vertical=1+std::min(y-top,bottom-1-y);
+        const auto label=static_cast<unsigned char>(
+            feather==0?felt_preview_edge:(vertical<=feather?vertical:felt_preview_core));
+        std::fill(row+left,row+right,label);
+        for(int layer=1;layer<=feather && layer<vertical;++layer) {
+            const auto label=static_cast<unsigned char>(layer);
+            lower(y,left,left+layer,label);
+            lower(y,right-layer,right,label);
+        }
+    }
+    const float reserve=border==4?felt_sparse_reserve:(border==2?.15f:.13f);
+    for(Vec center:balls.c) {
+        const float screen_z=camera_screen_z(center)+radius*camera_sin;
+        const int top_hole=index(screen_z-reserve*camera_cos,h);
+        const int bottom_hole=index(screen_z+reserve*camera_cos,h);
+        const int left_hole=index(center.x-reserve,w);
+        const int right_hole=index(center.x+reserve,w);
+        if(left_hole==right_hole || top_hole==bottom_hole) continue;
+        for(int layer=1;layer<=feather;++layer) {
+            const auto label=static_cast<unsigned char>(layer);
+            const int x0=left_hole-layer,x1=right_hole+layer;
+            lower(top_hole-layer,x0,x1,label);
+            lower(bottom_hole+layer-1,x0,x1,label);
+            const int y0=std::max(top,top_hole-layer+1);
+            const int y1=std::min(bottom,bottom_hole+layer-1);
+            for(int y=y0;y<y1;++y) {
+                lower(y,x0,x0+1,label);
+                lower(y,x1-1,x1,label);
+            }
+        }
+        const int x0=std::max(left,left_hole),x1=std::min(right,right_hole);
+        if(x0>=x1) continue;
+        for(int y=std::max(top,top_hole);y<std::min(bottom,bottom_hole);++y)
+            std::fill(mask+size_t(y)*w+x0,mask+size_t(y)*w+x1,0);
+    }
+    return {left,right,top,bottom};
+}
+
+template<int EvenSamples,bool Corners>
+void filter_felt_preview(RGB8* image,const unsigned char* mask,RGB8* scratch,int w,int h) {
+    RGB8* previous=scratch;
+    RGB8* current=scratch+w;
+    std::copy_n(image,w,previous);
+    for(int y=1;y<h-1;++y) {
+        RGB8* row=image+size_t(y)*w;
+        const auto* flags=mask+size_t(y)*w;
+        std::copy_n(row,w,current);
+        for(int x=1;x<w-1;++x) {
+            if(!flags[x]) continue;
+            const unsigned weight=((x^y)&1)?2:EvenSamples;
+            constexpr unsigned neighbors=Corners?8:4;
+            const auto channel=[&](auto component) {
+                unsigned sum=weight*(current[x].*component)+current[x-1].*component+
+                    current[x+1].*component+previous[x].*component+row[w+x].*component;
+                if constexpr(Corners)
+                    sum+=previous[x-1].*component+previous[x+1].*component+
+                        row[w+x-1].*component+row[w+x+1].*component;
+                const unsigned divisor=weight+neighbors;
+                return static_cast<unsigned char>((sum+divisor/2)/divisor);
+            };
+            row[x]={channel(&RGB8::r),channel(&RGB8::g),channel(&RGB8::b)};
+        }
+        std::swap(previous,current);
+    }
+}
+
+template<class T>
+struct FeltSum { T r,g,b; };
+using RGBSum=FeltSum<std::uint16_t>;
+using LinearSum=FeltSum<std::uint32_t>;
+
+constexpr unsigned felt_linear_scale=4096;
+constexpr unsigned felt_linear_ceiling=512;
+constexpr unsigned felt_anchor_weight=5;
+// At most 25 anchors in the 9×9 window and five more before eviction.
+static_assert((90ull+30*(felt_anchor_weight-1))*felt_linear_scale*felt_linear_ceiling<=UINT32_MAX);
+
+const auto felt_linear_codes=[] {
+    std::array<std::uint32_t,256> table{};
+    for(unsigned i=0;i<255;++i) {
+        const double s=i/255.0;
+        const double tone=s<=.04045?s/12.92:std::pow((s+.055)/1.055,2.4);
+        table[i]=static_cast<std::uint32_t>(tone/(1-tone)*felt_linear_scale+.5);
+    }
+    table[255]=felt_linear_ceiling*felt_linear_scale;
+    return table;
+}();
+
+const auto felt_anchor_codes=[] {
+    auto table=felt_linear_codes;
+    for(auto& code:table) code*=felt_anchor_weight;
+    return table;
+}();
+
+RENDER_HD inline unsigned char display_byte(float linear);
+
+// The ring retains the horizontal sums until they leave the vertical window.
+template<int Radius=2,bool Linear=false,bool Sparse=false,bool Feather=false>
+void filter_felt_box(RGB8* image,const unsigned char* mask,
+                     std::conditional_t<Linear,LinearSum,RGBSum>* scratch,int w,FeltPreviewBounds bounds,
+                     int feather=1) {
+    if(bounds.left>=bounds.right || bounds.top>=bounds.bottom) return;
+    using Sum=std::conditional_t<Linear,LinearSum,RGBSum>;
+    using Accumulator=decltype(Sum::r);
+    constexpr int side=2*Radius+1, area=side*side;
+    static_assert(!Sparse || (Linear && Radius==4));
+    static_assert(!Feather || Sparse);
+    constexpr unsigned extra_weight=felt_anchor_weight-1;
+    constexpr int half=side/2, majority=half+1;
+    constexpr float sparse_scale[]={
+        1.f/((area+extra_weight*majority*majority)*felt_linear_scale),
+        1.f/((area+extra_weight*majority*half)*felt_linear_scale),
+        1.f/((area+extra_weight*half*half)*felt_linear_scale)
+    };
+    const auto decode=[](unsigned char channel,const std::uint32_t* codes)->unsigned {
+        if constexpr(Linear) return codes[channel];
+        return channel;
+    };
+    const auto encode=[](Accumulator sum)->unsigned char {
+        if constexpr(Linear) return display_byte(float(sum)/(area*felt_linear_scale));
+        return static_cast<unsigned char>((sum+area/2)/area);
+    };
+    Sum* vertical=scratch+side*size_t(w);
+    std::fill(vertical+bounds.left,vertical+bounds.right,Sum{});
+    const auto horizontal=[&](int y,bool replacing) {
+        const RGB8* row=image+size_t(y)*w;
+        Sum* sums=scratch+size_t(y%side)*w;
+        const std::uint32_t* even=felt_linear_codes.data();
+        const std::uint32_t* odd=even;
+        if constexpr(Sparse) {
+            if(felt_preview_anchor(0,y)) even=felt_anchor_codes.data();
+        }
+        unsigned red=0,green=0,blue=0;
+        for(int x=bounds.left-Radius;x<=bounds.left+Radius;++x) {
+            const auto* codes=x&1?odd:even;
+            red+=decode(row[x].r,codes);
+            green+=decode(row[x].g,codes);
+            blue+=decode(row[x].b,codes);
+        }
+        for(int x=bounds.left;x<bounds.right;++x) {
+            const Sum old=replacing?sums[x]:Sum{};
+            Sum& total=vertical[x];
+            total={static_cast<Accumulator>(total.r+red-old.r),
+                   static_cast<Accumulator>(total.g+green-old.g),
+                   static_cast<Accumulator>(total.b+blue-old.b)};
+            sums[x]={static_cast<Accumulator>(red),static_cast<Accumulator>(green),
+                     static_cast<Accumulator>(blue)};
+            if(x+1==bounds.right) break;
+            const int leaving=x-Radius,entering=x+Radius+1;
+            const auto* outgoing=leaving&1?odd:even;
+            const auto* incoming=leaving&1?even:odd;
+            red=red-decode(row[leaving].r,outgoing)+decode(row[entering].r,incoming);
+            green=green-decode(row[leaving].g,outgoing)+decode(row[entering].g,incoming);
+            blue=blue-decode(row[leaving].b,outgoing)+decode(row[entering].b,incoming);
+        }
+    };
+    for(int y=bounds.top-Radius;y<bounds.top+Radius;++y) horizontal(y,false);
+    for(int y=bounds.top;y<bounds.bottom;++y) {
+        horizontal(y+Radius,y!=bounds.top);
+        RGB8* row=image+size_t(y)*w;
+        const unsigned char* flags=mask+size_t(y)*w;
+        for(int x=bounds.left;x<bounds.right;++x) {
+            if(!flags[x]) continue;
+            const auto sum=vertical[x];
+            if constexpr(Sparse) {
+                const float scale=sparse_scale[(x&1)+(y&1)];
+                const auto channel=[&](unsigned sum_value,unsigned char raw) {
+                    float linear=float(sum_value)*scale;
+                    if constexpr(Feather) {
+                        if(flags[x]<felt_preview_core) {
+                            const float raw_linear=float(felt_linear_codes[raw])/felt_linear_scale;
+                            if(feather==1) linear=.5f*(linear+raw_linear);
+                            else {
+                                constexpr float ramp[]={.577350269f,.816496581f}; // sqrt(1/3), sqrt(2/3)
+                                const float weight=ramp[flags[x]-1];
+                                linear=weight*linear+(1-weight)*raw_linear;
+                            }
+                        }
+                    }
+                    return display_byte(linear);
+                };
+                row[x]={channel(sum.r,row[x].r),channel(sum.g,row[x].g),channel(sum.b,row[x].b)};
+            } else row[x]={encode(sum.r),encode(sum.g),encode(sum.b)};
+        }
+    }
+}
+
+#if !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
+inline u32 ball_candidates_for_row(float z,const Balls& balls) {
+    u32 candidates=0;
+    for(unsigned i=0;i<16;++i) {
+        if(fabsf(z-balls.c[i].z)<=ball_detail_radius)
+            candidates|=1u<<i;
+    }
+    return candidates;
+}
+#endif
+
+enum class BallNeighborhood { Outside, Outer, Core };
+
+RENDER_HD inline BallNeighborhood ball_neighborhood(Vec point,const Balls& balls,bool split
+#if !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
+                                     ,u32 candidates=0xffffu
+#endif
+                                     ) {
     const float dx=point.x,dz=point.z;
     if(dx<balls.box.a.x-ball_detail_radius || dx>balls.box.b.x+ball_detail_radius ||
-       dz<balls.box.a.z-ball_detail_radius || dz>balls.box.b.z+ball_detail_radius) return false;
+       dz<balls.box.a.z-ball_detail_radius || dz>balls.box.b.z+ball_detail_radius)
+        return BallNeighborhood::Outside;
+    bool near=false;
+#if !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
+    for(;candidates;candidates&=candidates-1) {
+        const Vec c=balls.c[__builtin_ctz(candidates)];
+#else
     for(Vec c:balls.c) {
+#endif
         const float px=dx-c.x,pz=dz-c.z;
-        if(px*px+pz*pz<ball_detail_radius*ball_detail_radius) return true;
+        const float distance2=px*px+pz*pz;
+        if(distance2<ball_detail_radius*ball_detail_radius) {
+            if(!split) return BallNeighborhood::Outer;
+            if(distance2<ball_detail_core_radius*ball_detail_core_radius) return BallNeighborhood::Core;
+            near=true;
+        }
     }
-    return false;
+    return near?BallNeighborhood::Outer:BallNeighborhood::Outside;
 }
 
 RENDER_HD inline float display_code(float t) {
@@ -91,12 +386,11 @@ RENDER_HD inline unsigned char display_reference(float linear) {
     return static_cast<unsigned char>(display_code(t));
 }
 
-#if defined(__APPLE__) && defined(ACG_PACKED_ROOM)
+#if !defined(__CUDA_ARCH__) && (defined(ACG_HOST_COLOR_LUT) || (defined(__APPLE__) && defined(ACG_PACKED_ROOM)))
 constexpr u32 first_color_bits = 111u << 23; // 2^-16, below the first code boundary.
 constexpr u32 last_color_bits = 139u << 23; // 2^12, past the last code boundary.
 constexpr int color_shift = 14; // Keep the exponent and the top nine fraction bits.
 constexpr int color_bins = (last_color_bits - first_color_bits) >> color_shift;
-constexpr std::uint16_t uncertain_color = 256;
 
 inline float color_from_bits(u32 bits) {
     float value;
@@ -105,7 +399,7 @@ inline float color_from_bits(u32 bits) {
 }
 
 const auto linear_colors = [] {
-    std::array<std::uint16_t,color_bins> table;
+    std::array<unsigned char,color_bins> table;
     for (int i = 0; i < color_bins; ++i) {
         const u32 start = first_color_bits + (static_cast<u32>(i) << color_shift);
         const float lo = color_from_bits(start);
@@ -114,82 +408,112 @@ const auto linear_colors = [] {
         // The upper Reinhard branch is monotone under rounded float arithmetic.
         const float low_code = display_code(lo < 1.f ? lo / (1.f + hi) : 1.f - 1.f / (1.f + lo));
         const float high_code = display_code(lo < 1.f ? hi / (1.f + lo) : 1.f - 1.f / (1.f + hi));
-        const auto code = static_cast<std::uint16_t>(low_code);
+        const auto code = static_cast<unsigned char>(low_code);
+        // Zero marks a bin that needs the formula, including bins with code zero.
         // Leave room for libm rounding and the slight discontinuity at the sRGB knee.
         constexpr float margin = 0x1p-10f; // In byte units.
-        table[i] = low_code > code + margin && high_code < code + 1 - margin ? code : uncertain_color;
+        table[i] = low_code > code + margin && high_code < code + 1 - margin ? code : 0;
     }
     return table;
 }();
 #endif
 
 RENDER_HD inline unsigned char display_byte(float linear) {
-#if defined(__APPLE__) && defined(ACG_PACKED_ROOM)
+#if !defined(__CUDA_ARCH__) && (defined(ACG_HOST_COLOR_LUT) || (defined(__APPLE__) && defined(ACG_PACKED_ROOM)))
     u32 bits;
     std::memcpy(&bits,&linear,sizeof(bits));
     // The unsigned range check also sends negative and nonfinite values to the formula.
     const u32 index = (bits - first_color_bits) >> color_shift;
     if (index < static_cast<u32>(color_bins)) {
         const auto code = linear_colors[index];
-        if (code != uncertain_color) return static_cast<unsigned char>(code);
+        if (code != 0) return code;
     }
 #endif
     return display_reference(linear);
 }
 
-RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,const Balls* balls,unsigned poses,
+template<bool SinglePose=false,int FixedStage=-1>
+RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int requested_stage,int spp,const Balls* balls,unsigned poses,
                                   RowSeed row,float cached,Sampling sampling) {
     // No dependency on launch order, stage, spp budget or time. Matching pixels
     // share the same prefix of random samples in all comparison renders.
     using namespace acg_scene_detail;
+    const int stage=FixedStage<0?requested_stage:FixedStage;
     const auto column = static_cast<u32>(x);
     const u32 first = mix_bits(row.sample_key ^ column);
     const u32 path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
-    const float footprint=camera_pixel_width(w,h);
-    bool sobol=false;
-    if(sampling.local_spp || sampling.background_spp || sampling.rail_sobol || sampling.glass_spp || sampling.bed_spp) {
+    bool sobol=sampling.primary_sobol;
+    const unsigned char felt_class=sampling.felt_preview_feather?
+        sampling.felt_preview_mask[size_t(y)*w+x]:0;
+    if(felt_class) {
+        spp=felt_class<felt_preview_core?sampling.bed_spp:
+            (felt_preview_anchor(x,y)?sampling.felt_preview_even_spp:sampling.felt_preview_odd_spp);
+        sobol=true;
+    } else if(sampling.local_spp || sampling.background_spp || sampling.rail_sobol ||
+              sampling.glass_spp || sampling.bed_spp || sampling.rail_spp) {
         const Vec point=camera_plane(x+.5f,y+.5f,w,h,footprint);
         const Vec ball_point={point.x,0,point.z/camera_cos};
-        const bool near_ball=(sampling.local_spp || sampling.bed_spp) && near_ball_pixel(ball_point,*balls);
+        BallNeighborhood neighborhood=BallNeighborhood::Outside;
+        if(sampling.local_spp || sampling.bed_spp)
+            neighborhood=ball_neighborhood(ball_point,*balls,sampling.local_core_spp!=0
+#if !defined(__CUDACC__) && (defined(__GNUC__) || defined(__clang__))
+                                           ,row.ball_candidates
+#endif
+                                           );
+        const bool near_ball=neighborhood!=BallNeighborhood::Outside;
         if(sampling.local_spp && near_ball) {
-            spp=sampling.local_spp;
-            sobol=sampling.local_sobol;
-        } else if(sampling.background_spp || sampling.rail_sobol || sampling.bed_spp) {
+            spp=neighborhood==BallNeighborhood::Core?sampling.local_core_spp:sampling.local_spp;
+            sobol=sobol || sampling.local_sobol;
+        } else if(sampling.background_spp || sampling.rail_sobol || sampling.bed_spp || sampling.rail_spp) {
             const float guard=rail_width+.010f+.7072f*footprint/camera_cos;
             constexpr float rail_projection=(radius-rail_bottom)*(camera_sin/camera_cos);
-            const float x=fabsf(point.x),z=fabsf(ball_point.z);
-            if(x>table_nose_x+guard || z>table_nose_z+guard+rail_projection) {
+            const float abs_x=fabsf(point.x),abs_z=fabsf(ball_point.z);
+            if(abs_x>table_nose_x+guard || abs_z>table_nose_z+guard+rail_projection) {
                 if(sampling.background_spp) spp=sampling.background_spp;
             } else {
                 // Include the felt strip that receives the cushion shadow.
-                constexpr float bed_margin=.035f;
-                const bool near_rail=x>table_nose_x-bed_margin || z>table_nose_z-bed_margin;
-                sobol=sampling.rail_sobol && near_rail;
+                const bool near_rail=abs_x>table_nose_x-table_bed_margin || abs_z>table_nose_z-table_bed_margin;
+                sobol=sobol || (sampling.rail_sobol && near_rail);
+                if(sampling.rail_spp && in_rail_budget_band(abs_x,abs_z)) {
+                    const bool far_rail=sampling.far_rail_spp && ball_point.z<0.f &&
+                        abs_z-table_nose_z>=abs_x-table_nose_x;
+                    spp=far_rail?sampling.far_rail_spp:sampling.rail_spp;
+                }
                 if(sampling.bed_spp && !near_ball && !near_rail) {
                     const float rounding=(float(w)+float(h))*0x1p-22f;
                     const float support=camera_aperture+(.7072f+rounding)*footprint;
                     const float bed_z=ball_point.z-radius*camera_sin/camera_cos;
                     // Keep jittered primary rays clear of the cushions and balls.
-                    if(support<.02f && x+support<table_nose_x-bed_margin &&
-                       fabsf(bed_z)+support/camera_cos<table_nose_z-bed_margin) {
+                    if(support<.02f && abs_x+support<table_nose_x-table_bed_margin &&
+                       fabsf(bed_z)+support/camera_cos<table_nose_z-table_bed_margin) {
                         spp=sampling.bed_spp;
                         sobol=true;
+                        if(sampling.felt_preview_mask && sampling.felt_preview_mask[size_t(y)*w+x]) {
+                            const bool higher_spp=sampling.felt_preview_sparse?felt_preview_anchor(x,y):((x^y)&1)==0;
+                            spp=higher_spp?sampling.felt_preview_even_spp:sampling.felt_preview_odd_spp;
+                        }
                     }
                 }
             }
         }
         if(sampling.glass_spp) {
-            const float rounding=(float(w)+float(h))*0x1p-22f;
-            const float support=radius+camera_aperture+(.7072f+rounding)*footprint;
+            const float core=glass_screen_support(w,h,footprint);
+            const float halo=sampling.glass_halo_spp?glass_screen_support(w,h,footprint,false):core;
             constexpr int glass_slots[]={glass_ball_slot,amber_ball_slot};
+            int glass_budget=0;
             for(int slot:glass_slots) {
                 const Vec center=balls->c[slot];
                 const float dx=point.x-center.x,dz=point.z-camera_screen_z(center);
-                if(dx*dx+dz*dz<=support*support) {
-                    spp=spp>sampling.glass_spp?spp:sampling.glass_spp;
-                    sobol=!sampling.random_light;
+                const float distance2=dx*dx+dz*dz;
+                if(distance2<=core*core) {
+                    glass_budget=sampling.glass_spp;
                     break;
                 }
+                if(distance2<=halo*halo) glass_budget=sampling.glass_halo_spp;
+            }
+            if(glass_budget) {
+                if(spp<glass_budget) spp=glass_budget;
+                sobol=!sampling.random_light;
             }
         }
     }
@@ -197,11 +521,13 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,con
     float r = 0, g = 0, b = 0;
     for (int s = 0; s < spp; ++s) {
         const u32 seed = mix_bits(first + static_cast<u32>(s));
-        const unsigned pose = (static_cast<std::uint64_t>(mix_bits(seed ^ 0xba7c19u)) * poses) >> 32;
+        const unsigned pose = SinglePose ? 0u :
+            (static_cast<std::uint64_t>(mix_bits(seed ^ 0xba7c19u)) * poses) >> 32;
         Rng rng={hash32((seed?seed:base_seed)^path_key)};
         const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sobol};
-        const Ray ray=camera(x,y,w,h,stage,rng,light);
-        const Vec v=trace(ray,balls[pose],stage,0.f,rng,analytic_shadow,cached,footprint,light);
+        const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
+        const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
+            ray,balls[pose],stage,0.f,rng,analytic_shadow,cached,{},footprint,light);
         r += v.x; g += v.y; b += v.z;
     }
     const float inv = 1.0f / spp;
@@ -212,18 +538,17 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,int stage,int spp,con
 using acg_felt::Grid;
 static_assert(ball_detail_radius < acg_felt::contact_pad, "The local sampler needs the full path outside the felt cache.");
 
-__global__ void sample_felt_anchors(Vec* values,int nx,int ny,int w,int h,int spp,u32 seed,const Balls* balls,
+__global__ void sample_felt_anchors(Vec* values,int nx,int ny,int w,int h,float pixel_width,int spp,u32 seed,const Balls* balls,
                                     bool random_light) {
     using namespace acg_scene_detail;
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=nx*ny) return;
     Vec p;
-    if(!acg_felt::anchor((i%nx)*acg_felt::pitch,(i/nx)*acg_felt::pitch,w,h,*balls,p)) {
+    if(!acg_felt::anchor((i%nx)*acg_felt::pitch,(i/nx)*acg_felt::pitch,w,h,pixel_width,*balls,p)) {
         values[i]=acg_felt::invalid;
         return;
     }
     const Ray ray={p-camera_guide({},2).d*(camera_height/camera_cos),camera_guide({},2).d};
-    const float pixel_width=camera_pixel_width(w,h);
     const u32 key=mix_bits(seed^mix_bits(static_cast<u32>(i)^0x4d2a1e67u));
     Vec sum{};
     for(int s=0;s<spp;++s) {
@@ -245,19 +570,18 @@ __global__ void blend_felt(Vec* values,int nx,int ny,Grid coarse) {
     if(i<nx*ny) values[i]=acg_felt::blend_node(values[i],coarse,i%nx,i/nx);
 }
 
-__device__ inline RGB8 render_felt_pixel(int x,int y,int w,int h,int spp,const Balls& balls,
+__device__ inline RGB8 render_felt_pixel(int x,int y,int w,int h,float pixel_width,int spp,const Balls& balls,
                                         RowSeed row,Vec irradiance,bool random_light) {
     using namespace acg_scene_detail;
     const auto column=static_cast<u32>(x);
     const u32 first=mix_bits(row.sample_key^column);
     const u32 path_key=row.path_key^hash32(column+0x9e3779b9u);
     const u32 light_key=mix_bits(first^0x9e764389u);
-    const float pixel_width=camera_pixel_width(w,h);
     Vec sum{};
     for(int s=0;s<spp;++s) {
         const u32 seed=mix_bits(first+static_cast<u32>(s));
         Rng rng={hash32((seed?seed:base_seed)^path_key)};
-        const Ray ray=camera(x,y,w,h,2,rng);
+        const Ray ray=camera(x,y,w,h,2,pixel_width,rng);
         const FirstSample light={random_light?~0u:static_cast<u32>(s),light_key};
         sum=sum+trace_felt_pass<FeltPass::Residual>(ray,balls,2,0.f,rng,false,-1.f,irradiance,pixel_width,light);
     }
@@ -276,9 +600,10 @@ static_assert(threads%32==0 && 32%felt_tile_width==0 &&
               "Each CUDA warp must stay within one felt cell.");
 
 template<bool SharedPose,PixelPass Pass=PixelPass::Full>
-__global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,int stage,int spp,const Balls* device_balls,
+__global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,float footprint,int stage,int spp,const Balls* device_balls,
                               unsigned poses,u32 sample_seed,const float* cache,Sampling sampling,Grid felt={}) {
     if constexpr (SharedPose) {
+        // The shared-tree launches always receive exactly one pose.
         __shared__ BallBVH block_tree;
         alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
         __shared__ const Balls* block_pose;
@@ -299,8 +624,8 @@ __global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,int stage,in
         const size_t stride=static_cast<size_t>(blockDim.x)*gridDim.x;
         for(size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=stride) {
             const int x=static_cast<int>(i%w),y=static_cast<int>(i/w);
-            pixels[i]=render_pixel(x,y,w,h,stage,spp,device_balls,poses,row_seed(y,sample_seed),
-                                   cache?cache[i]:-1.f,sampling);
+            pixels[i]=render_pixel<SharedPose>(x,y,w,h,footprint,stage,spp,device_balls,poses,row_seed(y,sample_seed),
+                                              cache?cache[i]:-1.f,sampling);
         }
     } else {
         // Keep the mask decision uniform across each in-bounds warp.
@@ -311,10 +636,10 @@ __global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,int stage,in
         if constexpr (Pass==PixelPass::Felt) {
             const Vec irradiance=acg_felt::bilinear(felt,x,y,acg_felt::pitch);
             if(irradiance.x>=0)
-                pixels[i]=render_felt_pixel(x,y,w,h,spp,*device_balls,row_seed(y,sample_seed),
+                pixels[i]=render_felt_pixel(x,y,w,h,footprint,spp,*device_balls,row_seed(y,sample_seed),
                                             irradiance,sampling.random_light);
         } else if(!acg_felt::valid_cell(felt,x,y,acg_felt::pitch)) {
-            pixels[i]=render_pixel(x,y,w,h,stage,spp,device_balls,poses,row_seed(y,sample_seed),-1.f,sampling);
+            pixels[i]=render_pixel<SharedPose>(x,y,w,h,footprint,stage,spp,device_balls,poses,row_seed(y,sample_seed),-1.f,sampling);
         }
     }
 }
@@ -393,6 +718,7 @@ int main(int argc, char** argv) try {
     const int imax = std::numeric_limits<int>::max();
     const int stage = integer(argv[1], 0, 2, "stage");
     const int w = integer(argv[2], 1, imax, "width"), h = integer(argv[3], 1, imax, "height");
+    const float footprint=acg_scene_detail::camera_pixel_width(w,h);
     const int spp = integer(argv[4], 1, imax, "spp");
     const float time = scene_time(argv[6]);
     const char* seed_env=std::getenv("ACG_SAMPLE_SEED");
@@ -405,16 +731,47 @@ int main(int argc, char** argv) try {
     const unsigned poses=sequence_mode?1:argc-7;
     Sampling sampling;
     if(const char* s=std::getenv("ACG_LOCAL_SPP")) sampling.local_spp=integer(s,spp,imax,"ball-neighborhood spp");
+    if(const char* s=std::getenv("ACG_LOCAL_CORE_SPP")) {
+        if(!sampling.local_spp) throw std::runtime_error("ACG_LOCAL_CORE_SPP requires ACG_LOCAL_SPP");
+        const int core=integer(s,sampling.local_spp,imax,"ball-neighborhood core spp");
+        if(core>sampling.local_spp) sampling.local_core_spp=core;
+    }
     if(const char* s=std::getenv("ACG_GLASS_SPP")) {
         if(stage!=2 || poses!=1)
             throw std::runtime_error("ACG_GLASS_SPP requires single-pose stage 2");
         sampling.glass_spp=integer(s,spp,imax,"glass-neighborhood spp");
     }
+    if(const char* s=std::getenv("ACG_GLASS_HALO_SPP")) {
+#ifndef ACG_TIGHT_GLASS_FOOTPRINT
+        throw std::runtime_error("ACG_GLASS_HALO_SPP requires a build with ACG_TIGHT_GLASS_FOOTPRINT");
+#else
+        if(!sampling.glass_spp) throw std::runtime_error("ACG_GLASS_HALO_SPP requires ACG_GLASS_SPP");
+        sampling.glass_halo_spp=integer(s,spp,sampling.glass_spp,"glass outer-ring spp");
+#endif
+    }
     if(const char* s=std::getenv("ACG_BACKGROUND_SPP")) {
         if(stage!=2) throw std::runtime_error("ACG_BACKGROUND_SPP requires stage 2");
         sampling.background_spp=integer(s,1,spp,"background spp");
     }
+    if(const char* s=std::getenv("ACG_RAIL_SPP")) {
+        if(stage!=2) throw std::runtime_error("ACG_RAIL_SPP requires stage 2");
+        sampling.rail_spp=integer(s,spp,imax,"rail-band spp");
+    }
+    if(const char* s=std::getenv("ACG_FAR_RAIL_SPP")) {
+        if(!sampling.rail_spp)
+            throw std::runtime_error("ACG_FAR_RAIL_SPP requires ACG_RAIL_SPP");
+        const int far=integer(s,sampling.rail_spp,imax,"far rail spp");
+        if(far>sampling.rail_spp) sampling.far_rail_spp=far;
+    }
+    if(const char* s=std::getenv("ACG_FAR_RAIL_FILTER")) {
+        sampling.far_rail_filter=integer(s,0,1,"far rail filter")!=0;
+        if(sampling.far_rail_filter && (stage!=2 || poses!=1 || !sampling.far_rail_spp))
+            throw std::runtime_error("ACG_FAR_RAIL_FILTER requires single-pose stage 2 with ACG_FAR_RAIL_SPP");
+    }
     if(const char* s=std::getenv("ACG_RANDOM_LIGHT")) sampling.random_light=integer(s,0,1,"random first light")!=0;
+    if(const char* s=std::getenv("ACG_PRIMARY_SOBOL")) sampling.primary_sobol=integer(s,0,1,"primary Sobol")!=0;
+    if(sampling.primary_sobol && (stage!=2 || poses!=1 || sampling.random_light || std::getenv("ACG_FELT_CACHE")))
+        throw std::runtime_error("ACG_PRIMARY_SOBOL requires single-pose stage 2, low-discrepancy light and no felt cache");
     if(const char* s=std::getenv("ACG_LOCAL_SOBOL")) sampling.local_sobol=integer(s,0,1,"local Sobol")!=0;
     if(const char* s=std::getenv("ACG_RAIL_SOBOL")) sampling.rail_sobol=integer(s,0,1,"rail Sobol")!=0;
     if(sampling.rail_sobol && (stage!=2 || poses!=1 || sampling.random_light))
@@ -429,6 +786,24 @@ int main(int argc, char** argv) try {
         if(stage!=2 || poses!=1 || sampling.random_light || std::getenv("ACG_FELT_CACHE"))
             throw std::runtime_error("ACG_BED_SPP requires single-pose stage 2 with low-discrepancy light and no felt cache");
         sampling.bed_spp=integer(s,1,spp,"table-bed Sobol spp");
+    }
+    int filter_preview=0;
+    if(const char* s=std::getenv("ACG_FELT_PREVIEW_FILTER")) {
+        filter_preview=integer(s,0,7,"felt preview filter");
+        if(filter_preview && (sampling.bed_spp!=4 || w<felt_min_width || h<felt_min_height ||
+                              w>felt_max_dimension || h>felt_max_dimension))
+            throw std::runtime_error("ACG_FELT_PREVIEW_FILTER requires ACG_BED_SPP=4, width 308..8192 and height 173..8192");
+        if(filter_preview>=4) {
+            sampling.felt_preview_odd_spp=1;
+            sampling.felt_preview_even_spp=2;
+            sampling.felt_preview_sparse=filter_preview>=5;
+            if(filter_preview>=6) {
+                // One nanometre covers float rounding at the inclusive 5 mm cutoff.
+                constexpr float ramp_limit=.005f+1.e-9f;
+                const bool wide=filter_preview==7 && 2*footprint<=ramp_limit;
+                sampling.felt_preview_feather=wide?2:1;
+            }
+        } else if(filter_preview>=2) sampling.felt_preview_even_spp=5-filter_preview;
     }
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
@@ -446,13 +821,33 @@ int main(int argc, char** argv) try {
     if(requested_anchors && !anchor_spp)
         std::cerr << "Felt pyramid disabled: it requires a certified slate and flat shading normals.\n";
 #endif
-    BallBVH prior{};
+    const char* query=std::getenv("ACG_BVH");
+    const bool refit=query && std::strcmp(query,"refit")==0;
+    const bool use_tree=refit || (query && std::strcmp(query,"rebuild")==0);
+    if(query && !use_tree && std::strcmp(query,"scan")!=0)
+        throw std::runtime_error("ACG_BVH must be scan, rebuild or refit");
+    BallBVH trees[64];
     const std::uint64_t count64 = static_cast<std::uint64_t>(w) * h;
     if (count64 > std::numeric_limits<size_t>::max() / sizeof(RGB8) ||
         count64 > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) / sizeof(RGB8))
         throw std::length_error("image byte count exceeds platform limit");
     const size_t count = static_cast<size_t>(count64), bytes = count * sizeof(RGB8);
     std::unique_ptr<RGB8[]> image(new RGB8[count]);
+    std::unique_ptr<unsigned char[]> preview_mask;
+    std::unique_ptr<RGB8[]> preview_scratch;
+    std::unique_ptr<RGBSum[]> box_scratch;
+    std::unique_ptr<LinearSum[]> linear_scratch;
+    if(filter_preview) {
+        preview_mask.reset(new unsigned char[count]);
+        if(filter_preview>=4) linear_scratch.reset(new LinearSum[10*size_t(w)]);
+        else if(filter_preview==3) box_scratch.reset(new RGBSum[6*size_t(w)]);
+        else preview_scratch.reset(new RGB8[2*size_t(w)]);
+        sampling.felt_preview_mask=preview_mask.get();
+    }
+    const FarRailFilter far_rail_filter=sampling.far_rail_filter?
+        make_far_rail_filter(w,h,footprint):FarRailFilter{};
+    if(sampling.far_rail_filter && !far_rail_filter.span_count)
+        throw std::runtime_error("ACG_FAR_RAIL_FILTER found no certified far-rail span");
     std::vector<float> cache;
 #ifdef __CUDACC__
     cudaDeviceProp prop{};
@@ -461,6 +856,11 @@ int main(int argc, char** argv) try {
     BallBVH* device_trees=nullptr;
     float* device_cache=nullptr;
     Balls* device_balls=nullptr;
+    unsigned char* device_preview_mask=nullptr;
+    if(filter_preview) {
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_preview_mask),count));
+        sampling.felt_preview_mask=device_preview_mask;
+    }
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_balls),poses*sizeof(Balls)));
     RGB8* device = nullptr;
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device), bytes));
@@ -483,11 +883,6 @@ int main(int argc, char** argv) try {
         std::copy(data.begin(),data.end(),balls+32*i);
     }
     const auto total_start = Clock::now();
-    BallBVH trees[64];
-    const char* query=std::getenv("ACG_BVH");
-    const bool use_tree=query && (std::strcmp(query,"rebuild")==0 || std::strcmp(query,"refit")==0);
-    if(query && !use_tree && std::strcmp(query,"scan")!=0)
-        throw std::runtime_error("ACG_BVH must be scan, rebuild or refit");
     Balls prepared[64];
 #ifdef ACG_PACKED_ROOM
     acg_scene_detail::PackedBalls packed_balls[64];
@@ -495,19 +890,28 @@ int main(int argc, char** argv) try {
     for(unsigned i=0;i<poses;++i) {
         auto& state=prepared[i];
         place_balls(state,time,balls+32*i);
+#if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
+        if(stage==2) acg_scene_detail::certify_glass_exits(state);
+#endif
         if(!use_tree) {
 #ifdef ACG_PACKED_ROOM
             acg_scene_detail::prepare_packed_balls(state,packed_balls[i]);
 #endif
             continue;
         }
-        if((i || frame) && std::strcmp(query,"refit")==0) {
-            trees[i]=i?trees[i-1]:prior;
+        if((i || frame) && refit) {
+            // A sequence has one pose. Refit its existing tree in place.
+            // Shutter poses share topology, but refit overwrites every bound.
+            if(i) std::copy_n(trees[i-1].tag,BallBVH::node_count,trees[i].tag);
             refit_ball_bvh(trees[i],state);
         } else build_ball_bvh(trees[i],state);
-        prior=trees[i];
         state.tree=trees+i;
     }
+    FeltPreviewBounds preview_bounds{};
+    if(filter_preview)
+        preview_bounds=build_felt_preview_mask(preview_mask.get(),w,h,prepared[0],
+                                               filter_preview>=4?4:(filter_preview==3?2:1),
+                                               sampling.felt_preview_feather);
     const double prepare_ms=elapsed_ms(total_start);
     std::cerr << "balls=" << (query?query:"scan") << " prepare_ms=" << prepare_ms << '\n';
     const auto cache_start=Clock::now();
@@ -518,11 +922,10 @@ int main(int argc, char** argv) try {
         Settings config;
         config.spacing=integer(setting,1,64,"interpolation grid spacing");
         cache.assign(count,-1.f);
-        const float pitch=camera_pixel_width(w,h);
         const Vec guide_inverse=invdir(camera_guide({},stage).d);
         const Box contact_bounds={state.box.a-grey(contact_distance),state.box.b+grey(contact_distance)};
         auto guide=[&](int x,int y) noexcept {
-            const Vec point=camera_plane(x+.5f,y+.5f,w,h,pitch);
+            const Vec point=camera_plane(x+.5f,y+.5f,w,h,footprint);
             return probe_receiver(camera_guide(point,stage),state,contact_bounds,guide_inverse,stage);
         };
         auto exact=[&](int,int,const Receiver& g) noexcept {
@@ -544,6 +947,8 @@ int main(int argc, char** argv) try {
     }
     for(unsigned i=0;i<poses;++i) prepared[i].tree=use_tree?device_trees+i:nullptr;
     CUDA_CHECK(cudaMemcpy(device_balls,prepared,poses*sizeof(Balls),cudaMemcpyHostToDevice));
+    if(filter_preview)
+        CUDA_CHECK(cudaMemcpy(device_preview_mask,preview_mask.get(),count,cudaMemcpyHostToDevice));
     if(!cache.empty()) {
         if(!device_cache) CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_cache),count*sizeof(float)));
         CUDA_CHECK(cudaMemcpy(device_cache,cache.data(),count*sizeof(float),cudaMemcpyHostToDevice));
@@ -554,7 +959,7 @@ int main(int argc, char** argv) try {
     if(anchor_spp) {
         const Grid fine_grid={fine,nx,ny},coarse_grid={coarse,cx,cy};
         const unsigned fine_blocks=(nx*ny+threads-1)/threads;
-        sample_felt_anchors<<<fine_blocks,threads>>>(fine,nx,ny,w,h,anchor_spp,sample_seed,device_balls,sampling.random_light);
+        sample_felt_anchors<<<fine_blocks,threads>>>(fine,nx,ny,w,h,footprint,anchor_spp,sample_seed,device_balls,sampling.random_light);
         CUDA_CHECK(cudaGetLastError());
         coarsen_felt<<<(cx*cy+threads-1)/threads,threads>>>(coarse,cx,cy,fine_grid);
         CUDA_CHECK(cudaGetLastError());
@@ -565,18 +970,18 @@ int main(int argc, char** argv) try {
         // Separate the two paths so their shaders don't spill into a single
         // oversized kernel. Every pixel belongs to exactly one dispatch.
         if(use_tree) {
-            render_pixels<true,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<true,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
             CUDA_CHECK(cudaGetLastError());
-            render_pixels<true,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<true,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
         } else {
-            render_pixels<false,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<false,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
             CUDA_CHECK(cudaGetLastError());
-            render_pixels<false,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<false,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
         }
     } else if (poses == 1 && use_tree)
-        render_pixels<true><<<blocks, threads>>>(device,count,w,h,stage,spp,device_balls,poses,sample_seed,device_cache,sampling);
+        render_pixels<true><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,sample_seed,device_cache,sampling);
     else
-        render_pixels<false><<<blocks, threads>>>(device,count,w,h,stage,spp,device_balls,poses,sample_seed,device_cache,sampling);
+        render_pixels<false><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,sample_seed,device_cache,sampling);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(end));
     CUDA_CHECK(cudaEventSynchronize(end));
@@ -599,18 +1004,34 @@ int main(int argc, char** argv) try {
 #endif
     RGB8* const pixels = image.get();
     const float* const shadow_cache = cache.empty()?nullptr:cache.data();
+    const auto render_rows = [&](auto single_pose,auto fixed_stage) {
+        constexpr bool single = decltype(single_pose)::value;
+        constexpr int specialized_stage=decltype(fixed_stage)::value;
 #ifdef _OPENMP
-    // Shrink chunks near the end to balance expensive rows across workers.
-    #pragma omp parallel for schedule(guided, 1)
+        // Shrink chunks near the end to balance expensive rows across workers.
+        #pragma omp parallel for schedule(guided, 1)
 #endif
-    for (int y = 0; y < h; ++y) {
-        const size_t offset = static_cast<size_t>(y) * w;
-        RGB8* const row = pixels + offset;
-        const float* const shadows = shadow_cache?shadow_cache + offset:nullptr;
-        const RowSeed seed = row_seed(y,sample_seed);
-        for (int x = 0; x < w; ++x)
-            row[x] = render_pixel(x,y,w,h,stage,spp,prepared,poses,seed,shadows?shadows[x]:-1.f,sampling);
-    }
+        for (int y = 0; y < h; ++y) {
+            const size_t offset = static_cast<size_t>(y) * w;
+            RGB8* const row = pixels + offset;
+            const float* const shadows = shadow_cache?shadow_cache + offset:nullptr;
+            RowSeed seed = row_seed(y,sample_seed);
+#if defined(__GNUC__) || defined(__clang__)
+            if(sampling.local_spp || sampling.bed_spp) {
+                using namespace acg_scene_detail;
+                const float row_z=camera_plane(0,y+.5f,w,h,footprint).z/camera_cos;
+                seed.ball_candidates=ball_candidates_for_row(row_z,prepared[0]);
+            }
+#endif
+            for (int x = 0; x < w; ++x)
+                row[x] = render_pixel<single,specialized_stage>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
+                                                              shadows?shadows[x]:-1.f,sampling);
+        }
+    };
+    using DynamicStage=std::integral_constant<int,-1>;
+    if(stage==2 && poses==1) render_rows(std::true_type{},std::integral_constant<int,2>{});
+    else if(poses==1) render_rows(std::true_type{},DynamicStage{});
+    else render_rows(std::false_type{},DynamicStage{});
     const double render_ms = elapsed_ms(render_start), d2h_ms = 0.0;
 #ifdef ACG_COUNT_TRAVERSAL
     const auto& counters=acg_scene_detail::ball_counters;
@@ -619,6 +1040,23 @@ int main(int argc, char** argv) try {
 #endif
     constexpr const char* backend = "cpu";
 #endif
+    if(filter_preview==1)
+        filter_felt_preview<4,false>(image.get(),preview_mask.get(),preview_scratch.get(),w,h);
+    else if(filter_preview==2)
+        filter_felt_preview<3,true>(image.get(),preview_mask.get(),preview_scratch.get(),w,h);
+    else if(filter_preview==3)
+        filter_felt_box(image.get(),preview_mask.get(),box_scratch.get(),w,preview_bounds);
+    else if(filter_preview==4)
+        filter_felt_box<4,true>(image.get(),preview_mask.get(),linear_scratch.get(),w,preview_bounds);
+    else if(filter_preview==5)
+        filter_felt_box<4,true,true>(image.get(),preview_mask.get(),linear_scratch.get(),w,preview_bounds);
+    else if(filter_preview>=6)
+        filter_felt_box<4,true,true,true>(image.get(),preview_mask.get(),linear_scratch.get(),w,
+                                        preview_bounds,sampling.felt_preview_feather);
+    const auto far_filter_start=Clock::now();
+    if(sampling.far_rail_filter)
+        smooth_far_rail(image.get(),w,h,footprint,prepared[0],far_rail_filter);
+    const double far_filter_ms=elapsed_ms(far_filter_start);
     double io_ms=0;
     if(!timing_only) {
         const auto io_start = Clock::now();
@@ -632,11 +1070,12 @@ int main(int argc, char** argv) try {
     const double total_ms=elapsed_ms(total_start);
     // render_ms includes every CUDA sampling, reconstruction and tonemapping pass.
     // Frame wall time excludes manifest/snapshot parsing and persistent device setup.
-    if(frame==0) std::cout << "backend,stage,width,height,spp,time,base_seed,render_ms,d2h_wall_ms,ppm_wall_ms,total_wall_ms,frame,prepare_ms,cache_ms,upload_ms\n";
+    if(frame==0) std::cout << "backend,stage,width,height,spp,time,base_seed,render_ms,d2h_wall_ms,ppm_wall_ms,total_wall_ms,frame,prepare_ms,cache_ms,upload_ms,far_rail_filter,far_rail_filter_ms\n";
     std::cout
               << backend << ',' << stage << ',' << w << ',' << h << ',' << spp << ',' << std::setprecision(9)
               << time << ',' << sample_seed << ',' << std::fixed << std::setprecision(3) << render_ms << ','
-              << d2h_ms << ',' << io_ms << ',' << total_ms << ',' << frame << ',' << prepare_ms << ',' << cache_ms << ',' << upload_ms << '\n';
+              << d2h_ms << ',' << io_ms << ',' << total_ms << ',' << frame << ',' << prepare_ms << ',' << cache_ms << ',' << upload_ms
+              << ',' << int(sampling.far_rail_filter) << ',' << far_filter_ms << '\n';
     }
 #ifdef __CUDACC__
     CUDA_CHECK(cudaEventDestroy(end));
@@ -645,6 +1084,7 @@ int main(int argc, char** argv) try {
     CUDA_CHECK(cudaFree(device_balls));
     if(device_trees) CUDA_CHECK(cudaFree(device_trees));
     if(device_cache) CUDA_CHECK(cudaFree(device_cache));
+    if(device_preview_mask) CUDA_CHECK(cudaFree(device_preview_mask));
     if(anchor_spp) {
         CUDA_CHECK(cudaEventDestroy(felt_end));
         CUDA_CHECK(cudaFree(coarse));

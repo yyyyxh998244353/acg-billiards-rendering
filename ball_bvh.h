@@ -5,14 +5,45 @@
 // upload the tree alongside the matching Balls snapshot. No host pointers.
 struct BallBVH {
     static constexpr int slot_count=16, node_count=2*slot_count-1;
-    Box box[node_count]; // preorder; the root also serves as the broad phase
+#ifdef ACG_PACKED_ROOM
+    PackedNode box[node_count];
+    bool packed_safe;
+#else
+    Box box[node_count];
+#endif
     int8_t tag[node_count]; // leaf: original slot; internal: negated subtree end (exclusive)
 };
 
 namespace ball_bvh_detail {
+#ifdef ACG_PACKED_ROOM
+inline PackedNode store_box(Box b) {
+    return {{b.a.x,b.a.y,b.a.z,0.f},{b.b.x,b.b.y,b.b.z,0.f}};
+}
+
+inline Box load_box(const PackedNode& b) {
+    return {{b.lower[0],b.lower[1],b.lower[2]},{b.upper[0],b.upper[1],b.upper[2]}};
+}
+
+#else
+ACG_HD inline Box store_box(Box b) { return b; }
+ACG_HD inline Box load_box(const Box& b) { return b; }
+#endif
+
 inline Box bounds(Vec c) {
     const Vec pad=grey(radius+eps);
     return {c-pad,c+pad};
+}
+
+inline void store_leaf(BallBVH& tree,int node,Vec center) {
+    const Box box=bounds(center);
+    tree.box[node]=store_box(box);
+#ifdef ACG_PACKED_ROOM
+    // Ordered unions can hide a NaN in a descendant. Check each leaf so
+    // packed_full_ray also guarantees finite products at internal nodes.
+    tree.packed_safe=tree.packed_safe &&
+        box.a.x>=-0x1p59f && box.a.y>=-0x1p59f && box.a.z>=-0x1p59f &&
+        box.b.x<= 0x1p59f && box.b.y<= 0x1p59f && box.b.z<= 0x1p59f;
+#endif
 }
 
 // Split the longest centroid extent at the median. Sorting the tiny index
@@ -20,7 +51,7 @@ inline Box bounds(Vec c) {
 inline void build_range(BallBVH &tree,const Balls &balls,int node,uint8_t *slots,int count) {
     if(count==1) {
         tree.tag[node]=int8_t(slots[0]);
-        tree.box[node]=bounds(balls.c[slots[0]]);
+        store_leaf(tree,node,balls.c[slots[0]]);
         return;
     }
     Vec c=balls.c[slots[0]];
@@ -44,44 +75,55 @@ inline void build_range(BallBVH &tree,const Balls &balls,int node,uint8_t *slots
     tree.tag[node]=int8_t(-(node+2*count-1));
     build_range(tree,balls,left,slots,half);
     build_range(tree,balls,right,slots+half,count-half);
-    tree.box[node]=unite(tree.box[left],tree.box[right]);
+    tree.box[node]=store_box(unite(load_box(tree.box[left]),load_box(tree.box[right])));
 }
 } // namespace ball_bvh_detail
 
 inline void build_ball_bvh(BallBVH &tree,const Balls &balls) {
     uint8_t slots[BallBVH::slot_count];
     for(int i=0;i<BallBVH::slot_count;++i) slots[i]=uint8_t(i);
+#ifdef ACG_PACKED_ROOM
+    tree.packed_safe=true;
+#endif
     ball_bvh_detail::build_range(tree,balls,0,slots,BallBVH::slot_count);
 }
 
 // Requires a previously built tree. Reverse preorder visits both children
 // before their parent, so arbitrary ball motion needs no sort or scratch.
 inline void refit_ball_bvh(BallBVH &tree,const Balls &balls) {
+#ifdef ACG_PACKED_ROOM
+    tree.packed_safe=true;
+#endif
     for(int i=BallBVH::node_count-1;i>=0;--i) {
         int tag=tree.tag[i];
-        if(tag>=0) tree.box[i]=ball_bvh_detail::bounds(balls.c[tag]);
+        if(tag>=0) ball_bvh_detail::store_leaf(tree,i,balls.c[tag]);
         else {
             int left=i+1;
             int right=tree.tag[left]<0?-tree.tag[left]:left+1;
-            tree.box[i]=unite(tree.box[left],tree.box[right]);
+            using namespace ball_bvh_detail;
+            tree.box[i]=store_box(unite(load_box(tree.box[left]),load_box(tree.box[right])));
         }
     }
 }
 
-// inv=invdir(r.d); r.d is unit length as required by sphere_t. Return true
-// only for a ball strictly inside (t0, h.t); leave all of h alone on miss.
-template<bool NeedNormal=true>
-ACG_HD inline bool intersect_ball_bvh(const BallBVH &tree,const Balls &balls,Ray r,Vec inv,
-                                      int stage,float t0,Hit &h) {
+namespace ball_bvh_detail {
+template<bool NeedNormal,class Slabs>
+ACG_HD inline bool intersect(const BallBVH &tree,const Balls &balls,Ray r,int stage,float t0,Hit &h,
+                             const Slabs& overlaps_node) {
     const float limit=h.t;
+    static_assert(BallBVH::slot_count>1,"The ball BVH root must be internal");
+#ifdef ACG_COUNT_TRAVERSAL
+    ++ball_counters.boxes;
+#endif
+    if(!overlaps_node(tree.box[0],limit)) return false;
     float best=limit;
     int slot=BallBVH::slot_count;
-    for(int i=0;i<BallBVH::node_count;) {
+    for(int i=1;i<BallBVH::node_count;) {
         int tag=tree.tag[i];
 #ifdef ACG_COUNT_TRAVERSAL
         ++ball_counters.boxes;
 #endif
-        if(!overlaps(tree.box[i],r,inv,t0,best)) { i=tag<0?-tag:i+1; continue; }
+        if(!overlaps_node(tree.box[i],best)) { i=tag<0?-tag:i+1; continue; }
         if(tag>=0) {
 #ifdef ACG_COUNT_TRAVERSAL
             ++ball_counters.spheres;
@@ -97,6 +139,30 @@ ACG_HD inline bool intersect_ball_bvh(const BallBVH &tree,const Balls &balls,Ray
     if(slot==BallBVH::slot_count) return false;
     record(h,best,NeedNormal?unit((r.o-balls.c[slot])+r.d*best):Vec{},Ball,slot);
     return true;
+}
+} // namespace ball_bvh_detail
+
+// inv=invdir(r.d); r.d is unit length as required by sphere_t. Return true
+// only for a ball strictly inside (t0, h.t); leave all of h alone on miss.
+template<bool NeedNormal=true>
+ACG_HD inline bool intersect_ball_bvh(const BallBVH &tree,const Balls &balls,Ray r,Vec inv,
+                                      int stage,float t0,Hit &h
+#ifdef ACG_PACKED_ROOM
+                                      ,const PackedSlabs* shared=nullptr
+#endif
+                                      ) {
+#ifdef ACG_PACKED_ROOM
+    if(tree.packed_safe) {
+        if(shared)
+            return ball_bvh_detail::intersect<NeedNormal>(tree,balls,r,stage,t0,h,*shared);
+        if(packed_full_ray(r.o,inv) && !isnan(t0) && !isnan(h.t))
+            return ball_bvh_detail::intersect<NeedNormal>(tree,balls,r,stage,t0,h,PackedSlabs{r.o,inv,t0});
+    }
+#endif
+    return ball_bvh_detail::intersect<NeedNormal>(tree,balls,r,stage,t0,h,
+        [&](const auto& bounds,float best) {
+            return overlaps(ball_bvh_detail::load_box(bounds),r,inv,t0,best);
+        });
 }
 
 #endif // ACG_BALL_BVH_H_INCLUDED

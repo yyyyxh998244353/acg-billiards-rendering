@@ -36,6 +36,30 @@ static constexpr PrimaryDirections primary_host=make_primary_directions();
 static __device__ __constant__ PrimaryDirections primary_device=make_primary_directions();
 #endif
 
+#ifdef ACG_SOBOL_PREFIX
+constexpr unsigned primary_prefix_bits=8;
+constexpr unsigned primary_prefix_size=1u<<primary_prefix_bits;
+constexpr unsigned primary_prefix_shift=32-primary_prefix_bits;
+// The first eight direction numbers have no bits below the high byte.
+struct PrimaryPrefix { uint8_t values[PrimaryDimensions][primary_prefix_size]; };
+constexpr PrimaryPrefix make_primary_prefix() {
+    PrimaryPrefix prefix{};
+    for(int dim=0;dim<PrimaryDimensions;++dim) {
+        for(unsigned sample=1;sample<primary_prefix_size;++sample) {
+            unsigned bit=0;
+            for(unsigned n=sample;(n&1u)==0;n>>=1) ++bit;
+            const auto direction=uint8_t(primary_host.values[dim][bit]>>primary_prefix_shift);
+            prefix.values[dim][sample]=prefix.values[dim][sample-1]^direction;
+        }
+    }
+    return prefix;
+}
+static constexpr PrimaryPrefix primary_prefix_host=make_primary_prefix();
+#if defined(__CUDACC__) || defined(__CUDA__)
+static __device__ __constant__ PrimaryPrefix primary_prefix_device=make_primary_prefix();
+#endif
+#endif
+
 ACG_HD inline float primary_sobol(FirstSample first,PrimaryDimension dimension) {
 #if defined(__CUDA_ARCH__)
     const uint32_t* directions=primary_device.values[dimension];
@@ -44,6 +68,24 @@ ACG_HD inline float primary_sobol(FirstSample first,PrimaryDimension dimension) 
 #endif
     uint32_t index=first.sample^(first.sample>>1);
     uint32_t word=hash32(first.key^(0x9e3779b9u*(uint32_t(dimension)+1)));
+#ifdef ACG_SOBOL_PREFIX
+#if defined(__CUDA_ARCH__)
+    const auto& prefix=primary_prefix_device.values[dimension];
+#else
+    const auto& prefix=primary_prefix_host.values[dimension];
+#endif
+    if(first.sample<primary_prefix_size) {
+        word^=uint32_t(prefix[first.sample])<<primary_prefix_shift;
+        return float(word>>8)*0x1p-24f;
+    }
+    // An odd block sets the top bit of the low Gray word. Looking up the
+    // reflected sample complements that bit and preserves all the others.
+    constexpr uint32_t low_mask=primary_prefix_size-1;
+    uint32_t low=first.sample&low_mask;
+    if(first.sample&primary_prefix_size) low^=low_mask;
+    word^=uint32_t(prefix[low])<<primary_prefix_shift;
+    index&=~low_mask;
+#endif
     while(index) {
 #if defined(__CUDA_ARCH__)
         const int bit=__ffs(static_cast<int>(index))-1;
