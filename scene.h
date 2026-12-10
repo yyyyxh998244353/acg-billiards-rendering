@@ -4062,10 +4062,12 @@ struct PathControl {
     int8_t glass_split=0;   // 0=stochastic Fresnel, 1=depth==0 split, 2=+depth==1 exit split, 3=+skip depth>=3 RR on delta glass bounces.
     int8_t area_stratify=0; // 0=baseline, 1=unbiased symmetry-adaptive antithetic 2x1 area-light pairing.
     int8_t flux_nee=0;      // 0=fixed p_area/p_pt, 1=unbiased flux-proportional light selection on inee=2/pnee=2.
-    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0)
+    int8_t unocc_area_spp=0; // 0=baseline, 2=2x1 antithetic / 4=2x2 multi-jittered zero-shadow-ray area samples on certified unoccluded Felt.
+    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0,int uas=0)
         : rr_start(static_cast<int8_t>(rr)), indirect_nee(static_cast<int8_t>(inee)),
           primary_nee(static_cast<int8_t>(pnee)), glass_split(static_cast<int8_t>(gs)),
-          area_stratify(static_cast<int8_t>(astr)), flux_nee(static_cast<int8_t>(fnee)) {}
+          area_stratify(static_cast<int8_t>(astr)), flux_nee(static_cast<int8_t>(fnee)),
+          unocc_area_spp(static_cast<int8_t>(uas)) {}
 };
 static_assert(sizeof(PathControl)<=8,"PathControl must fit in a single 64-bit register");
 
@@ -4396,11 +4398,75 @@ ACG_HD ACG_NOINLINE inline Vec lighting_indirect_nee_sp(
     return out_ind;
 }
 
+// Unbiased zero-shadow-ray stratified area-light evaluation on certified unoccluded Felt
+// (vis=1.f guaranteed by PenumbraHint). Supports n_area==2 (2x1 symmetry-adaptive antithetic
+// pairing) and n_area==4 (2x2 + 4x1 + 1x4 antithetic multi-jittered quadrants).
+// Updates *out_nee_scale = float(n_area) so BSDF->Lamp MIS weights sum identically to 1.
+ACG_HD ACG_NOINLINE inline Vec eval_unocc_area_sp(
+    const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls& balls,int stage,
+    Rng& rng,bool compete,FirstSample first,float* out_nee_scale,int unocc_area_spp) {
+    const int n_area=(unocc_area_spp>=4)?4:2;
+    const float nee_scale=float(n_area);
+    if(out_nee_scale) *out_nee_scale=nee_scale;
+    const bool r2=first.sample!=~0u;
+    uint32_t u24, v24;
+    if(r2) {
+        rng.advance_pair();
+        if(first.sobol) {
+            u24=static_cast<uint32_t>(primary_sobol(first,EmitterX)*0x1p24f)&0xffffffu;
+            v24=static_cast<uint32_t>(primary_sobol(first,EmitterZ)*0x1p24f)&0xffffffu;
+        } else {
+            const uint32_t bu=first.stbn?stbn_shift_u32(first,EmitterX):hash32(first.key^0xa4aba1c3u);
+            const uint32_t bv=first.stbn?stbn_shift_u32(first,EmitterZ):hash32(first.key^0x392fe91bu);
+            u24=(bu+0xc13fa9a9u*first.sample)>>8;
+            v24=(bv+0x91e10da5u*first.sample)>>8;
+        }
+    } else {
+        u24=static_cast<uint32_t>(rng.next()*0x1p24f)&0xffffffu;
+        v24=static_cast<uint32_t>(rng.next()*0x1p24f)&0xffffffu;
+    }
+    auto eval_one=[&](uint32_t ui,uint32_t vi) -> Vec {
+        const float uu=float(ui)*0x1p-24f;
+        const float vv=float(vi)*0x1p-24f;
+        const Vec q={(2.f*uu-1.f)*light_hx,light_y,light_z+(2.f*vv-1.f)*light_hz};
+#if !defined(ACG_NO_FAST_HOTPATH)
+        return direct_sample_sp_area_vis1<FeltPass::Full>(sp,q,m,view,compete,nee_scale);
+#else
+        return direct_sample_typed<FeltPass::Full,true>(sp.p,sp.n,sp.wo,sp.origin,q,emission(),m,view,balls,stage,
+                                                        1.f,compete,sp.geometric,nullptr,1,nee_scale);
+#endif
+    };
+    if(n_area==2) {
+        const uint32_t j23=u24>>1;
+        const float h_scale=.30f*(light_y-sp.p.y);
+        const bool anti_x=fabsf(sp.p.x+h_scale*sp.n.x)>.58f*light_hx;
+        const bool anti_z=fabsf((sp.p.z-light_z)+h_scale*sp.n.z)>.53f*light_hz;
+        const uint32_t u0=j23;
+        const uint32_t u1=(1u<<23)|(anti_x?(0x7fffffu-j23):j23);
+        const uint32_t v0=v24;
+        const uint32_t v1=anti_z?(0xffffffu-v24):(v24^0x800000u);
+        return eval_one(u0,v0)+eval_one(u1,v1);
+    }
+    // n_area == 4: 2x2 quadrants + 4x1 X + 1x4 Z antithetic multi-jittered stratification.
+    const uint32_t fx0=(u24>>23)&1u, fx1=(u24>>22)&1u, jx_a=u24&0x3fffffu, jx_b=0x3fffffu-jx_a;
+    const uint32_t fz0=(v24>>23)&1u, fz1=(v24>>22)&1u, jz_a=v24&0x3fffffu, jz_b=0x3fffffu-jz_a;
+    const uint32_t ux_l0=(fx0<<22)|(fx0?jx_b:jx_a);
+    const uint32_t ux_l1=((fx0^1u)<<22)|(fx0?jx_a:jx_b);
+    const uint32_t ux_r0=(1u<<23)|(fx1<<22)|(fx1?jx_b:jx_a);
+    const uint32_t ux_r1=(1u<<23)|((fx1^1u)<<22)|(fx1?jx_a:jx_b);
+    const uint32_t vz_b0=(fz0<<22)|(fz0?jz_b:jz_a);
+    const uint32_t vz_b1=((fz0^1u)<<22)|(fz0?jz_a:jz_b);
+    const uint32_t vz_t0=(1u<<23)|(fz1<<22)|(fz1?jz_b:jz_a);
+    const uint32_t vz_t1=(1u<<23)|((fz1^1u)<<22)|(fz1?jz_a:jz_b);
+    return (eval_one(ux_l0,vz_b0)+eval_one(ux_r0,vz_b1))+
+           (eval_one(ux_l1,vz_t0)+eval_one(ux_r1,vz_t1));
+}
+
 ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
     const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls &balls,int stage,
     Rng &rng,const Hit& hit,bool analytic,float cached,bool compete,
     FirstSample first,const PenumbraHint& penumbra,const TemporalShadowAccess& temporal,
-    float* out_nee_scale,int primary_nee,int area_stratify=0,int flux_nee=0) {
+    float* out_nee_scale,int primary_nee,int area_stratify=0,int flux_nee=0,int unocc_area_spp=0) {
     const Vec p=sp.p, n=sp.n, geometric=sp.geometric, origin=sp.origin;
     constexpr Vec I={.36f,.326f,.304f};
     if(out_nee_scale) *out_nee_scale=1.f;
@@ -4488,6 +4554,8 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
                 eligible=soft_eligible_relief(stage,hit,p,geometric,n,balls.c);
             }
         }
+        if(ACG_UNLIKELY(certified_unoccluded && unocc_area_spp>=2))
+            return out+eval_unocc_area_sp(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
         const bool r2=first.sample!=~0u;
         float u,v;
         if(r2) {
@@ -4542,7 +4610,8 @@ template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls &balls,int stage,
                               Rng &rng,const Hit& hit,bool analytic,float cached,bool compete,
                               FirstSample first={},const PenumbraHint& penumbra={},const TemporalShadowAccess& temporal={},
-                              int indirect_nee=0,float* out_nee_scale=nullptr,int area_stratify=0,int flux_nee=0) {
+                              int indirect_nee=0,float* out_nee_scale=nullptr,int area_stratify=0,int flux_nee=0,
+                              int unocc_area_spp=0) {
     // Stage 2 uses a large key over the table and a weak fill. Stage 0/1
     // retain the unmodified point-light diagnostic.
     const Vec p=sp.p, n=sp.n, wo=sp.wo, geometric=sp.geometric, origin=sp.origin;
@@ -4604,6 +4673,8 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
                     eligible=soft_eligible_relief(stage,hit,p,geometric,n,balls.c);
                 }
             }
+            if(ACG_UNLIKELY(certified_unoccluded && unocc_area_spp>=4))
+                return out+eval_unocc_area_sp(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
         }
         const bool r2=first.sample!=~0u;
         const Vec stratum=first.sobol?Vec{primary_sobol(first,EmitterX),0,primary_sobol(first,EmitterZ)}:
@@ -4690,15 +4761,17 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& 
                            Rng &rng,const Hit& hit,Vec geometric,Vec origin,bool analytic,float cached,bool compete,
                            FirstSample first={},const PenumbraHint& penumbra={},const TemporalShadowAccess& temporal={},
                            int indirect_nee=0,float* out_nee_scale=nullptr,int primary_nee=0,
-                           int area_stratify=0,int flux_nee=0) {
+                           int area_stratify=0,int flux_nee=0,int unocc_area_spp=0) {
     const ShadePoint sp{p,n,wo,geometric,origin};
     if constexpr (Pass==FeltPass::Full) {
         if(primary_nee>0 && stage==2)
             return lighting_primary_nee_sp(sp,m,view,balls,stage,rng,hit,analytic,cached,compete,
-                                           first,penumbra,temporal,out_nee_scale,primary_nee,area_stratify,flux_nee);
+                                           first,penumbra,temporal,out_nee_scale,primary_nee,area_stratify,flux_nee,
+                                           unocc_area_spp);
     }
     return lighting_sp<Pass>(sp,m,view,balls,stage,rng,hit,analytic,cached,compete,
-                             first,penumbra,temporal,indirect_nee,out_nee_scale,area_stratify,flux_nee);
+                             first,penumbra,temporal,indirect_nee,out_nee_scale,area_stratify,flux_nee,
+                             unocc_area_spp);
 }
 struct GlassInterface {
     float eta, incident_cosine, transmitted_cosine, reflectance;
@@ -5259,12 +5332,12 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         out=lighting_primary_nee_sp(sp,m,view,balls,stage,rng,hit,
                                     analytic,vis,continue_path,first,
                                     penumbra,temporal,&next_area_scale,control.primary_nee,
-                                    control.area_stratify,control.flux_nee);
+                                    control.area_stratify,control.flux_nee,control.unocc_area_spp);
     } else {
         out=lighting_sp(sp,m,view,balls,stage,rng,hit,
                         analytic,vis,continue_path,first,
                         penumbra,temporal,0,&next_area_scale,
-                        control.area_stratify,0);
+                        control.area_stratify,0,control.unocc_area_spp);
     }
     if(!continue_path) return out;
     float beta_scale=1.f;
@@ -5458,14 +5531,15 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                 out=out+beta*lighting_primary_nee_sp(sp,m,view,balls,stage,rng,hit,
                                                      analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
                                                      penumbra,temporal,&next_area_scale,control.primary_nee,
-                                                     control.area_stratify,control.flux_nee);
+                                                     control.area_stratify,control.flux_nee,control.unocc_area_spp);
             } else {
                 out=out+beta*lighting_sp(sp,m,view,balls,stage,rng,hit,
                                          analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
                                          depth==0?penumbra:secondary_penumbra,
                                          depth==0?temporal:empty_temporal,
                                          depth>0?control.indirect_nee:0,&next_area_scale,
-                                         control.area_stratify,depth>0?control.flux_nee:0);
+                                         control.area_stratify,depth>0?control.flux_nee:0,
+                                         depth==0?control.unocc_area_spp:0);
             }
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
@@ -5536,12 +5610,12 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
         out=lighting_primary_nee_sp(sp,m,view,balls,2,rng,hit,
                                     analytic,vis,continue_path,first,
                                     penumbra,temporal,&next_area_scale,control.primary_nee,
-                                    control.area_stratify,control.flux_nee);
+                                    control.area_stratify,control.flux_nee,control.unocc_area_spp);
     } else {
         out=lighting_sp(sp,m,view,balls,2,rng,hit,
                         analytic,vis,continue_path,first,
                         penumbra,temporal,0,&next_area_scale,
-                        control.area_stratify,0);
+                        control.area_stratify,0,control.unocc_area_spp);
     }
     if(!continue_path) return out;
     float beta_scale=1.f;

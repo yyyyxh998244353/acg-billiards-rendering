@@ -7540,6 +7540,503 @@ int main() {
 #endif
     }
     std::puts("Wave-3B Timber top-strip, clear-slate cross, table-cap/cross/balls leaf cull, and area_vis1 oracle passed.");
+    // --- Wave-3 Track W3-D: Zero-shadow-ray unoccluded area-light stratification (ACG_UNOCC_AREA_SPP=0|2|4)
+    //     and per-surface adaptive SVGF a-trous level bypass (ACG_SVGF_ADAPTIVE_LEVELS=0|1|2) ---
+    {
+        static_assert(sizeof(PathControl) <= 8, "PathControl must stay <= 8 bytes (single 64-bit register)");
+        static_assert(std::is_trivially_copyable<PathControl>::value, "PathControl must stay trivially copyable");
+        {
+            const PathControl def_pc{};
+            const PathControl u2_pc{0, 2, 2, 3, 1, 1, 2};
+            const PathControl u4_pc{0, 2, 2, 3, 1, 1, 4};
+            if (def_pc.unocc_area_spp != 0 || u2_pc.unocc_area_spp != 2 || u4_pc.unocc_area_spp != 4) {
+                std::fputs("W3-D PathControl unocc_area_spp constructor check failed.\n", stderr);
+                return 1;
+            }
+        }
+
+        // Build clean unoccluded felt scene (balls parked far from both felt probes).
+        Balls b_w3d{};
+        float pos_w3d[32]{};
+        for (int i = 0; i < 16; ++i) {
+            pos_w3d[2 * i + 0] = -1.10f + 0.065f * float(i % 4);
+            pos_w3d[2 * i + 1] = -0.52f + 0.065f * float(i / 4);
+        }
+        place_balls(b_w3d, 0.f, pos_w3d);
+        const float fp_w3d = camera_pixel_width(1280, 720);
+        const Vec pt_center = {0.05f, 0.f, -0.35f}; // Directly under overhead lamp -> high BSDF->Lamp MIS!
+        const Vec pt_corner = {1.12f, 0.f,  0.52f}; // Far corner -> triggers anti_x & anti_z + fill light!
+        const Ray r_center = camera_guide({pt_center.x, 0.f, camera_screen_z(pt_center)}, 2);
+        const Ray r_corner = camera_guide({pt_corner.x, 0.f, camera_screen_z(pt_corner)}, 2);
+
+        // Certified unoccluded PenumbraHint covering each probe (verified by visibility_to_light on all 4 lamp corners).
+        auto make_unocc_hint = [&](Vec pt, AnalyticMode am) -> PenumbraHint {
+            PenumbraHint ph{};
+            ph.mode = am;
+            ph.certified_cell = true;
+            ph.blocker_mask = 0u;
+            ph.contact_mask = 0u;
+            ph.rx0 = pt.x - 0.05f; ph.rx1 = pt.x + 0.05f;
+            ph.rz0 = pt.z - 0.05f; ph.rz1 = pt.z + 0.05f;
+            return ph;
+        };
+        for (Vec pt : {pt_center, pt_corner}) {
+            const Vec org = {pt.x, eps, pt.z};
+            for (int sx : {-1, 1}) {
+                for (int sz : {-1, 1}) {
+                    const Vec q = {sx * light_hx, light_y, light_z + sz * light_hz};
+                    if (visibility_to_light(org, q, b_w3d, 2) < 1.f) {
+                        std::fputs("W3-D probe expected unoccluded.\n", stderr);
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        // (1) Bit-exact 0-flag parity for unocc_area_spp == 0 across NEE & AnalyticMode combinations.
+        for (int pnee : {0, 1, 2}) {
+            for (int fnee : {0, 1}) {
+                for (AnalyticMode am : {AnalyticMode::Off, AnalyticMode::Hybrid, AnalyticMode::Penumbra, AnalyticMode::All}) {
+                    const PenumbraHint ph = make_unocc_hint(pt_center, am);
+                    for (int s = 0; s < 8; ++s) {
+                        Rng r0{hash32(0x12345678u ^ uint32_t(pnee * 97 + fnee * 31 + int(am) * 11 + s))}, r1 = r0;
+                        const FirstSample fs{uint32_t(s), 0x9e3779b9u ^ uint32_t(s * 13), false, 1, 320, 180, uint16_t(s)};
+                        const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(
+                            r_center, b_w3d, 2, 0.f, r0, am != AnalyticMode::Off, -1.f, {}, fp_w3d, fs, ph, {},
+                            PathControl{0, 2, pnee, 0, 1, fnee});
+                        const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(
+                            r_center, b_w3d, 2, 0.f, r1, am != AnalyticMode::Off, -1.f, {}, fp_w3d, fs, ph, {},
+                            PathControl{0, 2, pnee, 0, 1, fnee, 0});
+                        if (std::memcmp(&c0, &c1, sizeof(Vec)) != 0 || r0.s != r1.s) {
+                            std::fprintf(stderr, "W3-D 0-flag parity failed pnee=%d fnee=%d am=%d s=%d\n", pnee, fnee, int(am), s);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // (2) Exact *out_nee_scale MIS contract on certified unoccluded vs non-certified / Penumbra / All cells.
+        {
+            Hit h{};
+            intersect_primary(r_center, b_w3d, 2, eps, far_t, h);
+            const Vec p = r_center.o + r_center.d * h.t, wo = -r_center.d;
+            const Vec geom = {0, 1, 0};
+            const Material m = material(h, p, b_w3d, 0.f, 2, fp_w3d, 0.f);
+            const Vec n = surface_relief_enabled ? relief_normal(geom, wo, m.gradient, true) : geom;
+            const BrdfView vw = prepare_brdf_view(m, n, wo);
+            const ShadePoint sp{p, n, wo, geom, p + geom * eps};
+            const PenumbraHint ph_hyb = make_unocc_hint(pt_center, AnalyticMode::Hybrid);
+            const PenumbraHint ph_pen = make_unocc_hint(pt_center, AnalyticMode::Penumbra);
+            const PenumbraHint ph_blk = [&]() { auto x = ph_hyb; x.blocker_mask = 1u; return x; }();
+            const FirstSample fs{0u, 0xabcdef01u, false, 1, 640, 360, 5};
+            for (int uas : {0, 2, 4}) {
+                float sc = -1.f;
+                Rng rng{0x11112222u};
+                (void)lighting_primary_nee_sp(sp, m, vw, b_w3d, 2, rng, h, true, -1.f, true, fs, ph_hyb, {}, &sc, 2, 1, 1, uas);
+                const float exp_sc = (uas >= 4) ? 4.f : ((uas >= 2) ? 2.f : 1.f);
+                if (sc != exp_sc) {
+                    std::fprintf(stderr, "W3-D out_nee_scale mismatch in lighting_primary_nee_sp uas=%d: got=%.1f exp=%.1f\n", uas, sc, exp_sc);
+                    return 1;
+                }
+                float sc_sp = -1.f;
+                Rng rng2{0x11112222u};
+                (void)lighting_sp<FeltPass::Full>(sp, m, vw, b_w3d, 2, rng2, h, true, -1.f, true, fs, ph_hyb, {}, 0, &sc_sp, 1, 0, uas);
+                const float exp_sp = (uas >= 4) ? 4.f : float(area_samples);
+                if (sc_sp != exp_sp) {
+                    std::fprintf(stderr, "W3-D out_nee_scale mismatch in lighting_sp uas=%d: got=%.1f exp=%.1f\n", uas, sc_sp, exp_sp);
+                    return 1;
+                }
+                // Non-unoccluded / AnalyticMode::Penumbra must NOT trigger unocc_area_spp.
+                float sc_pen = -1.f, sc_blk = -1.f;
+                Rng r_p{0x33334444u}, r_b{0x55556666u};
+                (void)lighting_primary_nee_sp(sp, m, vw, b_w3d, 2, r_p, h, true, -1.f, true, fs, ph_pen, {}, &sc_pen, 2, 1, 1, uas);
+                (void)lighting_primary_nee_sp(sp, m, vw, b_w3d, 2, r_b, h, true, -1.f, true, fs, ph_blk, {}, &sc_blk, 2, 1, 1, uas);
+                if (sc_pen != 1.f || sc_blk != 1.f) {
+                    std::fprintf(stderr, "W3-D non-unoccluded cell mutated out_nee_scale: pen=%.1f blk=%.1f\n", sc_pen, sc_blk);
+                    return 1;
+                }
+            }
+        }
+
+        // (3) 16,384-sample MC unbiasedness (<= 4.5 sigma) against baseline PathControl{3,0,0,0,0,0,0}
+        //     for BOTH unocc_area_spp=2 and unocc_area_spp=4 (including BSDF->Lamp MIS, R2/STBN/Sobol/random_light,
+        //     and primary_nee=0 with unocc_area_spp=4), plus direct-lighting variance reduction check!
+        {
+            constexpr int N_w3d = 16384;
+            const struct { const Ray* r; Vec pt; const char* name; } probes[] = {
+                {&r_center, pt_center, "felt_center"},
+                {&r_corner, pt_corner, "felt_corner"},
+            };
+            const struct { int pnee; int uas; int smode; const char* tag; } configs[] = {
+                {2, 2, 0, "pnee2_uas2_R2"},
+                {2, 2, 1, "pnee2_uas2_STBN"},
+                {2, 2, 2, "pnee2_uas2_Sobol"},
+                {2, 2, 3, "pnee2_uas2_Rand"},
+                {2, 4, 0, "pnee2_uas4_R2"},
+                {2, 4, 1, "pnee2_uas4_STBN"},
+                {2, 4, 2, "pnee2_uas4_Sobol"},
+                {2, 4, 3, "pnee2_uas4_Rand"},
+                {0, 4, 1, "pnee0_uas4_STBN"},
+            };
+            for (const auto& pr : probes) {
+                const PenumbraHint ph_ref = make_unocc_hint(pr.pt, AnalyticMode::Off);
+                const PenumbraHint ph_hyb = make_unocc_hint(pr.pt, AnalyticMode::Hybrid);
+                for (const auto& cf : configs) {
+                    const PathControl pc_ref{3, 0, 0, 0, 0, 0, 0};
+                    const PathControl pc_tst{cf.pnee ? 0 : 3, cf.pnee ? 2 : 0, cf.pnee, 0, 1, cf.pnee ? 1 : 0, cf.uas};
+                    double s0[3]{}, q0[3]{}, s1[3]{}, q1[3]{};
+                    for (int i = 0; i < N_w3d; ++i) {
+                        Rng r0{hash32(0x1a2b3c4du ^ uint32_t(i * 17 + cf.uas * 131 + cf.smode * 29))};
+                        Rng r1{hash32(0x5e6f7a8bu ^ uint32_t(i * 19 + cf.uas * 137 + cf.smode * 31))};
+                        FirstSample fs{};
+                        if (cf.smode == 0) fs = {uint32_t(i & 7), hash32(0x71717171u ^ uint32_t(i >> 3)), false, 0};
+                        else if (cf.smode == 1) fs = {uint32_t(i & 3), 0x51a7c3d9u, false, 1, uint16_t(100 + (i & 31)), uint16_t(200 + ((i >> 5) & 31)), uint16_t(i >> 2)};
+                        else if (cf.smode == 2) fs = {uint32_t(i & 7), hash32(0x91919191u ^ uint32_t(i >> 3)), true, 0};
+                        else fs = {~0u, 0u, false, 0};
+                        const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(*pr.r, b_w3d, 2, 0.f, r0, false, -1.f, {}, fp_w3d, fs, ph_ref, {}, pc_ref);
+                        const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(*pr.r, b_w3d, 2, 0.f, r1, true,  -1.f, {}, fp_w3d, fs, ph_hyb, {}, pc_tst);
+                        if (!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                            c1.x < 0.f || c1.y < 0.f || c1.z < 0.f) {
+                            std::fprintf(stderr, "W3-D unocc_area_spp non-finite/negative on %s %s\n", pr.name, cf.tag);
+                            return 1;
+                        }
+                        const float a0[3] = {c0.x, c0.y, c0.z}, a1[3] = {c1.x, c1.y, c1.z};
+                        for (int ch = 0; ch < 3; ++ch) {
+                            s0[ch] += a0[ch]; q0[ch] += double(a0[ch]) * a0[ch];
+                            s1[ch] += a1[ch]; q1[ch] += double(a1[ch]) * a1[ch];
+                        }
+                    }
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double m0 = s0[ch] / N_w3d, m1 = s1[ch] / N_w3d;
+                        const double v0 = std::max(0.0, q0[ch] / N_w3d - m0 * m0);
+                        const double v1 = std::max(0.0, q1[ch] / N_w3d - m1 * m1);
+                        const double se = std::sqrt((v0 + v1) / N_w3d) + 1.e-6;
+                        if (std::fabs(m1 - m0) > 4.5 * se) {
+                            std::fprintf(stderr, "W3-D unbiasedness failed on %s %s ch=%d: base=%.6f tst=%.6f (diff=%.6f > 4.5se=%.6f)\n",
+                                         pr.name, cf.tag, ch, m0, m1, std::fabs(m1 - m0), 4.5 * se);
+                            return 1;
+                        }
+                    }
+                }
+            }
+
+            // Direct-lighting variance monotonicity check: var(uas=4) < var(uas=2) < var(uas=0) on unoccluded corner!
+            {
+                Hit h{};
+                intersect_primary(r_corner, b_w3d, 2, eps, far_t, h);
+                const Vec p = r_corner.o + r_corner.d * h.t, wo = -r_corner.d;
+                const Vec geom = {0, 1, 0};
+                const Material m = material(h, p, b_w3d, 0.f, 2, fp_w3d, 0.f);
+                const Vec n = surface_relief_enabled ? relief_normal(geom, wo, m.gradient, true) : geom;
+                const BrdfView vw = prepare_brdf_view(m, n, wo);
+                const ShadePoint sp{p, n, wo, geom, p + geom * eps};
+                const PenumbraHint ph_hyb = make_unocc_hint(pt_corner, AnalyticMode::Hybrid);
+                auto eval_var = [&](int uas) -> double {
+                    double s1 = 0.0, s2 = 0.0;
+                    constexpr int NV = 4096;
+                    for (int i = 0; i < NV; ++i) {
+                        Rng rng{hash32(0x31415926u ^ uint32_t(i * 41))};
+                        const FirstSample fs{0u, hash32(0x27182818u ^ uint32_t(i * 53)), false, 0};
+                        const Vec c = lighting_primary_nee_sp(sp, m, vw, b_w3d, 2, rng, h, true, -1.f, true, fs, ph_hyb, {}, nullptr, 1, 1, 0, uas);
+                        const double y = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+                        s1 += y; s2 += y * y;
+                    }
+                    const double mean = s1 / NV;
+                    return std::max(0.0, s2 / NV - mean * mean);
+                };
+                const double v0 = eval_var(0), v2 = eval_var(2), v4 = eval_var(4);
+                if (!(v2 < 0.25 * v0) || !(v4 < 0.35 * v2)) {
+                    std::fprintf(stderr, "W3-D unocc_area_spp variance check failed: v0=%.3e v2=%.3e v4=%.3e\n", v0, v2, v4);
+                    return 1;
+                }
+            }
+        }
+
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+        // (4) Cross-feature guard: trace_primary_felt_precomputed matches trace_felt_pass bit-for-bit with unocc_area_spp=0|2|4.
+        {
+            const float dd = -r_center.o.y / r_center.d.y;
+            const Vec hit_p = r_center.o + r_center.d * dd;
+            const float felt_fp = hi(.5f * fp_w3d, 0.f) / (-r_center.d.y);
+            const FeltSlateEval fe = eval_felt_slate(hit_p, felt_fp);
+            const PenumbraHint ph_hyb = make_unocc_hint(pt_center, AnalyticMode::Hybrid);
+            for (int pnee : {0, 1, 2}) {
+                for (int uas : {0, 2, 4}) {
+                    const PathControl pc{0, 2, pnee, 0, 1, 1, uas};
+                    for (int s = 0; s < 8; ++s) {
+                        Rng r0{hash32(0x61626364u ^ uint32_t(pnee * 101 + uas * 37 + s))}, r1 = r0;
+                        const FirstSample fs{uint32_t(s), 0x51a7c3d9u, false, 1, 400, 300, uint16_t(s)};
+                        const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(r_center, b_w3d, 2, 0.f, r0, true, -1.f, {}, fp_w3d, fs, ph_hyb, {}, pc);
+                        const Vec c1 = trace_primary_felt_precomputed(r_center, dd, fe, b_w3d, 0.f, r1, true, -1.f, fp_w3d, fs, ph_hyb, {}, pc);
+                        if (std::memcmp(&c0, &c1, sizeof(Vec)) != 0 || r0.s != r1.s) {
+                            std::fprintf(stderr, "W3-D precomputed felt parity mismatch pnee=%d uas=%d s=%d\n", pnee, uas, s);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+#endif
+
+        // (5) SVGF adaptive_levels=0|1|2 tests: 0-flag exact parity, odd dims 25x17 & 35x37 & tiny 1x1/3x2,
+        //     2D & Separable (both ring buffer and 2-pass global fallback at levels=3,step_base=3),
+        //     FP16 & FP32, kernel 3 & 5, mixed Felt(0)/Cushion(12)/Timber(2)/Floor(6)/Ball(100)/Glass(106),
+        //     wake protection, and exact Level-0/Pass-2 bypass oracle!
+        {
+            const float z16[16]{};
+            constexpr std::uint32_t kMaskL1 = (1u << 0) | (1u << 12);
+            constexpr std::uint32_t kMaskL0 = (1u << 0);
+
+            // (5a) Odd-dim 25x17 and 35x37 (h>=32 exercises dynamic strip scheduling under OpenMP)
+            const struct { int w; int h; } dims[] = {{25, 17}, {35, 37}};
+            for (const auto& dm : dims) {
+                const int sw = dm.w, sh = dm.h;
+                const size_t n = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+                std::vector<acg_svgf::GBufferPixel> gb(n);
+                std::vector<std::uint8_t> ssafe(n, 0u);
+                std::vector<std::uint8_t> dis(n, 0u);
+                for (int y = 0; y < sh; ++y) {
+                    for (int x = 0; x < sw; ++x) {
+                        const size_t i = static_cast<size_t>(y) * static_cast<size_t>(sw) + static_cast<size_t>(x);
+                        auto& g = gb[i];
+                        g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 2.0f;
+                        g.ar = 0.12f; g.ag = 0.28f; g.ab = 0.16f;
+                        g.demodulate = 1u; g.is_glass = 0u;
+                        if (y < 4) { g.mesh_id = 6; g.depth = 2.5f + 0.01f * float(x); }          // Floor (6)
+                        else if (y < 7) { g.mesh_id = 2; g.depth = 1.9f + 0.005f * float(y); }    // Timber (2)
+                        else if (y < 10) { g.mesh_id = 12; }                                      // CushionCloth (12)
+                        else if (y >= sh - 3 && x >= sw - 4) { g.mesh_id = 106; g.is_glass = 1u; g.demodulate = 0u; g.depth = 1.5f; } // Glass
+                        else if (y >= sh - 3 && x < 4) { g.mesh_id = 100; g.demodulate = 0u; g.depth = 1.5f + 0.01f * float(x); }      // Ball
+                        else { g.mesh_id = 0; }                                                   // Felt (0)
+                        if (g.mesh_id < 100 && !g.is_glass && !(x == 12 && y == 12)) ssafe[i] = 1u;
+                        if (g.mesh_id == 0 && x >= 18 && x <= 20 && y >= 11 && y <= 13) {
+                            ssafe[i] = 0u;
+                            dis[i] = acg_svgf::kDisWakeArea | acg_svgf::kDisDarken;
+                        }
+                    }
+                }
+
+                for (int use_fp16 : {0, 1}) {
+                    for (int sep : {0, 1}) {
+                        for (int ksz : {3, 5}) {
+                            // 0-flag exact parity against default Options
+                            acg_svgf::FilterState st_def, st_al0, st_al1, st_al2, st_ref_l1, st_ref_l0;
+                            st_def.reset(sw, sh); st_al0.reset(sw, sh);
+                            st_al1.reset(sw, sh); st_al2.reset(sw, sh);
+                            st_ref_l1.reset(sw, sh); st_ref_l0.reset(sw, sh);
+                            for (int f = 0; f < 16; ++f) {
+                                std::vector<float> raw(n * 3);
+                                for (int y = 0; y < sh; ++y) {
+                                    for (int x = 0; x < sw; ++x) {
+                                        const size_t i = static_cast<size_t>(y) * static_cast<size_t>(sw) + static_cast<size_t>(x);
+                                        if (f >= 12 && ssafe[i] && (((x ^ y ^ f) & 1) == 0)) {
+                                            raw[3 * i + 0] = -1.f; raw[3 * i + 1] = 0.f; raw[3 * i + 2] = 0.f;
+                                        } else {
+                                            // Alternating stripe + temporal variance so Level-0 (step=1) and Level-1 (step=3)
+                                            // both have non-zero bilateral weights, making adaptive level skipping directly observable.
+                                            const float step_v = (x & 1) ? 0.30f : 0.22f;
+                                            const float t_osc = (f & 1) ? 0.14f : 0.0f;
+                                            const float jitter = 0.03f * float(((x * 13 + y * 7 + f * 19) % 11)) / 10.f;
+                                            raw[3 * i + 0] = step_v + t_osc + jitter;
+                                            raw[3 * i + 1] = (step_v + t_osc + jitter) * 1.15f;
+                                            raw[3 * i + 2] = (step_v + t_osc + jitter) * 0.85f;
+                                        }
+                                    }
+                                }
+                                const std::uint8_t* ss_p = (f == 0) ? nullptr : ssafe.data();
+                                const std::uint8_t* dis_p = (f == 0) ? nullptr : dis.data();
+                                // Reset pixel (12, 12) on frame 15 to verify unconverged Felt stays filtered at Level 1.
+                                auto gb_f = gb;
+                                if (f == 15) gb_f[static_cast<size_t>(12) * sw + 12].mesh_id = 0;
+                                else if (f == 14) gb_f[static_cast<size_t>(12) * sw + 12].mesh_id = 100;
+
+                                std::vector<float> r_def = raw, r_al0 = raw, r_al1 = raw, r_al2 = raw, r_l1 = raw, r_l0 = raw;
+                                const acg_svgf::Options o_def{use_fp16 != 0, sep != 0, 3, ss_p, 0.05f, dis_p, true, {8, 8}};
+                                const acg_svgf::Options o_al0{use_fp16 != 0, sep != 0, 3, ss_p, 0.05f, dis_p, true, {8, 8}, nullptr, 0, false, {}, 0, kMaskL1, kMaskL0};
+                                const acg_svgf::Options o_al1{use_fp16 != 0, sep != 0, 3, ss_p, 0.05f, dis_p, true, {8, 8}, nullptr, 0, false, {}, 1, kMaskL1, kMaskL0};
+                                const acg_svgf::Options o_al2{use_fp16 != 0, sep != 0, 3, ss_p, 0.05f, dis_p, true, {8, 8}, nullptr, 0, false, {}, 2, kMaskL1, kMaskL0};
+                                st_def.process(r_def.data(), gb_f.data(), z16, z16, 2, 2, ksz, o_def);
+                                st_al0.process(r_al0.data(), gb_f.data(), z16, z16, 2, 2, ksz, o_al0);
+                                st_al1.process(r_al1.data(), gb_f.data(), z16, z16, 2, 2, ksz, o_al1);
+                                st_al2.process(r_al2.data(), gb_f.data(), z16, z16, 2, 2, ksz, o_al2);
+                                st_ref_l1.process(r_l1.data(), gb_f.data(), z16, z16, 2, 1, ksz, o_def);
+                                st_ref_l0.process(r_l0.data(), gb_f.data(), z16, z16, 2, 0, ksz, o_def);
+
+                                if (std::memcmp(r_def.data(), r_al0.data(), n * 3 * sizeof(float)) != 0) {
+                                    std::fprintf(stderr, "W3-D SVGF adaptive_levels=0 parity mismatch %dx%d fp16=%d sep=%d k=%d f=%d\n",
+                                                 sw, sh, use_fp16, sep, ksz, f);
+                                    return 1;
+                                }
+                                for (size_t k = 0; k < n * 3; ++k) {
+                                    if (!std::isfinite(r_al1[k]) || r_al1[k] < 0.f ||
+                                        !std::isfinite(r_al2[k]) || r_al2[k] < 0.f) {
+                                        std::fprintf(stderr, "W3-D SVGF adaptive_levels non-finite/negative %dx%d fp16=%d sep=%d k=%d f=%d\n",
+                                                     sw, sh, use_fp16, sep, ksz, f);
+                                        return 1;
+                                    }
+                                }
+                                if (f == 15) {
+                                    // On converged interior Felt (x=6,y=12) and Cushion (x=6,y=8):
+                                    // adaptive_levels=1 MUST match levels=1 (Level-0 only!) exactly (zero Level-1 blur)
+                                    // and differ from full L2 on the sharp x=6 step edge!
+                                    // adaptive_levels=2 on converged non-wake Felt (x=6,y=12) MUST match its exact Pass-2
+                                    // unfiltered EMA (st_al2.prev_history()[i_felt] * albedo) and differ from Level-0!
+                                    const size_t i_felt = static_cast<size_t>(12) * sw + 6;
+                                    const size_t i_cush = static_cast<size_t>(8) * sw + 6;
+                                    const size_t i_timb = static_cast<size_t>(5) * sw + 6;
+                                    const auto& hf = st_al2.prev_history()[i_felt];
+                                    const float al2_exp[3] = {
+                                        hf.r * gb_f[i_felt].ar,
+                                        hf.g * gb_f[i_felt].ag,
+                                        hf.b * gb_f[i_felt].ab
+                                    };
+                                    for (int ch = 0; ch < 3; ++ch) {
+                                        const float tol = use_fp16 ? 2.e-3f : 1.e-5f;
+                                        if (std::fabs(r_al1[3 * i_felt + ch] - r_l1[3 * i_felt + ch]) > tol) {
+                                            std::fprintf(stderr, "W3-D al1 Felt did not match L1 oracle %dx%d fp16=%d sep=%d k=%d: %.6f vs %.6f\n",
+                                                         sw, sh, use_fp16, sep, ksz, r_al1[3 * i_felt + ch], r_l1[3 * i_felt + ch]);
+                                            return 1;
+                                        }
+                                        if (std::fabs(r_al1[3 * i_cush + ch] - r_l1[3 * i_cush + ch]) > tol) {
+                                            std::fprintf(stderr, "W3-D al1 Cushion did not match L1 oracle %dx%d fp16=%d sep=%d k=%d: %.6f vs %.6f\n",
+                                                         sw, sh, use_fp16, sep, ksz, r_al1[3 * i_cush + ch], r_l1[3 * i_cush + ch]);
+                                            return 1;
+                                        }
+                                        if (std::fabs(r_al2[3 * i_felt + ch] - al2_exp[ch]) > tol) {
+                                            std::fprintf(stderr, "W3-D al2 Felt did not match Pass-2 EMA oracle %dx%d fp16=%d sep=%d k=%d: %.6f vs %.6f\n",
+                                                         sw, sh, use_fp16, sep, ksz, r_al2[3 * i_felt + ch], al2_exp[ch]);
+                                            return 1;
+                                        }
+                                        // Timber (mid=2) MUST match full L2 baseline (NOT skipped at Level 1!).
+                                        if (std::fabs(r_al1[3 * i_timb + ch] - r_def[3 * i_timb + ch]) > 1.e-5f ||
+                                            std::fabs(r_al2[3 * i_timb + ch] - r_def[3 * i_timb + ch]) > 1.e-5f) {
+                                            std::fprintf(stderr, "W3-D Timber was altered by adaptive_levels %dx%d fp16=%d sep=%d k=%d\n",
+                                                         sw, sh, use_fp16, sep, ksz);
+                                            return 1;
+                                        }
+                                    }
+                                    // Verify al1 actually skipped Level-1 blur and al2 actually skipped Level-0 blur!
+                                    if (!(std::fabs(r_al1[3 * i_felt + 1] - r_def[3 * i_felt + 1]) > 1.e-3f)) {
+                                        std::fprintf(stderr, "W3-D al1 Felt did not skip Level-1 blur %dx%d fp16=%d sep=%d k=%d (al1=%.6f def=%.6f)\n",
+                                                     sw, sh, use_fp16, sep, ksz, r_al1[3 * i_felt + 1], r_def[3 * i_felt + 1]);
+                                        return 1;
+                                    }
+                                    if (!(std::fabs(r_al2[3 * i_felt + 1] - r_l1[3 * i_felt + 1]) > 1.e-3f)) {
+                                        std::fprintf(stderr, "W3-D al2 Felt did not skip Level-0 blur %dx%d fp16=%d sep=%d k=%d (al2=%.6f l1=%.6f)\n",
+                                                     sw, sh, use_fp16, sep, ksz, r_al2[3 * i_felt + 1], r_l1[3 * i_felt + 1]);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // (5b) Edge cases: levels=3,step_base=3 (forces 2-pass global H->V fallback !use_ring where final_dst==src),
+            //      levels=1 + adaptive_levels=2 (FuseRemod && write_history on lvl==0), and tiny dims 1x1, 3x2, 5x3!
+            for (const auto& tdm : std::vector<std::pair<int, int>>{{1, 1}, {3, 2}, {5, 3}, {25, 17}}) {
+                const int tw = tdm.first, th = tdm.second;
+                const size_t tn = static_cast<size_t>(tw) * static_cast<size_t>(th);
+                std::vector<acg_svgf::GBufferPixel> tgb(tn);
+                std::vector<std::uint8_t> tss(tn, 1u);
+                for (size_t i = 0; i < tn; ++i) {
+                    tgb[i].ny = 1.f; tgb[i].depth = 2.f;
+                    tgb[i].ar = 0.2f; tgb[i].ag = 0.3f; tgb[i].ab = 0.25f;
+                    tgb[i].mesh_id = (i & 1u) ? 0 : 12;
+                    tgb[i].demodulate = 1u;
+                }
+                for (int use_fp16 : {0, 1}) {
+                    for (int lvls : {0, 1, 3}) {
+                        acg_svgf::FilterState tst;
+                        tst.reset(tw, th);
+                        for (int f = 0; f < 15; ++f) {
+                            std::vector<float> trgb(tn * 3, 0.2f + 0.01f * float(f & 3));
+                            const acg_svgf::Options topt{use_fp16 != 0, true, 3, (f ? tss.data() : nullptr), 0.05f, nullptr, false, {0, 0}, nullptr, 0, false, {}, 2, kMaskL1, kMaskL0};
+                            tst.process(trgb.data(), tgb.data(), z16, z16, 2, lvls, 3, topt);
+                            for (float v : trgb) {
+                                if (!std::isfinite(v) || v < 0.f) {
+                                    std::fprintf(stderr, "W3-D SVGF edge case failed %dx%d fp16=%d lvls=%d f=%d\n", tw, th, use_fp16, lvls, f);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // (5c) Synergy with W3-A incremental G-buffer dirty rects + process_to_rgb8 + W3-C ball_temporal:
+            //      0-byte exact parity between incremental dirty-rect updates and full-refresh under adaptive_levels=1|2,
+            //      including mid-sequence wake arrival clearing stale 0x90u skip bits on an incremental frame!
+            for (int al_mode : {1, 2}) {
+                const int sw = 27, sh = 19;
+                const size_t sn = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+                std::vector<acg_svgf::GBufferPixel> sgb_base(sn);
+                for (int y = 0; y < sh; ++y) {
+                    for (int x = 0; x < sw; ++x) {
+                        auto& g = sgb_base[static_cast<size_t>(y) * sw + x];
+                        g.ny = 1.f; g.depth = 2.5f;
+                        g.ar = 0.14f; g.ag = 0.32f; g.ab = 0.16f;
+                        g.mesh_id = (y < 6) ? int16_t(12) : int16_t(0);
+                        g.demodulate = 1u;
+                    }
+                }
+                acg_svgf::FilterState st_full, st_inc;
+                st_full.reset(sw, sh);
+                st_inc.reset(sw, sh);
+                acg_svgf::BallStampRect prev_r = {4, 6, 8, 10};
+                Rng srng{0x97531bdfu};
+                auto tm = [](const float* s, std::uint8_t* d, int n) noexcept {
+                    for (int k = 0; k < n; ++k) {
+                        const float v = std::max(0.f, std::min(1.f, s[k] / (1.f + s[k])));
+                        d[k] = static_cast<std::uint8_t>(std::lround(255.f * v));
+                    }
+                };
+                for (int f = 0; f < 16; ++f) {
+                    auto sgb = sgb_base;
+                    const int bx0 = 4 + (f >= 13 ? (f - 12) : 0);
+                    const acg_svgf::BallStampRect curr_r = {bx0, bx0 + 2, 8, 10};
+                    for (int y = curr_r.y0; y <= curr_r.y1; ++y)
+                        for (int x = curr_r.x0; x <= curr_r.x1; ++x) {
+                            auto& g = sgb[static_cast<size_t>(y) * sw + x];
+                            g.depth = 2.38f; g.ar = g.ag = g.ab = 1.f; g.mesh_id = 104; g.demodulate = 0u;
+                        }
+                    std::vector<std::uint8_t> ssafe(sn, 1u), dis(sn, 0u);
+                    for (size_t i = 0; i < sn; ++i) if (sgb[i].mesh_id >= 100) ssafe[i] = 0u;
+                    // On f>=14, inject a shadow wake outside the dirty rect to verify stale 0x90u clears cleanly!
+                    if (f >= 14) {
+                        for (int y = 12; y <= 15; ++y)
+                            for (int x = 14; x <= 20; ++x) {
+                                const size_t idx = static_cast<size_t>(y) * sw + x;
+                                ssafe[idx] = 0u;
+                                dis[idx] = acg_svgf::kDisWakeArea | acg_svgf::kDisLighten;
+                            }
+                    }
+                    acg_svgf::BallStampRect dirty[2] = {prev_r, curr_r};
+                    acg_svgf::Options o_full{true, true, 3, (f ? ssafe.data() : nullptr), 0.05f, (f ? dis.data() : nullptr), true, {8, 8}, nullptr, 0, true, {}, al_mode, kMaskL1, kMaskL0};
+                    for (int b = 0; b < 16; ++b) o_full.ball_temporal_cap[b] = (f >= 13 && b == 4) ? 1 : 8;
+                    acg_svgf::Options o_inc = o_full;
+                    if (f > 0) { o_inc.gbuf_dirty_rects = dirty; o_inc.gbuf_dirty_count = 2; }
+                    std::vector<float> lin0(sn * 3), lin1(sn * 3);
+                    for (size_t i = 0; i < sn; ++i) {
+                        const float v = 0.08f + 0.6f * srng.next();
+                        lin0[3 * i + 0] = v; lin0[3 * i + 1] = v * 0.9f; lin0[3 * i + 2] = v * 1.1f;
+                    }
+                    lin1 = lin0;
+                    std::vector<std::uint8_t> out0(sn * 3), out1(sn * 3);
+                    st_full.process_to_rgb8(lin0.data(), out0.data(), tm, sgb.data(), z16, z16, 2, 2, 3, o_full);
+                    st_inc.process_to_rgb8(lin1.data(), out1.data(), tm, sgb.data(), z16, z16, 2, 2, 3, o_inc);
+                    if (out0 != out1 ||
+                        std::memcmp(st_full.prev_history(), st_inc.prev_history(), sn * sizeof(acg_svgf::HistoryPixel)) != 0) {
+                        std::fprintf(stderr, "W3-D adaptive_levels=%d + incremental dirty-rect parity failed on f=%d\n", al_mode, f);
+                        return 1;
+                    }
+                    prev_r = curr_r;
+                }
+            }
+        }
+    }
+    std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");
     std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, and GPU-SVGF parity passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");

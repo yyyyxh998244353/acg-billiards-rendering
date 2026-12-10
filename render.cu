@@ -1334,7 +1334,8 @@ double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-void build_svgf_static_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footprint, int stage) {
+void build_svgf_static_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footprint, int stage,
+                               int spec_demod = 0) {
     using namespace acg_scene_detail;
     const Balls dummy_balls{};
 #if defined(_OPENMP) && !defined(__CUDACC__)
@@ -1356,13 +1357,39 @@ void build_svgf_static_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float
             const Vec geom = ncos > 0.f ? hit.normal : -hit.normal;
             gp.nx = geom.x; gp.ny = geom.y; gp.nz = geom.z;
             gp.depth = hit.t;
+            auto compute_albedo = [&](const Hit& ch, Vec cp, float fp) -> Vec {
+                if (spec_demod <= 0) {
+                    return material(ch, cp, dummy_balls, 0.f, stage, fp, 0.f).diffuse;
+                }
+                if (spec_demod == 1) {
+                    const Material m = material(ch, cp, dummy_balls, 0.f, stage, fp, 0.f);
+                    return m.diffuse + m.f0;
+                }
+                Vec acc{0.f, 0.f, 0.f};
+                int cnt = 0;
+                constexpr float offs[2] = {0.25f, 0.75f};
+                for (int sy = 0; sy < 2; ++sy) {
+                    for (int sx = 0; sx < 2; ++sx) {
+                        const Ray sr = camera_guide(camera_plane(x + offs[sx], y + offs[sy], w, h, footprint), stage);
+                        Hit sh;
+                        if (intersect_primary_static(sr, stage, eps, far_t, sh) && sh.mat == ch.mat) {
+                            const Material sm = material(sh, sr.o + sr.d * sh.t, dummy_balls, 0.f, stage, fp, 0.f);
+                            acc = acc + sm.diffuse + sm.f0;
+                            ++cnt;
+                        }
+                    }
+                }
+                if (cnt > 0) return acc * (1.f / static_cast<float>(cnt));
+                const Material m = material(ch, cp, dummy_balls, 0.f, stage, fp, 0.f);
+                return m.diffuse + m.f0;
+            };
             if (hit.mat == Felt) {
                 gp.mesh_id = 0;
                 const float fp = (0.5f * footprint) / hi(0.20f, fabsf(ncos));
-                const Material m = material(hit, p, dummy_balls, 0.f, stage, fp, 0.f);
-                gp.ar = hi(m.diffuse.x, 0.02f);
-                gp.ag = hi(m.diffuse.y, 0.02f);
-                gp.ab = hi(m.diffuse.z, 0.02f);
+                const Vec a = compute_albedo(hit, p, fp);
+                gp.ar = hi(a.x, 0.02f);
+                gp.ag = hi(a.y, 0.02f);
+                gp.ab = hi(a.z, 0.02f);
                 gp.demodulate = 1u;
             } else if (hit.mat == Lamp) {
                 gp.mesh_id = 31;
@@ -1374,10 +1401,10 @@ void build_svgf_static_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float
                                               hit.mat == Ceiling || hit.mat == Leather || hit.mat == Ebony);
                 if (diffuse_surface) {
                     const float fp = (0.5f * footprint) / hi(0.20f, fabsf(ncos));
-                    const Material m = material(hit, p, dummy_balls, 0.f, stage, fp, 0.f);
-                    gp.ar = hi(m.diffuse.x, 0.02f);
-                    gp.ag = hi(m.diffuse.y, 0.02f);
-                    gp.ab = hi(m.diffuse.z, 0.02f);
+                    const Vec a = compute_albedo(hit, p, fp);
+                    gp.ar = hi(a.x, 0.02f);
+                    gp.ag = hi(a.y, 0.02f);
+                    gp.ab = hi(a.z, 0.02f);
                     gp.demodulate = 1u;
                 }
             }
@@ -2011,6 +2038,8 @@ int main(int argc, char** argv) try {
     int svgf_static_cap=0;
     int svgf_glass_temporal=0;
     int svgf_ball_temporal=0;
+    int svgf_adaptive_levels=0;
+    int svgf_spec_demod=0;
     int rt_adaptive=0;
     int rt_amortize=0;
     int rt_disocclude=0;
@@ -2061,6 +2090,16 @@ int main(int argc, char** argv) try {
 #endif
         if(svgf_ball_temporal && svgf_mode!=2)
             throw std::runtime_error("ACG_SVGF_BALL_TEMPORAL requires ACG_SVGF=2");
+    }
+    if(const char* al=std::getenv("ACG_SVGF_ADAPTIVE_LEVELS")) {
+        svgf_adaptive_levels=integer(al,0,2,"SVGF adaptive a-trous level bypass");
+        if(svgf_adaptive_levels && !svgf_mode)
+            throw std::runtime_error("ACG_SVGF_ADAPTIVE_LEVELS requires ACG_SVGF=1|2");
+    }
+    if(const char* sd=std::getenv("ACG_SVGF_SPEC_DEMOD")) {
+        svgf_spec_demod=integer(sd,0,2,"SVGF specular-safe static G-buffer demodulation");
+        if(svgf_spec_demod && !svgf_mode)
+            throw std::runtime_error("ACG_SVGF_SPEC_DEMOD requires ACG_SVGF=1|2");
     }
     if(const char* rta=std::getenv("ACG_RT_ADAPTIVE")) {
         rt_adaptive=integer(rta,0,2,"real-time G-buffer adaptive mode");
@@ -2177,6 +2216,14 @@ int main(int argc, char** argv) try {
         sampling.path_control.flux_nee=static_cast<std::int8_t>(integer(fnee,0,1,"flux-proportional NEE light selection"));
         if(sampling.path_control.flux_nee && stage!=2)
             throw std::runtime_error("ACG_FLUX_NEE requires stage 2");
+    }
+    if(const char* uas=std::getenv("ACG_UNOCC_AREA_SPP")) {
+        const int v=integer(uas,0,4,"unoccluded area-light samples");
+        if(v!=0 && v!=2 && v!=4)
+            throw std::runtime_error("ACG_UNOCC_AREA_SPP must be 0, 2, or 4");
+        if(v && stage!=2)
+            throw std::runtime_error("ACG_UNOCC_AREA_SPP requires stage 2");
+        sampling.path_control.unocc_area_spp=static_cast<std::int8_t>(v);
     }
     if(const char* st=std::getenv("ACG_STBN")) {
         sampling.stbn=static_cast<std::uint8_t>(integer(st,0,1,"spatiotemporal blue-noise dithering"));
@@ -2688,7 +2735,7 @@ int main(int argc, char** argv) try {
     if(svgf_mode) {
         const auto gb_start=Clock::now();
         if(!svgf_have_static_gbuf) {
-            build_svgf_static_gbuffer(svgf_static_gbuf.data(),w,h,footprint,stage);
+            build_svgf_static_gbuffer(svgf_static_gbuf.data(),w,h,footprint,stage,svgf_spec_demod);
             if(svgf_static_cap) build_svgf_static_base_safe(svgf_static_base_safe.data(),svgf_static_gbuf.data(),count);
             svgf_have_static_gbuf=true;
         }
@@ -2975,7 +3022,7 @@ int main(int argc, char** argv) try {
 #ifdef __CUDACC__
         const auto gb_start=Clock::now();
         if(!svgf_have_static_gbuf) {
-            build_svgf_static_gbuffer(svgf_static_gbuf.data(),w,h,footprint,stage);
+            build_svgf_static_gbuffer(svgf_static_gbuf.data(),w,h,footprint,stage,svgf_spec_demod);
             if(svgf_static_cap) build_svgf_static_base_safe(svgf_static_base_safe.data(),svgf_static_gbuf.data(),count);
             svgf_have_static_gbuf=true;
         }
@@ -3033,6 +3080,9 @@ int main(int argc, char** argv) try {
                     8,0.015f,2.5f*acg_scene_detail::radius);
             }
         }
+        constexpr std::uint32_t kAdaptiveLvl1Mask =
+            (1u << 0) | (1u << (1 + static_cast<int>(acg_scene_detail::CushionCloth)));
+        constexpr std::uint32_t kAdaptiveLvl0Mask = (1u << 0);
         acg_svgf::Options sv_opts{
             svgf_fp16!=0, svgf_separable!=0, svgf_step_base,
             svgf_static_cap?svgf_static_safe.data():nullptr, 0.05f,
@@ -3040,7 +3090,8 @@ int main(int argc, char** argv) try {
             svgf_glass_temporal!=0, {svgf_glass_cap[0], svgf_glass_cap[1]},
             svgf_have_gbuf_dirty?svgf_gbuf_dirty_rects:nullptr,
             svgf_have_gbuf_dirty?svgf_gbuf_dirty_count:0,
-            svgf_ball_temporal!=0, {}
+            svgf_ball_temporal!=0, {},
+            svgf_adaptive_levels, kAdaptiveLvl1Mask, kAdaptiveLvl0Mask
         };
         if(svgf_ball_temporal) {
             std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));
@@ -3074,6 +3125,8 @@ int main(int argc, char** argv) try {
                   << " accept_rate=" << std::setprecision(4) << sv_stats.accept_rate
                   << " clamp_rate=" << sv_stats.clamp_rate;
         if(svgf_static_cap) std::cerr << " static_cap=1";
+        if(svgf_adaptive_levels) std::cerr << " adaptive_levels=" << sv_stats.adaptive_levels;
+        if(svgf_spec_demod) std::cerr << " spec_demod=" << svgf_spec_demod;
         if(svgf_glass_temporal) std::cerr << " glass_temp=" << svgf_glass_cap[0] << ',' << svgf_glass_cap[1];
         if(svgf_ball_temporal) {
             int stat_balls=0;
