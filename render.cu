@@ -438,7 +438,12 @@ RENDER_HD inline unsigned char display_byte(float linear) {
 
 template<bool SinglePose=false,int FixedStage=-1,int FixedAnalytic=-1>
 RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int requested_stage,int spp,const Balls* balls,unsigned poses,
-                                  RowSeed row,float cached,Sampling sampling) {
+                                  RowSeed row,float cached,Sampling sampling,
+                                  std::uint8_t* temporal_pixel_vis=nullptr,
+                                  const acg_scene_detail::TemporalShadowState* temporal_state=nullptr,
+                                  std::uint64_t* temporal_hits=nullptr,
+                                  std::uint64_t* temporal_misses=nullptr,
+                                  std::uint64_t* temporal_stores=nullptr) {
     // No dependency on launch order, stage, spp budget or time. Matching pixels
     // share the same prefix of random samples in all comparison renders.
     using namespace acg_scene_detail;
@@ -532,6 +537,8 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         if constexpr (FixedAnalytic > 0)
             penumbra_hint.mode=static_cast<AnalyticMode>(FixedAnalytic);
     }
+    const TemporalCellMask* temporal_cell=(temporal_pixel_vis && temporal_state && temporal_state->active)
+        ? lookup_temporal_cell(*temporal_state,x,y) : nullptr;
     float r = 0, g = 0, b = 0;
     for (int s = 0; s < spp; ++s) {
         const u32 seed = mix_bits(first + static_cast<u32>(s));
@@ -540,8 +547,13 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         Rng rng={hash32((seed?seed:base_seed)^path_key)};
         const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sobol};
         const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
+        TemporalShadowAccess temporal_access{};
+        if (temporal_pixel_vis && temporal_state && temporal_state->active && s < temporal_state->cached_spp) {
+            temporal_access = {temporal_pixel_vis + static_cast<size_t>(s),
+                               temporal_state, temporal_cell, temporal_hits, temporal_misses, temporal_stores};
+        }
         const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
-            ray,balls[pose],stage,0.f,rng,FixedAnalytic==0?false:analytic_shadow,cached,{},footprint,light,penumbra_hint);
+            ray,balls[pose],stage,0.f,rng,FixedAnalytic==0?false:analytic_shadow,cached,{},footprint,light,penumbra_hint,temporal_access);
         r += v.x; g += v.y; b += v.z;
     }
     const float inv = 1.0f / spp;
@@ -656,7 +668,8 @@ static_assert(threads%32==0 && 32%felt_tile_width==0 &&
 
 template<bool SharedPose,PixelPass Pass=PixelPass::Full>
 __global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,float footprint,int stage,int spp,const Balls* device_balls,
-                              unsigned poses,u32 sample_seed,const float* cache,Sampling sampling,Grid felt={}) {
+                              unsigned poses,u32 sample_seed,const float* cache,Sampling sampling,Grid felt={},
+                              std::uint8_t* temporal_vis=nullptr,acg_scene_detail::TemporalShadowState temporal_state={}) {
     if constexpr (SharedPose) {
         // The shared-tree launches always receive exactly one pose.
         __shared__ BallBVH block_tree;
@@ -677,10 +690,13 @@ __global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,float footpr
     }
     if constexpr (Pass==PixelPass::Full) {
         const size_t stride=static_cast<size_t>(blockDim.x)*gridDim.x;
+        const size_t tstride=temporal_state.active?static_cast<size_t>(temporal_state.cached_spp):0;
         for(size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=stride) {
             const int x=static_cast<int>(i%w),y=static_cast<int>(i/w);
             pixels[i]=render_pixel<SharedPose>(x,y,w,h,footprint,stage,spp,device_balls,poses,row_seed(y,sample_seed),
-                                              cache?cache[i]:-1.f,sampling);
+                                              cache?cache[i]:-1.f,sampling,
+                                              (temporal_vis && tstride)?(temporal_vis+i*tstride):nullptr,
+                                              temporal_state.active?&temporal_state:nullptr);
         }
     } else {
         // Keep the mask decision uniform across each in-bounds warp.
@@ -923,6 +939,24 @@ int main(int argc, char** argv) try {
     const int adaptive_ty=(h+adaptive_tile_px-1)/adaptive_tile_px;
     sampling.adaptive_tile_px=adaptive_tile_px;
     sampling.adaptive_tx=adaptive_tx;
+    int temporal_window=1;
+    bool temporal_batch=false;
+    bool temporal_seed_rotate=false;
+    if(const char* tw=std::getenv("ACG_TEMPORAL_SHADOW_WINDOW"))
+        temporal_window=integer(tw,1,256,"temporal shadow reuse window");
+    if(const char* tb=std::getenv("ACG_TEMPORAL_SHADOW_BATCH"))
+        temporal_batch=integer(tb,0,1,"temporal shadow batch mode")!=0;
+    if(const char* tr=std::getenv("ACG_TEMPORAL_SEED_ROTATE"))
+        temporal_seed_rotate=integer(tr,0,1,"temporal seed rotation")!=0;
+    if(temporal_batch && temporal_window<=1)
+        throw std::runtime_error("ACG_TEMPORAL_SHADOW_BATCH requires ACG_TEMPORAL_SHADOW_WINDOW > 1");
+    if(temporal_window>1) {
+        if(stage!=2 || poses!=1 || std::getenv("ACG_FELT_CACHE"))
+            throw std::runtime_error("ACG_TEMPORAL_SHADOW_WINDOW requires single-pose stage 2 and no felt cache");
+    }
+    const int temporal_cached_spp=temporal_window>1?std::min(spp,32):0;
+    const size_t temporal_pixel_stride=static_cast<size_t>(temporal_cached_spp);
+    constexpr int temporal_cell_px=8;
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
     if(felt_local && !felt_setting) throw std::runtime_error("ACG_FELT_LOCAL_SPP requires ACG_FELT_CACHE");
@@ -983,6 +1017,21 @@ int main(int argc, char** argv) try {
         adaptive_tile_spp.resize(size_t(adaptive_tx)*adaptive_ty,spp-adaptive_pilot_spp);
         sampling.adaptive_tile_spp=adaptive_tile_spp.data();
     }
+    std::vector<std::uint8_t> temporal_vis;
+    std::vector<acg_scene_detail::TemporalCellMask> temporal_cells;
+    acg_scene_detail::TemporalShadowState temporal_state{};
+    Balls temporal_base_balls{};
+    if(temporal_window>1) {
+        temporal_state.cell_px=temporal_cell_px;
+        temporal_state.gx=(w+temporal_cell_px-1)/temporal_cell_px;
+        temporal_state.gy=(h+temporal_cell_px-1)/temporal_cell_px;
+        temporal_cells.resize(static_cast<size_t>(temporal_state.gx)*temporal_state.gy);
+        acg_scene_detail::init_temporal_cells(temporal_cells.data(),w,h,temporal_cell_px,footprint);
+        temporal_state.cells=temporal_cells.data();
+#ifndef __CUDACC__
+        temporal_vis.assign(count*temporal_pixel_stride,0u);
+#endif
+    }
     if(use_penumbra_grid) {
         sampling.penumbra.gx=(w+penumbra_cell_px-1)/penumbra_cell_px;
         sampling.penumbra.gy=(h+penumbra_cell_px-1)/penumbra_cell_px;
@@ -1002,6 +1051,15 @@ int main(int argc, char** argv) try {
     float2* device_pilot_stats=nullptr;
     int* device_adaptive_spp=nullptr;
     std::vector<float2> host_pilot_stats;
+    std::uint8_t* device_temporal_vis=nullptr;
+    acg_scene_detail::TemporalCellMask* device_temporal_cells=nullptr;
+    if(temporal_window>1) {
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_temporal_vis),
+                              count*temporal_pixel_stride*sizeof(std::uint8_t)));
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_temporal_cells),
+                              temporal_cells.size()*sizeof(acg_scene_detail::TemporalCellMask)));
+        temporal_state.cells=device_temporal_cells;
+    }
     if(adaptive_mode!=acg_adaptive::Mode::Off) {
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_pilot_stats),count*sizeof(float2)));
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_adaptive_spp),
@@ -1035,6 +1093,9 @@ int main(int argc, char** argv) try {
     }
 #endif
     for(size_t frame=0;frame<(sequence_mode?frames.size():1);++frame) {
+    const u32 frame_seed=temporal_seed_rotate
+        ? mix_bits(sample_seed ^ static_cast<u32>((temporal_window>1 ? (frame/static_cast<size_t>(temporal_window)) : frame) * 0x9e3779b9u))
+        : sample_seed;
     for(unsigned i=0;i<poses;++i) {
         const auto data=sequence::load_snapshot(sequence_mode?frames[frame].snapshot_path:std::filesystem::path(argv[7+i]));
         std::copy(data.begin(),data.end(),balls+32*i);
@@ -1094,6 +1155,35 @@ int main(int argc, char** argv) try {
             penumbra_cells.data(),sampling.penumbra.gx,sampling.penumbra.gy,prepared[0]);
         penumbra_ms=elapsed_ms(pen_start);
     }
+    double batch_prep_ms=0.0;
+    const size_t temporal_epoch_offset=temporal_window>1?(frame%static_cast<size_t>(temporal_window)):0;
+    if(temporal_window>1) {
+        if(temporal_epoch_offset==0) {
+            temporal_base_balls=prepared[0];
+            acg_scene_detail::temporal_shadow_begin_epoch(temporal_state,temporal_base_balls,temporal_cached_spp);
+#ifndef __CUDACC__
+            std::memset(temporal_vis.data(),0,temporal_vis.size());
+#endif
+            if(temporal_batch && sequence_mode) {
+                const auto bstart=Clock::now();
+                const size_t batch_end=std::min(frames.size(),frame+static_cast<size_t>(temporal_window));
+                for(size_t bf=frame+1;bf<batch_end;++bf) {
+                    const auto bdata=sequence::load_snapshot(frames[bf].snapshot_path);
+                    Balls future_balls{};
+                    place_balls(future_balls,time,bdata.data());
+                    acg_scene_detail::temporal_shadow_extend_motion(temporal_state,temporal_base_balls,future_balls);
+                }
+                acg_scene_detail::update_temporal_cells(temporal_cells.data(),temporal_state.gx,temporal_state.gy,temporal_state);
+                batch_prep_ms=elapsed_ms(bstart);
+            }
+        } else {
+            temporal_state.store_frame=false;
+            if(!temporal_batch) {
+                acg_scene_detail::temporal_shadow_extend_motion(temporal_state,temporal_base_balls,prepared[0]);
+                acg_scene_detail::update_temporal_cells(temporal_cells.data(),temporal_state.gx,temporal_state.gy,temporal_state);
+            }
+        }
+    }
     const double prepare_ms=elapsed_ms(total_start);
     std::cerr << "balls=" << (query?query:"scan") << " prepare_ms=" << prepare_ms;
     if(auto_bvh) {
@@ -1150,6 +1240,10 @@ int main(int argc, char** argv) try {
         CUDA_CHECK(cudaMemcpy(device_penumbra,penumbra_cells.data(),
                               penumbra_cells.size()*sizeof(acg_scene_detail::PenumbraCell),
                               cudaMemcpyHostToDevice));
+    if(temporal_window>1 && (!temporal_state.store_frame || temporal_batch))
+        CUDA_CHECK(cudaMemcpy(device_temporal_cells,temporal_cells.data(),
+                              temporal_cells.size()*sizeof(acg_scene_detail::TemporalCellMask),
+                              cudaMemcpyHostToDevice));
     if(!cache.empty()) {
         if(!device_cache) CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_cache),count*sizeof(float)));
         CUDA_CHECK(cudaMemcpy(device_cache,cache.data(),count*sizeof(float),cudaMemcpyHostToDevice));
@@ -1160,7 +1254,7 @@ int main(int argc, char** argv) try {
     acg_adaptive::AllocationSummary adaptive_summary{};
     if(adaptive_mode!=acg_adaptive::Mode::Off) {
         const auto pilot_start=Clock::now();
-        const u32 pilot_seed=mix_bits(sample_seed^0x51a7c3d9u);
+        const u32 pilot_seed=mix_bits(frame_seed^0x51a7c3d9u);
         pilot_pixel_stats<<<blocks,threads>>>(device_pilot_stats,count,w,h,footprint,stage,
                                               adaptive_pilot_spp,device_balls,pilot_seed,device_cache,sampling);
         CUDA_CHECK(cudaGetLastError());
@@ -1197,10 +1291,12 @@ int main(int argc, char** argv) try {
                   << " avg_total_spp=" << adaptive_summary.avg_total_spp << '\n';
     }
     CUDA_CHECK(cudaEventRecord(begin));
+    if(temporal_window>1 && temporal_state.store_frame)
+        CUDA_CHECK(cudaMemset(device_temporal_vis,0,count*temporal_pixel_stride));
     if(anchor_spp) {
         const Grid fine_grid={fine,nx,ny},coarse_grid={coarse,cx,cy};
         const unsigned fine_blocks=(nx*ny+threads-1)/threads;
-        sample_felt_anchors<<<fine_blocks,threads>>>(fine,nx,ny,w,h,footprint,anchor_spp,sample_seed,device_balls,sampling.random_light);
+        sample_felt_anchors<<<fine_blocks,threads>>>(fine,nx,ny,w,h,footprint,anchor_spp,frame_seed,device_balls,sampling.random_light);
         CUDA_CHECK(cudaGetLastError());
         coarsen_felt<<<(cx*cy+threads-1)/threads,threads>>>(coarse,cx,cy,fine_grid);
         CUDA_CHECK(cudaGetLastError());
@@ -1211,18 +1307,18 @@ int main(int argc, char** argv) try {
         // Separate the two paths so their shaders don't spill into a single
         // oversized kernel. Every pixel belongs to exactly one dispatch.
         if(use_tree) {
-            render_pixels<true,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<true,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,felt_spp,device_balls,poses,frame_seed,nullptr,sampling,fine_grid);
             CUDA_CHECK(cudaGetLastError());
-            render_pixels<true,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<true,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,nullptr,sampling,fine_grid);
         } else {
-            render_pixels<false,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,felt_spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<false,PixelPass::Felt><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,felt_spp,device_balls,poses,frame_seed,nullptr,sampling,fine_grid);
             CUDA_CHECK(cudaGetLastError());
-            render_pixels<false,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,sample_seed,nullptr,sampling,fine_grid);
+            render_pixels<false,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,nullptr,sampling,fine_grid);
         }
     } else if (poses == 1 && use_tree)
-        render_pixels<true><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,sample_seed,device_cache,sampling);
+        render_pixels<true><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,device_cache,sampling,{},device_temporal_vis,temporal_state);
     else
-        render_pixels<false><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,sample_seed,device_cache,sampling);
+        render_pixels<false><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,device_cache,sampling,{},device_temporal_vis,temporal_state);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(end));
     CUDA_CHECK(cudaEventSynchronize(end));
@@ -1250,7 +1346,7 @@ int main(int argc, char** argv) try {
     if(adaptive_mode!=acg_adaptive::Mode::Off) {
         using namespace acg_scene_detail;
         const auto pilot_start=Clock::now();
-        const u32 pilot_seed=mix_bits(sample_seed^0x51a7c3d9u);
+        const u32 pilot_seed=mix_bits(frame_seed^0x51a7c3d9u);
         const int total_tiles=adaptive_tx*adaptive_ty;
 #ifdef _OPENMP
         #pragma omp parallel for schedule(guided, 1)
@@ -1310,19 +1406,22 @@ int main(int argc, char** argv) try {
                   << " min_spp=" << summary.min_spp << " max_spp=" << summary.max_spp
                   << " avg_total_spp=" << summary.avg_total_spp << '\n';
     }
+    std::uint64_t t_hits=0, t_misses=0, t_stores=0;
     const auto render_rows = [&](auto single_pose,auto fixed_stage,auto fixed_analytic) {
         constexpr bool single = decltype(single_pose)::value;
         constexpr int specialized_stage=decltype(fixed_stage)::value;
         constexpr int specialized_analytic=decltype(fixed_analytic)::value;
+        std::uint8_t* const tvis_base=temporal_window>1?temporal_vis.data():nullptr;
+        const acg_scene_detail::TemporalShadowState* const tstate_ptr=temporal_window>1?&temporal_state:nullptr;
 #ifdef _OPENMP
         // Shrink chunks near the end to balance expensive rows across workers.
-        #pragma omp parallel for schedule(guided, 1)
+        #pragma omp parallel for schedule(guided, 1) reduction(+:t_hits,t_misses,t_stores)
 #endif
         for (int y = 0; y < h; ++y) {
             const size_t offset = static_cast<size_t>(y) * w;
             RGB8* const row = pixels + offset;
             const float* const shadows = shadow_cache?shadow_cache + offset:nullptr;
-            RowSeed seed = row_seed(y,sample_seed);
+            RowSeed seed = row_seed(y,frame_seed);
 #if defined(__GNUC__) || defined(__clang__)
             if(sampling.local_spp || sampling.bed_spp) {
                 using namespace acg_scene_detail;
@@ -1332,7 +1431,12 @@ int main(int argc, char** argv) try {
 #endif
             for (int x = 0; x < w; ++x)
                 row[x] = render_pixel<single,specialized_stage,specialized_analytic>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
-                                                              shadows?shadows[x]:-1.f,sampling);
+                                                              shadows?shadows[x]:-1.f,sampling,
+                                                              tvis_base?(tvis_base+(offset+static_cast<size_t>(x))*temporal_pixel_stride):nullptr,
+                                                              tstate_ptr,
+                                                              tstate_ptr?&t_hits:nullptr,
+                                                              tstate_ptr?&t_misses:nullptr,
+                                                              tstate_ptr?&t_stores:nullptr);
         }
     };
     using DynamicStage=std::integral_constant<int,-1>;
@@ -1352,6 +1456,21 @@ int main(int argc, char** argv) try {
     else if(poses==1) dispatch_analytic(std::true_type{},DynamicStage{});
     else dispatch_analytic(std::false_type{},DynamicStage{});
     const double render_ms = elapsed_ms(render_start), d2h_ms = 0.0;
+    if(temporal_window>1) {
+        int moved=0;
+        for(unsigned m=temporal_state.moved_mask;m;m&=m-1) ++moved;
+        const std::uint64_t queries=t_hits+t_misses;
+        const double rate=queries?double(t_hits)/double(queries):0.0;
+        std::cerr << "temporal_shadow=1 window=" << temporal_window
+                  << " batch=" << int(temporal_batch)
+                  << " epoch_offset=" << temporal_epoch_offset
+                  << " moved_balls=" << moved
+                  << " reuse_hits=" << t_hits
+                  << " reuse_misses=" << t_misses
+                  << " stores=" << t_stores
+                  << " hit_rate=" << std::fixed << std::setprecision(4) << rate
+                  << " batch_prep_ms=" << std::setprecision(3) << batch_prep_ms << '\n';
+    }
 #ifdef ACG_COUNT_TRAVERSAL
     const auto& counters=acg_scene_detail::ball_counters;
     std::cerr << "traversal," << frame << ',' << counters.rays << ','
@@ -1407,6 +1526,8 @@ int main(int argc, char** argv) try {
     if(device_penumbra) CUDA_CHECK(cudaFree(device_penumbra));
     if(device_pilot_stats) CUDA_CHECK(cudaFree(device_pilot_stats));
     if(device_adaptive_spp) CUDA_CHECK(cudaFree(device_adaptive_spp));
+    if(device_temporal_vis) CUDA_CHECK(cudaFree(device_temporal_vis));
+    if(device_temporal_cells) CUDA_CHECK(cudaFree(device_temporal_cells));
     if(anchor_spp) {
         CUDA_CHECK(cudaEventDestroy(felt_end));
         CUDA_CHECK(cudaFree(coarse));
