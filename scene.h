@@ -22,6 +22,30 @@
 #  endif
 #endif
 
+#ifndef ACG_NOINLINE
+#  if defined(__CUDACC__) || defined(__CUDA__)
+#    define ACG_NOINLINE __noinline__
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define ACG_NOINLINE __attribute__((noinline))
+#  elif defined(_MSC_VER)
+#    define ACG_NOINLINE __declspec(noinline)
+#  else
+#    define ACG_NOINLINE
+#  endif
+#endif
+
+#ifndef ACG_ALWAYS_INLINE
+#  if defined(__CUDACC__) || defined(__CUDA__)
+#    define ACG_ALWAYS_INLINE __forceinline__
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define ACG_ALWAYS_INLINE __attribute__((always_inline)) inline
+#  elif defined(_MSC_VER)
+#    define ACG_ALWAYS_INLINE __forceinline
+#  else
+#    define ACG_ALWAYS_INLINE inline
+#  endif
+#endif
+
 struct Vec { float x, y, z; };
 
 namespace acg_scene_detail {
@@ -137,7 +161,19 @@ ACG_HD constexpr Box unite(Box a,Box b) {
             {hi(a.b.x,b.b.x),hi(a.b.y,b.b.y),hi(a.b.z,b.b.z)}};
 }
 ACG_HD inline float recip(float f) { return copysignf(1.f/hi(fabsf(f),1.e-20f),f); }
-ACG_HD inline Vec invdir(Vec d) { return {recip(d.x),recip(d.y),recip(d.z)}; }
+ACG_HD ACG_ALWAYS_INLINE Vec invdir(Vec d) {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    const float32x4_t v={d.x,d.y,d.z,1.f};
+    const float32x4_t den=vmaxnmq_f32(vabsq_f32(v),vdupq_n_f32(1.e-20f));
+    const float32x4_t q=vdivq_f32(vdupq_n_f32(1.f),den);
+    const uint32x4_t sign_bit=vdupq_n_u32(0x80000000u);
+    const float32x4_t r=vreinterpretq_f32_u32(
+        vbslq_u32(sign_bit,vreinterpretq_u32_f32(v),vreinterpretq_u32_f32(q)));
+    return {vgetq_lane_f32(r,0),vgetq_lane_f32(r,1),vgetq_lane_f32(r,2)};
+#else
+    return {recip(d.x),recip(d.y),recip(d.z)};
+#endif
+}
 ACG_HD inline bool overlaps(Box b,Ray r,Vec inv,float t0,float t1) {
     Vec l=(b.a-r.o)*inv,h=(b.b-r.o)*inv;
     return hi(t0,hi(lo(l.x,h.x),hi(lo(l.y,h.y),lo(l.z,h.z)))) <=
@@ -478,7 +514,7 @@ constexpr bool table_center_is_clear() {
 }
 static constexpr bool table_center_clear=table_center_is_clear();
 
-ACG_HD inline bool clears_table_center(Vec origin,Vec inverse,float limit) {
+ACG_HD ACG_ALWAYS_INLINE bool clears_table_center(Vec origin,Vec inverse,float limit) {
     if constexpr(!table_center_clear) return false;
     if(!(origin.y>=0)) return false;
     const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
@@ -1333,6 +1369,65 @@ ACG_HD inline bool intersect_room_shell(Ray r,Vec inv,float t0,Hit &h) {
     return true;
 }
 
+template<bool NeedNormal>
+ACG_HD ACG_ALWAYS_INLINE void intersect_room_screen(Box b,Ray r,Vec inv,float t0,Hit &h) {
+    if(fabsf(r.d.z)<1.e-12f) return;
+    const float t=(b.b.z-r.o.z)*inv.z;
+    if(t>t0 && t<h.t) {
+        const Vec v=r.o+r.d*t;
+        if(v.x>=b.a.x && v.x<=b.b.x && v.y>=b.a.y && v.y<=b.b.y)
+            record(h,t,NeedNormal?Vec{0,0,1}:Vec{},Grille);
+    }
+}
+
+template<bool NeedNormal>
+ACG_HD ACG_NOINLINE void intersect_static_fallback(const StaticScene& s,Ray r,Vec inv,int stage,float t0,
+                                                   Hit &h,bool interior,bool ordered_interval,bool packed_ray) {
+#if defined(ACG_PACKED_ROOM)
+    if(ordered_interval && (interior || packed_ray)) {
+        const PackedSlabs slabs{r.o,inv,t0};
+        if(interior && inv.y>0 && t0>0 &&
+           (r.o.y>=pocket_top || clears_table_center(r.o,inv,h.t))) {
+            intersect_static<NeedNormal>(s.p,packed_above_rails.data(),static_cast<int>(packed_above_rails.size()),
+                             r,inv,stage,t0,h,slabs);
+        } else {
+            const PackedNode* nodes=interior?packed_interior.data():packed_room.data();
+            const int count=interior?static_cast<int>(packed_interior.size()):static_cast<int>(packed_room.size());
+            intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,slabs);
+        }
+    } else {
+        const Node* nodes=interior?interior_tree.n:s.n;
+        const int count=interior?interior_tree.size:s.nodes;
+        intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
+    }
+#elif !defined(__CUDA_ARCH__)
+    (void)ordered_interval; (void)packed_ray;
+    const Node* nodes=interior?interior_tree.n:s.n;
+    const int count=interior?interior_tree.size:s.nodes;
+    intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
+#else
+    (void)interior; (void)ordered_interval; (void)packed_ray;
+    intersect_static<NeedNormal>(s.p,s.n,s.nodes,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
+#endif
+}
+
+template<bool NeedNormal>
+ACG_HD ACG_NOINLINE void intersect_table_static(const StaticScene& s,Ray r,Vec inv,int stage,float t0,
+                                                Hit &h,bool packed_ray) {
+#ifdef ACG_PACKED_ROOM
+    if(packed_ray) {
+        const PackedSlabs slabs{r.o,inv,t0};
+        intersect_static<NeedNormal>(s.p,packed_table.data(),static_cast<int>(packed_table.size()),
+                                     r,inv,stage,t0,h,slabs);
+        return;
+    }
+#else
+    (void)packed_ray;
+#endif
+    const OrderedTree& tt=table_bvh();
+    intersect_static<NeedNormal>(s.p,tt.n,tt.size,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
+}
+
 // Visibility needs the same nearest hit and material, but never reads its normal.
 template<bool NeedNormal=true>
 ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int stage,float t0,float t1,
@@ -1349,6 +1444,7 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
     }
 #else
     const bool ordered_interval=!isnan(t0) && !isnan(t1);
+    constexpr bool packed_ray=false;
     intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
 #endif
     if(skip_static) return h.t<t1;
@@ -1360,59 +1456,27 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
             if(interior || intersect_room_shell<NeedNormal>(r,inv,t0,h)) {
                 const RoomDecomposition& d=room_decomposition();
                 if constexpr(room_has_screen) {
-                    if(stage!=0) primitive<NeedNormal>(d.screen,r,inv,t0,h);
+                    if(stage!=0) {
+#ifndef ACG_NO_FAST_HOTPATH
+                        intersect_room_screen<NeedNormal>(d.screen.box,r,inv,t0,h);
+#else
+                        primitive<NeedNormal>(d.screen,r,inv,t0,h);
+#endif
+                    }
                 }
                 if constexpr(room_has_table) {
                     const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
                                           (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
                                           !overlaps(d.table_box,r,inv,t0,h.t);
-                    if(!skip_table) {
-#ifdef ACG_PACKED_ROOM
-                        if(packed_ray) {
-                            const PackedSlabs slabs{r.o,inv,t0};
-                            intersect_static<NeedNormal>(s.p,packed_table.data(),
-                                                         static_cast<int>(packed_table.size()),
-                                                         r,inv,stage,t0,h,slabs);
-                        } else
-#endif
-                        {
-                            const OrderedTree& tt=table_bvh();
-                            intersect_static<NeedNormal>(s.p,tt.n,tt.size,r,inv,stage,t0,h,
-                                                         ScalarSlabs{r,inv,t0});
-                        }
-                    }
+                    if(!skip_table) intersect_table_static<NeedNormal>(s,r,inv,stage,t0,h,packed_ray);
                 }
                 handled_static=true;
             }
         }
     }
 #endif
-    if(!handled_static) {
-#if defined(ACG_PACKED_ROOM)
-        if(ordered_interval && (interior || packed_ray)) {
-            const PackedSlabs slabs{r.o,inv,t0};
-            if(interior && inv.y>0 && t0>0 &&
-               (r.o.y>=pocket_top || clears_table_center(r.o,inv,h.t))) {
-                intersect_static<NeedNormal>(s.p,packed_above_rails.data(),static_cast<int>(packed_above_rails.size()),
-                                 r,inv,stage,t0,h,slabs);
-            } else {
-                const PackedNode* nodes=interior?packed_interior.data():packed_room.data();
-                const int count=interior?static_cast<int>(packed_interior.size()):static_cast<int>(packed_room.size());
-                intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,slabs);
-            }
-        } else {
-            const Node* nodes=interior?interior_tree.n:s.n;
-            const int count=interior?interior_tree.size:s.nodes;
-            intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
-        }
-#elif !defined(__CUDA_ARCH__)
-        const Node* nodes=interior?interior_tree.n:s.n;
-        const int count=interior?interior_tree.size:s.nodes;
-        intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
-#else
-        intersect_static<NeedNormal>(s.p,s.n,s.nodes,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
-#endif
-    }
+    if(!handled_static)
+        intersect_static_fallback<NeedNormal>(s,r,inv,stage,t0,h,interior,ordered_interval,packed_ray);
     if(stage==2 && test_emitter) {
         const float t=emitter_hit(r,inv.y,t0,h.t);
         if(t<h.t) record(h,t,NeedNormal?Vec{0,-1,0}:Vec{},Lamp);
@@ -1535,11 +1599,15 @@ ACG_HD constexpr float texture_band(float phase_halfwidth) {
 }
 
 ACG_HD inline float grain(Vec p,float footprint=0) {
-    float bend=2.8f*fast_sin_rad(7.1f*p.x+2.9f*p.z)+1.5f*fast_sin_rad(17.3f*p.x+7*p.y);
-    const float rings=.27f*texture_band(150*footprint)*fast_sin_rad(96*p.z+59*p.y+bend);
-    const float lines=.12f*texture_band(330*footprint)*fast_sin_rad(239*p.z+123*p.y+2.3f*bend);
-    const float pores=.06f*texture_band(660*footprint)*fast_sin_rad(611*p.z+2*bend);
-    return clamp(.53f+rings+lines+pores,0,1);
+    const float b_rings=texture_band(150*footprint);
+    if(b_rings==0.f) return .53f;
+    const float bend=2.8f*fast_sin_rad(7.1f*p.x+2.9f*p.z)+1.5f*fast_sin_rad(17.3f*p.x+7*p.y);
+    float sum=.53f+.27f*b_rings*fast_sin_rad(96*p.z+59*p.y+bend);
+    const float b_lines=texture_band(330*footprint);
+    if(b_lines>0.f) sum+=.12f*b_lines*fast_sin_rad(239*p.z+123*p.y+2.3f*bend);
+    const float b_pores=texture_band(660*footprint);
+    if(b_pores>0.f) sum+=.06f*b_pores*fast_sin_rad(611*p.z+2*bend);
+    return clamp(sum,0,1);
 }
 
 // The signal modulates the finish. Its slope is scaled by the height in metres.
@@ -1689,6 +1757,112 @@ ACG_HD inline float marble_vein(float phase,float footprint) {
 struct Material { Vec diffuse,f0; float rough; Vec gradient={}; };
 ACG_HD inline Material varnish(Vec c,float rough,Vec gradient={}) { return {c,grey(.044f),rough,gradient}; }
 #include "ball_finishes.h"
+ACG_HD ACG_NOINLINE Material material_ball(Hit h,const Balls &balls,float t,int stage,float ball_footprint) {
+    const int num=balls.from_snapshot?h.id:number_for(h.id);
+    if(stage==2 && num!=0 && num!=8 && !is_glass_ball(h.id)) {
+        Material finish=optical_finish(num,finish_local(h.normal,h.id,balls,t),ball_footprint);
+        if(surface_relief_enabled && dot(finish.gradient,finish.gradient)>0)
+            finish.gradient=finish_local<true>(finish.gradient,h.id,balls,t);
+        return finish;
+    }
+    const Vec n=ball_local(h.normal,h.id,balls.c[h.id],t);
+    const float polish=relief_wave(n,{31,46,13},ball_footprint,0,n).height;
+    if(num==2) {
+        return {grey(0),Vec{.954f,.612f,.359f}*(.97f+.025f*polish),.14f+.025f*polish};
+    }
+    Vec base=pigment(num);
+    float rough=.145f+.045f*polish;
+    Vec slope{};
+    if(num==5) { // Marquetry, with a clear dielectric finish (not a metal).
+        base=mix({.088f,.023f,.009f},{.64f,.301f,.088f},grain(n*.53f,ball_footprint*.53f));
+        rough=.20f+.03f*polish;
+        slope=relief_wave(n,{16,94,34},ball_footprint,.000035f/radius,n).gradient;
+    }
+    if(num==4) { // Veined marble, evaluated in ball-local coordinates.
+        float bend=.21f*fast_sin_rad(8*n.z)+.09f*fast_sin_rad(19*n.x+11*n.z);
+        const float vein=marble_vein(13*(n.y+bend),ball_footprint);
+        base=mix({.76f,.73f,.66f},{.14f,.18f,.23f},vein);
+        rough=.18f+.15f*vein;
+    } else if(num==6) { // Layered ceramic glaze with mottled pigment.
+        const float mottling=.5f+.5f*texture_band(62*ball_footprint)*
+            fast_sin_rad(17*n.x+3*fast_sin_rad(13*n.z))*fast_sin_rad(19*n.y);
+        base=mix({.016f,.085f,.19f},{.16f,.58f,.66f},mottling);
+        rough=.135f+.12f*mottling;
+    } else if(num==7) {
+        constexpr Vec average={.27675f,.1465f,.0745f};
+        const float band=texture_band(48*ball_footprint/hi(.18f,sqrtf(hi(0,1-n.y*n.y))));
+        base=average;
+        if(band>0) {
+            const float a=atan2f(n.x,n.z)*(12/pi),b=asinf(clamp(n.y,-1,1))*(12/pi);
+            const float warp=1-fabsf(2*fract(a)-1),weft=1-fabsf(2*fract(b)-1);
+            const bool over=fract((floorf(a)+floorf(b))*.5f)<.25f;
+            const Vec woven=over?mix({.083f,.029f,.017f},{.58f,.28f,.15f},warp)
+                                :mix({.064f,.037f,.021f},{.38f,.24f,.11f},weft);
+            base=mix(average,woven,band);
+        }
+        const Relief threads=relief_wave(n,{20,41,76},ball_footprint,.000065f/radius,n);
+        rough=.45f+.075f*threads.height;
+        slope=threads.gradient;
+    }
+    // Camera samples already integrate these sharp graphic marks.
+    if(surface_relief_enabled && dot(slope,slope)>0)
+        slope=ball_local<true>(slope,h.id,balls.c[h.id],t);
+    return varnish(enamel(num,n,base),rough,slope);
+}
+
+ACG_HD ACG_NOINLINE Material material_timber(Hit h,Vec p,float footprint) {
+    const float joint=(fabsf(p.x)-rail_x)-(fabsf(p.z)-rail_z);
+    const bool end=h.id==RailZ;
+    const Vec wood=end?Vec{p.z+.27f,p.y,p.x}:p;
+    const Vec normal=end?Vec{h.normal.z,h.normal.y,h.normal.x}:h.normal;
+    const Relief figure=rail_grain(wood,footprint,normal);
+    const Vec slope=end?Vec{figure.gradient.z,figure.gradient.y,figure.gradient.x}:figure.gradient;
+    Vec c=mix({.046f,.016f,.006f},{.318f,.133f,.050f},figure.height);
+    const float across=end?fabsf(p.x)-rail_x:fabsf(p.z)-rail_z;
+    // A narrow dark inlay follows the grain along the outer edge.
+    c=c*(1-.36f*hi(0,1-fabsf(across-.031f)/.0028f));
+    if(fabsf(p.x)>=rail_x-rail_half_width && fabsf(p.z)>=rail_z-rail_half_width)
+        c=c*(1-.28f*hi(0,1-fabsf(joint)/.0018f));
+    if(h.normal.y>.95f && fabsf(p.y-rail_top)<.001f) {
+        const float along=end?p.z:p.x,mark=across+featherstrip+rail_half_width-.0936625f;
+        const float index=floorf(along/.3175f+.5f);
+        const float d=fabsf(along-index*.3175f);
+        const float diamond=d/.010f+fabsf(mark)/.0065f;
+        const bool has_sight=end?fabsf(index)<=1:(index!=0 && fabsf(index)<=3);
+        if(has_sight && diamond<1 && pocket_distance2(p,pocket_at(p))>pocket_bound*pocket_bound)
+            c=mix(c,{.71f,.66f,.53f},clamp((1-diamond)*9,0,1));
+    }
+    return varnish(c,.24f+.14f*figure.height,slope);
+}
+
+ACG_HD ACG_NOINLINE Material material_floor(Vec p,float footprint) {
+    float row=floorf(p.z/.155f),u=fract(p.x/1.07f+row*.38197f),v=fract(p.z/.155f);
+    const Vec plank={p.x,p.y+row,p.z};
+    const Relief grooves=relief_wave(p,{32,0,415},footprint,.00014f);
+    const Vec c=mix({.074f,.043f,.024f},{.312f,.183f,.100f},grain(plank,footprint));
+    const float joints=(v<.008f || u<.0014f)?.48f:.93f+.07f*fast_sin_rad(row+floorf(p.x/1.07f+row*.38197f));
+    return varnish(c*(joints*(1+.07f*grooves.height)),.45f+.08f*grooves.height,grooves.gradient);
+}
+
+ACG_HD ACG_NOINLINE Material material_detail(Hit h,Vec p,float footprint) {
+    if(h.mat==Brass || h.mat==Grille) {
+        const Relief brushing=relief_wave(p,{77,480,515},footprint,.00008f);
+        const float tone=.94f+.06f*brushing.height;
+        const float rough=h.mat==Grille?.35f:.245f;
+        return {grey(0),Vec{.83f,.592f,.283f}*tone,rough+.06f*brushing.height,brushing.gradient};
+    }
+    if(h.mat==Ebony) {
+        const Relief grain_r=relief_wave(p,{665,110,575},footprint,.00014f);
+        return varnish(Vec{.036f,.029f,.023f}*(.84f+.17f*grain_r.height),.83f,grain_r.gradient);
+    }
+    const Relief pebble=relief_wave(p,{495,410,-670},footprint,.00015f);
+    const Relief stipple=relief_wave(p,{770,-560,280},footprint,.00009f);
+    const float seam=hi(0,1-fabsf(p.y-pocket_neck_y)/.002f);
+    const Vec leather=p.y>=pocket_neck_y?Vec{.065f,.050f,.040f}:Vec{.037f,.029f,.023f};
+    const float tone=.87f+.09f*pebble.height+.06f*stipple.height;
+    return varnish(leather*(tone*(1-.25f*seam)),.76f+.07f*pebble.height,pebble.gradient+stipple.gradient);
+}
+
 ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage,float footprint=0,
                                 float ball_footprint=0) {
     if(stage==0) {
@@ -1704,58 +1878,6 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
         return {c,grey(0),1};
     }
     switch(h.mat) {
-        case Ball: {
-            const int num=balls.from_snapshot?h.id:number_for(h.id);
-            if(stage==2 && num!=0 && num!=8 && !is_glass_ball(h.id)) {
-                Material finish=optical_finish(num,finish_local(h.normal,h.id,balls,t),ball_footprint);
-                if(surface_relief_enabled && dot(finish.gradient,finish.gradient)>0)
-                    finish.gradient=finish_local<true>(finish.gradient,h.id,balls,t);
-                return finish;
-            }
-            const Vec n=ball_local(h.normal,h.id,balls.c[h.id],t);
-            const float polish=relief_wave(n,{31,46,13},ball_footprint,0,n).height;
-            if(num==2) {
-                return {grey(0),Vec{.954f,.612f,.359f}*(.97f+.025f*polish),.14f+.025f*polish};
-            }
-            Vec base=pigment(num);
-            float rough=.145f+.045f*polish;
-            Vec slope{};
-            if(num==5) { // Marquetry, with a clear dielectric finish (not a metal).
-                base=mix({.088f,.023f,.009f},{.64f,.301f,.088f},grain(n*.53f,ball_footprint*.53f));
-                rough=.20f+.03f*polish;
-                slope=relief_wave(n,{16,94,34},ball_footprint,.000035f/radius,n).gradient;
-            }
-            if(num==4) { // Veined marble, evaluated in ball-local coordinates.
-                float bend=.21f*fast_sin_rad(8*n.z)+.09f*fast_sin_rad(19*n.x+11*n.z);
-                const float vein=marble_vein(13*(n.y+bend),ball_footprint);
-                base=mix({.76f,.73f,.66f},{.14f,.18f,.23f},vein);
-                rough=.18f+.15f*vein;
-            } else if(num==6) { // Layered ceramic glaze with mottled pigment.
-                const float mottling=.5f+.5f*texture_band(62*ball_footprint)*
-                    fast_sin_rad(17*n.x+3*fast_sin_rad(13*n.z))*fast_sin_rad(19*n.y);
-                base=mix({.016f,.085f,.19f},{.16f,.58f,.66f},mottling);
-                rough=.135f+.12f*mottling;
-            } else if(num==7) {
-                constexpr Vec average={.27675f,.1465f,.0745f};
-                const float band=texture_band(48*ball_footprint/hi(.18f,sqrtf(hi(0,1-n.y*n.y))));
-                base=average;
-                if(band>0) {
-                    const float a=atan2f(n.x,n.z)*(12/pi),b=asinf(clamp(n.y,-1,1))*(12/pi);
-                    const float warp=1-fabsf(2*fract(a)-1),weft=1-fabsf(2*fract(b)-1);
-                    const bool over=fract((floorf(a)+floorf(b))*.5f)<.25f;
-                    const Vec woven=over?mix({.083f,.029f,.017f},{.58f,.28f,.15f},warp)
-                                        :mix({.064f,.037f,.021f},{.38f,.24f,.11f},weft);
-                    base=mix(average,woven,band);
-                }
-                const Relief threads=relief_wave(n,{20,41,76},ball_footprint,.000065f/radius,n);
-                rough=.45f+.075f*threads.height;
-                slope=threads.gradient;
-            }
-            // Camera samples already integrate these sharp graphic marks.
-            if(surface_relief_enabled && dot(slope,slope)>0)
-                slope=ball_local<true>(slope,h.id,balls.c[h.id],t);
-            return varnish(enamel(num,n,base),rough,slope);
-        }
         case Felt:
         case CushionCloth: {
             const bool cushion=h.mat==CushionCloth;
@@ -1768,49 +1890,6 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
             const Vec base=cushion?Vec{.029f,.205f,.112f}:Vec{.026f,.236f,.139f};
             return {base*(tone*binding),grey(.022f),.78f+.10f*weave.height,weave.gradient};
         }
-        case Timber: {
-            const float joint=(fabsf(p.x)-rail_x)-(fabsf(p.z)-rail_z);
-            const bool end=h.id==RailZ;
-            const Vec wood=end?Vec{p.z+.27f,p.y,p.x}:p;
-            const Vec normal=end?Vec{h.normal.z,h.normal.y,h.normal.x}:h.normal;
-            const Relief figure=rail_grain(wood,footprint,normal);
-            const Vec slope=end?Vec{figure.gradient.z,figure.gradient.y,figure.gradient.x}:figure.gradient;
-            Vec c=mix({.046f,.016f,.006f},{.318f,.133f,.050f},figure.height);
-            const float across=end?fabsf(p.x)-rail_x:fabsf(p.z)-rail_z;
-            // A narrow dark inlay follows the grain along the outer edge.
-            c=c*(1-.36f*hi(0,1-fabsf(across-.031f)/.0028f));
-            if(fabsf(p.x)>=rail_x-rail_half_width && fabsf(p.z)>=rail_z-rail_half_width)
-                c=c*(1-.28f*hi(0,1-fabsf(joint)/.0018f));
-            if(h.normal.y>.95f && fabsf(p.y-rail_top)<.001f) {
-                const float along=end?p.z:p.x,mark=across+featherstrip+rail_half_width-.0936625f;
-                const float index=floorf(along/.3175f+.5f);
-                const float d=fabsf(along-index*.3175f);
-                const float diamond=d/.010f+fabsf(mark)/.0065f;
-                const bool has_sight=end?fabsf(index)<=1:(index!=0 && fabsf(index)<=3);
-                if(has_sight && diamond<1 && pocket_distance2(p,pocket_at(p))>pocket_bound*pocket_bound)
-                    c=mix(c,{.71f,.66f,.53f},clamp((1-diamond)*9,0,1));
-            }
-            return varnish(c,.24f+.14f*figure.height,slope);
-        }
-        case Brass:
-        case Grille: {
-            const Relief brushing=relief_wave(p,{77,480,515},footprint,.00008f);
-            const float tone=.94f+.06f*brushing.height;
-            const float rough=h.mat==Grille?.35f:.245f;
-            return {grey(0),Vec{.83f,.592f,.283f}*tone,rough+.06f*brushing.height,brushing.gradient};
-        }
-        case Ebony: {
-            const Relief grain=relief_wave(p,{665,110,575},footprint,.00014f);
-            return varnish(Vec{.036f,.029f,.023f}*(.84f+.17f*grain.height),.83f,grain.gradient);
-        }
-        case Leather: {
-            const Relief pebble=relief_wave(p,{495,410,-670},footprint,.00015f);
-            const Relief stipple=relief_wave(p,{770,-560,280},footprint,.00009f);
-            const float seam=hi(0,1-fabsf(p.y-pocket_neck_y)/.002f);
-            const Vec leather=p.y>=pocket_neck_y?Vec{.065f,.050f,.040f}:Vec{.037f,.029f,.023f};
-            const float tone=.87f+.09f*pebble.height+.06f*stipple.height;
-            return varnish(leather*(tone*(1-.25f*seam)),.76f+.07f*pebble.height,pebble.gradient+stipple.gradient);
-        }
         case Wall: {
             float z=fabsf(h.normal.x)>.5f?p.z:p.x;
             bool molding=fabsf(p.y-.12f)<.022f || (p.y<.12f && fract(z/.46f)<.048f);
@@ -1818,18 +1897,21 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
             const Relief paint=relief_wave(p,{485,450,310},footprint,.00010f);
             return varnish(c*(.99f+.05f*paint.height),.74f+.075f*paint.height,paint.gradient);
         }
-        case Floor: {
-            float row=floorf(p.z/.155f),u=fract(p.x/1.07f+row*.38197f),v=fract(p.z/.155f);
-            const Vec plank={p.x,p.y+row,p.z};
-            const Relief grooves=relief_wave(p,{32,0,415},footprint,.00014f);
-            const Vec c=mix({.074f,.043f,.024f},{.312f,.183f,.100f},grain(plank,footprint));
-            const float joints=(v<.008f || u<.0014f)?.48f:.93f+.07f*fast_sin_rad(row+floorf(p.x/1.07f+row*.38197f));
-            return varnish(c*(joints*(1+.07f*grooves.height)),.45f+.08f*grooves.height,grooves.gradient);
-        }
         case Ceiling: {
             const Relief plaster=relief_wave(p,{390,0,575},footprint,.00007f);
             return varnish(Vec{.67f,.65f,.594f}*(.99f+.025f*plaster.height),.83f,plaster.gradient);
         }
+        case Ball:
+            return material_ball(h,balls,t,stage,ball_footprint);
+        case Timber:
+            return material_timber(h,p,footprint);
+        case Floor:
+            return material_floor(p,footprint);
+        case Brass:
+        case Grille:
+        case Ebony:
+        case Leather:
+            return material_detail(h,p,footprint);
         default:return varnish({.67f,.65f,.594f},.82f);
     }
 }
@@ -1856,7 +1938,7 @@ ACG_HD inline Vec local(Frame f,Vec a) { return {dot(a,f.x),dot(a,f.y),dot(a,f.z
 ACG_HD inline Vec fresnel(Vec f0,float c) {
     float x=clamp(1-c,0,1),x2=x*x; return f0+(grey(1)-f0)*(x2*x2*x);
 }
-ACG_HD inline float spec_prob(Material m) {
+ACG_HD inline float spec_prob(const Material& m) {
     const float d=peak(m.diffuse),s=peak(m.f0);
     if(s==0) return 0;
     if(d==0) return 1;
@@ -1871,23 +1953,59 @@ ACG_HD inline float smith_denominator(float c,float a2) {
 // GGX terms shared by all direct-light samples and the continuation at a hit.
 struct BrdfView {
     float cosine, specular_probability, alpha_squared, pdf_view_factor;
+    float one_minus_a2, diffuse_pdf_factor, d_view_factor;
+    Vec diffuse_over_pi;
 };
-ACG_HD inline BrdfView prepare_brdf_view(Material m,Vec n,Vec wo) {
+ACG_HD inline BrdfView prepare_brdf_view(const Material& m,Vec n,Vec wo) {
     const float cosine=dot(n,wo);
     const float specular_probability=spec_prob(m);
     const float alpha=m.rough*m.rough,alpha_squared=alpha*alpha;
     // G1(wo) / (4 n.wo) with the common cosine cancelled.
     const float pdf_view_factor=cosine<=0 || specular_probability==0
         ?0.f:.5f/smith_denominator(cosine,alpha_squared);
-    return {cosine,specular_probability,alpha_squared,pdf_view_factor};
+    constexpr float inv_pi=1.f/pi;
+    return {cosine,specular_probability,alpha_squared,pdf_view_factor,
+            1.f-alpha_squared,(1.f-specular_probability)*inv_pi,
+            (alpha_squared*inv_pi)*pdf_view_factor,m.diffuse*inv_pi};
 }
+#ifndef ACG_NO_FAST_HOTPATH
+ACG_HD ACG_NOINLINE Vec brdf_grazing_fallback(const Material& m,Vec n,Vec wo,Vec wi,const BrdfView& view,
+                                              float denom_b,float &pdf) {
+    const Vec h_raw=wo+wi;
+    const float inv_h=1.f/sqrtf(dot(h_raw,h_raw));
+    const float nh=clamp(dot(n,h_raw)*inv_h,0.f,1.f);
+    const float d=1.f-(nh*nh)*view.one_minus_a2;
+    const float visible_density=view.d_view_factor/(d*d);
+    pdf+=view.specular_probability*visible_density;
+    const Vec F=fresnel(m.f0,dot(wi,h_raw)*inv_h);
+    return (grey(1)-F)*view.diffuse_over_pi+F*(visible_density*(2.f/denom_b));
+}
+#endif
+
 // The GGX sampler draws visible half-normals, so the specular reflection
 // density in solid angle is D(h) G1(wo) / (4 n.wo).
 // Reuse the incoming cosine from the hemisphere test when available.
-ACG_HD inline Vec brdf(Material m,Vec n,Vec wo,Vec wi,float b,const BrdfView& view,float &pdf) {
+ACG_HD inline Vec brdf(const Material& m,Vec n,Vec wo,Vec wi,float b,const BrdfView& view,float &pdf) {
     const float a=view.cosine;
     pdf=0; if(a<=0 || b<=0) return grey(0);
     const float ps=view.specular_probability;
+#ifndef ACG_NO_FAST_HOTPATH
+    pdf=view.diffuse_pdf_factor*b;
+    if(ps==0) return view.diffuse_over_pi;
+    const Vec h_raw=wo+wi;
+    const float h2=dot(h_raw,h_raw);
+    const float a2=view.alpha_squared;
+    const float denom_b=smith_denominator(b,a2);
+    if(!(h2>1.e-6f)) return brdf_grazing_fallback(m,n,wo,wi,view,denom_b,pdf);
+    const float nh_raw=hi(dot(n,h_raw),0.f);
+    const float nh_sq=lo(nh_raw*nh_raw,h2);
+    const float t=h2-nh_sq*view.one_minus_a2;
+    const float inv_prod=1.f/(t*t*denom_b);
+    const float scale=(view.d_view_factor*(h2*h2))*inv_prod;
+    pdf+=ps*(scale*denom_b);
+    const Vec F=fresnel(m.f0,.5f*sqrtf(h2));
+    return (grey(1)-F)*view.diffuse_over_pi+F*(2.f*scale);
+#else
     pdf=(1-ps)*b/pi;
     if(ps==0) return m.diffuse*(1/pi);
     const Vec h=unit(wo+wi); const float nh=clamp(dot(n,h),0,1);
@@ -1897,6 +2015,7 @@ ACG_HD inline Vec brdf(Material m,Vec n,Vec wo,Vec wi,float b,const BrdfView& vi
     pdf+=ps*visible_density;
     const Vec F=fresnel(m.f0,dot(wi,h));
     return (grey(1)-F)*m.diffuse*(1/pi)+F*(visible_density*(2.f/smith_denominator(b,a2)));
+#endif
 }
 
 #if defined(ACG_BSDF_LUT) || (defined(ACG_LENS_LUT) && !defined(ACG_PINHOLE))
@@ -2018,7 +2137,7 @@ ACG_HD inline bool any_hit_table_static(const Prim* primitives,const TreeNode* n
     return false;
 }
 
-ACG_HD inline float visibility_room_screen(Ray r,Vec inv,float t0,float limit) {
+ACG_HD ACG_ALWAYS_INLINE float visibility_room_screen(Ray r,Vec inv,float t0,float limit) {
     if(fabsf(r.d.z)<1.e-12f) return 1.f;
     const Box b=room_decomposition().screen.box;
     const float t=(b.b.z-r.o.z)*inv.z;
@@ -2030,10 +2149,53 @@ ACG_HD inline float visibility_room_screen(Ray r,Vec inv,float t0,float limit) {
     return 1.f;
 }
 
-ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bool skip_static=false,
-                               bool test_emitter=true,bool known_interior=false,bool skip_balls=false) {
-    const Vec inv=invdir(r.d);
+ACG_HD ACG_NOINLINE bool any_hit_table_dispatch(const StaticScene& s,Ray r,Vec inv,float limit,bool packed_ray) {
+#ifdef ACG_PACKED_ROOM
+    if(packed_ray) {
+        const PackedSlabs slabs{r.o,inv,eps};
+        return any_hit_table_static(s.p,packed_table.data(),static_cast<int>(packed_table.size()),
+                                    r,inv,eps,limit,slabs);
+    }
+#else
+    (void)packed_ray;
+#endif
+    const OrderedTree& tt=table_bvh();
+    return any_hit_table_static(s.p,tt.n,tt.size,r,inv,eps,limit,ScalarSlabs{r,inv,eps});
+}
+
+ACG_HD ACG_NOINLINE float visibility_static_fallback(const StaticScene& s,Ray r,Vec inv,int stage,float limit,
+                                                     bool interior,bool ordered_interval,bool packed_ray) {
+#if defined(ACG_PACKED_ROOM)
+    if(ordered_interval && (interior || packed_ray)) {
+        const PackedSlabs slabs{r.o,inv,eps};
+        if(interior && inv.y>0 && (r.o.y>=pocket_top || clears_table_center(r.o,inv,limit))) {
+            return visibility_static_any_hit(s.p,packed_above_rails.data(),
+                                             static_cast<int>(packed_above_rails.size()),
+                                             r,inv,stage,eps,limit,slabs);
+        }
+        const PackedNode* nodes=interior?packed_interior.data():packed_room.data();
+        const int count=interior?static_cast<int>(packed_interior.size()):static_cast<int>(packed_room.size());
+        return visibility_static_any_hit(s.p,nodes,count,r,inv,stage,eps,limit,slabs);
+    }
+    const Node* nodes=interior?interior_tree.n:s.n;
+    const int count=interior?interior_tree.size:s.nodes;
+    return visibility_static_any_hit(s.p,nodes,count,r,inv,stage,eps,limit,ScalarSlabs{r,inv,eps});
+#elif !defined(__CUDA_ARCH__)
+    (void)ordered_interval; (void)packed_ray;
+    const Node* nodes=interior?interior_tree.n:s.n;
+    const int count=interior?interior_tree.size:s.nodes;
+    return visibility_static_any_hit(s.p,nodes,count,r,inv,stage,eps,limit,ScalarSlabs{r,inv,eps});
+#else
+    (void)interior; (void)ordered_interval; (void)packed_ray;
+    return visibility_static_any_hit(s.p,s.n,s.nodes,r,inv,stage,eps,limit,ScalarSlabs{r,inv,eps});
+#endif
+}
+
+ACG_HD inline float visibility_with_inverse(Ray r,Vec inv,float limit,const Balls &balls,int stage,
+                                            bool skip_static=false,bool test_emitter=true,
+                                            bool known_interior=false,bool skip_balls=false) {
 #ifdef ACG_NO_ANY_HIT_SHADOW
+    (void)skip_balls;
     Hit h;
     const bool interior=!skip_static && (known_interior || inside_room(r.o,inv,limit));
     if(!intersect_with_inverse<false>(r,inv,balls,stage,eps,limit,h,interior,skip_static,test_emitter)) return 1;
@@ -2059,6 +2221,7 @@ ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bo
     }
 #else
     const bool ordered_interval=!isnan(limit);
+    constexpr bool packed_ray=false;
     if(!skip_balls && any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
 #endif
     if(skip_static) return 1.f;
@@ -2079,49 +2242,19 @@ ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bo
                 const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
                                       (r.o.y>=0 && clears_table_center(r.o,inv,limit)))) ||
                                       !overlaps(d.table_box,r,inv,eps,limit);
-                if(!skip_table) {
-#ifdef ACG_PACKED_ROOM
-                    if(packed_ray) {
-                        const PackedSlabs slabs{r.o,inv,eps};
-                        if(any_hit_table_static(s.p,packed_table.data(),
-                                                static_cast<int>(packed_table.size()),
-                                                r,inv,eps,limit,slabs)) return 0.f;
-                    } else
-#endif
-                    {
-                        const OrderedTree& tt=table_bvh();
-                        if(any_hit_table_static(s.p,tt.n,tt.size,r,inv,eps,limit,
-                                                ScalarSlabs{r,inv,eps})) return 0.f;
-                    }
-                }
+                if(!skip_table && any_hit_table_dispatch(s,r,inv,limit,packed_ray)) return 0.f;
             }
             return through;
         }
     }
 #endif
-#if defined(ACG_PACKED_ROOM)
-    if(ordered_interval && (interior || packed_ray)) {
-        const PackedSlabs slabs{r.o,inv,eps};
-        if(interior && inv.y>0 && (r.o.y>=pocket_top || clears_table_center(r.o,inv,limit))) {
-            return visibility_static_any_hit(s.p,packed_above_rails.data(),
-                                             static_cast<int>(packed_above_rails.size()),
-                                             r,inv,stage,eps,limit,slabs);
-        }
-        const PackedNode* nodes=interior?packed_interior.data():packed_room.data();
-        const int count=interior?static_cast<int>(packed_interior.size()):static_cast<int>(packed_room.size());
-        return visibility_static_any_hit(s.p,nodes,count,r,inv,stage,eps,limit,slabs);
-    }
-    const Node* nodes=interior?interior_tree.n:s.n;
-    const int count=interior?interior_tree.size:s.nodes;
-    return visibility_static_any_hit(s.p,nodes,count,r,inv,stage,eps,limit,ScalarSlabs{r,inv,eps});
-#elif !defined(__CUDA_ARCH__)
-    const Node* nodes=interior?interior_tree.n:s.n;
-    const int count=interior?interior_tree.size:s.nodes;
-    return visibility_static_any_hit(s.p,nodes,count,r,inv,stage,eps,limit,ScalarSlabs{r,inv,eps});
-#else
-    return visibility_static_any_hit(s.p,s.n,s.nodes,r,inv,stage,eps,limit,ScalarSlabs{r,inv,eps});
+    return visibility_static_fallback(s,r,inv,stage,limit,interior,ordered_interval,packed_ray);
 #endif
-#endif
+}
+
+ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bool skip_static=false,
+                               bool test_emitter=true,bool known_interior=false,bool skip_balls=false) {
+    return visibility_with_inverse(r,invdir(r.d),limit,balls,stage,skip_static,test_emitter,known_interior,skip_balls);
 }
 
 #if !defined(__CUDACC__) && !defined(__CUDA__)
@@ -2156,11 +2289,12 @@ ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls
     const float distance=sqrtf(dot(delta,delta));
     const Ray ray={origin,delta*(1/distance)};
     const float limit=distance-3*eps;
+    const Vec inv=invdir(ray.d);
     // When the opaque fixture is between a receiver and the room fill,
     // it settles visibility without traversing the ball or room BVH.
     bool test_emitter=true;
     if(stage==2 && source.y>light_y && origin.y<light_y) {
-        if(emitter_hit(ray,recip(ray.d.y),eps,limit)<limit) return 0;
+        if(emitter_hit(ray,inv.y,eps,limit)<limit) return 0;
         test_emitter=false;
     }
     // At 16 m, binary32 rounding in the normalized plane depth and shadow
@@ -2180,7 +2314,7 @@ ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls
             origin.y>0 && source.y>origin.y && source.y<=point_light_position.y && limit>=eps;
     }
 #endif
-    return visibility(ray,limit,balls,stage,skip_static,test_emitter,known_interior,skip_balls);
+    return visibility_with_inverse(ray,inv,limit,balls,stage,skip_static,test_emitter,known_interior,skip_balls);
 }
 #ifndef ACG_AREA_SAMPLES
 #define ACG_AREA_SAMPLES 2
@@ -2194,12 +2328,12 @@ enum class FeltPass { Full, Basis, Residual };
 
 // View-independent first-hit diffuse basis. Keep Schlick's directional
 // remainder, including any negative values, in the local estimator.
-ACG_HD constexpr Vec felt_diffuse_basis(Material m) {
+ACG_HD constexpr Vec felt_diffuse_basis(const Material& m) {
     return m.diffuse*(grey(1)-m.f0);
 }
 
 template<FeltPass Pass>
-ACG_HD inline Vec area_brdf(Vec f,Material m) {
+ACG_HD inline Vec area_brdf(Vec f,const Material& m) {
     if constexpr (Pass==FeltPass::Basis) return grey(1/pi);
     if constexpr (Pass==FeltPass::Residual) return f-felt_diffuse_basis(m)*(1/pi);
     return f;
@@ -2207,14 +2341,24 @@ ACG_HD inline Vec area_brdf(Vec f,Material m) {
 
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intensity,bool area,
-                                Material m,const BrdfView& view,const Balls &balls,int stage,float cached,bool compete,
+                                const Material& m,const BrdfView& view,const Balls &balls,int stage,float cached,bool compete,
                                 Vec geometric={},uint8_t* temporal_packed=nullptr,int temporal_light_idx=0,
                                 const TemporalShadowState* temporal_state=nullptr,
                                 const TemporalCellMask* temporal_cell=nullptr,
                                 uint64_t* temporal_hits=nullptr,uint64_t* temporal_misses=nullptr,
                                 uint64_t* temporal_stores=nullptr) {
+#ifndef ACG_NO_FAST_HOTPATH
+    const Vec delta=source-p;
+    const float nd=dot(n,delta);
+    if(nd<=0.f || dot(geometric,delta)<0.f || (area && delta.y<=0.f)) return grey(0);
+    const float d2=dot(delta,delta);
+    const float inv_dist=1.f/sqrtf(d2);
+    const Vec wi=delta*inv_dist;
+    const float c=nd*inv_dist;
+#else
     Vec delta=source-p; float d2=dot(delta,delta),dist=sqrtf(d2); Vec wi=delta*(1/dist);
     float c=dot(n,wi); if(c<=0 || dot(geometric,wi)<0 || (area && wi.y<=0)) return grey(0);
+#endif
     // Aim from the offset origin to the actual sample (including near grazing).
     float vis=cached;
     if(vis<0.f) {
@@ -2240,16 +2384,29 @@ ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intens
     }
     if(vis==0) return grey(0);
     float pdf; const Vec f=brdf(m,n,wo,wi,c,view,pdf);
+#ifndef ACG_NO_FAST_HOTPATH
+    const float inv_d2=inv_dist*inv_dist;
+    if(!area) return f*intensity*(vis*c*inv_d2); // radiant intensity, inverse square
+    constexpr float area_over_samples=light_area/float(area_samples);
+    const float inv_lp_scaled=wi.y*inv_d2*area_over_samples;
+    float weight=1.f;
+    if(compete) {
+        const float u=pdf*inv_lp_scaled;
+        weight=1.f/(1.f+u*u);
+    }
+    return area_brdf<Pass>(f,m)*intensity*(vis*c*weight*inv_lp_scaled);
+#else
     if(!area) return f*intensity*(vis*c/d2); // radiant intensity, inverse square
     float lp=d2/(wi.y*light_area);
     return area_brdf<Pass>(f,m)*intensity*(vis*c*(compete?power_weight(area_samples*lp,pdf):1.f)/(lp*area_samples));
+#endif
 }
 #ifdef __CUDACC__
 ACG_HD __noinline__
 #else
 inline
 #endif
-bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,Material m,const BrdfView& view,const Balls& balls,Vec& result,bool compete,
+bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,const Material& m,const BrdfView& view,const Balls& balls,Vec& result,bool compete,
                           uint32_t blocker_mask=0xffffu) {
     SoftSlice slice;
     if(!soft_slice<true>(p,balls.c,q.z,slice,soft_lamp,radius,eps,blocker_mask)) return false;
@@ -2281,7 +2438,7 @@ ACG_HD inline Vec first_light_r2(FirstSample first) {
 }
 
 template<FeltPass Pass=FeltPass::Full>
-ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,const Balls &balls,int stage,
+ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& view,const Balls &balls,int stage,
                            Rng &rng,const Hit& hit,Vec geometric,Vec origin,bool analytic,float cached,bool compete,
                            FirstSample first={},PenumbraHint penumbra={},TemporalShadowAccess temporal={}) {
     // Stage 2 uses a large key over the table and a weak fill. Stage 0/1
