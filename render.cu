@@ -2,6 +2,7 @@
 // H100: nvcc -O3 -std=c++17 -arch=sm_90 render.cu -o render
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -417,7 +418,12 @@ RENDER_HD inline unsigned char display_reference(float linear) {
 #if !defined(__CUDA_ARCH__) && (defined(ACG_HOST_COLOR_LUT) || (defined(__APPLE__) && defined(ACG_PACKED_ROOM)))
 constexpr u32 first_color_bits = 111u << 23; // 2^-16, below the first code boundary.
 constexpr u32 last_color_bits = 139u << 23; // 2^12, past the last code boundary.
-constexpr int color_shift = 13; // Keep the exponent and top ten fraction bits (28 KB direct 1-load LUT).
+constexpr int color_shift = 17; // 1792 bins x 4B = 7 KB L1D-resident exact-threshold LUT (112 cache lines).
+constexpr u32 color_off_mask = (1u << color_shift) - 1u;
+constexpr u32 color_thr_mask = (1u << (color_shift + 1)) - 1u;
+constexpr u32 color_wiggle_bit = 0x00800000u; // Narrow non-monotone libm window [thr, thr + color_wiggle_span).
+constexpr u32 color_slow_bit = 0x00400000u;   // Full-bin slow fallback (exotic libm or >1 transition in bin).
+constexpr u32 color_wiggle_span = 16u;
 constexpr int color_bins = (last_color_bits - first_color_bits) >> color_shift;
 
 inline float color_from_bits(u32 bits) {
@@ -426,15 +432,13 @@ inline float color_from_bits(u32 bits) {
     return value;
 }
 
-struct ColorThresh {
-    u32 lo;
-    u32 span;
-};
-
 struct LinearColorLut {
-    std::array<unsigned char, color_bins> fast;
-    std::array<unsigned char, color_bins> base;
-    std::array<ColorThresh, 256> thresh;
+    // Packed 32-bit entry per bin:
+    //   bits 24..31: base sRGB byte code k
+    //   bit  23    : color_wiggle_bit (non-monotone window [thr, thr + color_wiggle_span))
+    //   bit  22    : color_slow_bit (full-bin fallback to display_reference)
+    //   bits  0..17: exact transition offset within bin (0..131071), or 131072 (1<<17) for constant bins
+    std::array<u32, color_bins> entry;
 };
 
 const LinearColorLut linear_color_lut = [] {
@@ -445,6 +449,8 @@ const LinearColorLut linear_color_lut = [] {
         const float t = x > 1.0f ? 1.0f - 1.0f / (1.0f + x) : x / (1.0f + x);
         return display_code(t);
     };
+    struct Trans { u32 lo, hi, w_lo, w_hi; bool wiggle; };
+    std::array<Trans, 255> tr{};
     u32 prev_lo = first_color_bits;
     for (int k = 0; k < 255; ++k) {
         const float target_lo = float(k + 1) - margin;
@@ -463,49 +469,72 @@ const LinearColorLut linear_color_lut = [] {
             else a = mid + 1;
         }
         const u32 hi = b + 4u < last_color_bits ? b + 4u : last_color_bits;
-        lut.thresh[k] = {lo, (hi > lo) ? (hi - lo) : 1u};
+        // Find tightest [w_lo, w_hi) outside which display_reference is strictly k (< w_lo) and k+1 (>= w_hi).
+        u32 first_not_k = hi, last_not_k1 = lo;
+        bool bad_val = false;
+        for (u32 u = lo; u < hi; ++u) {
+            const unsigned char v = display_reference(color_from_bits(u));
+            if (v != static_cast<unsigned char>(k) && v != static_cast<unsigned char>(k + 1)) bad_val = true;
+            if (v != static_cast<unsigned char>(k) && first_not_k == hi) first_not_k = u;
+            if (v != static_cast<unsigned char>(k + 1)) last_not_k1 = u + 1;
+        }
+        const bool wiggle = bad_val || (first_not_k == hi) || (last_not_k1 > first_not_k);
+        u32 w_lo = first_not_k;
+        u32 w_hi = wiggle ? std::max(first_not_k + 1u, last_not_k1) : first_not_k;
+        if (bad_val || first_not_k == hi) { w_lo = lo; w_hi = hi; }
+        tr[k] = {lo, hi, w_lo, w_hi, wiggle};
         prev_lo = lo;
     }
-    lut.thresh[255] = {0xFFFFFFFFu, 0u};
 
     int k = 0;
     for (int i = 0; i < color_bins; ++i) {
         const u32 b0 = first_color_bits + (static_cast<u32>(i) << color_shift);
-        const u32 b1 = b0 + (1u << color_shift) - 1u;
-        while (k < 255 && b0 >= lut.thresh[k].lo + lut.thresh[k].span) ++k;
-        // Defensive fallback if an exotic math library ever had two transitions inside one bin.
-        if (k < 254 && b1 >= lut.thresh[k + 1].lo) {
-            lut.thresh[k] = {first_color_bits, last_color_bits - first_color_bits};
+        const u32 b1 = b0 + color_off_mask;
+        while (k < 255 && b0 >= tr[k].hi) ++k;
+        if (k < 255 && b1 >= tr[k].lo) {
+            const bool multi = (k + 1 < 255 && b1 >= tr[k + 1].lo);
+            if (multi) {
+                lut.entry[i] = (static_cast<u32>(k) << 24) | color_slow_bit;
+            } else if (!tr[k].wiggle) {
+                if (tr[k].w_lo > b1) lut.entry[i] = (static_cast<u32>(k) << 24) | (1u << color_shift);
+                else if (tr[k].w_lo < b0) lut.entry[i] = (static_cast<u32>(k + 1) << 24) | (1u << color_shift);
+                else lut.entry[i] = (static_cast<u32>(k) << 24) | (tr[k].w_lo - b0);
+            } else {
+                if (tr[k].w_lo > b1) lut.entry[i] = (static_cast<u32>(k) << 24) | (1u << color_shift);
+                else if (tr[k].w_hi <= b0) lut.entry[i] = (static_cast<u32>(k + 1) << 24) | (1u << color_shift);
+                else if (tr[k].w_lo >= b0 && tr[k].w_hi <= b1 + 1u &&
+                         (tr[k].w_hi - tr[k].w_lo) <= color_wiggle_span) {
+                    lut.entry[i] = (static_cast<u32>(k) << 24) | color_wiggle_bit | (tr[k].w_lo - b0);
+                } else {
+                    lut.entry[i] = (static_cast<u32>(k) << 24) | color_slow_bit;
+                }
+            }
+        } else {
+            lut.entry[i] = (static_cast<u32>(k) << 24) | (1u << color_shift);
         }
-        lut.base[i] = static_cast<unsigned char>(k);
-        lut.fast[i] = (b1 < lut.thresh[k].lo && k != 0) ? static_cast<unsigned char>(k) : 0;
     }
     return lut;
 }();
-
-inline unsigned char display_byte_slow(float linear, u32 bits, u32 index) {
-    if (index < static_cast<u32>(color_bins)) {
-        const unsigned char c = linear_color_lut.base[index];
-        const ColorThresh th = linear_color_lut.thresh[c];
-        if (__builtin_expect((bits - th.lo) >= th.span, 1)) {
-            return static_cast<unsigned char>(c + (bits >= th.lo));
-        }
-        return display_reference(linear);
-    }
-    return (bits >= last_color_bits && bits <= 0x7f800000u) ? 255 : 0;
-}
 #endif
 
 RENDER_HD inline unsigned char display_byte(float linear) {
 #if !defined(__CUDA_ARCH__) && (defined(ACG_HOST_COLOR_LUT) || (defined(__APPLE__) && defined(ACG_PACKED_ROOM)))
     u32 bits;
     std::memcpy(&bits,&linear,sizeof(bits));
-    const u32 index = (bits - first_color_bits) >> color_shift;
+    const u32 delta = bits - first_color_bits;
+    const u32 index = delta >> color_shift;
     if (__builtin_expect(index < static_cast<u32>(color_bins), 1)) {
-        const unsigned char fast = linear_color_lut.fast[index];
-        if (__builtin_expect(fast != 0, 1)) return fast;
+        const u32 e = linear_color_lut.entry[index];
+        const u32 off = delta & color_off_mask;
+        const u32 thr = e & color_thr_mask;
+        if (__builtin_expect((e & (color_wiggle_bit | color_slow_bit)) != 0u, 0)) {
+            if ((e & color_slow_bit) != 0u || (off - thr) < color_wiggle_span) {
+                return display_reference(linear);
+            }
+        }
+        return static_cast<unsigned char>((e >> 24) + (off >= thr));
     }
-    return display_byte_slow(linear, bits, index);
+    return (bits >= last_color_bits && bits <= 0x7f800000u) ? 255 : 0;
 #else
     return display_reference(linear);
 #endif
@@ -514,35 +543,117 @@ RENDER_HD inline unsigned char display_byte(float linear) {
 inline void display_bytes_row(const float* src, std::uint8_t* dst, int count) {
 #if !defined(__CUDA_ARCH__) && (defined(ACG_HOST_COLOR_LUT) || (defined(__APPLE__) && defined(ACG_PACKED_ROOM))) && defined(__aarch64__) && defined(__ARM_NEON)
     const uint32x4_t fb = vdupq_n_u32(first_color_bits);
-    const uint32x4_t bn = vdupq_n_u32(static_cast<u32>(color_bins));
+    const uint32x4_t off_m = vdupq_n_u32(color_off_mask);
+    const uint32x4_t thr_m = vdupq_n_u32(color_thr_mask);
+    const uint32x4_t span_v = vdupq_n_u32(color_wiggle_span);
+    const uint32x4_t wig_v = vdupq_n_u32(color_wiggle_bit);
+    const uint32x4_t slow_v = vdupq_n_u32(color_slow_bit);
+    const u32* const tab = linear_color_lut.entry.data();
     int i = 0;
-    for (; i + 3 < count; i += 4) {
-        const uint32x4_t b4 = vreinterpretq_u32_f32(vld1q_f32(src + i));
-        const uint32x4_t idx4 = vshrq_n_u32(vsubq_u32(b4, fb), color_shift);
-        if (__builtin_expect(vminvq_u32(vcltq_u32(idx4, bn)) != 0u, 1)) {
-            const u32 i0 = vgetq_lane_u32(idx4, 0), i1 = vgetq_lane_u32(idx4, 1);
-            const u32 i2 = vgetq_lane_u32(idx4, 2), i3 = vgetq_lane_u32(idx4, 3);
-            std::uint8_t f0 = linear_color_lut.fast[i0];
-            std::uint8_t f1 = linear_color_lut.fast[i1];
-            std::uint8_t f2 = linear_color_lut.fast[i2];
-            std::uint8_t f3 = linear_color_lut.fast[i3];
-            if (__builtin_expect(!(f0 && f1 && f2 && f3), 0)) {
-                if (!f0) f0 = display_byte_slow(src[i + 0], vgetq_lane_u32(b4, 0), i0);
-                if (!f1) f1 = display_byte_slow(src[i + 1], vgetq_lane_u32(b4, 1), i1);
-                if (!f2) f2 = display_byte_slow(src[i + 2], vgetq_lane_u32(b4, 2), i2);
-                if (!f3) f3 = display_byte_slow(src[i + 3], vgetq_lane_u32(b4, 3), i3);
+    for (; i + 7 < count; i += 8) {
+        const uint32x4_t d0 = vsubq_u32(vreinterpretq_u32_f32(vld1q_f32(src + i)), fb);
+        const uint32x4_t d1 = vsubq_u32(vreinterpretq_u32_f32(vld1q_f32(src + i + 4)), fb);
+        const uint32x4_t i0 = vshrq_n_u32(d0, color_shift);
+        const uint32x4_t i1 = vshrq_n_u32(d1, color_shift);
+        if (__builtin_expect(vmaxvq_u32(vmaxq_u32(i0, i1)) < static_cast<u32>(color_bins), 1)) {
+            const uint32x4_t e0 = {tab[vgetq_lane_u32(i0, 0)], tab[vgetq_lane_u32(i0, 1)],
+                                   tab[vgetq_lane_u32(i0, 2)], tab[vgetq_lane_u32(i0, 3)]};
+            const uint32x4_t e1 = {tab[vgetq_lane_u32(i1, 0)], tab[vgetq_lane_u32(i1, 1)],
+                                   tab[vgetq_lane_u32(i1, 2)], tab[vgetq_lane_u32(i1, 3)]};
+            const uint32x4_t o0 = vandq_u32(d0, off_m), t0 = vandq_u32(e0, thr_m);
+            const uint32x4_t o1 = vandq_u32(d1, off_m), t1 = vandq_u32(e1, thr_m);
+            const uint32x4_t w0 = vandq_u32(vcltq_u32(vsubq_u32(o0, t0), span_v), e0);
+            const uint32x4_t w1 = vandq_u32(vcltq_u32(vsubq_u32(o1, t1), span_v), e1);
+            const uint32x4_t bad = vorrq_u32(
+                vandq_u32(vorrq_u32(w0, w1), wig_v),
+                vandq_u32(vorrq_u32(e0, e1), slow_v));
+            if (__builtin_expect(vmaxvq_u32(bad) == 0u, 1)) {
+                const uint32x4_t c0 = vsubq_u32(vshrq_n_u32(e0, 24), vcgeq_u32(o0, t0));
+                const uint32x4_t c1 = vsubq_u32(vshrq_n_u32(e1, 24), vcgeq_u32(o1, t1));
+                const uint8x8_t c8 = vmovn_u16(vcombine_u16(vmovn_u32(c0), vmovn_u32(c1)));
+                vst1_u8(dst + i, c8);
+                continue;
             }
-            const u32 p = u32(f0) | (u32(f1) << 8) | (u32(f2) << 16) | (u32(f3) << 24);
-            std::memcpy(dst + i, &p, 4);
-            continue;
         }
-        for (int k = 0; k < 4; ++k) dst[i + k] = display_byte(src[i + k]);
+        for (int k = 0; k < 8; ++k) dst[i + k] = display_byte(src[i + k]);
     }
     for (; i < count; ++i) dst[i] = display_byte(src[i]);
 #else
     for (int i = 0; i < count; ++i) dst[i] = display_byte(src[i]);
 #endif
 }
+
+#if defined(ACG_SVGF_NEON) && (defined(ACG_HOST_COLOR_LUT) || (defined(__APPLE__) && defined(ACG_PACKED_ROOM))) && defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+__attribute__((noinline))
+inline void display_bytes_4_rgb_slow(float32x4_t r, float32x4_t g, float32x4_t b, std::uint8_t* dst) noexcept {
+    alignas(16) float ar[4], ag[4], ab[4];
+    vst1q_f32(ar, r);
+    vst1q_f32(ag, g);
+    vst1q_f32(ab, b);
+    for (int k = 0; k < 4; ++k) {
+        dst[3 * k + 0] = display_byte(ar[k]);
+        dst[3 * k + 1] = display_byte(ag[k]);
+        dst[3 * k + 2] = display_byte(ab[k]);
+    }
+}
+
+inline void display_bytes_4_rgb(float32x4_t r, float32x4_t g, float32x4_t b, std::uint8_t* dst) noexcept {
+    const uint32x4_t fb = vdupq_n_u32(first_color_bits);
+    const uint32x4_t dr = vsubq_u32(vreinterpretq_u32_f32(r), fb);
+    const uint32x4_t dg = vsubq_u32(vreinterpretq_u32_f32(g), fb);
+    const uint32x4_t db = vsubq_u32(vreinterpretq_u32_f32(b), fb);
+    const uint32x4_t ir = vshrq_n_u32(dr, color_shift);
+    const uint32x4_t ig = vshrq_n_u32(dg, color_shift);
+    const uint32x4_t ib = vshrq_n_u32(db, color_shift);
+    const uint32x4_t max_i = vmaxq_u32(vmaxq_u32(ir, ig), ib);
+    if (__builtin_expect(vmaxvq_u32(max_i) < static_cast<u32>(color_bins), 1)) {
+        const u32* const tab = linear_color_lut.entry.data();
+        const uint32x4_t er = {tab[vgetq_lane_u32(ir, 0)], tab[vgetq_lane_u32(ir, 1)],
+                               tab[vgetq_lane_u32(ir, 2)], tab[vgetq_lane_u32(ir, 3)]};
+        const uint32x4_t eg = {tab[vgetq_lane_u32(ig, 0)], tab[vgetq_lane_u32(ig, 1)],
+                               tab[vgetq_lane_u32(ig, 2)], tab[vgetq_lane_u32(ig, 3)]};
+        const uint32x4_t eb = {tab[vgetq_lane_u32(ib, 0)], tab[vgetq_lane_u32(ib, 1)],
+                               tab[vgetq_lane_u32(ib, 2)], tab[vgetq_lane_u32(ib, 3)]};
+        const uint32x4_t off_m = vdupq_n_u32(color_off_mask);
+        const uint32x4_t thr_m = vdupq_n_u32(color_thr_mask);
+        const uint32x4_t or_v = vandq_u32(dr, off_m), tr_v = vandq_u32(er, thr_m);
+        const uint32x4_t og_v = vandq_u32(dg, off_m), tg_v = vandq_u32(eg, thr_m);
+        const uint32x4_t ob_v = vandq_u32(db, off_m), tb_v = vandq_u32(eb, thr_m);
+        const uint32x4_t span_v = vdupq_n_u32(color_wiggle_span);
+        const uint32x4_t wig_v = vdupq_n_u32(color_wiggle_bit);
+        const uint32x4_t slow_v = vdupq_n_u32(color_slow_bit);
+        const uint32x4_t wr = vandq_u32(vcltq_u32(vsubq_u32(or_v, tr_v), span_v), er);
+        const uint32x4_t wg = vandq_u32(vcltq_u32(vsubq_u32(og_v, tg_v), span_v), eg);
+        const uint32x4_t wb = vandq_u32(vcltq_u32(vsubq_u32(ob_v, tb_v), span_v), eb);
+        const uint32x4_t any_bad = vorrq_u32(
+            vandq_u32(vorrq_u32(vorrq_u32(wr, wg), wb), wig_v),
+            vandq_u32(vorrq_u32(vorrq_u32(er, eg), eb), slow_v));
+        if (__builtin_expect(vmaxvq_u32(any_bad) == 0u, 1)) {
+            const uint32x4_t cr = vsubq_u32(vshrq_n_u32(er, 24), vcgeq_u32(or_v, tr_v));
+            const uint32x4_t cg = vsubq_u32(vshrq_n_u32(eg, 24), vcgeq_u32(og_v, tg_v));
+            const uint32x4_t cb = vsubq_u32(vshrq_n_u32(eb, 24), vcgeq_u32(ob_v, tb_v));
+            const uint8x8_t rg8 = vmovn_u16(vcombine_u16(vmovn_u32(cr), vmovn_u32(cg)));
+            const uint8x8_t b8 = vmovn_u16(vcombine_u16(vmovn_u32(cb), vmovn_u32(cb)));
+            const uint8x16_t rgb16 = vcombine_u8(rg8, b8);
+            const uint8x16_t kIdx = {0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 0, 0, 0, 0};
+            const uint8x16_t packed = vqtbl1q_u8(rgb16, kIdx);
+            const std::uint64_t lo8 = vgetq_lane_u64(vreinterpretq_u64_u8(packed), 0);
+            const std::uint32_t hi4 = vgetq_lane_u32(vreinterpretq_u32_u8(packed), 2);
+            std::memcpy(dst, &lo8, 8);
+            std::memcpy(dst + 8, &hi4, 4);
+            return;
+        }
+    }
+    display_bytes_4_rgb_slow(r, g, b, dst);
+}
+
+struct DirectDisplayRgb8 {
+    inline std::uint8_t operator()(float v) const noexcept { return display_byte(v); }
+    inline void operator()(float32x4_t r, float32x4_t g, float32x4_t b, std::uint8_t* dst) const noexcept {
+        display_bytes_4_rgb(r, g, b, dst);
+    }
+};
+#endif
 
 template<bool SinglePose=false,int FixedStage=-1,int FixedAnalytic=-1>
 RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int requested_stage,int spp,const Balls* balls,unsigned poses,
@@ -1458,7 +1569,7 @@ void build_svgf_static_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float
 using acg_svgf::BallStampRect;
 using acg_svgf::DisoccludeDirtyRects;
 
-void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel* static_gbuf,
+[[maybe_unused]] void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel* static_gbuf,
                       int w, int h, float footprint, const Balls& balls, int stage,
                       BallStampRect prev_rects[16], bool& has_prev_rects,
                       int glass_halo = 0,
@@ -1612,7 +1723,7 @@ void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel
 }
 
 #ifndef __CUDACC__
-size_t build_svgf_shadow_wake(std::uint8_t* dis, DisoccludeDirtyRects& dis_dirty,
+[[maybe_unused]] size_t build_svgf_shadow_wake(std::uint8_t* dis, DisoccludeDirtyRects& dis_dirty,
                               const acg_svgf::GBufferPixel* gbuf,
                               std::uint8_t* static_safe,
                               int w, int h, float footprint,
@@ -1794,7 +1905,7 @@ void build_svgf_static_base_safe(std::uint8_t* base_safe, const acg_svgf::GBuffe
     }
 }
 
-void build_svgf_static_safe(std::uint8_t* out, const std::uint8_t* base_safe,
+[[maybe_unused]] void build_svgf_static_safe(std::uint8_t* out, const std::uint8_t* base_safe,
                             const acg_svgf::GBufferPixel* gbuf,
                             const std::int16_t* prev_mesh_id, int w, int h,
                             const BallStampRect prev_rects[16], const BallStampRect cur_rects[16],
@@ -1886,6 +1997,842 @@ void build_svgf_static_safe(std::uint8_t* out, const std::uint8_t* base_safe,
         }
     }
 }
+
+#ifndef __CUDACC__
+struct GbufferCpuScratch {
+    std::vector<std::uint8_t> row_mask;
+    std::vector<int> stamp_rows;
+    std::vector<int> phase2_rows;
+    std::vector<std::uint8_t> phase2_flags;
+    std::vector<std::uint8_t> cur_cell_unocc;
+    std::vector<std::uint8_t> prev_cell_unocc;
+    std::vector<std::uint8_t> changed_cell;
+    std::vector<std::uint8_t> changed_cell_row;
+    BallStampRect prev_safe_rects[96]{};
+    int prev_safe_rect_count = 0;
+    bool prev_safe_overflow = false;
+    bool safe_valid = false;
+    bool prev_has_pen = false;
+    int prev_w = 0, prev_h = 0, prev_gx = 0, prev_gy = 0, prev_cpx = 0;
+
+    void reset_safe_dirty() {
+        prev_safe_rect_count = 0;
+        prev_safe_overflow = false;
+    }
+    void push_safe_dirty(const BallStampRect& rc) {
+        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
+        if (prev_safe_rect_count >= 96) {
+            prev_safe_overflow = true;
+            return;
+        }
+        prev_safe_rects[prev_safe_rect_count++] = rc;
+    }
+};
+
+// Single-OpenMP-region fused CPU G-buffer update:
+//   Phase 1 (parallel per dirty row): clear dis/ball_halo + restore prev ball rects + stamp current balls.
+//   Phase 2 (parallel per dirty row): glass/ball halos + disocclude classify + incremental NEON static_safe + shadow wake.
+// Strictly bit-for-bit identical to sequential stamp_svgf_balls + build_svgf_static_safe + build_svgf_shadow_wake.
+void update_svgf_gbuffer_cpu(
+    acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel* static_gbuf,
+    int w, int h, float footprint,
+    const Balls& curr_balls, const Balls& prev_balls, bool has_prev_balls, int stage,
+    BallStampRect prev_rects[16], bool& has_prev_rects,
+    BallStampRect out_dirty_rects[32], int& out_dirty_count, bool& out_have_dirty,
+    int glass_halo, int ball_halo,
+    std::uint8_t* ball_halo_mask, BallStampRect prev_ball_halo_rects[16],
+    std::uint8_t* dis, DisoccludeDirtyRects* dis_dirty, int rt_disocclude,
+    size_t& out_uncover_count, size_t& out_wake_count,
+    bool do_static_safe, std::uint8_t* static_safe, const std::uint8_t* base_safe,
+    const std::int16_t* prev_mesh_id, const float ball_dx[16], const float ball_dy[16],
+    const acg_scene_detail::PenumbraCell* cur_penumbra, const std::uint8_t* prev_penumbra_unocc,
+    int pen_gx, int pen_gy, int pen_cell_px, bool safe_has_prev,
+    GbufferCpuScratch& scratch) {
+    using namespace acg_scene_detail;
+    out_uncover_count = 0;
+    out_wake_count = 0;
+    if (w <= 0 || h <= 0) {
+        has_prev_rects = true;
+        return;
+    }
+    const bool had_prev = has_prev_rects;
+    BallStampRect old_prev_rects[16]{};
+    if (had_prev) std::memcpy(old_prev_rects, prev_rects, sizeof(old_prev_rects));
+
+    DisoccludeDirtyRects old_dis_dirty{};
+    const bool clear_dis = (dis != nullptr && dis_dirty != nullptr);
+    if (clear_dis) {
+        old_dis_dirty = *dis_dirty;
+        dis_dirty->reset();
+    }
+    BallStampRect old_ball_halo_rects[16]{};
+    const bool clear_ball_halo = (ball_halo_mask != nullptr && prev_ball_halo_rects != nullptr);
+    if (clear_ball_halo) {
+        std::memcpy(old_ball_halo_rects, prev_ball_halo_rects, sizeof(old_ball_halo_rects));
+        for (int s = 0; s < 16; ++s) prev_ball_halo_rects[s] = {};
+    }
+
+    const float inv_fp = 1.f / footprint;
+    const float half_w = 0.5f * float(w);
+    const float half_h = 0.5f * float(h);
+    BallStampRect curr_rects[16]{};
+    float ball_r_surf[16]{};
+    std::uint8_t ball_glass_flag[16]{};
+    for (int slot = 0; slot < 16; ++slot) {
+        const Vec c = curr_balls.c[slot];
+        const float r_surf = ball_surface_radius(slot, stage);
+        ball_r_surf[slot] = r_surf;
+        const float cx_px = c.x * inv_fp + half_w;
+        const float cz_w = (stage == 2) ? camera_screen_z(c) : c.z;
+        const float cy_px = cz_w * inv_fp + half_h;
+        const float rad_px = r_surf * inv_fp + 2.f;
+        const int x0 = std::max(0, int(std::floor(cx_px - rad_px)));
+        const int x1 = std::min(w - 1, int(std::ceil(cx_px + rad_px)));
+        const int y0 = std::max(0, int(std::floor(cy_px - rad_px)));
+        const int y1 = std::min(h - 1, int(std::ceil(cy_px + rad_px)));
+        curr_rects[slot] = {x0, x1, y0, y1};
+        ball_glass_flag[slot] = (stage == 2 && is_glass_ball(slot)) ? 1u : 0u;
+    }
+
+    // Prepare shadow wake descriptors (independent of gbuf, depends only on prev_balls/curr_balls).
+    constexpr float R = radius;
+    constexpr float L_area = light_y;
+    constexpr float lx0 = -light_hx, lx1 = light_hx;
+    constexpr float lz0 = light_z - light_hz, lz1 = light_z + light_hz;
+    constexpr float k_area = (2.f * R) / (L_area - 2.f * R);
+    constexpr float L_pt = point_light_position.y;
+    constexpr float px_pt = point_light_position.x, pz_pt = point_light_position.z;
+    constexpr float k_pt = (2.f * R) / (L_pt - 2.f * R);
+    constexpr float dy_pt = L_pt - eps;
+    constexpr float t_lamp = L_area - eps;
+    constexpr bool has_lamp_occ_slab = (L_pt > L_area + 4.f * eps);
+    constexpr float inv_occ_a = has_lamp_occ_slab ? (1.f / (dy_pt - t_lamp)) : 0.f;
+    constexpr float hx_in = light_hx - 0.001f;
+    constexpr float hz_in = light_hz - 0.001f;
+    constexpr float occ_qx_lo = (-hx_in * dy_pt - t_lamp * px_pt) * inv_occ_a + 1.e-4f;
+    constexpr float occ_qx_hi = ( hx_in * dy_pt - t_lamp * px_pt) * inv_occ_a - 1.e-4f;
+    constexpr float occ_qz_lo = light_z + (-hz_in * dy_pt - t_lamp * (pz_pt - light_z)) * inv_occ_a + 1.e-4f;
+    constexpr float occ_qz_hi = light_z + ( hz_in * dy_pt - t_lamp * (pz_pt - light_z)) * inv_occ_a - 1.e-4f;
+    const float inv_cos = 1.f / camera_cos;
+
+    struct MovingBallWake {
+        float cpx, cpz, ccx, ccz;
+        float pax0, pax1, paz0, paz1;
+        float cax0, cax1, caz0, caz1;
+        int sx0, sx1, sy0, sy1;
+        bool need_fill;
+    };
+    MovingBallWake moving[16]{};
+    int n_moving = 0;
+    const bool do_wake = (rt_disocclude >= 2 && has_prev_balls && stage == 2 && dis != nullptr);
+    if (do_wake) {
+        for (int slot = 0; slot < 16; ++slot) {
+            const Vec cp = prev_balls.c[slot];
+            const Vec cc = curr_balls.c[slot];
+            const float dcx = cc.x - cp.x, dcz = cc.z - cp.z;
+            if (dcx * dcx + dcz * dcz < 1.e-12f) continue;
+            const float pax0 = (cp.x - R) + std::min(0.f, k_area * (cp.x - R - lx1));
+            const float pax1 = (cp.x + R) + std::max(0.f, k_area * (cp.x + R - lx0));
+            const float paz0 = (cp.z - R) + std::min(0.f, k_area * (cp.z - R - lz1));
+            const float paz1 = (cp.z + R) + std::max(0.f, k_area * (cp.z + R - lz0));
+            const float cax0 = (cc.x - R) + std::min(0.f, k_area * (cc.x - R - lx1));
+            const float cax1 = (cc.x + R) + std::max(0.f, k_area * (cc.x + R - lx0));
+            const float caz0 = (cc.z - R) + std::min(0.f, k_area * (cc.z - R - lz1));
+            const float caz1 = (cc.z + R) + std::max(0.f, k_area * (cc.z + R - lz0));
+            float qx0 = std::min(pax0, cax0), qx1 = std::max(pax1, cax1);
+            float qz0 = std::min(paz0, caz0), qz1 = std::max(paz1, caz1);
+            const float pbx0 = (cp.x - R) + std::min(0.f, k_pt * (cp.x - R - px_pt));
+            const float pbx1 = (cp.x + R) + std::max(0.f, k_pt * (cp.x + R - px_pt));
+            const float pbz0 = (cp.z - R) + std::min(0.f, k_pt * (cp.z - R - pz_pt));
+            const float pbz1 = (cp.z + R) + std::max(0.f, k_pt * (cp.z + R - pz_pt));
+            const float cbx0 = (cc.x - R) + std::min(0.f, k_pt * (cc.x - R - px_pt));
+            const float cbx1 = (cc.x + R) + std::max(0.f, k_pt * (cc.x + R - px_pt));
+            const float cbz0 = (cc.z - R) + std::min(0.f, k_pt * (cc.z - R - pz_pt));
+            const float cbz1 = (cc.z + R) + std::max(0.f, k_pt * (cc.z + R - pz_pt));
+            const float bx0 = std::min(pbx0, cbx0), bx1 = std::max(pbx1, cbx1);
+            const float bz0 = std::min(pbz0, cbz0), bz1 = std::max(pbz1, cbz1);
+            const bool need_fill = !(has_lamp_occ_slab &&
+                                     bx0 > occ_qx_lo && bx1 < occ_qx_hi &&
+                                     bz0 > occ_qz_lo && bz1 < occ_qz_hi);
+            if (need_fill) {
+                qx0 = std::min(qx0, bx0); qx1 = std::max(qx1, bx1);
+                qz0 = std::min(qz0, bz0); qz1 = std::max(qz1, bz1);
+            }
+            const int sx0 = std::max(0, int(std::floor(qx0 * inv_fp + half_w - 1.5f)));
+            const int sx1 = std::min(w - 1, int(std::ceil(qx1 * inv_fp + half_w + 0.5f)));
+            const int sy0 = std::max(0, int(std::floor((qz0 * camera_cos + camera_sin * R) * inv_fp + half_h - 1.5f)));
+            const int sy1 = std::min(h - 1, int(std::ceil((qz1 * camera_cos + camera_sin * R) * inv_fp + half_h + 0.5f)));
+            if (sx0 > sx1 || sy0 > sy1) continue;
+            moving[n_moving++] = {cp.x, cp.z, cc.x, cc.z,
+                                  pax0, pax1, paz0, paz1,
+                                  cax0, cax1, caz0, caz1,
+                                  sx0, sx1, sy0, sy1, need_fill};
+        }
+    }
+
+    // Collect compact list of Phase-1 rows.
+    if (scratch.row_mask.size() < static_cast<size_t>(h)) {
+        scratch.row_mask.assign(static_cast<size_t>(h), 0u);
+        scratch.stamp_rows.resize(static_cast<size_t>(h));
+        scratch.phase2_rows.resize(static_cast<size_t>(h));
+        scratch.phase2_flags.resize(static_cast<size_t>(h));
+    }
+    std::uint8_t* const rmask = scratch.row_mask.data();
+    int nstamp_rows = 0;
+    const bool phase1_all_rows = (!had_prev) || (clear_dis && old_dis_dirty.overflow);
+    if (phase1_all_rows) {
+        for (int y = 0; y < h; ++y) scratch.stamp_rows[static_cast<size_t>(y)] = y;
+        nstamp_rows = h;
+    } else {
+        auto mark_rect_p1 = [&](const BallStampRect& rc) {
+            if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
+            const int y0 = std::max(0, rc.y0), y1 = std::min(h - 1, rc.y1);
+            for (int y = y0; y <= y1; ++y) rmask[y] = 1u;
+        };
+        if (clear_dis) {
+            for (int k = 0; k < old_dis_dirty.count; ++k) mark_rect_p1(old_dis_dirty.rects[k]);
+        }
+        if (clear_ball_halo) {
+            for (int s = 0; s < 16; ++s) mark_rect_p1(old_ball_halo_rects[s]);
+        }
+        for (int s = 0; s < 16; ++s) {
+            mark_rect_p1(old_prev_rects[s]);
+            mark_rect_p1(curr_rects[s]);
+        }
+        for (int y = 0; y < h; ++y) {
+            if (rmask[y]) {
+                rmask[y] = 0u;
+                scratch.stamp_rows[static_cast<size_t>(nstamp_rows++)] = y;
+            }
+        }
+    }
+
+    // Precompute halo geometry descriptors (needed after Phase 1 stamped mask is known).
+    constexpr int glass_slots[2] = {glass_ball_slot, amber_ball_slot};
+    struct HaloDesc {
+        float cx_px, cy_px, r_halo2;
+        BallStampRect rc;
+        bool valid;
+    };
+    HaloDesc glass_halo_desc[2]{};
+    if (stage == 2 && glass_halo > 0) {
+        for (int k = 0; k < 2; ++k) {
+            const int slot = glass_slots[k];
+            const Vec c = curr_balls.c[slot];
+            const float cx_px = c.x * inv_fp + half_w;
+            const float cy_px = camera_screen_z(c) * inv_fp + half_h;
+            const float r_halo = ball_r_surf[slot] * inv_fp + float(glass_halo);
+            const int hx0 = std::max(0, int(std::floor(cx_px - r_halo - 1.f)));
+            const int hx1 = std::min(w - 1, int(std::ceil(cx_px + r_halo + 1.f)));
+            const int hy0 = std::max(0, int(std::floor(cy_px - r_halo - 1.f)));
+            const int hy1 = std::min(h - 1, int(std::ceil(cy_px + r_halo + 1.f)));
+            glass_halo_desc[k] = {cx_px, cy_px, r_halo * r_halo, {hx0, hx1, hy0, hy1}, (hx0 <= hx1 && hy0 <= hy1)};
+        }
+    }
+    HaloDesc ball_halo_desc[16]{};
+    if (stage == 2 && ball_halo > 0 && ball_halo_mask) {
+        for (int slot = 0; slot < 16; ++slot) {
+            const Vec c = curr_balls.c[slot];
+            const float cx_px = c.x * inv_fp + half_w;
+            const float cy_px = camera_screen_z(c) * inv_fp + half_h;
+            const float r_halo = ball_r_surf[slot] * inv_fp + float(ball_halo);
+            const int hx0 = std::max(0, int(std::floor(cx_px - r_halo - 1.f)));
+            const int hx1 = std::min(w - 1, int(std::ceil(cx_px + r_halo + 1.f)));
+            const int hy0 = std::max(0, int(std::floor(cy_px - r_halo - 1.f)));
+            const int hy1 = std::min(h - 1, int(std::ceil(cy_px + r_halo + 1.f)));
+            ball_halo_desc[slot] = {cx_px, cy_px, r_halo * r_halo, {hx0, hx1, hy0, hy1}, (hx0 <= hx1 && hy0 <= hy1)};
+        }
+    }
+
+    // Shared state across Phase 1 and Phase 2 inside the single OpenMP region.
+    std::atomic<std::uint32_t> g_stamped_mask{0u};
+    std::atomic<size_t> g_uncover_cnt{0};
+    std::atomic<size_t> g_wake_cnt{0};
+    bool glass_stamped[2] = {false, false};
+    bool opaque_stamped[16]{};
+    const bool has_pen = (cur_penumbra != nullptr && prev_penumbra_unocc != nullptr &&
+                          pen_cell_px > 0 && pen_gx > 0 && pen_gy > 0);
+    const bool safe_active = do_static_safe && safe_has_prev && (prev_mesh_id != nullptr);
+    bool safe_can_inc = false;
+    BallStampRect cur_dil_rects[16]{};
+    int cur_dil_cnt = 0;
+    BallStampRect cur_scrub_rects[32]{};
+    int cur_scrub_cnt = 0;
+    BallStampRect old_safe_rects[96]{};
+    int old_safe_cnt = 0;
+    int nphase2_rows = 0;
+
+    auto fill_safe_span = [](std::uint8_t* dst, const std::uint8_t* src, int sx0, int sx1, bool unocc) {
+        int x = sx0;
+#ifdef ACG_SVGF_NEON
+        const uint8x16_t one16 = vdupq_n_u8(1u);
+        if (unocc) {
+            for (; x + 15 < sx1; x += 16) {
+                vst1q_u8(dst + x, vminq_u8(vld1q_u8(src + x), one16));
+            }
+        } else {
+            for (; x + 15 < sx1; x += 16) {
+                vst1q_u8(dst + x, vandq_u8(vceqq_u8(vld1q_u8(src + x), one16), one16));
+            }
+        }
+#endif
+        if (unocc) {
+            for (; x < sx1; ++x) dst[x] = (src[x] != 0u) ? 1u : 0u;
+        } else {
+            for (; x < sx1; ++x) dst[x] = (src[x] == 1u) ? 1u : 0u;
+        }
+    };
+
+#if defined(_OPENMP) && !defined(__CUDACC__)
+    #pragma omp parallel
+#endif
+    {
+        // ---- Phase 1: Parallel per-row clear, restore, and ball stamping ----
+        std::uint32_t l_stamped = 0u;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+        #pragma omp for schedule(dynamic, 4) nowait
+#endif
+        for (int ri = 0; ri < nstamp_rows; ++ri) {
+            const int y = scratch.stamp_rows[static_cast<size_t>(ri)];
+            const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+            if (!had_prev) {
+                std::memcpy(gbuf + row, static_gbuf + row,
+                            static_cast<size_t>(w) * sizeof(acg_svgf::GBufferPixel));
+            } else {
+                if (clear_dis) {
+                    if (old_dis_dirty.overflow) {
+                        std::memset(dis + row, 0, static_cast<size_t>(w));
+                    } else {
+                        for (int k = 0; k < old_dis_dirty.count; ++k) {
+                            const BallStampRect& rc = old_dis_dirty.rects[k];
+                            if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) continue;
+                            std::memset(dis + row + static_cast<size_t>(rc.x0), 0,
+                                        static_cast<size_t>(rc.x1 - rc.x0 + 1));
+                        }
+                    }
+                }
+                if (clear_ball_halo) {
+                    for (int s = 0; s < 16; ++s) {
+                        const BallStampRect& rc = old_ball_halo_rects[s];
+                        if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) continue;
+                        std::memset(ball_halo_mask + row + static_cast<size_t>(rc.x0), 0,
+                                    static_cast<size_t>(rc.x1 - rc.x0 + 1));
+                    }
+                }
+                // Invariant G0: restore all previous ball rects on row y before stamping any current ball.
+                for (int slot = 0; slot < 16; ++slot) {
+                    const BallStampRect& rc = old_prev_rects[slot];
+                    if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) continue;
+                    const int span = rc.x1 - rc.x0 + 1;
+                    const size_t off = row + static_cast<size_t>(rc.x0);
+                    if (dis) {
+                        for (int k = 0; k < span; ++k) {
+                            const std::int16_t pm = gbuf[off + static_cast<size_t>(k)].mesh_id;
+                            if (pm >= 100 && pm < 116)
+                                dis[off + static_cast<size_t>(k)] =
+                                    static_cast<std::uint8_t>(0x80u | static_cast<unsigned>(pm - 100));
+                        }
+                    }
+                    std::memcpy(gbuf + off, static_gbuf + off,
+                                static_cast<size_t>(span) * sizeof(acg_svgf::GBufferPixel));
+                }
+            }
+            for (int slot = 0; slot < 16; ++slot) {
+                const BallStampRect& rc = curr_rects[slot];
+                if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) continue;
+                const Vec c = curr_balls.c[slot];
+                const float r_surf = ball_r_surf[slot];
+                const std::uint8_t glass = ball_glass_flag[slot];
+                for (int x = rc.x0; x <= rc.x1; ++x) {
+                    acg_svgf::GBufferPixel& gp = gbuf[row + static_cast<size_t>(x)];
+                    const Ray ray = camera_guide(camera_plane(x + 0.5f, y + 0.5f, w, h, footprint), stage);
+                    const float tmax = (gp.mesh_id < 0) ? far_t
+                        : (gp.mesh_id < 100 ? std::nextafter(gp.depth, far_t) : gp.depth);
+                    float t_ball;
+                    if (!sphere_t(ray, c, r_surf, eps, tmax, t_ball)) continue;
+                    const Vec n = unit((ray.o - c) + ray.d * t_ball);
+                    const Vec geom = dot(-ray.d, n) > 0.f ? n : -n;
+                    gp.nx = geom.x; gp.ny = geom.y; gp.nz = geom.z;
+                    gp.depth = t_ball;
+                    gp.ar = 1.f; gp.ag = 1.f; gp.ab = 1.f;
+                    gp.mesh_id = static_cast<std::int16_t>(100 + slot);
+                    gp.demodulate = 0u;
+                    gp.is_glass = glass;
+                    if (glass) l_stamped |= (1u << (16 + (slot == amber_ball_slot ? 1 : 0)));
+                    else       l_stamped |= (1u << slot);
+                }
+            }
+        }
+        if (l_stamped) g_stamped_mask.fetch_or(l_stamped, std::memory_order_relaxed);
+#if defined(_OPENMP) && !defined(__CUDACC__)
+        #pragma omp barrier
+        #pragma omp single
+#endif
+        {
+            const std::uint32_t sm = g_stamped_mask.load(std::memory_order_relaxed);
+            glass_stamped[0] = (sm & (1u << 16)) != 0u;
+            glass_stamped[1] = (sm & (1u << 17)) != 0u;
+            for (int s = 0; s < 16; ++s) {
+                opaque_stamped[s] = (sm & (1u << s)) != 0u;
+                prev_rects[s] = curr_rects[s];
+            }
+            if (stage == 2 && glass_halo > 0) {
+                for (int k = 0; k < 2; ++k) {
+                    if (!glass_stamped[k] || !glass_halo_desc[k].valid) continue;
+                    const int slot = glass_slots[k];
+                    const BallStampRect& hr = glass_halo_desc[k].rc;
+                    if (prev_rects[slot].x0 > prev_rects[slot].x1 || prev_rects[slot].y0 > prev_rects[slot].y1) {
+                        prev_rects[slot] = hr;
+                    } else {
+                        prev_rects[slot].x0 = std::min(prev_rects[slot].x0, hr.x0);
+                        prev_rects[slot].x1 = std::max(prev_rects[slot].x1, hr.x1);
+                        prev_rects[slot].y0 = std::min(prev_rects[slot].y0, hr.y0);
+                        prev_rects[slot].y1 = std::max(prev_rects[slot].y1, hr.y1);
+                    }
+                }
+            }
+            if (stage == 2 && ball_halo > 0 && ball_halo_mask && prev_ball_halo_rects) {
+                for (int s = 0; s < 16; ++s) {
+                    if (opaque_stamped[s] && ball_halo_desc[s].valid) {
+                        prev_ball_halo_rects[s] = ball_halo_desc[s].rc;
+                    }
+                }
+            }
+            if (had_prev) {
+                out_dirty_count = 0;
+                for (int b = 0; b < 16; ++b) {
+                    const BallStampRect& r = old_prev_rects[b];
+                    if (r.x0 <= r.x1 && r.y0 <= r.y1) out_dirty_rects[out_dirty_count++] = r;
+                }
+                for (int b = 0; b < 16; ++b) {
+                    const BallStampRect& r = prev_rects[b];
+                    if (r.x0 <= r.x1 && r.y0 <= r.y1) out_dirty_rects[out_dirty_count++] = r;
+                }
+                out_have_dirty = (out_dirty_count > 0);
+            }
+            if (dis && had_prev && dis_dirty) {
+                for (int s = 0; s < 16; ++s) dis_dirty->push(old_prev_rects[s]);
+                for (int s = 0; s < 16; ++s) dis_dirty->push(prev_rects[s]);
+            }
+            if (do_wake && dis_dirty) {
+                for (int b = 0; b < n_moving; ++b) {
+                    dis_dirty->push({moving[b].sx0, moving[b].sx1, moving[b].sy0, moving[b].sy1});
+                }
+            }
+
+            // Prepare incremental or full static_safe metadata + Phase 2 row list.
+            bool phase2_all_rows = false;
+            if (do_static_safe) {
+                if (!safe_active) {
+                    phase2_all_rows = true;
+                    scratch.safe_valid = false;
+                    scratch.reset_safe_dirty();
+                } else {
+                    safe_can_inc = scratch.safe_valid && !scratch.prev_safe_overflow &&
+                                   scratch.prev_has_pen == has_pen &&
+                                   scratch.prev_w == w && scratch.prev_h == h &&
+                                   (!has_pen || (scratch.prev_gx == pen_gx && scratch.prev_gy == pen_gy &&
+                                                 scratch.prev_cpx == pen_cell_px));
+                    if (has_pen) {
+                        const size_t nc = static_cast<size_t>(pen_gx) * static_cast<size_t>(pen_gy);
+                        if (scratch.cur_cell_unocc.size() != nc) scratch.cur_cell_unocc.resize(nc);
+                        if (scratch.changed_cell.size() != nc) scratch.changed_cell.resize(nc);
+                        if (scratch.changed_cell_row.size() != static_cast<size_t>(pen_gy))
+                            scratch.changed_cell_row.resize(static_cast<size_t>(pen_gy));
+                        if (!safe_can_inc) {
+                            for (size_t ci = 0; ci < nc; ++ci) {
+                                const acg_scene_detail::PenumbraCell& pc = cur_penumbra[ci];
+                                scratch.cur_cell_unocc[ci] =
+                                    (pc.valid_rect != 0 && pc.static_clear != 0 &&
+                                     pc.blocker_mask == 0 && pc.contact_mask == 0 &&
+                                     prev_penumbra_unocc[ci] != 0) ? 1u : 0u;
+                            }
+                        } else {
+                            for (int cy = 0; cy < pen_gy; ++cy) {
+                                const size_t crow = static_cast<size_t>(cy) * static_cast<size_t>(pen_gx);
+                                std::uint8_t any = 0u;
+                                for (int cx = 0; cx < pen_gx; ++cx) {
+                                    const size_t ci = crow + static_cast<size_t>(cx);
+                                    const acg_scene_detail::PenumbraCell& pc = cur_penumbra[ci];
+                                    const std::uint8_t u =
+                                        (pc.valid_rect != 0 && pc.static_clear != 0 &&
+                                         pc.blocker_mask == 0 && pc.contact_mask == 0 &&
+                                         prev_penumbra_unocc[ci] != 0) ? 1u : 0u;
+                                    scratch.cur_cell_unocc[ci] = u;
+                                    const std::uint8_t ch = static_cast<std::uint8_t>(u != scratch.prev_cell_unocc[ci]);
+                                    scratch.changed_cell[ci] = ch;
+                                    any |= ch;
+                                }
+                                scratch.changed_cell_row[static_cast<size_t>(cy)] = any;
+                            }
+                        }
+                    }
+                    if (!safe_can_inc) {
+                        phase2_all_rows = true;
+                    } else {
+                        old_safe_cnt = scratch.prev_safe_rect_count;
+                        for (int k = 0; k < old_safe_cnt; ++k) old_safe_rects[k] = scratch.prev_safe_rects[k];
+                    }
+                    constexpr int dilate_px = 36;
+                    scratch.reset_safe_dirty();
+                    for (int b = 0; b < 16; ++b) {
+                        const BallStampRect& pr = old_prev_rects[b];
+                        const BallStampRect& cr = prev_rects[b];
+                        const bool pv = (pr.x0 <= pr.x1 && pr.y0 <= pr.y1);
+                        const bool cv = (cr.x0 <= cr.x1 && cr.y0 <= cr.y1);
+                        if (!pv && !cv) continue;
+                        if (std::fabs(ball_dx[b]) + std::fabs(ball_dy[b]) > 0.05f) {
+                            const int ux0 = (pv && cv) ? std::min(pr.x0, cr.x0) : (pv ? pr.x0 : cr.x0);
+                            const int ux1 = (pv && cv) ? std::max(pr.x1, cr.x1) : (pv ? pr.x1 : cr.x1);
+                            const int uy0 = (pv && cv) ? std::min(pr.y0, cr.y0) : (pv ? pr.y0 : cr.y0);
+                            const int uy1 = (pv && cv) ? std::max(pr.y1, cr.y1) : (pv ? pr.y1 : cr.y1);
+                            const int sx0 = std::max(0, ux0 - dilate_px);
+                            const int sx1 = std::min(w - 1, ux1 + dilate_px);
+                            const int sy0 = std::max(0, uy0 - dilate_px);
+                            const int sy1 = std::min(h - 1, uy1 + dilate_px);
+                            if (sx0 <= sx1 && sy0 <= sy1) {
+                                const BallStampRect dr{sx0, sx1, sy0, sy1};
+                                cur_dil_rects[cur_dil_cnt++] = dr;
+                                scratch.push_safe_dirty(dr);
+                            }
+                        } else {
+                            if (pv) {
+                                const BallStampRect r{std::max(0, pr.x0), std::min(w - 1, pr.x1),
+                                                      std::max(0, pr.y0), std::min(h - 1, pr.y1)};
+                                if (r.x0 <= r.x1 && r.y0 <= r.y1) {
+                                    cur_scrub_rects[cur_scrub_cnt++] = r;
+                                    scratch.push_safe_dirty(r);
+                                }
+                            }
+                            if (cv) {
+                                const BallStampRect r{std::max(0, cr.x0), std::min(w - 1, cr.x1),
+                                                      std::max(0, cr.y0), std::min(h - 1, cr.y1)};
+                                if (r.x0 <= r.x1 && r.y0 <= r.y1) {
+                                    cur_scrub_rects[cur_scrub_cnt++] = r;
+                                    scratch.push_safe_dirty(r);
+                                }
+                            }
+                        }
+                    }
+                    if (do_wake) {
+                        for (int b = 0; b < n_moving; ++b) {
+                            scratch.push_safe_dirty({moving[b].sx0, moving[b].sx1, moving[b].sy0, moving[b].sy1});
+                        }
+                    }
+                }
+            }
+
+            // Per-row Phase 2 bit flags so each row skips untouched sub-steps cleanly.
+            constexpr std::uint8_t kP2GlassHalo  = 1u << 0;
+            constexpr std::uint8_t kP2BallHalo   = 1u << 1;
+            constexpr std::uint8_t kP2Classify   = 1u << 2;
+            constexpr std::uint8_t kP2SafeChg    = 1u << 3;
+            constexpr std::uint8_t kP2SafeOld    = 1u << 4;
+            constexpr std::uint8_t kP2SafeDil    = 1u << 5;
+            constexpr std::uint8_t kP2SafeScrub  = 1u << 6;
+            constexpr std::uint8_t kP2Wake       = 1u << 7;
+            auto mark_rect_p2 = [&](const BallStampRect& rc, std::uint8_t bit) {
+                if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
+                const int y0 = std::max(0, rc.y0), y1 = std::min(h - 1, rc.y1);
+                for (int y = y0; y <= y1; ++y) rmask[y] |= bit;
+            };
+            if (stage == 2 && glass_halo > 0) {
+                for (int k = 0; k < 2; ++k) {
+                    if (glass_stamped[k] && glass_halo_desc[k].valid) mark_rect_p2(glass_halo_desc[k].rc, kP2GlassHalo);
+                }
+            }
+            if (stage == 2 && ball_halo > 0 && ball_halo_mask) {
+                for (int s = 0; s < 16; ++s) {
+                    if (opaque_stamped[s] && ball_halo_desc[s].valid) mark_rect_p2(ball_halo_desc[s].rc, kP2BallHalo);
+                }
+            }
+            if (dis && had_prev) {
+                for (int s = 0; s < 16; ++s) {
+                    mark_rect_p2(old_prev_rects[s], kP2Classify);
+                    mark_rect_p2(prev_rects[s], kP2Classify);
+                }
+            }
+            if (safe_active) {
+                if (safe_can_inc) {
+                    if (has_pen) {
+                        for (int cy = 0; cy < pen_gy; ++cy) {
+                            if (!scratch.changed_cell_row[static_cast<size_t>(cy)]) continue;
+                            const int y0 = cy * pen_cell_px;
+                            const int y1 = std::min(h - 1, y0 + pen_cell_px - 1);
+                            for (int y = y0; y <= y1; ++y) rmask[y] |= kP2SafeChg;
+                        }
+                    }
+                    for (int k = 0; k < old_safe_cnt; ++k) mark_rect_p2(old_safe_rects[k], kP2SafeOld);
+                }
+                for (int k = 0; k < cur_dil_cnt; ++k) mark_rect_p2(cur_dil_rects[k], kP2SafeDil);
+                for (int k = 0; k < cur_scrub_cnt; ++k) mark_rect_p2(cur_scrub_rects[k], kP2SafeScrub);
+            }
+            if (do_wake && n_moving > 0) {
+                for (int b = 0; b < n_moving; ++b) {
+                    for (int y = moving[b].sy0; y <= moving[b].sy1; ++y) rmask[y] |= kP2Wake;
+                }
+            }
+            if (phase2_all_rows) {
+                for (int y = 0; y < h; ++y) {
+                    scratch.phase2_rows[static_cast<size_t>(y)] = y;
+                    scratch.phase2_flags[static_cast<size_t>(y)] = rmask[y];
+                    rmask[y] = 0u;
+                }
+                nphase2_rows = h;
+            } else {
+                for (int y = 0; y < h; ++y) {
+                    const std::uint8_t m = rmask[y];
+                    if (m) {
+                        rmask[y] = 0u;
+                        scratch.phase2_rows[static_cast<size_t>(nphase2_rows)] = y;
+                        scratch.phase2_flags[static_cast<size_t>(nphase2_rows)] = m;
+                        ++nphase2_rows;
+                    }
+                }
+            }
+        }
+
+        // ---- Phase 2: Parallel per-row halos, classify, incremental NEON static_safe, shadow wake ----
+        constexpr std::uint8_t kP2GlassHalo  = 1u << 0;
+        constexpr std::uint8_t kP2BallHalo   = 1u << 1;
+        constexpr std::uint8_t kP2Classify   = 1u << 2;
+        constexpr std::uint8_t kP2SafeChg    = 1u << 3;
+        constexpr std::uint8_t kP2SafeOld    = 1u << 4;
+        constexpr std::uint8_t kP2SafeDil    = 1u << 5;
+        constexpr std::uint8_t kP2SafeScrub  = 1u << 6;
+        constexpr std::uint8_t kP2Wake       = 1u << 7;
+        size_t l_uncover = 0, l_wake = 0;
+        const std::uint8_t* const cur_unocc_ptr = has_pen ? scratch.cur_cell_unocc.data() : nullptr;
+        const std::uint8_t* const chg_cell_ptr = has_pen ? scratch.changed_cell.data() : nullptr;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+        #pragma omp for schedule(dynamic, 4) nowait
+#endif
+        for (int ri = 0; ri < nphase2_rows; ++ri) {
+            const int y = scratch.phase2_rows[static_cast<size_t>(ri)];
+            const std::uint8_t p2f = scratch.phase2_flags[static_cast<size_t>(ri)];
+            const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+
+            // 2a. Glass halo
+            if (p2f & kP2GlassHalo) {
+                for (int k = 0; k < 2; ++k) {
+                    if (!glass_stamped[k] || !glass_halo_desc[k].valid) continue;
+                    const HaloDesc& hd = glass_halo_desc[k];
+                    if (y < hd.rc.y0 || y > hd.rc.y1) continue;
+                    const float dy = (y + 0.5f) - hd.cy_px;
+                    const float dy2 = dy * dy;
+                    if (dy2 > hd.r_halo2) continue;
+                    for (int x = hd.rc.x0; x <= hd.rc.x1; ++x) {
+                        const float dx = (x + 0.5f) - hd.cx_px;
+                        if (dx * dx + dy2 <= hd.r_halo2) gbuf[row + static_cast<size_t>(x)].is_glass = 1u;
+                    }
+                }
+            }
+
+            // 2b. Ball halo
+            if (p2f & kP2BallHalo) {
+                for (int s = 0; s < 16; ++s) {
+                    if (!opaque_stamped[s] || !ball_halo_desc[s].valid) continue;
+                    const HaloDesc& hd = ball_halo_desc[s];
+                    if (y < hd.rc.y0 || y > hd.rc.y1) continue;
+                    const float dy = (y + 0.5f) - hd.cy_px;
+                    const float dy2 = dy * dy;
+                    if (dy2 > hd.r_halo2) continue;
+                    for (int x = hd.rc.x0; x <= hd.rc.x1; ++x) {
+                        const float dx = (x + 0.5f) - hd.cx_px;
+                        if (dx * dx + dy2 <= hd.r_halo2) {
+                            const acg_svgf::GBufferPixel& gp = gbuf[row + static_cast<size_t>(x)];
+                            if (gp.mesh_id < 100 && !gp.is_glass) ball_halo_mask[row + static_cast<size_t>(x)] = 1u;
+                        }
+                    }
+                }
+            }
+
+            // 2c. Disocclude classify (exact row slice of disocclude_classify_rects)
+            if (p2f & kP2Classify) {
+                auto classify_row_rect = [&](const BallStampRect& rc) {
+                    if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) return;
+                    for (int x = rc.x0; x <= rc.x1; ++x) {
+                        const size_t px = row + static_cast<size_t>(x);
+                        const std::uint8_t d = dis[px];
+                        if (d & 0x40u) continue;
+                        const int prev_slot = (d & 0x80u) ? static_cast<int>(d & 0x0Fu) : -1;
+                        const acg_svgf::GBufferPixel& gp = gbuf[px];
+                        const std::int16_t cur_mid = gp.mesh_id;
+                        std::uint8_t res = 0u;
+                        if (prev_slot >= 0 && cur_mid < 100) {
+                            res = acg_svgf::kDisGeoUncover;
+                            if (!gp.is_glass) ++l_uncover;
+                        } else if (cur_mid >= 100 && (prev_slot < 0 || cur_mid != 100 + prev_slot)) {
+                            res = acg_svgf::kDisGeoChange;
+                        }
+                        dis[px] = static_cast<std::uint8_t>(0x40u | res);
+                    }
+                };
+                auto strip_row_rect = [&](const BallStampRect& rc) {
+                    if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) return;
+                    for (int x = rc.x0; x <= rc.x1; ++x) {
+                        dis[row + static_cast<size_t>(x)] &= static_cast<std::uint8_t>(~0x40u);
+                    }
+                };
+                for (int s = 0; s < 16; ++s) classify_row_rect(old_prev_rects[s]);
+                for (int s = 0; s < 16; ++s) classify_row_rect(prev_rects[s]);
+                for (int s = 0; s < 16; ++s) strip_row_rect(old_prev_rects[s]);
+                for (int s = 0; s < 16; ++s) strip_row_rect(prev_rects[s]);
+            }
+
+            // 2d. Static safe (incremental NEON in steady state, full NEON on cold/fallback frames)
+            if (do_static_safe) {
+                std::uint8_t* const dst = static_safe + row;
+                if (!safe_active) {
+                    std::memset(dst, 0, static_cast<size_t>(w));
+                } else if (!safe_can_inc || (p2f & (kP2SafeChg | kP2SafeOld | kP2SafeDil | kP2SafeScrub))) {
+                    const std::uint8_t* const src = base_safe + row;
+                    const int cy = has_pen ? (y / pen_cell_px) : 0;
+                    const bool cy_ok = has_pen && (cy >= 0 && cy < pen_gy);
+                    const size_t cell_row = cy_ok ? (static_cast<size_t>(cy) * static_cast<size_t>(pen_gx)) : 0;
+                    if (!safe_can_inc) {
+                        if (has_pen) {
+                            for (int cx = 0; cx < pen_gx; ++cx) {
+                                const int x0 = cx * pen_cell_px;
+                                if (x0 >= w) break;
+                                const int x1 = (x0 + pen_cell_px < w) ? (x0 + pen_cell_px) : w;
+                                const bool unocc = cy_ok && (cur_unocc_ptr[cell_row + static_cast<size_t>(cx)] != 0u);
+                                fill_safe_span(dst, src, x0, x1, unocc);
+                            }
+                        } else {
+                            fill_safe_span(dst, src, 0, w, false);
+                        }
+                    } else {
+                        if ((p2f & kP2SafeChg) && cy_ok) {
+                            for (int cx = 0; cx < pen_gx; ++cx) {
+                                const size_t ci = cell_row + static_cast<size_t>(cx);
+                                if (!chg_cell_ptr[ci]) continue;
+                                const int x0 = cx * pen_cell_px;
+                                if (x0 >= w) break;
+                                const int x1 = (x0 + pen_cell_px < w) ? (x0 + pen_cell_px) : w;
+                                fill_safe_span(dst, src, x0, x1, cur_unocc_ptr[ci] != 0u);
+                            }
+                        }
+                        if (p2f & kP2SafeOld) {
+                            for (int k = 0; k < old_safe_cnt; ++k) {
+                                const BallStampRect& rc = old_safe_rects[k];
+                                if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) continue;
+                                const int rx0 = std::max(0, rc.x0), rx1 = std::min(w - 1, rc.x1);
+                                if (has_pen) {
+                                    const int cx0 = rx0 / pen_cell_px;
+                                    const int cx1 = std::min(pen_gx - 1, rx1 / pen_cell_px);
+                                    for (int cx = cx0; cx <= cx1; ++cx) {
+                                        const int sx0 = std::max(rx0, cx * pen_cell_px);
+                                        const int sx1 = std::min(rx1 + 1, std::min(w, (cx + 1) * pen_cell_px));
+                                        const bool unocc = cy_ok && (cur_unocc_ptr[cell_row + static_cast<size_t>(cx)] != 0u);
+                                        fill_safe_span(dst, src, sx0, sx1, unocc);
+                                    }
+                                } else {
+                                    fill_safe_span(dst, src, rx0, rx1 + 1, false);
+                                }
+                            }
+                        }
+                    }
+                    if (p2f & kP2SafeDil) {
+                        for (int k = 0; k < cur_dil_cnt; ++k) {
+                            const BallStampRect& rc = cur_dil_rects[k];
+                            if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) continue;
+                            std::memset(dst + rc.x0, 0, static_cast<size_t>(rc.x1 - rc.x0 + 1));
+                        }
+                    }
+                    if (p2f & kP2SafeScrub) {
+                        for (int k = 0; k < cur_scrub_cnt; ++k) {
+                            const BallStampRect& rc = cur_scrub_rects[k];
+                            if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) continue;
+                            for (int x = rc.x0; x <= rc.x1; ++x) {
+                                const size_t i = row + static_cast<size_t>(x);
+                                const acg_svgf::GBufferPixel& gb = gbuf[i];
+                                if (gb.mesh_id < 0 || gb.mesh_id >= 100 || gb.is_glass ||
+                                    prev_mesh_id[i] != gb.mesh_id) {
+                                    dst[x] = 0u;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2e. Moving-ball shadow wake
+            if (p2f & kP2Wake) {
+                const float qz = ((float(y) + 0.5f - half_h) * footprint - camera_sin * R) * inv_cos;
+                const float uz_pt = pz_pt - qz;
+                for (int b = 0; b < n_moving; ++b) {
+                    const MovingBallWake& mb = moving[b];
+                    if (y < mb.sy0 || y > mb.sy1) continue;
+                    const bool pz_in = (qz >= mb.paz0 && qz <= mb.paz1);
+                    const bool cz_in = (qz >= mb.caz0 && qz <= mb.caz1);
+                    if (!pz_in && !cz_in && !mb.need_fill) continue;
+                    const float mzp = mb.cpz - qz, mzc = mb.ccz - qz;
+                    for (int x = mb.sx0; x <= mb.sx1; ++x) {
+                        const size_t i = row + static_cast<size_t>(x);
+                        if (gbuf[i].mesh_id != 0) continue;
+                        const float qx = (float(x) + 0.5f - half_w) * footprint;
+                        acg_svgf::AreaShadowStatus sp{}, sc{};
+                        if (pz_in && qx >= mb.pax0 && qx <= mb.pax1)
+                            sp = acg_svgf::eval_area_shadow_rect(qx, qz, mb.cpx, mb.cpz, R, lx0, lx1, lz0, lz1, L_area);
+                        if (cz_in && qx >= mb.cax0 && qx <= mb.cax1)
+                            sc = acg_svgf::eval_area_shadow_rect(qx, qz, mb.ccx, mb.ccz, R, lx0, lx1, lz0, lz1, L_area);
+                        const bool wake_area = (sp.out || sc.out) && !(sp.umb && sc.umb);
+                        bool wake_fill = false;
+                        bool fill_prev = false;
+                        if (mb.need_fill && !occluded_by_lamp_fast({qx, eps, qz}, point_light_position)) {
+                            const float ux_pt = px_pt - qx;
+                            const float mxp = mb.cpx - qx, mxc = mb.ccx - qx;
+                            fill_prev = acg_svgf::eval_shadow_quad(mxp, mzp, ux_pt, uz_pt, R, L_pt,
+                                                                   mxp * mxp + mzp * mzp - R * R) >= 0.f;
+                            const bool fill_curr = acg_svgf::eval_shadow_quad(mxc, mzc, ux_pt, uz_pt, R, L_pt,
+                                                                              mxc * mxc + mzc * mzc - R * R) >= 0.f;
+                            wake_fill = (fill_prev != fill_curr);
+                        }
+                        if (!wake_area && !wake_fill) continue;
+                        std::uint8_t bits = 0u;
+                        if (wake_area) {
+                            bits |= acg_svgf::kDisWakeArea;
+                            if ((sp.out && !sc.out) || (sp.umb && !sc.umb)) {
+                                bits |= acg_svgf::kDisLighten;
+                            } else if ((!sp.out && sc.out) || (!sp.umb && sc.umb)) {
+                                bits |= acg_svgf::kDisDarken;
+                            } else {
+                                const float qnp = acg_svgf::eval_area_shadow_nearest_q(qx, qz, mb.cpx, mb.cpz, R, lx0, lx1, lz0, lz1, L_area);
+                                const float qnc = acg_svgf::eval_area_shadow_nearest_q(qx, qz, mb.ccx, mb.ccz, R, lx0, lx1, lz0, lz1, L_area);
+                                bits |= (qnc < qnp) ? acg_svgf::kDisLighten : acg_svgf::kDisDarken;
+                            }
+                        }
+                        if (wake_fill) {
+                            bits |= acg_svgf::kDisWakeFill;
+                            bits |= fill_prev ? acg_svgf::kDisLighten : acg_svgf::kDisDarken;
+                        }
+                        const std::uint8_t prev_d = dis[i];
+                        if ((prev_d & (acg_svgf::kDisGeoUncover | acg_svgf::kDisWakeMask)) == 0u && !gbuf[i].is_glass) {
+                            ++l_wake;
+                        }
+                        dis[i] = static_cast<std::uint8_t>(prev_d | bits);
+                        if (do_static_safe && static_safe) static_safe[i] = 0u;
+                    }
+                }
+            }
+        }
+        if (l_uncover) g_uncover_cnt.fetch_add(l_uncover, std::memory_order_relaxed);
+        if (l_wake)    g_wake_cnt.fetch_add(l_wake, std::memory_order_relaxed);
+    }
+
+    has_prev_rects = true;
+    out_uncover_count = g_uncover_cnt.load(std::memory_order_relaxed);
+    out_wake_count = g_wake_cnt.load(std::memory_order_relaxed);
+    if (do_static_safe && safe_active) {
+        if (has_pen) scratch.prev_cell_unocc.swap(scratch.cur_cell_unocc);
+        scratch.safe_valid = true;
+        scratch.prev_has_pen = has_pen;
+        scratch.prev_w = w; scratch.prev_h = h;
+        scratch.prev_gx = pen_gx; scratch.prev_gy = pen_gy; scratch.prev_cpx = pen_cell_px;
+    }
+}
+#endif
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -2374,6 +3321,7 @@ int main(int argc, char** argv) try {
     DisoccludeDirtyRects svgf_dis_dirty{};
     std::vector<std::uint8_t> svgf_ball_halo;
     BallStampRect svgf_prev_ball_halo_rects[16]{};
+    GbufferCpuScratch svgf_gbuf_scratch{};
 #endif
     acg_svgf::FilterState svgf_state;
     Balls svgf_prev_balls{};
@@ -2891,47 +3839,27 @@ int main(int argc, char** argv) try {
             if(svgf_static_cap) build_svgf_static_base_safe(svgf_static_base_safe.data(),svgf_static_gbuf.data(),count);
             svgf_have_static_gbuf=true;
         }
-        BallStampRect prev_rects_copy[16];
-        const bool had_prev_rects=svgf_have_prev_ball_rects;
-        if(had_prev_rects)
-            std::memcpy(prev_rects_copy,svgf_prev_ball_rects,sizeof(prev_rects_copy));
-        stamp_svgf_balls(svgf_gbuf.data(),svgf_static_gbuf.data(),w,h,footprint,prepared[0],stage,
-                         svgf_prev_ball_rects,svgf_have_prev_ball_rects,active_glass_halo,
-                         rt_disocclude?svgf_disocclude.data():nullptr,
-                         rt_disocclude?&svgf_dis_dirty:nullptr,
-                         rt_disocclude?&dis_uncover_cnt:nullptr,
-                         active_ball_halo,
-                         active_ball_halo?svgf_ball_halo.data():nullptr,
-                         active_ball_halo?svgf_prev_ball_halo_rects:nullptr);
-        if(had_prev_rects) {
-            svgf_gbuf_dirty_count=0;
-            for(int b=0;b<16;++b) {
-                const BallStampRect& r=prev_rects_copy[b];
-                if(r.x0<=r.x1 && r.y0<=r.y1) svgf_gbuf_dirty_rects[svgf_gbuf_dirty_count++]=r;
-            }
-            for(int b=0;b<16;++b) {
-                const BallStampRect& r=svgf_prev_ball_rects[b];
-                if(r.x0<=r.x1 && r.y0<=r.y1) svgf_gbuf_dirty_rects[svgf_gbuf_dirty_count++]=r;
-            }
-            svgf_have_gbuf_dirty=(svgf_gbuf_dirty_count>0);
-        }
-        if(svgf_static_cap) {
-            build_svgf_static_safe(
-                svgf_static_safe.data(),svgf_static_base_safe.data(),svgf_gbuf.data(),
-                svgf_state.prev_mesh_id(),w,h,
-                prev_rects_copy,svgf_prev_ball_rects,svgf_ball_dx,svgf_ball_dy,
-                use_penumbra_grid?penumbra_cells.data():nullptr,
-                (use_penumbra_grid && svgf_have_prev_penumbra)?svgf_prev_penumbra_unocc.data():nullptr,
-                sampling.penumbra.gx,sampling.penumbra.gy,sampling.penumbra.cell_px,
-                frame>0 && svgf_have_prev && had_prev_rects && svgf_state.has_prev());
-        }
-        if(rt_disocclude>=2 && svgf_have_prev) {
-            dis_wake_cnt=build_svgf_shadow_wake(
-                svgf_disocclude.data(),svgf_dis_dirty,
-                svgf_gbuf.data(),
-                svgf_static_cap?svgf_static_safe.data():nullptr,
-                w,h,footprint,svgf_prev_balls,prepared[0],stage);
-        }
+        update_svgf_gbuffer_cpu(
+            svgf_gbuf.data(), svgf_static_gbuf.data(),
+            w, h, footprint,
+            prepared[0], svgf_prev_balls, svgf_have_prev, stage,
+            svgf_prev_ball_rects, svgf_have_prev_ball_rects,
+            svgf_gbuf_dirty_rects, svgf_gbuf_dirty_count, svgf_have_gbuf_dirty,
+            active_glass_halo, active_ball_halo,
+            active_ball_halo ? svgf_ball_halo.data() : nullptr,
+            active_ball_halo ? svgf_prev_ball_halo_rects : nullptr,
+            rt_disocclude ? svgf_disocclude.data() : nullptr,
+            rt_disocclude ? &svgf_dis_dirty : nullptr, rt_disocclude,
+            dis_uncover_cnt, dis_wake_cnt,
+            svgf_static_cap != 0,
+            svgf_static_cap ? svgf_static_safe.data() : nullptr,
+            svgf_static_cap ? svgf_static_base_safe.data() : nullptr,
+            svgf_state.prev_mesh_id(), svgf_ball_dx, svgf_ball_dy,
+            use_penumbra_grid ? penumbra_cells.data() : nullptr,
+            (use_penumbra_grid && svgf_have_prev_penumbra) ? svgf_prev_penumbra_unocc.data() : nullptr,
+            sampling.penumbra.gx, sampling.penumbra.gy, sampling.penumbra.cell_px,
+            frame > 0 && svgf_have_prev && svgf_have_prev_ball_rects && svgf_state.has_prev(),
+            svgf_gbuf_scratch);
         if(rt_disocclude) {
             dis_budget=acg_svgf::compute_disocclude_budget(
                 rt_disocclude,spp,count,dis_uncover_cnt,dis_wake_cnt);
@@ -3277,6 +4205,8 @@ int main(int argc, char** argv) try {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));
             }
             static_assert(sizeof(RGB8) == 3 && alignof(RGB8) == 1, "P6 needs packed 1-byte aligned RGB triplets");
+            // 8-wide L1D-hot row tonemap avoids NEON register spills inside run_v_row (faster than inline
+            // 4-pixel RGB direct store across L0/L1/L2 while Rgb8RemodSink still supports kDirectNeon functors).
             const acg_svgf::Stats sv_stats=svgf_state.process_to_rgb8(
                 svgf_linear.data(),
                 reinterpret_cast<std::uint8_t*>(image.get()),

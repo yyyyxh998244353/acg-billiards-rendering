@@ -8673,9 +8673,336 @@ int main() {
                 }
 #endif
             }
+            // Wave-4D tests: (1) Direct NEON Rgb8RemodSink (kDirectNeon / kUseRowBuf==false) + 7KB LUT edge cases,
+            // (2) Fused sep_ring_svar_ + safe smooth_var_ skip (levels=0,1,2,3, ring+non-ring, odd/tiny dims),
+            // (3) NEON 4-corner eval_area_shadow_rect vs scalar eval_shadow_quad,
+            // (4) Inline double-precision soft_atan2_pos (<= 2 ULP) + edge cases.
+            {
+                auto ref_srgb = [](float linear) -> std::uint8_t {
+                    if (!(linear > 0.0f)) return 0u;
+                    const float t = linear > 1.0f ? 1.0f - 1.0f / (1.0f + linear) : linear / (1.0f + linear);
+                    const float s = t <= 0.0031308f ? 12.92f * t : 1.055f * powf(t, 1.0f / 2.4f) - 0.055f;
+                    return static_cast<std::uint8_t>(255.0f * s + 0.5f);
+                };
+                auto bits_to_f = [](std::uint32_t b) -> float {
+                    float v; std::memcpy(&v, &b, sizeof(v)); return v;
+                };
+                constexpr std::uint32_t kFirst = 111u << 23;
+                constexpr std::uint32_t kLast  = 139u << 23;
+                constexpr int kShift = 17;
+                constexpr std::uint32_t kOffM = (1u << kShift) - 1u;
+                constexpr std::uint32_t kThrM = (1u << (kShift + 1)) - 1u;
+                constexpr std::uint32_t kWigB = 0x00800000u;
+                constexpr std::uint32_t kSlwB = 0x00400000u;
+                constexpr std::uint32_t kWigS = 16u;
+                constexpr int kBins = (kLast - kFirst) >> kShift;
+                std::vector<std::uint32_t> lut_e(static_cast<size_t>(kBins), 0u);
+                {
+                    auto code_at = [&](std::uint32_t b) -> float {
+                        const float x = bits_to_f(b);
+                        const float t = x > 1.0f ? 1.0f - 1.0f / (1.0f + x) : x / (1.0f + x);
+                        const float s = t <= 0.0031308f ? 12.92f * t : 1.055f * powf(t, 1.0f / 2.4f) - 0.055f;
+                        return 255.0f * s + 0.5f;
+                    };
+                    struct Tr { std::uint32_t lo, hi, w_lo, w_hi; bool wiggle; };
+                    std::vector<Tr> tr(255);
+                    std::uint32_t prev_lo = kFirst;
+                    constexpr float margin = 0x1p-12f;
+                    for (int k = 0; k < 255; ++k) {
+                        std::uint32_t a = prev_lo, b = kLast;
+                        while (a < b) { const std::uint32_t m = a + ((b - a) >> 1); if (code_at(m) >= float(k + 1) - margin) b = m; else a = m + 1; }
+                        const std::uint32_t lo = a > kFirst + 4u ? a - 4u : kFirst;
+                        a = lo; b = kLast;
+                        while (a < b) { const std::uint32_t m = a + ((b - a) >> 1); if (code_at(m) > float(k + 1) + margin) b = m; else a = m + 1; }
+                        const std::uint32_t hi = b + 4u < kLast ? b + 4u : kLast;
+                        std::uint32_t fnk = hi, lnk1 = lo; bool bad_v = false;
+                        for (std::uint32_t u = lo; u < hi; ++u) {
+                            const std::uint8_t v = ref_srgb(bits_to_f(u));
+                            if (v != k && v != k + 1) bad_v = true;
+                            if (v != k && fnk == hi) fnk = u;
+                            if (v != k + 1) lnk1 = u + 1;
+                        }
+                        const bool wig = bad_v || (fnk == hi) || (lnk1 > fnk);
+                        std::uint32_t wlo = fnk, whi = wig ? std::max(fnk + 1u, lnk1) : fnk;
+                        if (bad_v || fnk == hi) { wlo = lo; whi = hi; }
+                        tr[static_cast<size_t>(k)] = {lo, hi, wlo, whi, wig};
+                        prev_lo = lo;
+                    }
+                    int k = 0;
+                    for (int i = 0; i < kBins; ++i) {
+                        const std::uint32_t b0 = kFirst + (static_cast<std::uint32_t>(i) << kShift), b1 = b0 + kOffM;
+                        while (k < 255 && b0 >= tr[static_cast<size_t>(k)].hi) ++k;
+                        if (k < 255 && b1 >= tr[static_cast<size_t>(k)].lo) {
+                            const auto& tk = tr[static_cast<size_t>(k)];
+                            const bool multi = (k + 1 < 255 && b1 >= tr[static_cast<size_t>(k + 1)].lo);
+                            if (multi) lut_e[static_cast<size_t>(i)] = (static_cast<std::uint32_t>(k) << 24) | kSlwB;
+                            else if (!tk.wiggle) {
+                                if (tk.w_lo > b1) lut_e[static_cast<size_t>(i)] = (static_cast<std::uint32_t>(k) << 24) | (1u << kShift);
+                                else if (tk.w_lo < b0) lut_e[static_cast<size_t>(i)] = (static_cast<std::uint32_t>(k + 1) << 24) | (1u << kShift);
+                                else lut_e[static_cast<size_t>(i)] = (static_cast<std::uint32_t>(k) << 24) | (tk.w_lo - b0);
+                            } else {
+                                if (tk.w_lo > b1) lut_e[static_cast<size_t>(i)] = (static_cast<std::uint32_t>(k) << 24) | (1u << kShift);
+                                else if (tk.w_hi <= b0) lut_e[static_cast<size_t>(i)] = (static_cast<std::uint32_t>(k + 1) << 24) | (1u << kShift);
+                                else if (tk.w_lo >= b0 && tk.w_hi <= b1 + 1u && (tk.w_hi - tk.w_lo) <= kWigS)
+                                    lut_e[static_cast<size_t>(i)] = (static_cast<std::uint32_t>(k) << 24) | kWigB | (tk.w_lo - b0);
+                                else lut_e[static_cast<size_t>(i)] = (static_cast<std::uint32_t>(k) << 24) | kSlwB;
+                            }
+                        } else {
+                            lut_e[static_cast<size_t>(i)] = (static_cast<std::uint32_t>(k) << 24) | (1u << kShift);
+                        }
+                    }
+                }
+                auto lut_scalar = [&](float lin) -> std::uint8_t {
+                    std::uint32_t bits; std::memcpy(&bits, &lin, 4);
+                    const std::uint32_t d = bits - kFirst, idx = d >> kShift;
+                    if (idx < static_cast<std::uint32_t>(kBins)) {
+                        const std::uint32_t e = lut_e[idx], off = d & kOffM, thr = e & kThrM;
+                        if ((e & (kWigB | kSlwB)) != 0u && ((e & kSlwB) != 0u || (off - thr) < kWigS)) return ref_srgb(lin);
+                        return static_cast<std::uint8_t>((e >> 24) + (off >= thr));
+                    }
+                    return (bits >= kLast && bits <= 0x7f800000u) ? 255u : 0u;
+                };
+                const std::uint32_t edge_bits[] = {
+                    0x00000000u, 0x80000000u, 0x00000001u, 0x007fffffu, 0x80000001u, 0xbf800000u,
+                    0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7f800001u, 0x7fffffffu, 0xffc00000u, 0xffffffffu,
+                    kFirst - 1u, kFirst, kFirst + 1u, kLast - 1u, kLast, kLast + 1u,
+                    0x3d31d56eu, 0x3d31d56fu, 0x3d31d570u, 0x3d31d571u,
+                    0x3e484299u, 0x3e48429au, 0x3e48429bu, 0x3e48429cu, 0x3e48429du,
+                    0x3e56452au, 0x3e56452bu, 0x3e56452cu, 0x3e56452du,
+                    0x3ed52929u, 0x3ed5292au, 0x3ed5292bu, 0x3ed5292cu
+                };
+                for (std::uint32_t b : edge_bits) {
+                    const float fv = bits_to_f(b);
+                    if (lut_scalar(fv) != ref_srgb(fv)) {
+                        std::fprintf(stderr, "W4-D LUT edge mismatch bits=0x%08x got=%u ref=%u\n",
+                                     b, unsigned(lut_scalar(fv)), unsigned(ref_srgb(fv)));
+                        return 1;
+                    }
+                }
+#ifdef ACG_SVGF_NEON
+                struct DirectTestTm {
+                    const std::uint32_t* tab;
+                    std::uint8_t operator()(float lin) const noexcept {
+                        std::uint32_t bits; std::memcpy(&bits, &lin, 4);
+                        const std::uint32_t d = bits - kFirst, idx = d >> kShift;
+                        if (idx < static_cast<std::uint32_t>(kBins)) {
+                            const std::uint32_t e = tab[idx], off = d & kOffM, thr = e & kThrM;
+                            if ((e & (kWigB | kSlwB)) != 0u && ((e & kSlwB) != 0u || (off - thr) < kWigS)) {
+                                if (!(lin > 0.0f)) return 0u;
+                                const float t = lin > 1.0f ? 1.0f - 1.0f / (1.0f + lin) : lin / (1.0f + lin);
+                                const float s = t <= 0.0031308f ? 12.92f * t : 1.055f * powf(t, 1.0f / 2.4f) - 0.055f;
+                                return static_cast<std::uint8_t>(255.0f * s + 0.5f);
+                            }
+                            return static_cast<std::uint8_t>((e >> 24) + (off >= thr));
+                        }
+                        return (bits >= kLast && bits <= 0x7f800000u) ? 255u : 0u;
+                    }
+                    void operator()(float32x4_t r, float32x4_t g, float32x4_t b, std::uint8_t* dst) const noexcept {
+                        const uint32x4_t fb = vdupq_n_u32(kFirst);
+                        const uint32x4_t dr = vsubq_u32(vreinterpretq_u32_f32(r), fb);
+                        const uint32x4_t dg = vsubq_u32(vreinterpretq_u32_f32(g), fb);
+                        const uint32x4_t db = vsubq_u32(vreinterpretq_u32_f32(b), fb);
+                        const uint32x4_t ir = vshrq_n_u32(dr, kShift);
+                        const uint32x4_t ig = vshrq_n_u32(dg, kShift);
+                        const uint32x4_t ib = vshrq_n_u32(db, kShift);
+                        if (vmaxvq_u32(vmaxq_u32(vmaxq_u32(ir, ig), ib)) < static_cast<std::uint32_t>(kBins)) {
+                            const uint32x4_t er = {tab[vgetq_lane_u32(ir, 0)], tab[vgetq_lane_u32(ir, 1)], tab[vgetq_lane_u32(ir, 2)], tab[vgetq_lane_u32(ir, 3)]};
+                            const uint32x4_t eg = {tab[vgetq_lane_u32(ig, 0)], tab[vgetq_lane_u32(ig, 1)], tab[vgetq_lane_u32(ig, 2)], tab[vgetq_lane_u32(ig, 3)]};
+                            const uint32x4_t eb = {tab[vgetq_lane_u32(ib, 0)], tab[vgetq_lane_u32(ib, 1)], tab[vgetq_lane_u32(ib, 2)], tab[vgetq_lane_u32(ib, 3)]};
+                            const uint32x4_t om = vdupq_n_u32(kOffM), tm = vdupq_n_u32(kThrM);
+                            const uint32x4_t or_v = vandq_u32(dr, om), tr_v = vandq_u32(er, tm);
+                            const uint32x4_t og_v = vandq_u32(dg, om), tg_v = vandq_u32(eg, tm);
+                            const uint32x4_t ob_v = vandq_u32(db, om), tb_v = vandq_u32(eb, tm);
+                            const uint32x4_t sv = vdupq_n_u32(kWigS), wv = vdupq_n_u32(kWigB), slv = vdupq_n_u32(kSlwB);
+                            const uint32x4_t bad = vorrq_u32(
+                                vandq_u32(vorrq_u32(vorrq_u32(vandq_u32(vcltq_u32(vsubq_u32(or_v, tr_v), sv), er),
+                                                              vandq_u32(vcltq_u32(vsubq_u32(og_v, tg_v), sv), eg)),
+                                                    vandq_u32(vcltq_u32(vsubq_u32(ob_v, tb_v), sv), eb)), wv),
+                                vandq_u32(vorrq_u32(vorrq_u32(er, eg), eb), slv));
+                            if (vmaxvq_u32(bad) == 0u) {
+                                const uint32x4_t cr = vsubq_u32(vshrq_n_u32(er, 24), vcgeq_u32(or_v, tr_v));
+                                const uint32x4_t cg = vsubq_u32(vshrq_n_u32(eg, 24), vcgeq_u32(og_v, tg_v));
+                                const uint32x4_t cb = vsubq_u32(vshrq_n_u32(eb, 24), vcgeq_u32(ob_v, tb_v));
+                                const uint8x8_t rg8 = vmovn_u16(vcombine_u16(vmovn_u32(cr), vmovn_u32(cg)));
+                                const uint8x8_t b8 = vmovn_u16(vcombine_u16(vmovn_u32(cb), vmovn_u32(cb)));
+                                const uint8x16_t kIdx = {0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 0, 0, 0, 0};
+                                const uint8x16_t pk = vqtbl1q_u8(vcombine_u8(rg8, b8), kIdx);
+                                const std::uint64_t lo8 = vgetq_lane_u64(vreinterpretq_u64_u8(pk), 0);
+                                const std::uint32_t hi4 = vgetq_lane_u32(vreinterpretq_u32_u8(pk), 2);
+                                std::memcpy(dst, &lo8, 8);
+                                std::memcpy(dst + 8, &hi4, 4);
+                                return;
+                            }
+                        }
+                        alignas(16) float ar[4], ag[4], ab[4];
+                        vst1q_f32(ar, r); vst1q_f32(ag, g); vst1q_f32(ab, b);
+                        for (int k = 0; k < 4; ++k) {
+                            dst[3 * k + 0] = (*this)(ar[k]);
+                            dst[3 * k + 1] = (*this)(ag[k]);
+                            dst[3 * k + 2] = (*this)(ab[k]);
+                        }
+                    }
+                };
+                static_assert(acg_svgf::Rgb8RemodSink<DirectTestTm>::kDirectNeon, "DirectTestTm must enable kDirectNeon");
+                static_assert(!acg_svgf::Rgb8RemodSink<DirectTestTm>::kUseRowBuf, "DirectTestTm must disable kUseRowBuf");
+                DirectTestTm dtm{lut_e.data()};
+                const size_t n_eb = sizeof(edge_bits) / sizeof(edge_bits[0]);
+                for (size_t i = 0; i < n_eb; ++i) {
+                    const float32x4_t fr = {bits_to_f(edge_bits[i]), bits_to_f(edge_bits[(i + 1) % n_eb]),
+                                            bits_to_f(edge_bits[(i + 2) % n_eb]), bits_to_f(edge_bits[(i + 3) % n_eb])};
+                    const float32x4_t fg = {bits_to_f(edge_bits[(i + 5) % n_eb]), bits_to_f(edge_bits[(i + 7) % n_eb]),
+                                            bits_to_f(edge_bits[(i + 9) % n_eb]), bits_to_f(edge_bits[(i + 11) % n_eb])};
+                    const float32x4_t fb = {bits_to_f(edge_bits[(i + 13) % n_eb]), bits_to_f(edge_bits[(i + 17) % n_eb]),
+                                            bits_to_f(edge_bits[(i + 19) % n_eb]), bits_to_f(edge_bits[(i + 23) % n_eb])};
+                    std::uint8_t out[16];
+                    out[12] = 0x5Au; out[13] = 0xA5u; out[14] = 0x3Cu; out[15] = 0xC3u;
+                    dtm(fr, fg, fb, out);
+                    if (out[12] != 0x5Au || out[13] != 0xA5u || out[14] != 0x3Cu || out[15] != 0xC3u) {
+                        std::fprintf(stderr, "W4-D NEON direct RGB8 overrun detected at i=%zu\n", i);
+                        return 1;
+                    }
+                    alignas(16) float ar[4], ag[4], ab[4];
+                    vst1q_f32(ar, fr); vst1q_f32(ag, fg); vst1q_f32(ab, fb);
+                    for (int k = 0; k < 4; ++k) {
+                        if (out[3 * k + 0] != ref_srgb(ar[k]) || out[3 * k + 1] != ref_srgb(ag[k]) || out[3 * k + 2] != ref_srgb(ab[k])) {
+                            std::fprintf(stderr, "W4-D NEON direct RGB8 edge mismatch at i=%zu k=%d\n", i, k);
+                            return 1;
+                        }
+                    }
+                }
+                const std::pair<int, int> w4d_dims[] = {{35, 23}, {5, 3}, {1, 1}};
+                for (auto [dw, dh] : w4d_dims) {
+                    const size_t dn = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+                    std::vector<acg_svgf::GBufferPixel> dgb(dn);
+                    std::vector<std::uint8_t> dss(dn, 0u);
+                    for (int y = 0; y < dh; ++y) {
+                        for (int x = 0; x < dw; ++x) {
+                            const size_t idx = static_cast<size_t>(y) * dw + x;
+                            if (x == 0 && y == 0 && dw > 1) {
+                                dgb[idx] = {0.f, 0.f, 0.f, 0.f, 1.f, 1.f, 1.f, -1, 0u, 0u};
+                            } else if (x == dw - 1 && y == dh - 1 && dw > 3) {
+                                dgb[idx] = {0.f, 1.f, 0.f, 2.f, 1.f, 1.f, 1.f, 106, 0u, 1u};
+                            } else if (x == 2 && y == 1 && dw > 3) {
+                                dgb[idx] = {0.f, 1.f, 0.f, 2.1f, 1.f, 1.f, 1.f, 104, 0u, 0u};
+                            } else {
+                                dgb[idx] = {0.f, 1.f, 0.f, 2.5f, 0.25f, 0.55f, 0.30f, 0, 1u, 0u};
+                                dss[idx] = 1u;
+                            }
+                        }
+                    }
+                    const float z16[16]{};
+                    for (bool sep : {false, true}) {
+                        for (bool fp16 : {false, true}) {
+                            for (int lvls : {0, 1, 2, 3}) {
+                                for (int al : {0, 1, 2}) {
+                                    if (dw < 5 && (lvls == 3 || al == 1)) continue;
+                                    acg_svgf::FilterState s_ref, s_dir;
+                                    s_ref.reset(dw, dh); s_dir.reset(dw, dh);
+                                    Rng drng{0x4D4D4D4Du};
+                                    const int nf = (al > 0) ? 14 : 3;
+                                    for (int f = 0; f < nf; ++f) {
+                                        std::vector<float> lref(dn * 3), ldir(dn * 3);
+                                        for (size_t i = 0; i < dn * 3; ++i) lref[i] = 0.02f + 1.2f * drng.next();
+                                        ldir = lref;
+                                        acg_svgf::Options opt{};
+                                        opt.use_fp16 = fp16; opt.separable = sep; opt.step_base = 3;
+                                        opt.static_safe = (f > 0) ? dss.data() : nullptr;
+                                        opt.glass_temporal = true; opt.glass_temporal_cap[0] = 8; opt.glass_temporal_cap[1] = 8;
+                                        opt.ball_temporal = true; for (int b = 0; b < 16; ++b) opt.ball_temporal_cap[b] = 8;
+                                        opt.adaptive_levels = al;
+                                        s_ref.process(lref.data(), dgb.data(), z16, z16, 2, lvls, 3, opt);
+                                        std::vector<std::uint8_t> oref(dn * 3), odir(dn * 3 + 4, 0xEEu);
+                                        for (size_t i = 0; i < dn * 3; ++i) oref[i] = ref_srgb(lref[i]);
+                                        s_dir.process_to_rgb8(ldir.data(), odir.data(), dtm, dgb.data(), z16, z16, 2, lvls, 3, opt);
+                                        if (odir[dn * 3 + 0] != 0xEEu || odir[dn * 3 + 1] != 0xEEu ||
+                                            odir[dn * 3 + 2] != 0xEEu || odir[dn * 3 + 3] != 0xEEu ||
+                                            std::memcmp(oref.data(), odir.data(), dn * 3) != 0) {
+                                            std::fprintf(stderr, "W4-D DirectTestTm parity failed %dx%d sep=%d fp16=%d lvls=%d al=%d f=%d\n",
+                                                         dw, dh, int(sep), int(fp16), lvls, al, f);
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
+                // 4D-3. Verify NEON 4-corner eval_area_shadow_rect matches scalar eval_shadow_quad across 10,000 points.
+                {
+                    Rng arng{0xABCDEF12u};
+                    const float R = radius, L = light_y;
+                    const float lx0 = -light_hx, lx1 = light_hx;
+                    const float lz0 = light_z - light_hz, lz1 = light_z + light_hz;
+                    for (int t = 0; t < 10000; ++t) {
+                        const float cx = -1.1f + 2.2f * arng.next();
+                        const float cz = -0.6f + 1.2f * arng.next();
+                        const float qx = cx + (-0.25f + 0.5f * arng.next());
+                        const float qz = cz + (-0.25f + 0.5f * arng.next());
+                        const acg_svgf::AreaShadowStatus got =
+                            acg_svgf::eval_area_shadow_rect(qx, qz, cx, cz, R, lx0, lx1, lz0, lz1, L);
+                        const float mx = cx - qx, mz = cz - qz, m2 = mx * mx + mz * mz - R * R;
+                        const float ux0 = lx0 - qx, ux1 = lx1 - qx, uz0 = lz0 - qz, uz1 = lz1 - qz;
+                        const float q00 = acg_svgf::eval_shadow_quad(mx, mz, ux0, uz0, R, L, m2);
+                        const float q10 = acg_svgf::eval_shadow_quad(mx, mz, ux1, uz0, R, L, m2);
+                        const float q01 = acg_svgf::eval_shadow_quad(mx, mz, ux0, uz1, R, L, m2);
+                        const float q11 = acg_svgf::eval_shadow_quad(mx, mz, ux1, uz1, R, L, m2);
+                        const bool exp_umb = (std::min(std::min(q00, q10), std::min(q01, q11)) >= 0.f);
+                        bool exp_out = (std::max(std::max(q00, q10), std::max(q01, q11)) >= 0.f);
+                        if (!exp_out) {
+                            const float RL = R * L, mx2 = mx * mx, mz2 = mz * mz;
+                            const float nx0 = mz * (RL + mx * ux0);
+                            if (nx0 > mx2 * uz0 && nx0 < mx2 * uz1) exp_out = (acg_svgf::eval_shadow_quad(mx, mz, ux0, nx0 / mx2, R, L, m2) >= 0.f);
+                            if (!exp_out) { const float nx1 = mz * (RL + mx * ux1); if (nx1 > mx2 * uz0 && nx1 < mx2 * uz1) exp_out = (acg_svgf::eval_shadow_quad(mx, mz, ux1, nx1 / mx2, R, L, m2) >= 0.f); }
+                            if (!exp_out) { const float nz0 = mx * (RL + mz * uz0); if (nz0 > mz2 * ux0 && nz0 < mz2 * ux1) exp_out = (acg_svgf::eval_shadow_quad(mx, mz, nz0 / mz2, uz0, R, L, m2) >= 0.f); }
+                            if (!exp_out) { const float nz1 = mx * (RL + mz * uz1); if (nz1 > mz2 * ux0 && nz1 < mz2 * ux1) exp_out = (acg_svgf::eval_shadow_quad(mx, mz, nz1 / mz2, uz1, R, L, m2) >= 0.f); }
+                        }
+                        if (got.out != exp_out || got.umb != exp_umb) {
+                            std::fprintf(stderr, "W4-D eval_area_shadow_rect NEON mismatch at t=%d\n", t);
+                            return 1;
+                        }
+                    }
+                }
+#if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
+                // 4D-4. Inline double-precision soft_atan2_pos (<= 2 ULP) across boundaries + 100,000 random points.
+                {
+                    const double nan_d = std::numeric_limits<double>::quiet_NaN();
+                    const double inf_d = std::numeric_limits<double>::infinity();
+                    const std::pair<double, double> at_edges[] = {
+                        {0.0, 1.0}, {-1.0, 1.0}, {1.0, 0.0}, {1.0, -1e-12}, {1.0, 1e-12},
+                        {0.25, 1.0}, {0.6875, 1.0}, {0.5, 1.0}, {1.0, 1.0}, {1.0, -1.0},
+                        {1e-200, 1.0}, {1.0, 1e-200}, {1e200, 1.0}, {1.0, 1e200},
+                        {nan_d, 1.0}, {1.0, nan_d}, {inf_d, 1.0}, {1.0, -inf_d}
+                    };
+                    for (auto [yy, xx] : at_edges) {
+                        const double g = soft_atan2_pos(yy, xx), r = std::atan2(yy, xx);
+                        if (std::isnan(r)) {
+                            if (!std::isnan(g)) { std::fprintf(stderr, "W4-D soft_atan2_pos NaN failed\n"); return 1; }
+                        } else if (!(std::fabs(g - r) <= 5e-16)) {
+                            std::fprintf(stderr, "W4-D soft_atan2_pos edge mismatch (%.3e, %.3e) err=%.3e\n", yy, xx, std::fabs(g - r));
+                            return 1;
+                        }
+                    }
+                    Rng atrng{0x98765432u};
+                    for (int i = 0; i < 100000; ++i) {
+                        const double a = -1.5 + 3.0 * atrng.next();
+                        const double b = a + 1.5 * atrng.next() + 1e-6;
+                        const double s = 0.05 + 4.0 * atrng.next();
+                        const double yy = s * (b - a), xx = s * s + a * b;
+                        const double g = soft_atan2_pos(yy, xx), r = std::atan2(yy, xx);
+                        const double err = std::fabs(g - r);
+                        if (!(err <= 5e-16 && err <= 2.01 * std::fabs(std::nextafter(r, g) - r))) {
+                            std::fprintf(stderr, "W4-D soft_atan2_pos rand mismatch i=%d err=%.3e\n", i, err);
+                            return 1;
+                        }
+                    }
+                }
+#endif
+            }
         }
     }
     std::puts("Wave-4C bounce traversal, room shell tie-breaks, pocket well culls, area visibility, and BRDF parity passed.");
+    std::puts("Wave-4D direct NEON Rgb8RemodSink, fused sep_ring_svar_, NEON eval_area_shadow_rect, and soft_atan2_pos passed.");
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");
     std::puts("CUDA H100 8x4 tile launch_map, CudaFrameParams, FP16 helper, GPU-SVGF, dirty G-buffer, and fused RGB8 parity passed.");
     std::puts("Downward clear-slate bypass and trace depth-0/bounce split passed.");

@@ -50,12 +50,71 @@ ACG_HD inline bool soft_disk_interval(double u,double v,double r2,double outside
     return soft_clip(-dl,-xl*length,a,b) && soft_clip(dr,xr*length,a,b);
 }
 
+#if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
+// Inline double-precision atan2(y, x) for finite y > 0 using exact-rational 3-segment
+// reduction (0, 0.5, 1.0 -> |u| <= 33/128) + degree-25 Estrin polynomial (<= 2 ULP, <= 2.3e-16 rel).
+inline double soft_atan2_pos(double y, double x) noexcept {
+    const double ax = fabs(x);
+    if (!(y > 0.0 && y < 1.e150 && ax < 1.e150)) {
+        return atan2(y, x);
+    }
+    const bool swap = (y > ax);
+    const double a = swap ? ax : y;
+    const double b = swap ? y : ax;
+    constexpr double kAtanHalfHi = 0.46364760900080609352;
+    constexpr double kAtanHalfLo = 2.2698777452961687e-17;
+    constexpr double kPi4Hi      = 0.78539816339744827900;
+    constexpr double kPi4Lo      = 3.0616169978683830e-17;
+    constexpr double kPi2Hi      = 1.57079632679489655800;
+    constexpr double kPi2Lo      = 6.1232339957367660e-17;
+    constexpr double kPiHi       = 3.14159265358979311600;
+    constexpr double kPiLo       = 1.2246467991473532e-16;
+    double u, off_hi, off_lo;
+    if (a <= 0.2578125 * b) {
+        u = a / b;
+        off_hi = 0.0;
+        off_lo = 0.0;
+    } else if (a <= 0.6875 * b) {
+        u = (2.0 * a - b) / (2.0 * b + a);
+        off_hi = kAtanHalfHi;
+        off_lo = kAtanHalfLo;
+    } else {
+        u = (a - b) / (a + b);
+        off_hi = kPi4Hi;
+        off_lo = kPi4Lo;
+    }
+    const double u2 = u * u;
+    const double u4 = u2 * u2;
+    const double u8 = u4 * u4;
+    const double p01 = fma(u2,  1.0 / 5.0,  -1.0 / 3.0);
+    const double p23 = fma(u2,  1.0 / 9.0,  -1.0 / 7.0);
+    const double p45 = fma(u2,  1.0 / 13.0, -1.0 / 11.0);
+    const double p67 = fma(u2,  1.0 / 17.0, -1.0 / 15.0);
+    const double p89 = fma(u2,  1.0 / 21.0, -1.0 / 19.0);
+    const double pAB = fma(u2,  1.0 / 25.0, -1.0 / 23.0);
+    const double q0 = fma(u4, p23, p01);
+    const double q1 = fma(u4, p67, p45);
+    const double q2 = fma(u4, pAB, p89);
+    const double poly = fma(u8, fma(u8, q2, q1), q0);
+    const double at = fma(u * u2, poly, u);
+    const double lo_sum = at + off_lo;
+    if (x >= 0.0) {
+        return !swap ? (off_hi + lo_sum) : ((kPi2Hi - off_hi) + (kPi2Lo - lo_sum));
+    }
+    return !swap ? ((kPiHi - off_hi) + (kPiLo - lo_sum)) : ((kPi2Hi + off_hi) + (kPi2Lo + lo_sum));
+}
+#endif
+
 // a,b relative to receiver X; h2=height^2, s2=h2+(z-p.z)^2, s=sqrt(s2).
 // Integral of h2/(x^2+s2)^2. Use a single atan2 of the angle difference
 // rather than subtracting nearly equal antiderivatives for narrow slivers.
 ACG_HD inline double soft_cosine_integral(double a,double b,double h2,double s2,double s) {
     double w=b-a, ab=a*b;
+#if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
+    return (.5*h2/s2)*(w*(s2-ab)/((a*a+s2)*(b*b+s2)) + soft_atan2_pos(s*w,s2+ab)/s);
+#else
     return (.5*h2/s2)*(w*(s2-ab)/((a*a+s2)*(b*b+s2)) + atan2(s*w,s2+ab)/s);
+#endif
 }
 
 // Build one slice at a supplied world z (draw it in [lamp.z-hz,lamp.z+hz]).

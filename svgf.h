@@ -24,7 +24,7 @@
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__CUDACC__) && !defined(__CUDA__)
 #include <arm_neon.h>
 #define ACG_SVGF_NEON 1
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(ACG_SVGF_NO_FP16)
 #define ACG_SVGF_HAS_FP16 1
 #endif
 #endif
@@ -125,12 +125,24 @@ inline AreaShadowStatus eval_area_shadow_rect(float qx, float qz, float cx, floa
     const float ux0 = lx0 - qx, ux1 = lx1 - qx;
     const float uz0 = lz0 - qz, uz1 = lz1 - qz;
 
+#ifdef ACG_SVGF_NEON
+    const float32x4_t ux4 = {ux0, ux1, ux0, ux1};
+    const float32x4_t uz4 = {uz0, uz0, uz1, uz1};
+    const float32x4_t cross4 = vfmsq_n_f32(vmulq_n_f32(uz4, mx), ux4, mz);
+    const float32x4_t dot4 = vfmaq_n_f32(vmulq_n_f32(ux4, mx), uz4, mz);
+    const float32x4_t q4 = vsubq_f32(
+        vfmsq_f32(vmulq_n_f32(dot4, 2.f * R * L), cross4, cross4),
+        vdupq_n_f32(L * L * m2_minus_R2));
+    const bool umb = (vminvq_f32(q4) >= 0.f);
+    bool out = (vmaxvq_f32(q4) >= 0.f);
+#else
     const float q00 = eval_shadow_quad(mx, mz, ux0, uz0, R, L, m2_minus_R2);
     const float q10 = eval_shadow_quad(mx, mz, ux1, uz0, R, L, m2_minus_R2);
     const float q01 = eval_shadow_quad(mx, mz, ux0, uz1, R, L, m2_minus_R2);
     const float q11 = eval_shadow_quad(mx, mz, ux1, uz1, R, L, m2_minus_R2);
     const bool umb = (std::min(std::min(q00, q10), std::min(q01, q11)) >= 0.f);
     bool out = (std::max(std::max(q00, q10), std::max(q01, q11)) >= 0.f);
+#endif
     if (!out) {
         const float RL = R * L;
         const float mx2 = mx * mx;
@@ -711,28 +723,48 @@ struct LinearRemodSink {
 
 template<typename TonemapFn>
 struct Rgb8RemodSink {
-    static constexpr bool kUseRowBuf = true;
+#ifdef ACG_SVGF_NEON
+    static constexpr bool kDirectNeon =
+        std::is_invocable_v<const TonemapFn&, float32x4_t, float32x4_t, float32x4_t, std::uint8_t*> &&
+        std::is_invocable_v<const TonemapFn&, float>;
+#else
+    static constexpr bool kDirectNeon = false;
+#endif
+    static constexpr bool kUseRowBuf = !kDirectNeon;
     std::uint8_t* out_rgb8;
     TonemapFn tonemap;
-    inline void store1(size_t /*idx*/, int x, float* row_buf, float r, float g, float b) const {
-        row_buf[3 * x + 0] = r;
-        row_buf[3 * x + 1] = g;
-        row_buf[3 * x + 2] = b;
+    inline void store1(size_t idx, int x, float* row_buf, float r, float g, float b) const {
+        if constexpr (kDirectNeon) {
+            std::uint8_t* const dst = out_rgb8 + 3u * idx;
+            dst[0] = tonemap(r);
+            dst[1] = tonemap(g);
+            dst[2] = tonemap(b);
+        } else {
+            row_buf[3 * x + 0] = r;
+            row_buf[3 * x + 1] = g;
+            row_buf[3 * x + 2] = b;
+        }
     }
 #ifdef ACG_SVGF_NEON
-    inline void store4(size_t /*idx*/, int x, float* row_buf, float32x4_t r, float32x4_t g, float32x4_t b) const {
-        const float32x4x3_t out3 = {{r, g, b}};
-        vst3q_f32(row_buf + 3 * x, out3);
+    inline void store4(size_t idx, int x, float* row_buf, float32x4_t r, float32x4_t g, float32x4_t b) const {
+        if constexpr (kDirectNeon) {
+            tonemap(r, g, b, out_rgb8 + 3u * idx);
+        } else {
+            const float32x4x3_t out3 = {{r, g, b}};
+            vst3q_f32(row_buf + 3 * x, out3);
+        }
     }
 #endif
     inline void flush_row(int y, int w, const float* row_buf) const {
-        std::uint8_t* const dst = out_rgb8 + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
-        const int n3 = w * 3;
-        if constexpr (std::is_invocable_v<TonemapFn, const float*, std::uint8_t*, int>) {
-            tonemap(row_buf, dst, n3);
-        } else {
-            for (int i = 0; i < n3; ++i) {
-                dst[i] = tonemap(row_buf[i]);
+        if constexpr (kUseRowBuf) {
+            std::uint8_t* const dst = out_rgb8 + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
+            const int n3 = w * 3;
+            if constexpr (std::is_invocable_v<TonemapFn, const float*, std::uint8_t*, int>) {
+                tonemap(row_buf, dst, n3);
+            } else {
+                for (int i = 0; i < n3; ++i) {
+                    dst[i] = tonemap(row_buf[i]);
+                }
             }
         }
     }
@@ -938,8 +970,9 @@ private:
                 {
                     if (sep_ring_col_.size() < need_col) sep_ring_col_.resize(need_col);
                 }
+                const size_t need_var = static_cast<size_t>(max_t) * sep_var_t_stride_;
+                if (sep_ring_svar_.size() < need_var) sep_ring_svar_.resize(need_var);
                 if (levels > 1) {
-                    const size_t need_var = static_cast<size_t>(max_t) * sep_var_t_stride_;
                     if (sep_ring_var_.size() < need_var) sep_ring_var_.resize(need_var);
                 }
             } else {
@@ -1350,7 +1383,9 @@ private:
                     const size_t row_off = static_cast<size_t>(y) * w;
                     int x = 0;
 #ifdef ACG_SVGF_NEON
+#ifdef ACG_SVGF_HAS_FP16
                     const float32x4_t zero_v = vdupq_n_f32(0.f);
+#endif
                     const float32x4_t one_v = vdupq_n_f32(1.f);
                     for (; x + 3 < w; x += 4) {
                         const size_t i = row_off + x;
@@ -1904,14 +1939,46 @@ private:
                                         const bool m1 = (((adaptive_lvl1_mask >> mid) & 1u) != 0u);
                                         const bool m0 = (adaptive_levels >= 2) && (((adaptive_lvl0_mask >> mid) & 1u) != 0u);
                                         if (m1 || m0) {
-                                            alignas(16) float alen[4];
-                                            vst1q_f32(alen, new_len);
-                                            for (int k = 0; k < 4; ++k) {
-                                                std::uint8_t af = 0u;
-                                                if (m1 && alen[k] >= 8.f) af |= 0x10u;
-                                                if (m0 && alen[k] >= 12.f &&
-                                                    (!disocclude || (disocclude[i + k] & kDisWakeMask) == 0u)) af |= 0x90u;
-                                                store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>((flags_[i + k] & ~0x90u) | af));
+                                            if (!m0 && vminvq_u32(vcgeq_f32(new_len, vdupq_n_f32(8.f))) != 0u) {
+                                                if ((f4 & 0x90909090u) != 0x10101010u) {
+                                                    for (int k = 0; k < 4; ++k) {
+                                                        const std::uint8_t cur_f = flags_[i + k];
+                                                        if ((cur_f & 0x90u) != 0x10u) {
+                                                            store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>((cur_f & ~0x90u) | 0x10u));
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                bool fast_m0 = false;
+                                                if (m0 && vminvq_u32(vcgeq_f32(new_len, vdupq_n_f32(12.f))) != 0u) {
+                                                    std::uint32_t d4_w = 0u;
+                                                    if (disocclude) std::memcpy(&d4_w, disocclude + i, sizeof(d4_w));
+                                                    if ((d4_w & 0x0C0C0C0Cu) == 0u) {
+                                                        if ((f4 & 0x90909090u) != 0x90909090u) {
+                                                            for (int k = 0; k < 4; ++k) {
+                                                                const std::uint8_t cur_f = flags_[i + k];
+                                                                if ((cur_f & 0x90u) != 0x90u) {
+                                                                    store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>((cur_f & ~0x90u) | 0x90u));
+                                                                }
+                                                            }
+                                                        }
+                                                        fast_m0 = true;
+                                                    }
+                                                }
+                                                if (!fast_m0) {
+                                                    alignas(16) float alen[4];
+                                                    vst1q_f32(alen, new_len);
+                                                    for (int k = 0; k < 4; ++k) {
+                                                        std::uint8_t af = 0u;
+                                                        if (m1 && alen[k] >= 8.f) af |= 0x10u;
+                                                        if (m0 && alen[k] >= 12.f &&
+                                                            (!disocclude || (disocclude[i + k] & kDisWakeMask) == 0u)) af |= 0x90u;
+                                                        const std::uint8_t cur_f = flags_[i + k];
+                                                        if ((cur_f & 0x90u) != af) {
+                                                            store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>((cur_f & ~0x90u) | af));
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2594,12 +2661,15 @@ private:
 
             // 4. Multi-level variance-guided a-trous wavelet filter (Schied 2017 Sec. 4.3),
             //    with Pass 5 albedo remodulation fused directly into the final level (lvl == levels - 1).
-            static constexpr float g_var[3] = {1.f / 4.f, 1.f / 8.f, 1.f / 16.f};
             ColT* src_col = ping_col_base;
             ColT* dst_col = pong_col_base;
             float* src_var = ping_var_.data();
             float* dst_var = pong_var_.data();
-            const std::uint8_t* const flgs_all = flags_.data();
+#if defined(_OPENMP) && !defined(__CUDACC__)
+            const int cur_nthreads = omp_get_num_threads();
+#else
+            const int cur_nthreads = 1;
+#endif
 
             int step = 1;
             for (int lvl = 0; lvl < levels; ++lvl) {
@@ -2609,131 +2679,33 @@ private:
                     (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
                     : (lvl == 0) ? ((adaptive_levels >= 2) ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u))
                                  : static_cast<std::uint8_t>(0x10u);
-                const std::uint32_t skip_mask4 = static_cast<std::uint32_t>(skip_mask) * 0x01010101u;
-                (void)skip_mask4;
-                // Pre-filter 3x3 Gaussian variance (Schied 2017 Sec. 4.3).
-                auto run_smooth_var_loop = [&](auto has_skip_tag) {
-                    constexpr bool kHasSkip = decltype(has_skip_tag)::value;
+                const int lvl_radius = compact_3x3 ? 1 : 2;
+                const int lvl_ring_rows = 2 * lvl_radius * step + 1;
+                // When separable uses the per-thread L1D/L2 ring buffer, smooth_var is fused per-row
+                // into sep_ring_svar_ (eliminating the full-frame 3.7 MB smooth_var_ roundtrip + OMP barrier).
+                const bool lvl_fused_svar = separable && (lvl_ring_rows <= kMaxSepRingRows) &&
+                                            (cur_nthreads <= sep_ring_threads_) && (w > 0 && h > 0);
+                if (!lvl_fused_svar) {
+                    auto run_smooth_var_loop = [&](auto sep_tag, auto has_skip_tag) {
+                        constexpr bool kSep = decltype(sep_tag)::value;
+                        constexpr bool kHasSkip = decltype(has_skip_tag)::value;
 #if defined(_OPENMP) && !defined(__CUDACC__)
-                    #pragma omp for schedule(dynamic, 16)
+                        #pragma omp for schedule(dynamic, 16)
 #endif
-                    for (int y = 0; y < h; ++y) {
-                        const int y0 = y > 0 ? y - 1 : 0;
-                        const int y1 = y + 1 < h ? y + 1 : h - 1;
-                        const size_t row_off = static_cast<size_t>(y) * w;
-#ifdef ACG_SVGF_NEON
-                        const float* const vr0 = (y > 0) ? (src_var + row_off - w) : nullptr;
-                        const float* const vr1 = src_var + row_off;
-                        const float* const vr2 = (y + 1 < h) ? (src_var + row_off + w) : nullptr;
-                        float32x4_t vp = vdupq_n_f32(0.f), vc = vdupq_n_f32(0.f), vn = vdupq_n_f32(0.f);
-                        int p4_win_x = -10;
-                        auto load_vcol4 = [&](int cx) -> float32x4_t {
-                            const float32x4_t a = vld1q_f32(vr0 + cx);
-                            const float32x4_t b = vld1q_f32(vr1 + cx);
-                            const float32x4_t c = vld1q_f32(vr2 + cx);
-                            return vfmaq_n_f32(vmulq_n_f32(b, 0.5f), vaddq_f32(a, c), 0.25f);
-                        };
-#endif
-                        for (int x = 0; x < w; ++x) {
-                            const size_t i = row_off + x;
-                            const std::uint8_t flg = flgs_all[i];
-                            if constexpr (kHasSkip) {
-                                if (flg & skip_mask) {
-#ifdef ACG_SVGF_NEON
-                                    if (x + 3 < w) {
-                                        std::uint32_t f4;
-                                        std::memcpy(&f4, flgs_all + i, sizeof(f4));
-                                        if ((f4 & skip_mask4) == skip_mask4) {
-                                            x += 3;
-                                            continue;
-                                        }
-                                    }
-#endif
-                                    continue;
-                                }
-                            }
-                            if (flg & 8u) {
-#ifdef ACG_SVGF_NEON
-                                if (x + 7 < w) {
-                                    std::uint32_t f4;
-                                    std::memcpy(&f4, flgs_all + i, sizeof(f4));
-                                    if ((f4 & 0x08080808u) == 0x08080808u) {
-                                        if (p4_win_x == x - 4) {
-                                            vp = vc; vc = vn;
-                                            vn = load_vcol4(x + 4);
-                                        } else {
-                                            vp = vdupq_n_f32(0.5f * vr1[x - 1] + 0.25f * (vr0[x - 1] + vr2[x - 1]));
-                                            vc = load_vcol4(x);
-                                            vn = load_vcol4(x + 4);
-                                        }
-                                        p4_win_x = x;
-                                        const float32x4_t vl = vextq_f32(vp, vc, 3);
-                                        const float32x4_t vr = vextq_f32(vc, vn, 1);
-                                        const float32x4_t res = vfmaq_n_f32(vmulq_n_f32(vc, 0.5f), vaddq_f32(vl, vr), 0.25f);
-                                        if (separable) {
-                                            const float32x4_t sig4 = vfmaq_n_f32(
-                                                vdupq_n_f32(1.e-4f), vsqrtq_f32(vmaxnmq_f32(vdupq_n_f32(0.f), res)), 4.0f);
-                                            const std::uint32_t d4 = f4 & 0x01010101u;
-                                            const float32x4_t phi_l2 =
-                                                (d4 == 0x01010101u) ? vdupq_n_f32(1.4426950408889634f) :
-                                                (d4 == 0u) ? vdupq_n_f32(2.8853900817779268f) :
-                                                float32x4_t{(flgs_all[i] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
-                                                            (flgs_all[i + 1] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
-                                                            (flgs_all[i + 2] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
-                                                            (flgs_all[i + 3] & 1u) ? 1.4426950408889634f : 2.8853900817779268f};
-                                            vst1q_f32(smooth_var_.data() + i, vdivq_f32(phi_l2, sig4));
-                                        } else {
-                                            vst1q_f32(smooth_var_.data() + i, res);
-                                        }
-                                        x += 3;
-                                        continue;
-                                    }
-                                }
-#endif
-                                const float* const v0 = src_var + i - w;
-                                const float* const v1 = src_var + i;
-                                const float* const v2 = src_var + i + w;
-                                const float sv_u = 0.25f * v1[0] +
-                                                   0.125f * (v0[0] + v1[-1] + v1[1] + v2[0]) +
-                                                   0.0625f * (v0[-1] + v0[1] + v2[-1] + v2[1]);
-                                smooth_var_[i] = separable
-                                    ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
-                                       (4.0f * std::sqrt(std::max(0.f, sv_u)) + 1.e-4f))
-                                    : sv_u;
-                                continue;
-                            }
-                            const std::int16_t mid = mids_all[i];
-                            if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
-                                smooth_var_[i] = separable
-                                    ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
-                                       (4.0f * std::sqrt(std::max(0.f, src_var[i])) + 1.e-4f))
-                                    : src_var[i];
-                                continue;
-                            }
-                            const int x0 = x > 0 ? x - 1 : 0;
-                            const int x1 = x + 1 < w ? x + 1 : w - 1;
-                            float fv = 0.f, vw = 0.f;
-                            for (int ny = y0; ny <= y1; ++ny) {
-                                const int ady = std::abs(ny - y);
-                                const size_t ro = static_cast<size_t>(ny) * w;
-                                for (int nx = x0; nx <= x1; ++nx) {
-                                    const size_t ni = ro + nx;
-                                    if (mids_all[ni] != mid) continue;
-                                    const float kw = g_var[ady + std::abs(nx - x)];
-                                    fv += kw * src_var[ni];
-                                    vw += kw;
-                                }
-                            }
-                            const float sv_g = vw > 0.f ? fv / vw : src_var[i];
-                            smooth_var_[i] = separable
-                                ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
-                                   (4.0f * std::sqrt(std::max(0.f, sv_g)) + 1.e-4f))
-                                : sv_g;
+                        for (int y = 0; y < h; ++y) {
+                            compute_smooth_var_row<kSep, kHasSkip>(
+                                y, src_var, smooth_var_.data() + static_cast<size_t>(y) * w,
+                                ball_temporal, skip_mask);
                         }
+                    };
+                    if (separable) {
+                        if (skip_mask) run_smooth_var_loop(std::true_type{}, std::true_type{});
+                        else           run_smooth_var_loop(std::true_type{}, std::false_type{});
+                    } else {
+                        if (skip_mask) run_smooth_var_loop(std::false_type{}, std::true_type{});
+                        else           run_smooth_var_loop(std::false_type{}, std::false_type{});
                     }
-                };
-                if (skip_mask) run_smooth_var_loop(std::true_type{});
-                else           run_smooth_var_loop(std::false_type{});
+                }
 
                 const bool write_hist = (lvl == 0);
                 const bool write_var = (lvl + 1 < levels);
@@ -2873,6 +2845,139 @@ private:
     }
 
 private:
+    // Pre-filter 3x3 Gaussian variance for a single row `y` into `out_svar` (length >= w).
+    // Safely skips pixels never read by any a-trous pass: adaptive `skip_mask`, `is_glass` (bit 1),
+    // background (`mid < 0`), and `ball_temporal && mid >= 100`.
+    template<bool Separable, bool HasSkip>
+    void compute_smooth_var_row(int y, const float* src_var, float* out_svar,
+                                bool ball_temporal, std::uint8_t skip_mask) const {
+        static constexpr float g_var[3] = {1.f / 4.f, 1.f / 8.f, 1.f / 16.f};
+        const int w = w_, h = h_;
+        const int y0 = y > 0 ? y - 1 : 0;
+        const int y1 = y + 1 < h ? y + 1 : h - 1;
+        const size_t row_off = static_cast<size_t>(y) * w;
+        const std::uint8_t* const flgs_all = flags_.data();
+        const std::int16_t* const mids_all = mesh_id_.data();
+        const std::uint8_t sv_skip_mask = static_cast<std::uint8_t>(skip_mask | 2u);
+        const std::uint32_t skip_mask4 = static_cast<std::uint32_t>(skip_mask) * 0x01010101u;
+        (void)sv_skip_mask;
+        (void)skip_mask4;
+#ifdef ACG_SVGF_NEON
+        const uint8x16_t sv_skip_m16 = vdupq_n_u8(sv_skip_mask);
+        (void)sv_skip_m16;
+        const float* const vr0 = (y > 0) ? (src_var + row_off - w) : nullptr;
+        const float* const vr1 = src_var + row_off;
+        const float* const vr2 = (y + 1 < h) ? (src_var + row_off + w) : nullptr;
+        float32x4_t vp = vdupq_n_f32(0.f), vc = vdupq_n_f32(0.f), vn = vdupq_n_f32(0.f);
+        int p4_win_x = -10;
+        auto load_vcol4 = [&](int cx) -> float32x4_t {
+            const float32x4_t a = vld1q_f32(vr0 + cx);
+            const float32x4_t b = vld1q_f32(vr1 + cx);
+            const float32x4_t c = vld1q_f32(vr2 + cx);
+            return vfmaq_n_f32(vmulq_n_f32(b, 0.5f), vaddq_f32(a, c), 0.25f);
+        };
+#endif
+        for (int x = 0; x < w; ++x) {
+            const size_t i = row_off + x;
+            const std::uint8_t flg = flgs_all[i];
+            if constexpr (HasSkip) {
+                if (flg & sv_skip_mask) {
+#ifdef ACG_SVGF_NEON
+                    if (x + 15 < w) {
+                        const uint8x16_t f16 = vld1q_u8(flgs_all + i);
+                        if (vminvq_u8(vtstq_u8(f16, sv_skip_m16)) != 0u) {
+                            x += 15;
+                            continue;
+                        }
+                    }
+                    if (x + 3 < w) {
+                        std::uint32_t f4;
+                        std::memcpy(&f4, flgs_all + i, sizeof(f4));
+                        if ((f4 & skip_mask4) == skip_mask4) {
+                            x += 3;
+                            continue;
+                        }
+                    }
+#endif
+                    continue;
+                }
+            }
+            if (flg & 8u) {
+#ifdef ACG_SVGF_NEON
+                if (x + 7 < w) {
+                    std::uint32_t f4;
+                    std::memcpy(&f4, flgs_all + i, sizeof(f4));
+                    if ((f4 & 0x08080808u) == 0x08080808u) {
+                        if (p4_win_x == x - 4) {
+                            vp = vc; vc = vn;
+                            vn = load_vcol4(x + 4);
+                        } else {
+                            vp = vdupq_n_f32(0.5f * vr1[x - 1] + 0.25f * (vr0[x - 1] + vr2[x - 1]));
+                            vc = load_vcol4(x);
+                            vn = load_vcol4(x + 4);
+                        }
+                        p4_win_x = x;
+                        const float32x4_t vl = vextq_f32(vp, vc, 3);
+                        const float32x4_t vr = vextq_f32(vc, vn, 1);
+                        const float32x4_t res = vfmaq_n_f32(vmulq_n_f32(vc, 0.5f), vaddq_f32(vl, vr), 0.25f);
+                        if constexpr (Separable) {
+                            const float32x4_t sig4 = vfmaq_n_f32(
+                                vdupq_n_f32(1.e-4f), vsqrtq_f32(vmaxnmq_f32(vdupq_n_f32(0.f), res)), 4.0f);
+                            const std::uint32_t d4 = f4 & 0x01010101u;
+                            const float32x4_t phi_l2 =
+                                (d4 == 0x01010101u) ? vdupq_n_f32(1.4426950408889634f) :
+                                (d4 == 0u) ? vdupq_n_f32(2.8853900817779268f) :
+                                float32x4_t{(flgs_all[i] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
+                                            (flgs_all[i + 1] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
+                                            (flgs_all[i + 2] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
+                                            (flgs_all[i + 3] & 1u) ? 1.4426950408889634f : 2.8853900817779268f};
+                            vst1q_f32(out_svar + x, vdivq_f32(phi_l2, sig4));
+                        } else {
+                            vst1q_f32(out_svar + x, res);
+                        }
+                        x += 3;
+                        continue;
+                    }
+                }
+#endif
+                const float* const v0 = src_var + i - w;
+                const float* const v1 = src_var + i;
+                const float* const v2 = src_var + i + w;
+                const float sv_u = 0.25f * v1[0] +
+                                   0.125f * (v0[0] + v1[-1] + v1[1] + v2[0]) +
+                                   0.0625f * (v0[-1] + v0[1] + v2[-1] + v2[1]);
+                out_svar[x] = Separable
+                    ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
+                       (4.0f * std::sqrt(std::max(0.f, sv_u)) + 1.e-4f))
+                    : sv_u;
+                continue;
+            }
+            const std::int16_t mid = mids_all[i];
+            if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
+                continue;
+            }
+            const int x0 = x > 0 ? x - 1 : 0;
+            const int x1 = x + 1 < w ? x + 1 : w - 1;
+            float fv = 0.f, vw = 0.f;
+            for (int ny = y0; ny <= y1; ++ny) {
+                const int ady = std::abs(ny - y);
+                const size_t ro = static_cast<size_t>(ny) * w;
+                for (int nx = x0; nx <= x1; ++nx) {
+                    const size_t ni = ro + nx;
+                    if (mids_all[ni] != mid) continue;
+                    const float kw = g_var[ady + std::abs(nx - x)];
+                    fv += kw * src_var[ni];
+                    vw += kw;
+                }
+            }
+            const float sv_g = vw > 0.f ? fv / vw : src_var[i];
+            out_svar[x] = Separable
+                ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
+                   (4.0f * std::sqrt(std::max(0.f, sv_g)) + 1.e-4f))
+                : sv_g;
+        }
+    }
+
     template<int Radius, bool WriteVar, bool FuseRemod, bool UseFp16, bool HasSkip, typename RemodSink>
     void run_atrous_level_omp(const WorkingColor<UseFp16>* src_col, WorkingColor<UseFp16>* dst_col,
                               const float* src_var, float* dst_var,
@@ -3427,7 +3532,7 @@ private:
             ? (tonemap_row_buf_.data() + static_cast<size_t>(tid) * tonemap_row_stride_)
             : nullptr;
 
-        auto run_h_row = [&](int hy, ColT* out_col, float* out_var) {
+        auto run_h_row = [&](int hy, ColT* out_col, float* out_var, const float* svar_row) {
             const size_t row_i = static_cast<size_t>(hy) * w;
 #ifdef ACG_SVGF_NEON
             float32x4x4_t hw_pc{}, hw_cc{}, hw_nc{};
@@ -3509,7 +3614,7 @@ private:
                             if ((eq4(i) | eq4(i_l) | eq4(i_r)) == 0ull) {
                                 const float32x4_t zero_v = vdupq_n_f32(0.f);
                                 const float32x4_t one_v = vdupq_n_f32(1.f);
-                                const float32x4_t inv_l_v = vld1q_f32(svars + i);
+                                const float32x4_t inv_l_v = vld1q_f32(svar_row + x);
 
                                 float32x4x4_t cc4, nc_l, nc_r;
                                 float32x4_t cv4 = zero_v, nv_l = zero_v, nv_r = zero_v;
@@ -3621,7 +3726,7 @@ private:
                 }
 #endif
                 const AtrousColor cc = unpack_col_scalar(src_col[i]);
-                const float inv_phi_l = svars[i] * 0.6931471805599453f;
+                const float inv_phi_l = svar_row[x] * 0.6931471805599453f;
                 float sum_r = w0 * cc.r, sum_g = w0 * cc.g, sum_b = w0 * cc.b;
                 float sum_v = WriteVar ? ((w0 * w0) * src_var[i]) : 0.f;
                 float sum_w = w0;
@@ -3674,7 +3779,7 @@ private:
             }
         };
 
-        auto run_v_row = [&](int y, auto&& h_col_row, auto&& h_var_row,
+        auto run_v_row = [&](int y, auto&& h_col_row, auto&& h_var_row, const float* svar_row,
                              ColT* final_dst_col, float* final_dst_var) {
             auto store_pixel = [&](size_t idx, int px, float dr, float dg, float db) {
                 if constexpr (FuseRemod) {
@@ -3846,7 +3951,7 @@ private:
                                 const float32x4_t one_v = vdupq_n_f32(1.f);
                                 const std::uint32_t d4 = f4 & 0x01010101u;
                                 (void)d4;
-                                const float32x4_t inv_l_v = vld1q_f32(svars + i);
+                                const float32x4_t inv_l_v = vld1q_f32(svar_row + x);
 
                                 const float32x4x4_t cc4 = load_col4_aos(hc_mid + x);
                                 float32x4_t sr = vmulq_n_f32(cc4.val[0], w0);
@@ -3982,7 +4087,7 @@ private:
                 }
 #endif
                 const AtrousColor cc = unpack_col_scalar(hc_mid[x]);
-                const float inv_phi_l = svars[i] * 0.6931471805599453f;
+                const float inv_phi_l = svar_row[x] * 0.6931471805599453f;
                 float sum_r = w0 * cc.r, sum_g = w0 * cc.g, sum_b = w0 * cc.b;
                 float sum_v = WriteVar ? ((w0 * w0) * hv_mid[x]) : 0.f;
                 float sum_w = w0;
@@ -4043,6 +4148,7 @@ private:
         if (use_ring) {
             ColT* const ring_col = sep_ring_col_ptr<UseFp16>() + static_cast<size_t>(tid) * sep_col_t_stride_;
             float* const ring_var = WriteVar ? (sep_ring_var_.data() + static_cast<size_t>(tid) * sep_var_t_stride_) : nullptr;
+            float* const ring_svar = sep_ring_svar_.data() + static_cast<size_t>(tid) * sep_var_t_stride_;
             const size_t col_rs = sep_col_row_stride_;
             const size_t var_rs = sep_var_row_stride_;
             auto h_col_ring = [&](int ny) -> const ColT* {
@@ -4051,7 +4157,7 @@ private:
             auto h_var_ring = [&](int ny) -> const float* {
                 return ring_var + static_cast<size_t>(ny % ring_rows) * var_rs;
             };
-            const int strip_h = (rad_step <= 1) ? 8 : 12;
+            const int strip_h = HasSkip ? ((rad_step <= 1) ? 12 : 16) : ((rad_step <= 1) ? 8 : 12);
             const int num_strips = (h + strip_h - 1) / strip_h;
             int prev_y1 = -1;
 #if defined(_OPENMP) && !defined(__CUDACC__)
@@ -4065,16 +4171,21 @@ private:
                     const int prime_hi = std::min(h - 1, y0 + rad_step - 1);
                     for (int hy = prime_lo; hy <= prime_hi; ++hy) {
                         const size_t slot = static_cast<size_t>(hy % ring_rows);
-                        run_h_row(hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr);
+                        float* const sv_slot = ring_svar + slot * var_rs;
+                        compute_smooth_var_row<true, HasSkip>(hy, src_var, sv_slot, ball_temporal, skip_mask);
+                        run_h_row(hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr, sv_slot);
                     }
                 }
                 for (int y = y0; y < y1; ++y) {
                     const int new_hy = y + rad_step;
                     if (new_hy < h) {
                         const size_t slot = static_cast<size_t>(new_hy % ring_rows);
-                        run_h_row(new_hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr);
+                        float* const sv_slot = ring_svar + slot * var_rs;
+                        compute_smooth_var_row<true, HasSkip>(new_hy, src_var, sv_slot, ball_temporal, skip_mask);
+                        run_h_row(new_hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr, sv_slot);
                     }
-                    run_v_row(y, h_col_ring, h_var_ring, dst_col, dst_var);
+                    const float* const v_svar = ring_svar + static_cast<size_t>(y % ring_rows) * var_rs;
+                    run_v_row(y, h_col_ring, h_var_ring, v_svar, dst_col, dst_var);
                 }
                 prev_y1 = y1;
             }
@@ -4092,7 +4203,7 @@ private:
 #endif
         for (int hy = 0; hy < h; ++hy) {
             const size_t off = static_cast<size_t>(hy) * w;
-            run_h_row(hy, dst_col + off, WriteVar ? (dst_var + off) : nullptr);
+            run_h_row(hy, dst_col + off, WriteVar ? (dst_var + off) : nullptr, svars + off);
         }
         auto h_col_global = [&](int ny) -> const ColT* {
             return dst_col + static_cast<size_t>(ny) * w;
@@ -4104,7 +4215,7 @@ private:
         #pragma omp for schedule(static)
 #endif
         for (int y = 0; y < h; ++y) {
-            run_v_row(y, h_col_global, h_var_global, src_col, src_var);
+            run_v_row(y, h_col_global, h_var_global, svars + static_cast<size_t>(y) * w, src_col, src_var);
         }
         return false;
     }
@@ -4144,6 +4255,7 @@ private:
 #endif
     std::vector<AtrousColor> sep_ring_col_;
     std::vector<float> sep_ring_var_;
+    std::vector<float> sep_ring_svar_;
     std::vector<float> tonemap_row_buf_;
     size_t sep_col_row_stride_ = 0, sep_var_row_stride_ = 0;
     size_t sep_col_t_stride_ = 0, sep_var_t_stride_ = 0;
