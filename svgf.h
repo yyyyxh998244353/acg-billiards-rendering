@@ -170,7 +170,6 @@ public:
         }
         grad_z_.resize(n);
         irrad_.resize(n);
-        accum_.resize(n);
         ping_col_.resize(n);
         pong_col_.resize(n);
         ping_var_.resize(n);
@@ -568,7 +567,7 @@ public:
                                     vst1q_f32(ar, or4); vst1q_f32(ag, og4); vst1q_f32(ab, ob4);
                                     vst1q_f32(am1, om1); vst1q_f32(am2, om2); vst1q_f32(alen, new_len);
                                     for (int k = 0; k < 4; ++k) {
-                                        accum_[i + k] = {ar[k], ag[k], ab[k], am1[k], am2[k], alen[k]};
+                                        next_hist_[i + k] = {ar[k], ag[k], ab[k], am1[k], am2[k], alen[k]};
                                     }
                                     const uint32x4_t sh_m = vcltq_f32(new_len, vdupq_n_f32(4.f));
                                     if (vmaxvq_u32(sh_m) != 0u) {
@@ -823,7 +822,7 @@ public:
                         if (x < p3_min) p3_min = x;
                         if (x > p3_max) p3_max = x;
                     }
-                    accum_[i] = out;
+                    next_hist_[i] = out;
                     ping_col_[i] = {out.r, out.g, out.b, luma(out.r, out.g, out.b)};
                     ping_var_[i] = std::max(0.f, out.m2 - out.m1 * out.m1);
                 }
@@ -844,7 +843,7 @@ public:
 
             // 3. Spatial 3x3 moment estimation for short history (history_len < 4, Schied 2017 Sec. 4.2).
             if (short_hist > 0) {
-                const HistoryPixel* const acc_all = accum_.data();
+                const HistoryPixel* const acc_all = next_hist_.data();
 #if defined(_OPENMP) && !defined(__CUDACC__)
                 #pragma omp for schedule(static)
 #endif
@@ -1050,7 +1049,6 @@ public:
                 #pragma omp for schedule(static)
 #endif
                 for (size_t i = 0; i < n; ++i) {
-                    next_hist_[i] = accum_[i];
                     const GBufferPixel& g = gbuf[i];
                     const AtrousColor& c = src_col[i];
                     if (g.demodulate) {
@@ -1102,7 +1100,6 @@ private:
         const AtrousGeom* const geoms = geom_.data();
         const float* const gzs = grad_z_.data();
         const float* const svars = smooth_var_.data();
-        const HistoryPixel* const acc = accum_.data();
         HistoryPixel* const nhist = next_hist_.data();
 
         auto store_pixel = [&](size_t idx, float dr, float dg, float db) {
@@ -1121,9 +1118,7 @@ private:
                 dst_col[idx] = {dr, dg, db, luma(dr, dg, db)};
             }
             if (write_history) {
-                HistoryPixel hp = acc[idx];
-                hp.r = dr; hp.g = dg; hp.b = db;
-                nhist[idx] = hp;
+                nhist[idx].r = dr; nhist[idx].g = dg; nhist[idx].b = db;
             }
         };
 
@@ -1309,9 +1304,7 @@ private:
                                     alignas(16) float ar[4], ag[4], ab[4];
                                     vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
                                     for (int k = 0; k < 4; ++k) {
-                                        HistoryPixel hp = acc[i + k];
-                                        hp.r = ar[k]; hp.g = ag[k]; hp.b = ab[k];
-                                        nhist[i + k] = hp;
+                                        nhist[i + k].r = ar[k]; nhist[i + k].g = ag[k]; nhist[i + k].b = ab[k];
                                     }
                                 }
                                 x += 3;
@@ -1450,7 +1443,7 @@ private:
     float prev_flat_z_[32]{}, prev_flat_nx_[32]{}, prev_flat_ny_[32]{}, prev_flat_nz_[32]{};
     std::vector<AtrousGeom> geom_, prev_geom_;
     std::vector<std::int16_t> mesh_id_, prev_mesh_id_;
-    std::vector<HistoryPixel> prev_hist_, next_hist_, accum_;
+    std::vector<HistoryPixel> prev_hist_, next_hist_;
     std::vector<AtrousColor> irrad_, ping_col_, pong_col_;
     std::vector<std::uint8_t> flags_;
     std::vector<float> grad_z_, ping_var_, pong_var_, smooth_var_;

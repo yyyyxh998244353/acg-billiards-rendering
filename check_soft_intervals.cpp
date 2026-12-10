@@ -2288,10 +2288,11 @@ int main() {
                 mc_balls.c[3],                                                          // glossy ball
                 mc_balls.c[glass_ball_slot]+Vec{0.55f*radius,0.f,0.35f*radius},         // off-center glass refraction
             };
-            const PathControl ctrls[4]={{1,2},{0,2},{1,1},{0,2}};
-            const AnalyticMode modes[4]={AnalyticMode::Off,AnalyticMode::Hybrid,AnalyticMode::Off,AnalyticMode::Penumbra};
+            const PathControl ctrls[6]={{1,2,0},{0,2,0},{1,1,0},{0,2,0},{0,2,1},{0,2,2}};
+            const AnalyticMode modes[6]={AnalyticMode::Off,AnalyticMode::Hybrid,AnalyticMode::Off,AnalyticMode::Penumbra,
+                                         AnalyticMode::Hybrid,AnalyticMode::Off};
             constexpr int N_mc=16384;
-            for(int ci=0;ci<4;++ci) {
+            for(int ci=0;ci<6;++ci) {
                 PenumbraHint ph{};
                 ph.mode=modes[ci];
                 const bool use_an=(modes[ci]!=AnalyticMode::Off);
@@ -2889,7 +2890,7 @@ int main() {
                         }
                         const Vec q={lerpf(-light_hx,light_hx,rng.next()),light_y,light_z+lerpf(-light_hz,light_hz,rng.next())};
                         const float scale=(i%3==0)?2.f:((i%3==1)?1.f:0.8f);
-                        const Vec ar_sp=direct_sample_sp_area<FeltPass::Full>(sp,q,emission(),m,vw,b19,2,cached,compete,nullptr,1,scale);
+                        const Vec ar_sp=direct_sample_sp_area<FeltPass::Full>(sp,q,m,vw,b19,2,cached,compete,nullptr,1,scale);
                         const Vec ar_ref=direct_sample_typed<FeltPass::Full,true>(
                             p,n,wo,sp.origin,q,emission(),m,vw,b19,2,cached,compete,geom,nullptr,1,scale);
                         if(ar_sp.x!=ar_ref.x || ar_sp.y!=ar_ref.y || ar_sp.z!=ar_ref.z) {
@@ -3018,6 +3019,51 @@ int main() {
                     }
                 }
 #endif
+                // (e) Round 20: primary_nee=1,2 unbiasedness on unoccluded floor/rail (non-lamp-occluded point fill light)
+                //     + analytic_area_sample nee_pdf_scale=1 exact 2x scaling parity.
+                {
+                    Balls b20{}; place_balls(b20,1.5f,nullptr);
+                    const float fp20=camera_pixel_width(640,360);
+                    // Wood floor outside table where BOTH area lamp and point fill light are visible.
+                    const Vec floor_pt={-1.45f, -0.82f, 0.35f};
+                    const Ray r_fl=camera_guide({floor_pt.x,0.f,camera_screen_z(floor_pt)},2);
+                    constexpr int N20=16384;
+                    for(int pnee:{1,2}) {
+                        double sb[3]={}, so[3]={}, qb[3]={}, qo[3]={};
+                        for(int s=0;s<N20;++s) {
+                            Rng r0{hash32(0x20a1b2c3u^uint32_t(pnee*99991+s))};
+                            Rng r1{hash32(0x55d4e6f7u^uint32_t(pnee*99991+s))};
+                            const Vec c0=trace_felt_pass<FeltPass::Full,2>(r_fl,b20,2,0.f,r0,false,-1.f,{},fp20,{},{},{},{3,0,0});
+                            const Vec c1=trace_felt_pass<FeltPass::Full,2>(r_fl,b20,2,0.f,r1,false,-1.f,{},fp20,{},{},{},{0,2,pnee});
+                            const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
+                            for(int ch=0;ch<3;++ch) {
+                                sb[ch]+=a0[ch]; qb[ch]+=double(a0[ch])*a0[ch];
+                                so[ch]+=a1[ch]; qo[ch]+=double(a1[ch])*a1[ch];
+                            }
+                        }
+                        for(int ch=0;ch<3;++ch) {
+                            const double m0=sb[ch]/N20, m1=so[ch]/N20;
+                            const double v0=std::max(0.0,qb[ch]/N20-m0*m0), v1=std::max(0.0,qo[ch]/N20-m1*m1);
+                            const double se=std::sqrt((v0+v1)/N20)+1.e-6;
+                            if(std::fabs(m0-m1)>4.5*se) {
+                                std::fprintf(stderr,"Round 20 floor primary_nee=%d unbiasedness failed ch=%d: %.6f vs %.6f\n",pnee,ch,m0,m1);
+                                return 1;
+                            }
+                        }
+                    }
+                    // Verify analytic_area_sample(nee_pdf_scale=1, compete=false) == 2x analytic_area_sample(2, compete=false).
+                    const Material m_felt={{.06f,.36f,.19f},grey(.02f),.84f,{}};
+                    const Vec fp={0.25f,0.f,0.12f}, fn={0,1,0}, fwo=unit({0.f,0.978f,0.208f});
+                    const BrdfView fvw=prepare_brdf_view(m_felt,fn,fwo);
+                    const Vec fq={0.1f,light_y,light_z};
+                    Vec r1{}, r2{};
+                    if(!analytic_area_sample(fp,fn,fwo,fq,m_felt,fvw,b20,r1,false,0xffffu,1.f) ||
+                       !analytic_area_sample(fp,fn,fwo,fq,m_felt,fvw,b20,r2,false,0xffffu,2.f) ||
+                       fabsf(r1.x-2.f*r2.x)>1.e-5f || fabsf(r1.y-2.f*r2.y)>1.e-5f || fabsf(r1.z-2.f*r2.z)>1.e-5f) {
+                        std::fputs("Round 20 analytic_area_sample nee_pdf_scale=1 scaling failed.\n",stderr);
+                        return 1;
+                    }
+                }
             }
         }
     }

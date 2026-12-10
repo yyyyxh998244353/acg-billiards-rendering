@@ -3396,6 +3396,7 @@ ACG_HD ACG_NOINLINE inline float temporal_light_visibility(Vec p,Vec org,Vec sou
 struct PathControl {
     int rr_start=3;      // Depth where non-delta RR activates (0..3; default 3 = baseline).
     int indirect_nee=0;  // 0=full, 1=1-area+1-pt on depth>=1, 2=stochastic 1-light MIS on depth>=1.
+    int primary_nee=0;   // 0=full (2 area + 1 pt), 1=1-area+1-pt on depth==0, 2=1-area + RR fill light (p=0.25).
 };
 
 // Packed shading geometry passed by const& across trace -> lighting -> direct_sample
@@ -3428,11 +3429,12 @@ ACG_HD ACG_ALWAYS_INLINE Vec direct_sample_sp_pt(const ShadePoint& sp,Vec source
 }
 
 template<FeltPass Pass=FeltPass::Full>
-ACG_HD inline Vec direct_sample_sp_area(const ShadePoint& sp,Vec source,Vec intensity,
+ACG_HD inline Vec direct_sample_sp_area(const ShadePoint& sp,Vec source,
                                         const Material& m,const BrdfView& view,const Balls &balls,int stage,
                                         float cached,bool compete,
                                         const TemporalShadowAccess* temporal=nullptr,int temporal_light_idx=0,
                                         float nee_pdf_scale=float(area_samples)) {
+    constexpr Vec intensity=emission();
     const Vec delta=source-sp.p;
     const float nd=dot(sp.n,delta);
     if(nd<=0.f || dot(sp.geometric,delta)<0.f || delta.y<=0.f) return grey(0);
@@ -3526,13 +3528,13 @@ ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intens
     return direct_sample_typed<Pass,false>(p,n,wo,org,source,intensity,m,view,balls,stage,
                                            cached,compete,geometric,tptr,temporal_light_idx);
 }
-#ifdef __CUDACC__
-ACG_HD __noinline__
+#if defined(__CUDACC__) || !defined(ACG_NO_FAST_HOTPATH)
+ACG_HD ACG_NOINLINE inline
 #else
 inline
 #endif
 bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,const Material& m,const BrdfView& view,const Balls& balls,Vec& result,bool compete,
-                          uint32_t blocker_mask=0xffffu) {
+                          uint32_t blocker_mask=0xffffu,float nee_pdf_scale=float(area_samples)) {
     SoftSlice slice;
     if(!soft_slice<true>(p,balls.c,q.z,slice,soft_lamp,radius,eps,blocker_mask)) return false;
     const Vec c=m.diffuse*(n.y/pi);
@@ -3553,13 +3555,13 @@ bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,const Material& m,const BrdfV
 #endif
         if(cos_n>0.f && compete) {
             const float lp=d2/(wi.y*light_area);
-            weighted_f=weighted_f*power_weight(area_samples*lp,pdf);
+            weighted_f=weighted_f*power_weight(nee_pdf_scale*lp,pdf);
         }
         // Control variate cancels exactly because E[V * c * wi.y^2 / d2 * 2*hx] = c * slice.geometry.
         const Vec residual=weighted_f*(cos_n*wi.y/d2)-c*(wi.y*wi.y/d2);
         sum=sum+residual*(2*light_hx);
     }
-    result=emission()*sum*(2*light_hz/area_samples);
+    result=emission()*sum*(2*light_hz/nee_pdf_scale);
     return true;
 }
 
@@ -3583,7 +3585,7 @@ ACG_HD ACG_NOINLINE inline Vec lighting_indirect_nee_sp(
                 const float u=rng.next(), v=rng.next();
                 const Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
 #if !defined(ACG_NO_FAST_HOTPATH)
-                return direct_sample_sp_area<FeltPass::Full>(sp,q,emission(),m,view,balls,stage,
+                return direct_sample_sp_area<FeltPass::Full>(sp,q,m,view,balls,stage,
                                                              -1.f,compete,nullptr,1,p_area);
 #else
                 return direct_sample_typed<FeltPass::Full,true>(sp.p,sp.n,sp.wo,sp.origin,q,emission(),m,view,balls,stage,
@@ -3627,7 +3629,7 @@ ACG_HD ACG_NOINLINE inline Vec lighting_indirect_nee_sp(
         const float u=rng.next(), v=rng.next();
         const Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
 #if !defined(ACG_NO_FAST_HOTPATH)
-        out_ind=out_ind+direct_sample_sp_area<FeltPass::Full>(sp,q,emission(),m,view,balls,stage,
+        out_ind=out_ind+direct_sample_sp_area<FeltPass::Full>(sp,q,m,view,balls,stage,
                                                               -1.f,compete,nullptr,1,1.f);
 #else
         out_ind=out_ind+direct_sample_typed<FeltPass::Full,true>(sp.p,sp.n,sp.wo,sp.origin,q,emission(),m,view,balls,stage,
@@ -3635,6 +3637,96 @@ ACG_HD ACG_NOINLINE inline Vec lighting_indirect_nee_sp(
 #endif
     }
     return out_ind;
+}
+
+ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
+    const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls &balls,int stage,
+    Rng &rng,const Hit& hit,bool analytic,float cached,bool compete,
+    FirstSample first,const PenumbraHint& penumbra,const TemporalShadowAccess& temporal,
+    float* out_nee_scale,int primary_nee) {
+    const Vec p=sp.p, n=sp.n, wo=sp.wo, geometric=sp.geometric, origin=sp.origin;
+    constexpr Vec I={.36f,.326f,.304f};
+    if(out_nee_scale) *out_nee_scale=1.f;
+    const AnalyticMode mode=penumbra.mode!=AnalyticMode::Off?penumbra.mode:
+        (analytic?AnalyticMode::All:AnalyticMode::Off);
+    const TemporalShadowAccess* const tptr=(temporal.packed_sample && temporal.state &&
+        temporal.state->active && hit.mat==Felt && hit.normal.y==1 &&
+        geometric.x==0 && geometric.y==1 && geometric.z==0 && fabsf(p.y)<=.25f*eps) ? &temporal : nullptr;
+    Vec out{};
+    {
+        bool eval_pt=true;
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+        if(cached<0.f && !tptr && occluded_by_lamp_fast(origin,point_light_position))
+            eval_pt=false;
+#endif
+        Vec pt_I=I;
+        if(eval_pt && primary_nee>=2 && p.y<light_y && cached<0.f && !tptr) {
+            constexpr float p_pt=.25f;
+            if(rng.next()<p_pt) pt_I=I*(1.f/p_pt);
+            else eval_pt=false;
+        }
+        if(eval_pt) {
+#if !defined(ACG_NO_FAST_HOTPATH)
+            out=direct_sample_sp_pt<FeltPass::Full>(sp,point_light_position,pt_I,m,view,balls,stage,cached,tptr,0);
+#else
+            out=direct_sample_typed<FeltPass::Full,false>(p,n,wo,origin,point_light_position,pt_I,m,view,balls,stage,
+                                                          cached,false,geometric,tptr,0);
+#endif
+        }
+    }
+    if(p.y<light_y) {
+        bool eligible=false;
+        bool certified_unoccluded=false;
+        uint32_t blocker_mask=0xffffu;
+        if(hit.mat==Felt && hit.normal.y==1 &&
+           geometric.x==0 && geometric.y==1 && geometric.z==0 &&
+           fabsf(p.y)<=.25f*eps) {
+            const bool in_cell=penumbra.certified_cell &&
+                p.x>=penumbra.rx0 && p.x<=penumbra.rx1 &&
+                p.z>=penumbra.rz0 && p.z<=penumbra.rz1;
+            if(in_cell) {
+                if(penumbra.blocker_mask==0 && penumbra.contact_mask==0) {
+                    if(mode==AnalyticMode::All && n.y>=0.7f) {
+                        eligible=true;
+                        blocker_mask=0u;
+                    } else if(mode!=AnalyticMode::Penumbra && !tptr) {
+                        certified_unoccluded=true;
+                    }
+                } else if(mode!=AnalyticMode::Off && n.y>=0.7f) {
+                    const bool contact_ok=penumbra.contact_mask==0 ||
+                        soft_contact_clear(origin,balls.c,penumbra.contact_mask);
+                    if(contact_ok) {
+                        eligible=true;
+                        blocker_mask=penumbra.blocker_mask;
+                    }
+                }
+            } else if(mode==AnalyticMode::All && n.y>=0.7f) {
+                eligible=soft_eligible_relief(stage,hit,p,geometric,n,balls.c);
+            }
+        }
+        const bool r2=first.sample!=~0u;
+        float u,v;
+        if(r2) {
+            rng.advance_pair();
+            const Vec stratum=first.sobol?Vec{primary_sobol(first,EmitterX),0,primary_sobol(first,EmitterZ)}
+                                         :first_light_r2(first);
+            u=stratum.x; v=stratum.z;
+        } else {
+            u=rng.next(); v=rng.next();
+        }
+        const Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
+        Vec contribution;
+        if(eligible && analytic_area_sample(p,n,wo,q,m,view,balls,contribution,compete,blocker_mask,1.f))
+            return out+contribution;
+        const float vis=certified_unoccluded?1.f:-1.f;
+#if !defined(ACG_NO_FAST_HOTPATH)
+        out=out+direct_sample_sp_area<FeltPass::Full>(sp,q,m,view,balls,stage,vis,compete,tptr,1,1.f);
+#else
+        out=out+direct_sample_typed<FeltPass::Full,true>(p,n,wo,origin,q,emission(),m,view,balls,stage,
+                                                         vis,compete,geometric,tptr,1,1.f);
+#endif
+    }
+    return out;
 }
 
 template<FeltPass Pass=FeltPass::Full>
@@ -3745,7 +3837,7 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
             // Only the certified felt passes or certified unoccluded cells may reuse full lamp visibility.
             const float vis=(Pass!=FeltPass::Full || certified_unoccluded)?1.f:-1.f;
 #if !defined(ACG_NO_FAST_HOTPATH)
-            out=out+direct_sample_sp_area<Pass>(sp,q,emission(),m,view,balls,stage,vis,compete,tptr,1+i);
+            out=out+direct_sample_sp_area<Pass>(sp,q,m,view,balls,stage,vis,compete,tptr,1+i);
 #else
             out=out+direct_sample_typed<Pass,true>(p,n,wo,origin,q,emission(),m,view,balls,stage,
                                                    vis,compete,geometric,tptr,1+i);
@@ -3759,8 +3851,13 @@ template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& view,const Balls &balls,int stage,
                            Rng &rng,const Hit& hit,Vec geometric,Vec origin,bool analytic,float cached,bool compete,
                            FirstSample first={},const PenumbraHint& penumbra={},const TemporalShadowAccess& temporal={},
-                           int indirect_nee=0,float* out_nee_scale=nullptr) {
+                           int indirect_nee=0,float* out_nee_scale=nullptr,int primary_nee=0) {
     const ShadePoint sp{p,n,wo,geometric,origin};
+    if constexpr (Pass==FeltPass::Full) {
+        if(primary_nee>0 && stage==2)
+            return lighting_primary_nee_sp(sp,m,view,balls,stage,rng,hit,analytic,cached,compete,
+                                           first,penumbra,temporal,out_nee_scale,primary_nee);
+    }
     return lighting_sp<Pass>(sp,m,view,balls,stage,rng,hit,analytic,cached,compete,
                              first,penumbra,temporal,indirect_nee,out_nee_scale);
 }
@@ -3953,7 +4050,11 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             const ShadePoint sp{p,n,wo,geometric,next_origin};
             if(felt)
                 out=out+lighting_sp<Pass>(sp,m,view,balls,stage,rng,hit,false,-1.f,continue_path,first);
-            else {
+            else if(ACG_UNLIKELY(depth==0 && control.primary_nee>0 && stage==2)) {
+                out=out+beta*lighting_primary_nee_sp(sp,m,view,balls,stage,rng,hit,
+                                                     analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
+                                                     penumbra,temporal,&next_area_scale,control.primary_nee);
+            } else {
                 out=out+beta*lighting_sp(sp,m,view,balls,stage,rng,hit,
                                          analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
                                          depth==0?penumbra:secondary_penumbra,
@@ -4061,7 +4162,13 @@ ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,float pitch,Rng &rng,
 #ifdef ACG_PINHOLE
     lens={0,0,0};
 #endif
+#if !defined(ACG_NO_FAST_HOTPATH)
+    constexpr float focus_stage2=(camera_height-radius)/camera_cos;
+    constexpr float focus_stage1=camera_height-radius;
+    const float focus=stage==2?focus_stage2:focus_stage1;
+#else
     const float focus=(camera_height-radius)/(-guide.d.y);
+#endif
 #if (defined(ACG_LENS_RADIAL) || !defined(ACG_NO_FAST_HOTPATH)) && !defined(ACG_PINHOLE)
     // The lens offset is perpendicular to the guide. Its maximum squared
     // relative length is about 1e-5, so the first-order inverse norm is enough.

@@ -440,7 +440,7 @@ RENDER_HD inline unsigned char display_byte(float linear) {
 
 template<bool SinglePose=false,int FixedStage=-1,int FixedAnalytic=-1>
 RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int requested_stage,int spp,const Balls* balls,unsigned poses,
-                                  RowSeed row,float cached,Sampling sampling,
+                                  RowSeed row,float cached,const Sampling& sampling,
                                   std::uint8_t* temporal_pixel_vis=nullptr,
                                   const acg_scene_detail::TemporalShadowState* temporal_state=nullptr,
                                   std::uint64_t* temporal_hits=nullptr,
@@ -1124,6 +1124,11 @@ int main(int argc, char** argv) try {
         if(sampling.path_control.indirect_nee && stage!=2)
             throw std::runtime_error("ACG_INDIRECT_NEE requires stage 2");
     }
+    if(const char* pnee=std::getenv("ACG_PRIMARY_NEE")) {
+        sampling.path_control.primary_nee=integer(pnee,0,2,"primary NEE mode");
+        if(sampling.path_control.primary_nee && stage!=2)
+            throw std::runtime_error("ACG_PRIMARY_NEE requires stage 2");
+    }
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
     if(felt_local && !felt_setting) throw std::runtime_error("ACG_FELT_LOCAL_SPP requires ACG_FELT_CACHE");
@@ -1622,15 +1627,28 @@ int main(int argc, char** argv) try {
                 seed.ball_candidates=ball_candidates_for_row(row_z,prepared[0]);
             }
 #endif
-            for (int x = 0; x < w; ++x)
-                row[x] = render_pixel<single,specialized_stage,specialized_analytic>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
-                                                              shadows?shadows[x]:-1.f,sampling,
-                                                              tvis_base?(tvis_base+(offset+static_cast<size_t>(x))*temporal_pixel_stride):nullptr,
-                                                              tstate_ptr,
-                                                              tstate_ptr?&t_hits:nullptr,
-                                                              tstate_ptr?&t_misses:nullptr,
-                                                              tstate_ptr?&t_stores:nullptr,
-                                                              svgf_mode?(svgf_linear.data()+3*(offset+static_cast<size_t>(x))):nullptr);
+            if (svgf_mode) {
+                float* const lin_row = svgf_linear.data() + 3 * offset;
+                for (int x = 0; x < w; ++x)
+                    (void)render_pixel<single,specialized_stage,specialized_analytic>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
+                                                                  shadows?shadows[x]:-1.f,sampling,
+                                                                  tvis_base?(tvis_base+(offset+static_cast<size_t>(x))*temporal_pixel_stride):nullptr,
+                                                                  tstate_ptr,
+                                                                  tstate_ptr?&t_hits:nullptr,
+                                                                  tstate_ptr?&t_misses:nullptr,
+                                                                  tstate_ptr?&t_stores:nullptr,
+                                                                  lin_row + 3 * static_cast<size_t>(x));
+            } else {
+                for (int x = 0; x < w; ++x)
+                    row[x] = render_pixel<single,specialized_stage,specialized_analytic>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
+                                                                  shadows?shadows[x]:-1.f,sampling,
+                                                                  tvis_base?(tvis_base+(offset+static_cast<size_t>(x))*temporal_pixel_stride):nullptr,
+                                                                  tstate_ptr,
+                                                                  tstate_ptr?&t_hits:nullptr,
+                                                                  tstate_ptr?&t_misses:nullptr,
+                                                                  tstate_ptr?&t_stores:nullptr,
+                                                                  nullptr);
+            }
         }
     };
     using DynamicStage=std::integral_constant<int,-1>;
