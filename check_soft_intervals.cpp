@@ -1723,6 +1723,56 @@ int main() {
             std::fputs("SVGF 3x3 compact kernel test failed.\n",stderr);
             return 1;
         }
+        // Verify constant-depth flat-felt certification and varying-depth felt fallback.
+        std::vector<acg_svgf::GBufferPixel> g_var(nw*nh);
+        std::vector<float> img_var(nw*nh*3,0.5f);
+        for(int y=0;y<nh;++y) for(int x=0;x<nw;++x) {
+            auto& gp=g_var[size_t(y)*nw+x];
+            gp.ny=1.f; gp.depth=1.0f+(x>=nw/2?0.5f:0.f); gp.mesh_id=0; gp.demodulate=1;
+            gp.ar=0.1f; gp.ag=0.2f; gp.ab=0.1f;
+            if(x>=nw/2) { img_var[(size_t(y)*nw+x)*3+0]=2.0f; img_var[(size_t(y)*nw+x)*3+1]=2.0f; img_var[(size_t(y)*nw+x)*3+2]=2.0f; }
+        }
+        acg_svgf::FilterState st_var;
+        st_var.reset(nw,nh);
+        st_var.process(img_var.data(),g_var.data(),zero_d,zero_d,2,3,3);
+        const float left_v=img_var[(size_t(nh/2)*nw+(nw/2-2))*3+0];
+        const float right_v=img_var[(size_t(nh/2)*nw+(nw/2+2))*3+0];
+        if(!(left_v<0.9f && right_v>1.5f)) {
+            std::fprintf(stderr,"SVGF varying-depth felt edge-stop failed (left=%.4f right=%.4f)\n",left_v,right_v);
+            return 1;
+        }
+        // Verify intersect_primary_static + ball sphere stamping matches intersect_primary bit-exact.
+        Balls b_gb;
+        place_balls(b_gb,2.5f,nullptr);
+        const int gw=160, gh=90;
+        const float gfp=camera_pixel_width(gw,gh);
+        for(int st_id=0;st_id<=2;++st_id) {
+            for(int y=0;y<gh;++y) for(int x=0;x<gw;++x) {
+                const Ray ray=camera_guide(camera_plane(x+0.5f,y+0.5f,gw,gh,gfp),st_id);
+                Hit h_full{}, h_stat{};
+                const bool f_full=intersect_primary(ray,b_gb,st_id,eps,far_t,h_full);
+                const bool f_stat=intersect_primary_static(ray,st_id,eps,far_t,h_stat);
+                Hit h_stamp=h_stat;
+                bool f_stamp=f_stat;
+                for(int slot=0;slot<16;++slot) {
+                    const float tmax=(!f_stamp)?far_t:(h_stamp.mat!=Ball?std::nextafter(h_stamp.t,far_t):h_stamp.t);
+                    float tb;
+                    if(sphere_t(ray,b_gb.c[slot],ball_surface_radius(slot,st_id),eps,tmax,tb)) {
+                        record(h_stamp,tb,unit((ray.o-b_gb.c[slot])+ray.d*tb),Ball,slot);
+                        f_stamp=true;
+                    }
+                }
+                if(f_full!=f_stamp || (f_full && (fabsf(h_full.t-h_stamp.t)>1.e-6f || h_full.mat!=h_stamp.mat ||
+                   (h_full.mat!=Felt && h_full.id!=h_stamp.id) ||
+                   fabsf(h_full.normal.x-h_stamp.normal.x)>1.e-5f ||
+                   fabsf(h_full.normal.y-h_stamp.normal.y)>1.e-5f ||
+                   fabsf(h_full.normal.z-h_stamp.normal.z)>1.e-5f))) {
+                    std::fprintf(stderr,"Primary static+stamp G-buffer mismatch at (%d,%d) stage=%d full=(%d,%d,%.9g) stamp=(%d,%d,%.9g)\n",
+                                 x,y,st_id,int(h_full.mat),h_full.id,h_full.t,int(h_stamp.mat),h_stamp.id,h_stamp.t);
+                    return 1;
+                }
+            }
+        }
     }
     {
         // Verify full binary32 accuracy of inline Cody-Waite fast_sincos_rad and fast_sincos_turn.

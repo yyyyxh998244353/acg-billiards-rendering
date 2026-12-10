@@ -1566,6 +1566,54 @@ ACG_HD inline bool intersect_primary(Ray r,const Balls &balls,int stage,float t0
     return intersect(r,balls,stage,t0,t1,h);
 }
 
+ACG_HD inline bool intersect_primary_static(Ray r,int stage,float t0,float t1,Hit &h) {
+    const Vec inv=invdir(r.d);
+#ifndef ACG_NO_PRIMARY_SLATE
+    if(stage==2) {
+        const float depth=primary_slate_depth(r,inv.y,t0,t1);
+        if(depth<t1) {
+            record(h,depth,{0,1,0},Felt,BoredBlock);
+            return true;
+        }
+    }
+#endif
+    h.t=t1;
+    const StaticScene &s=room();
+    bool handled_static=false;
+    const bool ordered_interval=!isnan(t0) && !isnan(t1);
+#ifdef ACG_PACKED_ROOM
+    const bool packed_ray=ordered_interval && packed_full_ray(r.o,inv);
+#else
+    constexpr bool packed_ray=false;
+#endif
+#ifndef ACG_NO_FAST_ROOM
+    if constexpr(room_decomp_valid) {
+        if(ordered_interval && t0>0 && inside_room_point(r.o)) {
+            if(intersect_room_shell<true>(r,inv,t0,h)) {
+                const RoomDecomposition& d=room_decomposition();
+                if constexpr(room_has_screen) {
+                    if(stage!=0) intersect_room_screen<true>(d.screen.box,r,inv,t0,h);
+                }
+                if constexpr(room_has_table) {
+                    const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
+                                          (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
+                                          !overlaps(d.table_box,r,inv,t0,h.t);
+                    if(!skip_table) intersect_table_static<true>(s,r,inv,stage,t0,h,packed_ray);
+                }
+                handled_static=true;
+            }
+        }
+    }
+#endif
+    if(!handled_static)
+        intersect_static_fallback<true>(s,r,inv,stage,t0,h,false,ordered_interval,packed_ray);
+    if(stage==2) {
+        const float t=emitter_hit(r,inv.y,t0,h.t);
+        if(t<h.t) record(h,t,{0,-1,0},Lamp);
+    }
+    return h.t<t1;
+}
+
 // Original openwork motif, evaluated identically on camera, bounce and shadow
 // rays. A partially covered inner tracery illustrates non-binary alpha as well.
 ACG_HD inline float coverage(Vec p) {

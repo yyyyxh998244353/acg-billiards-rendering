@@ -800,9 +800,9 @@ double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
-void build_svgf_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footprint,
-                        const Balls& balls, float time, int stage) {
+void build_svgf_static_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footprint, int stage) {
     using namespace acg_scene_detail;
+    const Balls dummy_balls{};
 #if defined(_OPENMP) && !defined(__CUDACC__)
     #pragma omp parallel for schedule(static)
 #endif
@@ -812,7 +812,7 @@ void build_svgf_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footpr
             acg_svgf::GBufferPixel gp{};
             const Ray ray = camera_guide(camera_plane(x + 0.5f, y + 0.5f, w, h, footprint), stage);
             Hit hit;
-            if (!intersect_primary(ray, balls, stage, eps, far_t, hit)) {
+            if (!intersect_primary_static(ray, stage, eps, far_t, hit)) {
                 gbuf[idx] = gp;
                 continue;
             }
@@ -822,14 +822,10 @@ void build_svgf_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footpr
             const Vec geom = ncos > 0.f ? hit.normal : -hit.normal;
             gp.nx = geom.x; gp.ny = geom.y; gp.nz = geom.z;
             gp.depth = hit.t;
-            if (hit.mat == Ball) {
-                gp.mesh_id = static_cast<std::int16_t>(100 + hit.id);
-                gp.is_glass = (stage == 2 && is_glass_ball(hit.id)) ? 1u : 0u;
-                gp.demodulate = 0u;
-            } else if (hit.mat == Felt) {
+            if (hit.mat == Felt) {
                 gp.mesh_id = 0;
                 const float fp = (0.5f * footprint) / hi(0.20f, fabsf(ncos));
-                const Material m = material(hit, p, balls, time, stage, fp, 0.f);
+                const Material m = material(hit, p, dummy_balls, 0.f, stage, fp, 0.f);
                 gp.ar = hi(m.diffuse.x, 0.02f);
                 gp.ag = hi(m.diffuse.y, 0.02f);
                 gp.ab = hi(m.diffuse.z, 0.02f);
@@ -844,7 +840,7 @@ void build_svgf_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footpr
                                               hit.mat == Ceiling || hit.mat == Leather || hit.mat == Ebony);
                 if (diffuse_surface) {
                     const float fp = (0.5f * footprint) / hi(0.20f, fabsf(ncos));
-                    const Material m = material(hit, p, balls, time, stage, fp, 0.f);
+                    const Material m = material(hit, p, dummy_balls, 0.f, stage, fp, 0.f);
                     gp.ar = hi(m.diffuse.x, 0.02f);
                     gp.ag = hi(m.diffuse.y, 0.02f);
                     gp.ab = hi(m.diffuse.z, 0.02f);
@@ -854,6 +850,59 @@ void build_svgf_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footpr
             gbuf[idx] = gp;
         }
     }
+}
+
+void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel* static_gbuf,
+                      int w, int h, float footprint, const Balls& balls, int stage) {
+    using namespace acg_scene_detail;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < h; ++y) {
+        const size_t row = static_cast<size_t>(y) * w;
+        std::memcpy(gbuf + row, static_gbuf + row, static_cast<size_t>(w) * sizeof(acg_svgf::GBufferPixel));
+    }
+    const float inv_fp = 1.f / footprint;
+    for (int slot = 0; slot < 16; ++slot) {
+        const Vec c = balls.c[slot];
+        const float r_surf = ball_surface_radius(slot, stage);
+        const float cx_px = c.x * inv_fp + 0.5f * float(w);
+        const float cz_w = (stage == 2) ? camera_screen_z(c) : c.z;
+        const float cy_px = cz_w * inv_fp + 0.5f * float(h);
+        const float rad_px = r_surf * inv_fp + 2.f;
+        const int x0 = std::max(0, int(std::floor(cx_px - rad_px)));
+        const int x1 = std::min(w - 1, int(std::ceil(cx_px + rad_px)));
+        const int y0 = std::max(0, int(std::floor(cy_px - rad_px)));
+        const int y1 = std::min(h - 1, int(std::ceil(cy_px + rad_px)));
+        const std::uint8_t glass = (stage == 2 && is_glass_ball(slot)) ? 1u : 0u;
+        for (int y = y0; y <= y1; ++y) {
+            const size_t row = static_cast<size_t>(y) * w;
+            for (int x = x0; x <= x1; ++x) {
+                acg_svgf::GBufferPixel& gp = gbuf[row + x];
+                const Ray ray = camera_guide(camera_plane(x + 0.5f, y + 0.5f, w, h, footprint), stage);
+                const float tmax = (gp.mesh_id < 0) ? far_t
+                    : (gp.mesh_id < 100 ? std::nextafter(gp.depth, far_t) : gp.depth);
+                float t_ball;
+                if (!sphere_t(ray, c, r_surf, eps, tmax, t_ball)) continue;
+                const Vec n = unit((ray.o - c) + ray.d * t_ball);
+                const Vec geom = dot(-ray.d, n) > 0.f ? n : -n;
+                gp.nx = geom.x; gp.ny = geom.y; gp.nz = geom.z;
+                gp.depth = t_ball;
+                gp.ar = 1.f; gp.ag = 1.f; gp.ab = 1.f;
+                gp.mesh_id = static_cast<std::int16_t>(100 + slot);
+                gp.demodulate = 0u;
+                gp.is_glass = glass;
+            }
+        }
+    }
+}
+
+void build_svgf_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footprint,
+                        const Balls& balls, float time, int stage) {
+    (void)time;
+    std::vector<acg_svgf::GBufferPixel> static_gbuf(static_cast<size_t>(w) * h);
+    build_svgf_static_gbuffer(static_gbuf.data(), w, h, footprint, stage);
+    stamp_svgf_balls(gbuf, static_gbuf.data(), w, h, footprint, balls, stage);
 }
 } // namespace
 
@@ -1111,13 +1160,15 @@ int main(int argc, char** argv) try {
     acg_scene_detail::TemporalShadowState temporal_state{};
     Balls temporal_base_balls{};
     std::vector<float> svgf_linear;
-    std::vector<acg_svgf::GBufferPixel> svgf_gbuf;
+    std::vector<acg_svgf::GBufferPixel> svgf_gbuf, svgf_static_gbuf;
     acg_svgf::FilterState svgf_state;
     Balls svgf_prev_balls{};
     bool svgf_have_prev=false;
+    bool svgf_have_static_gbuf=false;
     if(svgf_mode) {
         svgf_linear.resize(count*3);
         svgf_gbuf.resize(count);
+        svgf_static_gbuf.resize(count);
         svgf_state.reset(w,h);
     }
     if(temporal_window>1) {
@@ -1607,7 +1658,11 @@ int main(int argc, char** argv) try {
     const double far_filter_ms=elapsed_ms(far_filter_start);
     if(svgf_mode) {
         const auto gb_start=Clock::now();
-        build_svgf_gbuffer(svgf_gbuf.data(),w,h,footprint,prepared[0],time,stage);
+        if(!svgf_have_static_gbuf) {
+            build_svgf_static_gbuffer(svgf_static_gbuf.data(),w,h,footprint,stage);
+            svgf_have_static_gbuf=true;
+        }
+        stamp_svgf_balls(svgf_gbuf.data(),svgf_static_gbuf.data(),w,h,footprint,prepared[0],stage);
         const double gbuffer_ms=elapsed_ms(gb_start);
         float ball_dx[16]{}, ball_dy[16]{};
         if(svgf_have_prev) {
