@@ -542,6 +542,8 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
     }
     const TemporalCellMask* temporal_cell=(temporal_pixel_vis && temporal_state && temporal_state->active)
         ? lookup_temporal_cell(*temporal_state,x,y) : nullptr;
+    const bool temporal_active=(temporal_pixel_vis && temporal_state && temporal_state->active);
+    const TemporalShadowAccess empty_temporal{};
     float r = 0, g = 0, b = 0;
     for (int s = 0; s < spp; ++s) {
         const u32 seed = mix_bits(first + static_cast<u32>(s));
@@ -551,13 +553,13 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sobol};
         const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
         TemporalShadowAccess temporal_access{};
-        if (temporal_pixel_vis && temporal_state && temporal_state->active && s < temporal_state->cached_spp) {
-            temporal_access = {temporal_pixel_vis + static_cast<size_t>(s),
-                               temporal_state, temporal_cell, temporal_hits, temporal_misses, temporal_stores};
-        }
+        const TemporalShadowAccess& t_ref=(temporal_active && s < temporal_state->cached_spp)
+            ? (temporal_access = {temporal_pixel_vis + static_cast<size_t>(s),
+                                  temporal_state, temporal_cell, temporal_hits, temporal_misses, temporal_stores})
+            : empty_temporal;
         const bool use_analytic=(FixedAnalytic==0)?false:(sampling.penumbra.mode!=AnalyticMode::Off);
         const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
-            ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,temporal_access,
+            ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
             sampling.path_control);
         r += v.x; g += v.y; b += v.z;
     }
@@ -856,15 +858,30 @@ void build_svgf_static_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float
     }
 }
 
+struct BallStampRect { int x0, x1, y0, y1; };
+
 void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel* static_gbuf,
-                      int w, int h, float footprint, const Balls& balls, int stage) {
+                      int w, int h, float footprint, const Balls& balls, int stage,
+                      BallStampRect prev_rects[16], bool& has_prev_rects) {
     using namespace acg_scene_detail;
+    if (!has_prev_rects) {
 #if defined(_OPENMP) && !defined(__CUDACC__)
-    #pragma omp parallel for schedule(static)
+        #pragma omp parallel for schedule(static)
 #endif
-    for (int y = 0; y < h; ++y) {
-        const size_t row = static_cast<size_t>(y) * w;
-        std::memcpy(gbuf + row, static_gbuf + row, static_cast<size_t>(w) * sizeof(acg_svgf::GBufferPixel));
+        for (int y = 0; y < h; ++y) {
+            const size_t row = static_cast<size_t>(y) * w;
+            std::memcpy(gbuf + row, static_gbuf + row, static_cast<size_t>(w) * sizeof(acg_svgf::GBufferPixel));
+        }
+    } else {
+        for (int slot = 0; slot < 16; ++slot) {
+            const BallStampRect& rc = prev_rects[slot];
+            if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+            const size_t span_bytes = static_cast<size_t>(rc.x1 - rc.x0 + 1) * sizeof(acg_svgf::GBufferPixel);
+            for (int y = rc.y0; y <= rc.y1; ++y) {
+                const size_t off = static_cast<size_t>(y) * w + rc.x0;
+                std::memcpy(gbuf + off, static_gbuf + off, span_bytes);
+            }
+        }
     }
     const float inv_fp = 1.f / footprint;
     for (int slot = 0; slot < 16; ++slot) {
@@ -878,6 +895,7 @@ void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel
         const int x1 = std::min(w - 1, int(std::ceil(cx_px + rad_px)));
         const int y0 = std::max(0, int(std::floor(cy_px - rad_px)));
         const int y1 = std::min(h - 1, int(std::ceil(cy_px + rad_px)));
+        prev_rects[slot] = {x0, x1, y0, y1};
         const std::uint8_t glass = (stage == 2 && is_glass_ball(slot)) ? 1u : 0u;
         for (int y = y0; y <= y1; ++y) {
             const size_t row = static_cast<size_t>(y) * w;
@@ -899,14 +917,7 @@ void stamp_svgf_balls(acg_svgf::GBufferPixel* gbuf, const acg_svgf::GBufferPixel
             }
         }
     }
-}
-
-void build_svgf_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footprint,
-                        const Balls& balls, float time, int stage) {
-    (void)time;
-    std::vector<acg_svgf::GBufferPixel> static_gbuf(static_cast<size_t>(w) * h);
-    build_svgf_static_gbuffer(static_gbuf.data(), w, h, footprint, stage);
-    stamp_svgf_balls(gbuf, static_gbuf.data(), w, h, footprint, balls, stage);
+    has_prev_rects = true;
 }
 } // namespace
 
@@ -1183,6 +1194,8 @@ int main(int argc, char** argv) try {
     Balls svgf_prev_balls{};
     bool svgf_have_prev=false;
     bool svgf_have_static_gbuf=false;
+    BallStampRect svgf_prev_ball_rects[16]{};
+    bool svgf_have_prev_ball_rects=false;
     if(svgf_mode) {
         svgf_linear.resize(count*3);
         svgf_gbuf.resize(count);
@@ -1682,7 +1695,8 @@ int main(int argc, char** argv) try {
             build_svgf_static_gbuffer(svgf_static_gbuf.data(),w,h,footprint,stage);
             svgf_have_static_gbuf=true;
         }
-        stamp_svgf_balls(svgf_gbuf.data(),svgf_static_gbuf.data(),w,h,footprint,prepared[0],stage);
+        stamp_svgf_balls(svgf_gbuf.data(),svgf_static_gbuf.data(),w,h,footprint,prepared[0],stage,
+                         svgf_prev_ball_rects,svgf_have_prev_ball_rects);
         const double gbuffer_ms=elapsed_ms(gb_start);
         float ball_dx[16]{}, ball_dy[16]{};
         if(svgf_have_prev) {
