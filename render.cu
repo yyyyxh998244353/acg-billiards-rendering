@@ -1029,11 +1029,18 @@ int main(int argc, char** argv) try {
     constexpr int temporal_cell_px=8;
     int svgf_mode=0;
     int svgf_levels=4;
+    int svgf_kernel=5;
     if(const char* sv=std::getenv("ACG_SVGF"))
         svgf_mode=integer(sv,0,2,"SVGF denoising mode");
     if(const char* sl=std::getenv("ACG_SVGF_LEVELS")) {
         if(!svgf_mode) throw std::runtime_error("ACG_SVGF_LEVELS requires ACG_SVGF=1|2");
         svgf_levels=integer(sl,0,5,"SVGF a-trous levels");
+    }
+    if(const char* sk=std::getenv("ACG_SVGF_KERNEL")) {
+        if(!svgf_mode) throw std::runtime_error("ACG_SVGF_KERNEL requires ACG_SVGF=1|2");
+        svgf_kernel=integer(sk,3,5,"SVGF a-trous kernel size");
+        if(svgf_kernel!=3 && svgf_kernel!=5)
+            throw std::runtime_error("ACG_SVGF_KERNEL must be 3 or 5");
     }
     if(svgf_mode) {
         if(stage!=2 || poses!=1 || filter_preview || sampling.far_rail_filter || std::getenv("ACG_FELT_CACHE"))
@@ -1611,7 +1618,7 @@ int main(int argc, char** argv) try {
         }
         const auto sv_start=Clock::now();
         const acg_svgf::Stats sv_stats=svgf_state.process(svgf_linear.data(),svgf_gbuf.data(),
-                                                          ball_dx,ball_dy,svgf_mode,svgf_levels);
+                                                          ball_dx,ball_dy,svgf_mode,svgf_levels,svgf_kernel);
         RGB8* const out_px=image.get();
 #if defined(_OPENMP) && !defined(__CUDACC__)
         #pragma omp parallel for schedule(static)
@@ -1625,6 +1632,7 @@ int main(int argc, char** argv) try {
         svgf_prev_balls=prepared[0];
         svgf_have_prev=true;
         std::cerr << "svgf=" << svgf_mode << " levels=" << sv_stats.a_trous_levels
+                  << " kernel=" << sv_stats.kernel_size
                   << " gbuffer_ms=" << std::fixed << std::setprecision(3) << gbuffer_ms
                   << " svgf_ms=" << svgf_ms
                   << " accept_rate=" << std::setprecision(4) << sv_stats.accept_rate

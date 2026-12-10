@@ -19,7 +19,7 @@ def run(binary, mode, spacing, spp, args, folder):
                         'ACG_ANALYTIC_MODE', 'ACG_PENUMBRA_GRID',
                         'ACG_ADAPTIVE_MODE', 'ACG_ADAPTIVE_PILOT_SPP', 'ACG_ADAPTIVE_TILE', 'ACG_ADAPTIVE_DUMP',
                         'ACG_TEMPORAL_SHADOW_WINDOW', 'ACG_TEMPORAL_SHADOW_BATCH', 'ACG_TEMPORAL_SEED_ROTATE',
-                        'ACG_SVGF', 'ACG_SVGF_LEVELS',
+                        'ACG_SVGF', 'ACG_SVGF_LEVELS', 'ACG_SVGF_KERNEL',
                         'ACG_SAMPLE_SEED',
                         'ACG_FELT_CACHE', 'ACG_FELT_LOCAL_SPP', 'ACG_LOCAL_SPP', 'ACG_LOCAL_CORE_SPP',
                         'ACG_BACKGROUND_SPP', 'ACG_GLASS_SPP', 'ACG_GLASS_HALO_SPP',

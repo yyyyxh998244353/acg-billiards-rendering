@@ -1706,6 +1706,23 @@ int main() {
                          mv_stats.accept_rate,img1[3*ball_center+0],img1[3*glass_px+0]);
             return 1;
         }
+        // 4. Verify fast_exp_neg accuracy (< 2e-4 relative error on [0, 15.5]) and 3x3 kernel path.
+        for(int k=0;k<=310;++k) {
+            const float x=0.05f*k;
+            const float exact=std::exp(-x), approx=acg_svgf::fast_exp_neg(x);
+            if(std::fabs(approx-exact)>2.e-4f*exact+1.e-7f) {
+                std::fprintf(stderr,"fast_exp_neg error too large at x=%.2f: approx=%.7g exact=%.7g\n",x,approx,exact);
+                return 1;
+            }
+        }
+        std::vector<float> img3(nw*nh*3,0.4f);
+        acg_svgf::FilterState st_k3;
+        st_k3.reset(nw,nh);
+        const auto k3_st=st_k3.process(img3.data(),g0.data(),zero_d,zero_d,2,4,3);
+        if(k3_st.kernel_size!=3 || std::fabs(img3[0]-0.4f)>1.e-4f) {
+            std::fputs("SVGF 3x3 compact kernel test failed.\n",stderr);
+            return 1;
+        }
     }
     std::puts("SVGF edge-stopping and shadow-ghosting clamp passed.");
     std::puts("Swept-bounds temporal shadow reuse oracle passed.");
