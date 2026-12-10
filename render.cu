@@ -33,6 +33,7 @@ using acg_scene_detail::BallBVH;
 using acg_scene_detail::Balls;
 #include "sequence.h"
 #include "interpolate.h"
+#include "adaptive_sampling.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -80,6 +81,8 @@ struct Sampling {
     bool felt_preview_sparse=false;
     unsigned char felt_preview_feather=0;
     acg_scene_detail::PenumbraGridView penumbra{};
+    const int* adaptive_tile_spp=nullptr;
+    int adaptive_tile_px=16, adaptive_tx=0;
 };
 
 RENDER_HD constexpr bool in_rail_budget_band(float abs_x,float abs_z) {
@@ -444,6 +447,10 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
     const u32 first = mix_bits(row.sample_key ^ column);
     const u32 path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
     bool sobol=sampling.primary_sobol;
+    if(sampling.adaptive_tile_spp) {
+        const int tx=x/sampling.adaptive_tile_px, ty=y/sampling.adaptive_tile_px;
+        spp=sampling.adaptive_tile_spp[ty*sampling.adaptive_tx+tx];
+    }
     const unsigned char felt_class=sampling.felt_preview_feather?
         sampling.felt_preview_mask[size_t(y)*w+x]:0;
     if(felt_class) {
@@ -544,6 +551,47 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
 #ifdef __CUDACC__
 using acg_felt::Grid;
 static_assert(ball_detail_radius < acg_felt::contact_pad, "The local sampler needs the full path outside the felt cache.");
+
+__device__ inline float cuda_linear_to_display_unit(float linear) {
+    if (!(linear > 0.0f) || !isfinite(linear)) return 0.0f;
+    const float t = linear > 1.0f ? 1.0f - 1.0f / (1.0f + linear) : linear / (1.0f + linear);
+    return t <= 0.0031308f ? 12.92f * t : 1.055f * powf(t, 1.0f / 2.4f) - 0.055f;
+}
+
+__global__ void pilot_pixel_stats(float2* out_stats,size_t count,int w,int h,float footprint,int stage,
+                                  int pilot_spp,const Balls* device_balls,u32 pilot_seed,const float* cache,
+                                  Sampling sampling) {
+    using namespace acg_scene_detail;
+    const size_t stride=static_cast<size_t>(blockDim.x)*gridDim.x;
+    for(size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=stride) {
+        const int x=static_cast<int>(i%w), y=static_cast<int>(i/w);
+        const RowSeed row=row_seed(y,pilot_seed);
+        const auto column=static_cast<u32>(x);
+        const u32 first=mix_bits(row.sample_key^column);
+        const u32 path_key=row.path_key^hash32(column+0x9e3779b9u);
+        const u32 light_key=mix_bits(first^0x9e764389u);
+        const PenumbraHint penumbra_hint=lookup_penumbra_hint(sampling.penumbra,x,y);
+        float mr=0.f, mg=0.f, mb=0.f, m2=0.f, luma_sum=0.f;
+        for(int s=0;s<pilot_spp;++s) {
+            const u32 seed=mix_bits(first+static_cast<u32>(s));
+            Rng rng={hash32((seed?seed:base_seed)^path_key)};
+            const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sampling.primary_sobol};
+            const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
+            const Vec v=trace_felt_pass<FeltPass::Full,2>(
+                ray,device_balls[0],stage,0.f,rng,analytic_shadow,cache?cache[i]:-1.f,{},footprint,light,penumbra_hint);
+            const float dr=cuda_linear_to_display_unit(v.x);
+            const float dg=cuda_linear_to_display_unit(v.y);
+            const float db=cuda_linear_to_display_unit(v.z);
+            luma_sum+=0.2126f*dr+0.7152f*dg+0.0722f*db;
+            const float k=static_cast<float>(s+1);
+            const float xr=dr-mr, xg=dg-mg, xb=db-mb;
+            mr+=xr/k; mg+=xg/k; mb+=xb/k;
+            m2+=xr*(dr-mr)+xg*(dg-mg)+xb*(db-mb);
+        }
+        const float var=pilot_spp>1?m2/static_cast<float>(pilot_spp-1):0.f;
+        out_stats[i]=make_float2(luma_sum/static_cast<float>(pilot_spp),var);
+    }
+}
 
 __global__ void sample_felt_anchors(Vec* values,int nx,int ny,int w,int h,float pixel_width,int spp,u32 seed,const Balls* balls,
                                     bool random_light) {
@@ -842,6 +890,39 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("ACG_ANALYTIC_MODE=penumbra|hybrid requires single-pose stage 2");
     sampling.penumbra.mode=analytic_mode;
     sampling.penumbra.cell_px=penumbra_cell_px;
+    acg_adaptive::Mode adaptive_mode=acg_adaptive::Mode::Off;
+    if(const char* am=std::getenv("ACG_ADAPTIVE_MODE")) {
+        if(std::strcmp(am,"off")==0) adaptive_mode=acg_adaptive::Mode::Off;
+        else if(std::strcmp(am,"luminance")==0) adaptive_mode=acg_adaptive::Mode::Luminance;
+        else if(std::strcmp(am,"variance")==0) adaptive_mode=acg_adaptive::Mode::Variance;
+        else throw std::runtime_error("ACG_ADAPTIVE_MODE must be off, luminance or variance");
+    }
+    int adaptive_pilot_spp=2;
+    int adaptive_tile_px=16;
+    const char* adaptive_dump=std::getenv("ACG_ADAPTIVE_DUMP");
+    if(const char* ps=std::getenv("ACG_ADAPTIVE_PILOT_SPP")) {
+        if(adaptive_mode==acg_adaptive::Mode::Off)
+            throw std::runtime_error("ACG_ADAPTIVE_PILOT_SPP requires ACG_ADAPTIVE_MODE=luminance|variance");
+        adaptive_pilot_spp=integer(ps,2,imax,"adaptive pilot spp");
+    }
+    if(const char* ts=std::getenv("ACG_ADAPTIVE_TILE")) {
+        if(adaptive_mode==acg_adaptive::Mode::Off)
+            throw std::runtime_error("ACG_ADAPTIVE_TILE requires ACG_ADAPTIVE_MODE=luminance|variance");
+        adaptive_tile_px=integer(ts,4,64,"adaptive tile size");
+    }
+    if(adaptive_mode!=acg_adaptive::Mode::Off) {
+        if(stage!=2 || poses!=1)
+            throw std::runtime_error("ACG_ADAPTIVE_MODE requires single-pose stage 2");
+        if(spp<=adaptive_pilot_spp)
+            throw std::runtime_error("ACG_ADAPTIVE_MODE requires spp > ACG_ADAPTIVE_PILOT_SPP");
+        if(sampling.local_spp || sampling.background_spp || sampling.glass_spp || sampling.bed_spp ||
+           sampling.rail_spp || filter_preview || std::getenv("ACG_FELT_CACHE"))
+            throw std::runtime_error("ACG_ADAPTIVE_MODE cannot be combined with static region budgets or felt cache");
+    }
+    const int adaptive_tx=(w+adaptive_tile_px-1)/adaptive_tile_px;
+    const int adaptive_ty=(h+adaptive_tile_px-1)/adaptive_tile_px;
+    sampling.adaptive_tile_px=adaptive_tile_px;
+    sampling.adaptive_tx=adaptive_tx;
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
     if(felt_local && !felt_setting) throw std::runtime_error("ACG_FELT_LOCAL_SPP requires ACG_FELT_CACHE");
@@ -895,6 +976,13 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("ACG_FAR_RAIL_FILTER found no certified far-rail span");
     std::vector<float> cache;
     std::vector<acg_scene_detail::PenumbraCell> penumbra_cells;
+    std::vector<acg_adaptive::TileStats> adaptive_tiles;
+    std::vector<int> adaptive_tile_spp;
+    if(adaptive_mode!=acg_adaptive::Mode::Off) {
+        adaptive_tiles.resize(size_t(adaptive_tx)*adaptive_ty);
+        adaptive_tile_spp.resize(size_t(adaptive_tx)*adaptive_ty,spp-adaptive_pilot_spp);
+        sampling.adaptive_tile_spp=adaptive_tile_spp.data();
+    }
     if(use_penumbra_grid) {
         sampling.penumbra.gx=(w+penumbra_cell_px-1)/penumbra_cell_px;
         sampling.penumbra.gy=(h+penumbra_cell_px-1)/penumbra_cell_px;
@@ -911,6 +999,16 @@ int main(int argc, char** argv) try {
     Balls* device_balls=nullptr;
     unsigned char* device_preview_mask=nullptr;
     acg_scene_detail::PenumbraCell* device_penumbra=nullptr;
+    float2* device_pilot_stats=nullptr;
+    int* device_adaptive_spp=nullptr;
+    std::vector<float2> host_pilot_stats;
+    if(adaptive_mode!=acg_adaptive::Mode::Off) {
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_pilot_stats),count*sizeof(float2)));
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_adaptive_spp),
+                              adaptive_tile_spp.size()*sizeof(int)));
+        host_pilot_stats.resize(count);
+        sampling.adaptive_tile_spp=device_adaptive_spp;
+    }
     if(use_penumbra_grid) {
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_penumbra),
                               penumbra_cells.size()*sizeof(acg_scene_detail::PenumbraCell)));
@@ -1058,6 +1156,46 @@ int main(int argc, char** argv) try {
     }
     const double upload_ms=elapsed_ms(upload_start);
     const unsigned blocks = static_cast<unsigned>(std::min<size_t>((count - 1) / threads + 1, 65535));
+    double pilot_ms=0.0, alloc_ms=0.0;
+    acg_adaptive::AllocationSummary adaptive_summary{};
+    if(adaptive_mode!=acg_adaptive::Mode::Off) {
+        const auto pilot_start=Clock::now();
+        const u32 pilot_seed=mix_bits(sample_seed^0x51a7c3d9u);
+        pilot_pixel_stats<<<blocks,threads>>>(device_pilot_stats,count,w,h,footprint,stage,
+                                              adaptive_pilot_spp,device_balls,pilot_seed,device_cache,sampling);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpy(host_pilot_stats.data(),device_pilot_stats,count*sizeof(float2),cudaMemcpyDeviceToHost));
+        pilot_ms=elapsed_ms(pilot_start);
+        const auto alloc_start=Clock::now();
+        for(int ty=0;ty<adaptive_ty;++ty) {
+            const int y0=ty*adaptive_tile_px, y1=std::min(h,y0+adaptive_tile_px);
+            for(int tx=0;tx<adaptive_tx;++tx) {
+                const int x0=tx*adaptive_tile_px, x1=std::min(w,x0+adaptive_tile_px);
+                double lsum=0.0, vsum=0.0;
+                int npix=0;
+                for(int y=y0;y<y1;++y) for(int x=x0;x<x1;++x) {
+                    const float2 st=host_pilot_stats[size_t(y)*w+x];
+                    lsum+=st.x; vsum+=st.y; ++npix;
+                }
+                auto& tile=adaptive_tiles[size_t(ty)*adaptive_tx+tx];
+                tile={npix?lsum/npix:0.0,npix?vsum/npix:0.0,npix,0};
+            }
+        }
+        adaptive_summary=acg_adaptive::allocate_tile_spp(adaptive_tiles,adaptive_mode,spp,adaptive_pilot_spp);
+        for(size_t i=0;i<adaptive_tiles.size();++i) adaptive_tile_spp[i]=adaptive_tiles[i].allocated_spp;
+        CUDA_CHECK(cudaMemcpy(device_adaptive_spp,adaptive_tile_spp.data(),
+                              adaptive_tile_spp.size()*sizeof(int),cudaMemcpyHostToDevice));
+        alloc_ms=elapsed_ms(alloc_start);
+        if(adaptive_dump && *adaptive_dump) {
+            const std::string dump_path=sequence_mode?(std::string(adaptive_dump)+".f"+std::to_string(frame)+".csv"):std::string(adaptive_dump);
+            acg_adaptive::dump_tile_csv(dump_path,adaptive_tx,adaptive_ty,adaptive_tile_px,w,h,adaptive_tiles);
+        }
+        std::cerr << "adaptive=" << (adaptive_mode==acg_adaptive::Mode::Luminance?"luminance":"variance")
+                  << " pilot_spp=" << adaptive_pilot_spp << " tile_px=" << adaptive_tile_px
+                  << " pilot_ms=" << pilot_ms << " alloc_ms=" << alloc_ms
+                  << " min_spp=" << adaptive_summary.min_spp << " max_spp=" << adaptive_summary.max_spp
+                  << " avg_total_spp=" << adaptive_summary.avg_total_spp << '\n';
+    }
     CUDA_CHECK(cudaEventRecord(begin));
     if(anchor_spp) {
         const Grid fine_grid={fine,nx,ny},coarse_grid={coarse,cx,cy};
@@ -1090,6 +1228,7 @@ int main(int argc, char** argv) try {
     CUDA_CHECK(cudaEventSynchronize(end));
     float render_ms;
     CUDA_CHECK(cudaEventElapsedTime(&render_ms, begin, end));
+    render_ms+=static_cast<float>(pilot_ms+alloc_ms);
     if(anchor_spp) {
         float felt_ms;
         CUDA_CHECK(cudaEventElapsedTime(&felt_ms,begin,felt_end));
@@ -1107,6 +1246,70 @@ int main(int argc, char** argv) try {
 #endif
     RGB8* const pixels = image.get();
     const float* const shadow_cache = cache.empty()?nullptr:cache.data();
+    double pilot_ms=0.0, alloc_ms=0.0;
+    if(adaptive_mode!=acg_adaptive::Mode::Off) {
+        using namespace acg_scene_detail;
+        const auto pilot_start=Clock::now();
+        const u32 pilot_seed=mix_bits(sample_seed^0x51a7c3d9u);
+        const int total_tiles=adaptive_tx*adaptive_ty;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(guided, 1)
+#endif
+        for(int tid=0;tid<total_tiles;++tid) {
+            const int tx=tid%adaptive_tx, ty=tid/adaptive_tx;
+            const int x0=tx*adaptive_tile_px, x1=std::min(w,x0+adaptive_tile_px);
+            const int y0=ty*adaptive_tile_px, y1=std::min(h,y0+adaptive_tile_px);
+            double luma_tile=0.0, var_tile=0.0;
+            int npix=0;
+            for(int y=y0;y<y1;++y) {
+                const RowSeed rseed=row_seed(y,pilot_seed);
+                const float* const shadows=shadow_cache?shadow_cache+size_t(y)*w:nullptr;
+                for(int x=x0;x<x1;++x) {
+                    const auto column=static_cast<u32>(x);
+                    const u32 first=mix_bits(rseed.sample_key^column);
+                    const u32 path_key=rseed.path_key^hash32(column+0x9e3779b9u);
+                    const u32 light_key=mix_bits(first^0x9e764389u);
+                    const PenumbraHint penumbra_hint=lookup_penumbra_hint(sampling.penumbra,x,y);
+                    const float cached_v=shadows?shadows[x]:-1.f;
+                    float mr=0.f, mg=0.f, mb=0.f, m2=0.f, lsum=0.f;
+                    for(int s=0;s<adaptive_pilot_spp;++s) {
+                        const u32 seed=mix_bits(first+static_cast<u32>(s));
+                        Rng rng={hash32((seed?seed:base_seed)^path_key)};
+                        const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sampling.primary_sobol};
+                        const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
+                        const Vec v=trace_felt_pass<FeltPass::Full,2>(
+                            ray,prepared[0],stage,0.f,rng,analytic_mode!=AnalyticMode::Off,cached_v,{},footprint,light,penumbra_hint);
+                        const float dr=acg_adaptive::linear_to_display_unit(v.x);
+                        const float dg=acg_adaptive::linear_to_display_unit(v.y);
+                        const float db=acg_adaptive::linear_to_display_unit(v.z);
+                        lsum+=acg_adaptive::display_luma(dr,dg,db);
+                        const float k=static_cast<float>(s+1);
+                        const float xr=dr-mr, xg=dg-mg, xb=db-mb;
+                        mr+=xr/k; mg+=xg/k; mb+=xb/k;
+                        m2+=xr*(dr-mr)+xg*(dg-mg)+xb*(db-mb);
+                    }
+                    luma_tile+=double(lsum)/double(adaptive_pilot_spp);
+                    var_tile+=adaptive_pilot_spp>1?double(m2)/double(adaptive_pilot_spp-1):0.0;
+                    ++npix;
+                }
+            }
+            adaptive_tiles[size_t(tid)]={npix?luma_tile/npix:0.0,npix?var_tile/npix:0.0,npix,0};
+        }
+        pilot_ms=elapsed_ms(pilot_start);
+        const auto alloc_start=Clock::now();
+        const auto summary=acg_adaptive::allocate_tile_spp(adaptive_tiles,adaptive_mode,spp,adaptive_pilot_spp);
+        for(size_t i=0;i<adaptive_tiles.size();++i) adaptive_tile_spp[i]=adaptive_tiles[i].allocated_spp;
+        alloc_ms=elapsed_ms(alloc_start);
+        if(adaptive_dump && *adaptive_dump) {
+            const std::string dump_path=sequence_mode?(std::string(adaptive_dump)+".f"+std::to_string(frame)+".csv"):std::string(adaptive_dump);
+            acg_adaptive::dump_tile_csv(dump_path,adaptive_tx,adaptive_ty,adaptive_tile_px,w,h,adaptive_tiles);
+        }
+        std::cerr << "adaptive=" << (adaptive_mode==acg_adaptive::Mode::Luminance?"luminance":"variance")
+                  << " pilot_spp=" << adaptive_pilot_spp << " tile_px=" << adaptive_tile_px
+                  << " pilot_ms=" << pilot_ms << " alloc_ms=" << alloc_ms
+                  << " min_spp=" << summary.min_spp << " max_spp=" << summary.max_spp
+                  << " avg_total_spp=" << summary.avg_total_spp << '\n';
+    }
     const auto render_rows = [&](auto single_pose,auto fixed_stage,auto fixed_analytic) {
         constexpr bool single = decltype(single_pose)::value;
         constexpr int specialized_stage=decltype(fixed_stage)::value;
@@ -1202,6 +1405,8 @@ int main(int argc, char** argv) try {
     if(device_cache) CUDA_CHECK(cudaFree(device_cache));
     if(device_preview_mask) CUDA_CHECK(cudaFree(device_preview_mask));
     if(device_penumbra) CUDA_CHECK(cudaFree(device_penumbra));
+    if(device_pilot_stats) CUDA_CHECK(cudaFree(device_pilot_stats));
+    if(device_adaptive_spp) CUDA_CHECK(cudaFree(device_adaptive_spp));
     if(anchor_spp) {
         CUDA_CHECK(cudaEventDestroy(felt_end));
         CUDA_CHECK(cudaFree(coarse));

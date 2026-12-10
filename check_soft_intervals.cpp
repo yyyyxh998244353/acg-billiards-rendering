@@ -2,6 +2,7 @@
 // Add -DACG_LENS_LUT to exercise the optional lens interpolation and seeded camera rays.
 // Add -DACG_SOBOL_PREFIX to exercise the lookup across sample blocks.
 #include "felt_pyramid.h"
+#include "adaptive_sampling.h"
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
@@ -1451,6 +1452,46 @@ int main() {
             }
         }
     }
+    {
+        // Unit tests for independent pilot luminance vs variance adaptive sampling allocation.
+        // Construct 4 tiles: (0) bright smooth felt, (1) dark noisy shadow edge,
+        // (2) bright noisy glass/specular, (3) dark smooth background.
+        std::vector<acg_adaptive::TileStats> base_tiles = {
+            {0.65, 0.0004, 256, 0}, // bright smooth
+            {0.12, 0.0400, 256, 0}, // dark noisy shadow edge!
+            {0.70, 0.0900, 256, 0}, // bright noisy glass
+            {0.08, 0.0001, 256, 0}, // dark quiet background
+        };
+        auto t_lum = base_tiles;
+        auto t_var = base_tiles;
+        const auto s_lum = acg_adaptive::allocate_tile_spp(t_lum, acg_adaptive::Mode::Luminance, 16, 2);
+        const auto s_var = acg_adaptive::allocate_tile_spp(t_var, acg_adaptive::Mode::Variance, 16, 2);
+        // Budget conservation: total avg spp (including pilot_spp=2) must match target_spp=16.
+        if (std::fabs(s_lum.avg_total_spp - 16.0) > 0.25 || std::fabs(s_var.avg_total_spp - 16.0) > 0.25) {
+            std::fputs("Adaptive sampler failed total sample budget conservation.\n", stderr);
+            return 1;
+        }
+        // Dark noisy shadow edge (tile 1) must be starved by luminance allocation
+        // but heavily prioritized by variance allocation.
+        if (!(t_lum[1].allocated_spp < t_lum[0].allocated_spp &&
+              t_var[1].allocated_spp > t_var[0].allocated_spp &&
+              t_var[1].allocated_spp > t_lum[1].allocated_spp * 2)) {
+            std::fputs("Adaptive variance allocation failed to prioritize dark noisy shadow tile.\n", stderr);
+            return 1;
+        }
+        // Check expected MSE under Neyman variance allocation beats uniform and luminance.
+        double mse_unif = 0, mse_lum = 0, mse_var = 0;
+        for (size_t i = 0; i < base_tiles.size(); ++i) {
+            mse_unif += base_tiles[i].mean_var / 14.0;
+            mse_lum  += base_tiles[i].mean_var / double(t_lum[i].allocated_spp);
+            mse_var  += base_tiles[i].mean_var / double(t_var[i].allocated_spp);
+        }
+        if (!(mse_var < mse_unif && mse_var < mse_lum)) {
+            std::fputs("Neyman variance allocation failed to beat uniform and luminance MSE.\n", stderr);
+            return 1;
+        }
+    }
+    std::puts("Independent pilot luminance/variance adaptive allocation passed.");
     std::puts("Penumbra grid oracle and relief-normal analytic CV passed.");
     std::puts("Adaptive sibling-overlap BVH rebuild passed.");
     std::puts("Felt pyramid support and linear lighting split passed.");

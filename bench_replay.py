@@ -17,6 +17,7 @@ def run(binary, mode, spacing, spp, args, folder):
     env = {k: v for k, v in os.environ.items()
            if k not in {'ACG_INTERPOLATE', 'ACG_TIMING_ONLY', 'ACG_BVH', 'ACG_BVH_OVERLAP_THRESHOLD',
                         'ACG_ANALYTIC_MODE', 'ACG_PENUMBRA_GRID',
+                        'ACG_ADAPTIVE_MODE', 'ACG_ADAPTIVE_PILOT_SPP', 'ACG_ADAPTIVE_TILE', 'ACG_ADAPTIVE_DUMP',
                         'ACG_SAMPLE_SEED',
                         'ACG_FELT_CACHE', 'ACG_FELT_LOCAL_SPP', 'ACG_LOCAL_SPP', 'ACG_LOCAL_CORE_SPP',
                         'ACG_BACKGROUND_SPP', 'ACG_GLASS_SPP', 'ACG_GLASS_HALO_SPP',
