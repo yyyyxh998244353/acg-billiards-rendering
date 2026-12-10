@@ -1491,6 +1491,64 @@ int main() {
             return 1;
         }
     }
+    {
+        // Unit tests for conservative swept-bounds temporal shadow visibility reuse.
+        float pose0[32], pose1[32];
+        for(int i=0;i<16;++i) {
+            pose0[2*i]=-0.85f+0.11f*i; pose0[2*i+1]=(i&1)?0.22f:-0.22f;
+            pose1[2*i]=pose0[2*i]; pose1[2*i+1]=pose0[2*i+1];
+        }
+        // Move only ball 0 and ball 7 across the center of the table.
+        pose1[0]=0.05f; pose1[1]=0.04f;
+        pose1[14]=-0.10f; pose1[15]=-0.08f;
+        Balls b0{}, b1{};
+        place_balls(b0,0,pose0);
+        place_balls(b1,0,pose1);
+        TemporalShadowState st{};
+        temporal_shadow_begin_epoch(st,b0,1);
+        if(st.moved_mask!=0 || !st.store_frame || !st.active) {
+            std::fputs("Temporal shadow epoch init failed.\n",stderr);
+            return 1;
+        }
+        // Stationary frame must clear every ray.
+        st.store_frame=false;
+        if(!temporal_shadow_ray_clear({0,eps,0},point_light_position,st)) {
+            std::fputs("Stationary temporal shadow state unexpectedly rejected a ray.\n",stderr);
+            return 1;
+        }
+        // Extend with moved balls 0 and 7.
+        temporal_shadow_extend_motion(st,b0,b1);
+        if(st.moved_mask!=((1u<<0)|(1u<<7))) {
+            std::fputs("Temporal shadow moved_mask mismatch.\n",stderr);
+            return 1;
+        }
+        // Brute-force check: whenever temporal_shadow_ray_clear returns true,
+        // visibility_to_light(b0) and visibility_to_light(b1) must be bit-identical.
+        Rng rng={0x31415926u};
+        int cleared=0, rejected=0;
+        for(int k=0;k<2000;++k) {
+            const Vec org={-1.15f+2.30f*rng.next(),eps,-0.55f+1.10f*rng.next()};
+            const Vec src=(k%3==0)?point_light_position:
+                Vec{(2*rng.next()-1)*light_hx,light_y,light_z+(2*rng.next()-1)*light_hz};
+            const bool ok=temporal_shadow_ray_clear(org,src,st);
+            if(ok) {
+                ++cleared;
+                const float v0=visibility_to_light(org,src,b0,2);
+                const float v1=visibility_to_light(org,src,b1,2);
+                if(v0!=v1) {
+                    std::fprintf(stderr,"Temporal shadow false clear: v0=%.6g v1=%.6g\n",v0,v1);
+                    return 1;
+                }
+            } else {
+                ++rejected;
+            }
+        }
+        if(cleared<500 || rejected<20) {
+            std::fputs("Temporal shadow oracle did not exercise both clear and rejected rays.\n",stderr);
+            return 1;
+        }
+    }
+    std::puts("Swept-bounds temporal shadow reuse oracle passed.");
     std::puts("Independent pilot luminance/variance adaptive allocation passed.");
     std::puts("Penumbra grid oracle and relief-normal analytic CV passed.");
     std::puts("Adaptive sibling-overlap BVH rebuild passed.");

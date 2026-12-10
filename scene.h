@@ -1739,6 +1739,7 @@ ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls
 static_assert((ACG_AREA_SAMPLES)==1 || (ACG_AREA_SAMPLES)==2,
               "Expected one or two area-light samples");
 constexpr int area_samples=ACG_AREA_SAMPLES;
+#include "temporal_shadow.h"
 
 enum class FeltPass { Full, Basis, Residual };
 
@@ -1758,11 +1759,37 @@ ACG_HD inline Vec area_brdf(Vec f,Material m) {
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intensity,bool area,
                                 Material m,const BrdfView& view,const Balls &balls,int stage,float cached,bool compete,
-                                Vec geometric={}) {
+                                Vec geometric={},uint8_t* temporal_packed=nullptr,int temporal_light_idx=0,
+                                const TemporalShadowState* temporal_state=nullptr,
+                                const TemporalCellMask* temporal_cell=nullptr,
+                                uint64_t* temporal_hits=nullptr,uint64_t* temporal_misses=nullptr,
+                                uint64_t* temporal_stores=nullptr) {
     Vec delta=source-p; float d2=dot(delta,delta),dist=sqrtf(d2); Vec wi=delta*(1/dist);
     float c=dot(n,wi); if(c<=0 || dot(geometric,wi)<0 || (area && wi.y<=0)) return grey(0);
     // Aim from the offset origin to the actual sample (including near grazing).
-    float vis=cached>=0?cached:visibility_to_light(org,source,balls,stage); if(vis==0) return grey(0);
+    float vis=cached;
+    if(vis<0.f) {
+        if(temporal_packed && temporal_state && temporal_state->active) {
+            if(temporal_state->store_frame) {
+                vis=visibility_to_light(org,source,balls,stage);
+                temporal_vis_store(*temporal_packed,temporal_light_idx,vis);
+                if(temporal_stores) ++(*temporal_stores);
+            } else {
+                float saved=0.f;
+                if(temporal_vis_decode(*temporal_packed,temporal_light_idx,saved) &&
+                   temporal_shadow_ray_clear_fast(p,org,source,area,*temporal_state,temporal_cell)) {
+                    vis=saved;
+                    if(temporal_hits) ++(*temporal_hits);
+                } else {
+                    vis=visibility_to_light(org,source,balls,stage);
+                    if(temporal_misses) ++(*temporal_misses);
+                }
+            }
+        } else {
+            vis=visibility_to_light(org,source,balls,stage);
+        }
+    }
+    if(vis==0) return grey(0);
     float pdf; const Vec f=brdf(m,n,wo,wi,c,view,pdf);
     if(!area) return f*intensity*(vis*c/d2); // radiant intensity, inverse square
     float lp=d2/(wi.y*light_area);
@@ -1807,13 +1834,18 @@ ACG_HD inline Vec first_light_r2(FirstSample first) {
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,const Balls &balls,int stage,
                            Rng &rng,const Hit& hit,Vec geometric,Vec origin,bool analytic,float cached,bool compete,
-                           FirstSample first={},PenumbraHint penumbra={}) {
+                           FirstSample first={},PenumbraHint penumbra={},TemporalShadowAccess temporal={}) {
     // Stage 2 uses a large key over the table and a weak fill. Stage 0/1
     // retain the unmodified point-light diagnostic.
     Vec I=stage==2?Vec{.36f,.326f,.304f}:Vec{8.05f,7.35f,6.37f};
+    const bool temporal_felt=Pass==FeltPass::Full && temporal.packed_sample && temporal.state && temporal.state->active &&
+        stage==2 && hit.mat==Felt && hit.normal.y==1 &&
+        geometric.x==0 && geometric.y==1 && geometric.z==0 && fabsf(p.y)<=.25f*eps;
     Vec out{};
     if constexpr (Pass!=FeltPass::Basis)
-        out=direct_sample(p,n,wo,origin,point_light_position,I,false,m,view,balls,stage,cached,false,geometric);
+        out=direct_sample(p,n,wo,origin,point_light_position,I,false,m,view,balls,stage,cached,false,geometric,
+                          temporal_felt?temporal.packed_sample:nullptr,0,temporal.state,temporal.cell,
+                          temporal.hits,temporal.misses,temporal.stores);
     if(stage==2 && p.y<light_y) {
         const AnalyticMode mode=penumbra.mode!=AnalyticMode::Off?penumbra.mode:
             (analytic?AnalyticMode::All:AnalyticMode::Off);
@@ -1889,7 +1921,9 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,co
             }
             // Only the certified felt passes or certified unoccluded cells may reuse full lamp visibility.
             const float vis=(Pass!=FeltPass::Full || certified_unoccluded)?1.f:-1.f;
-            out=out+direct_sample<Pass>(p,n,wo,origin,q,emission(),true,m,view,balls,stage,vis,compete,geometric);
+            out=out+direct_sample<Pass>(p,n,wo,origin,q,emission(),true,m,view,balls,stage,vis,compete,geometric,
+                                        temporal_felt?temporal.packed_sample:nullptr,1+i,temporal.state,temporal.cell,
+                                        temporal.hits,temporal.misses,temporal.stores);
         }
     }
     return out;
@@ -1925,7 +1959,7 @@ ACG_HD inline bool glass_bounce(Vec d,Vec n,bool entering,float ior,float choice
 template<FeltPass Pass,int FixedStage=-1>
 ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage,float t,Rng &rng,
                                   bool analytic=false,float cached=-1,Vec irradiance={},float pixel_width=0,
-                                  FirstSample first={},PenumbraHint penumbra={}) {
+                                  FirstSample first={},PenumbraHint penumbra={},TemporalShadowAccess temporal={}) {
     const int stage=FixedStage<0?requested_stage:FixedStage;
     Vec out={},beta=grey(1),prev={};
     float prev_pdf=0,eta_scale=1;
@@ -2080,7 +2114,8 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             else
                 out=out+beta*lighting(p,n,wo,m,view,balls,stage,rng,hit,geometric,next_origin,
                                       analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
-                                      depth==0?penumbra:PenumbraHint{penumbra.mode});
+                                      depth==0?penumbra:PenumbraHint{penumbra.mode},
+                                      depth==0?temporal:TemporalShadowAccess{});
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
             if(!continue_path) break;

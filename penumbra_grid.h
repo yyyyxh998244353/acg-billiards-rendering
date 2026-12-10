@@ -177,4 +177,36 @@ ACG_HD inline PenumbraHint lookup_penumbra_hint(const PenumbraGridView& grid, in
     return hint;
 }
 
+// Initialize per-cell felt plane footprints once per resolution for temporal shadow hull culling.
+inline void init_temporal_cells(TemporalCellMask* cells, int w, int h, int cell_px, float pitch) {
+    const int gx = (w + cell_px - 1) / cell_px;
+    const int gy = (h + cell_px - 1) / cell_px;
+    const float aperture_pad = camera_aperture / camera_cos + 0.002f;
+    for (int cy = 0; cy < gy; ++cy) {
+        const int y0 = cy * cell_px;
+        const int y1 = (cy + 1) * cell_px < h ? (cy + 1) * cell_px : h;
+        for (int cx = 0; cx < gx; ++cx) {
+            const int x0 = cx * cell_px;
+            const int x1 = (cx + 1) * cell_px < w ? (cx + 1) * cell_px : w;
+            TemporalCellMask& cell = cells[cy * gx + cx];
+            cell = {};
+            const Vec p00 = camera_receiver(camera_guide(camera_plane(float(x0), float(y0), w, h, pitch), 2));
+            const Vec p11 = camera_receiver(camera_guide(camera_plane(float(x1), float(y1), w, h, pitch), 2));
+            if (!(isfinite(p00.x) && isfinite(p00.z) && isfinite(p11.x) && isfinite(p11.z))) continue;
+            cell.rx0 = lo(p00.x, p11.x) - aperture_pad;
+            cell.rx1 = hi(p00.x, p11.x) + aperture_pad;
+            cell.rz0 = lo(p00.z, p11.z) - aperture_pad;
+            cell.rz1 = hi(p00.z, p11.z) + aperture_pad;
+            cell.valid_rect = 1;
+        }
+    }
+}
+
+ACG_HD inline const TemporalCellMask* lookup_temporal_cell(const TemporalShadowState& state, int x, int y) {
+    if (!state.active || !state.cells || state.cell_px <= 0) return nullptr;
+    const int cx = x / state.cell_px, cy = y / state.cell_px;
+    if (cx < 0 || cx >= state.gx || cy < 0 || cy >= state.gy) return nullptr;
+    return &state.cells[cy * state.gx + cx];
+}
+
 #endif // ACG_PENUMBRA_GRID_H_INCLUDED
