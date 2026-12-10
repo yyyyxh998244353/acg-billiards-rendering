@@ -231,8 +231,8 @@ ACG_HD inline bool overlaps(Box b,Ray r,Vec inv,float t0,float t1) {
            lo(t1,lo(hi(l.x,h.x),lo(hi(l.y,h.y),hi(l.z,h.z))));
 }
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
-// NEON 4-lane AABB overlap with NaN-suppressing minnm/maxnm matching scalar lo()/hi()
-// for all finite, infinite, and 0*inf inputs when t0/t1 are non-NaN (ordered_interval).
+// NEON 4-lane AABB overlap. Requires finite box, ro, inv, t0, t1 with no overflow/0*inf/NaN
+// (satisfied whenever packed_full_ray(ro, inv) holds and t0/t1 are non-NaN).
 inline bool overlaps_finite(Box b,Vec ro,Vec inv,float t0,float t1) {
     const float32x4_t o={ro.x,ro.y,ro.z,ro.z};
     const float32x4_t iv={inv.x,inv.y,inv.z,inv.z};
@@ -806,8 +806,16 @@ static_assert(packed_root.a.x>=-0x1p59f && packed_root.a.y>=-0x1p59f && packed_r
               "Room bounds exceed the packed slab range");
 
 inline bool packed_full_ray(Vec origin,Vec inverse) {
+#if !defined(ACG_NO_FAST_HOTPATH)
+    const float32x4_t v0={origin.x,origin.y,origin.z,inverse.x};
+    const float32x4_t b0={0x1p60f,0x1p60f,0x1p60f,0x1p67f};
+    const float32x4_t v1={inverse.y,inverse.z,0.f,0.f};
+    const float32x4_t b1={0x1p67f,0x1p67f,1.f,1.f};
+    return vminvq_u32(vandq_u32(vcaleq_f32(v0,b0),vcaleq_f32(v1,b1)))!=0u;
+#else
     return fabsf(origin.x)<=0x1p60f && fabsf(origin.y)<=0x1p60f && fabsf(origin.z)<=0x1p60f &&
            fabsf(inverse.x)<=0x1p67f && fabsf(inverse.y)<=0x1p67f && fabsf(inverse.z)<=0x1p67f;
+#endif
 }
 
 struct PackedSlabs {
@@ -957,8 +965,16 @@ inline void prepare_packed_balls(Balls& balls,PackedBalls& packed) {
 }
 
 inline bool packed_ball_ray(Ray r) {
+#if !defined(ACG_NO_FAST_HOTPATH)
+    const float32x4_t v0={r.o.x,r.o.y,r.o.z,r.d.x};
+    const float32x4_t b0={8.f,8.f,8.f,1.001f};
+    const float32x4_t v1={r.d.y,r.d.z,0.f,0.f};
+    const float32x4_t b1={1.001f,1.001f,1.f,1.f};
+    return vminvq_u32(vandq_u32(vcaleq_f32(v0,b0),vcaleq_f32(v1,b1)))!=0u;
+#else
     return fabsf(r.o.x)<=8 && fabsf(r.o.y)<=8 && fabsf(r.o.z)<=8 &&
            fabsf(r.d.x)<=1.001f && fabsf(r.d.y)<=1.001f && fabsf(r.d.z)<=1.001f;
+#endif
 }
 
 inline uint32_t packed_ball_candidates(const PackedBalls& packed,Ray r,float t0,float t1) {
@@ -973,6 +989,24 @@ inline uint32_t packed_ball_candidates(const PackedBalls& packed,Ray r,float t0,
     const float32x4_t limit=vdupq_n_f32(padded*padded);
     const float32x4_t min_proj=vdupq_n_f32(t0-padded);
     const float32x4_t max_proj=vdupq_n_f32(t1+padded);
+#if !defined(ACG_NO_FAST_HOTPATH)
+    auto group_hit=[&](int i) -> uint32x4_t {
+        const float32x4_t dx=vsubq_f32(vld1q_f32(packed.x+i),ox);
+        const float32x4_t dz=vsubq_f32(vld1q_f32(packed.z+i),oz);
+        const float32x4_t proj=vfmaq_n_f32(vfmaq_n_f32(dy_rdy,dx,r.d.x),dz,r.d.z);
+        const float32x4_t px=vfmsq_n_f32(dx,proj,r.d.x);
+        const float32x4_t py=vfmsq_n_f32(dy,proj,r.d.y);
+        const float32x4_t pz=vfmsq_n_f32(dz,proj,r.d.z);
+        const float32x4_t dist2=vfmaq_f32(vfmaq_f32(vmulq_f32(px,px),py,py),pz,pz);
+        const uint32x4_t in_range=vandq_u32(vcgeq_f32(proj,min_proj),vcleq_f32(proj,max_proj));
+        return vandq_u32(vcleq_f32(dist2,limit),in_range);
+    };
+    const uint32x4_t b0={1u,2u,4u,8u}, b1={16u,32u,64u,128u},
+                     b2={256u,512u,1024u,2048u}, b3={4096u,8192u,16384u,32768u};
+    const uint32x4_t m01=vorrq_u32(vandq_u32(group_hit(0),b0),vandq_u32(group_hit(4),b1));
+    const uint32x4_t m23=vorrq_u32(vandq_u32(group_hit(8),b2),vandq_u32(group_hit(12),b3));
+    return vaddvq_u32(vorrq_u32(m01,m23));
+#else
     const uint32x4_t lane_bits={1,2,4,8};
     uint32_t slots=0;
     for(int i=0;i<16;i+=4) {
@@ -988,6 +1022,7 @@ inline uint32_t packed_ball_candidates(const PackedBalls& packed,Ray r,float t0,
         slots|=vaddvq_u32(vandq_u32(hit,lane_bits))<<i;
     }
     return slots;
+#endif
 }
 
 // For the slate shortcut's rays, moving the perpendicular residual to the
@@ -998,6 +1033,18 @@ inline uint32_t packed_overhead_candidates(const PackedBalls& packed,Ray ray,flo
     const float32x4_t x=vdupq_n_f32(ray.o.x+ray.d.x*mid),z=vdupq_n_f32(ray.o.z+ray.d.z*mid);
     static_assert(radius*max_overhead_lateral_speed/min_overhead_downward_speed < .0005f);
     const float32x4_t limit=vdupq_n_f32(radius+.001f);
+#if !defined(ACG_NO_FAST_HOTPATH)
+    auto gmask=[&](int i) -> uint32x4_t {
+        const float32x4_t dx=vsubq_f32(vld1q_f32(packed.x+i),x);
+        const float32x4_t dz=vsubq_f32(vld1q_f32(packed.z+i),z);
+        return vandq_u32(vcaleq_f32(dx,limit),vcaleq_f32(dz,limit));
+    };
+    const uint32x4_t b0={1u,2u,4u,8u}, b1={16u,32u,64u,128u},
+                     b2={256u,512u,1024u,2048u}, b3={4096u,8192u,16384u,32768u};
+    const uint32x4_t m01=vorrq_u32(vandq_u32(gmask(0),b0),vandq_u32(gmask(4),b1));
+    const uint32x4_t m23=vorrq_u32(vandq_u32(gmask(8),b2),vandq_u32(gmask(12),b3));
+    return vaddvq_u32(vorrq_u32(m01,m23));
+#else
     const uint32x4_t lane_bits={1,2,4,8};
     uint32_t slots=0;
     for(int i=0;i<16;i+=4) {
@@ -1007,6 +1054,7 @@ inline uint32_t packed_overhead_candidates(const PackedBalls& packed,Ray ray,flo
         slots|=vaddvq_u32(vandq_u32(mask,lane_bits))<<i;
     }
     return slots;
+#endif
 }
 #endif
 
@@ -1162,6 +1210,62 @@ ACG_HD inline bool clip_table_part(Span& s,Ray ray,const Prim& part,float margin
 // Above the bed the cavity is a cut in the real rail assembly, not a free
 // sheet. Reuse the extrusion half-planes for point containment; preserve
 // cloth on the cut cushion, and use the inserted liner on the wood backing.
+#if !defined(ACG_NO_FAST_HOTPATH)
+ACG_HD ACG_NOINLINE inline bool backed_liner(Vec point,Surface& mat,int& shape) {
+    const StaticScene& scene=room();
+    constexpr float margin=.25f*eps;
+#if defined(ACG_PACKED_ROOM)
+    if constexpr(host_packed_table4.valid) {
+        const PackedTable4& pt=host_packed_table4;
+        const float32x4_t m=vdupq_n_f32(margin);
+        const float32x4_t px=vdupq_n_f32(point.x), pz=vdupq_n_f32(point.z);
+        auto pt_mask4=[&](const float* ax,const float* az,const float* bx,const float* bz) -> uint32x4_t {
+            return vandq_u32(
+                vandq_u32(vcgeq_f32(px,vsubq_f32(vld1q_f32(ax),m)),vcleq_f32(px,vaddq_f32(vld1q_f32(bx),m))),
+                vandq_u32(vcgeq_f32(pz,vsubq_f32(vld1q_f32(az),m)),vcleq_f32(pz,vaddq_f32(vld1q_f32(bz),m))));
+        };
+        const uint32x4_t b0={1u,2u,4u,8u}, b1={16u,32u,64u,128u};
+        uint32_t cm=vaddvq_u32(vorrq_u32(
+            vandq_u32(pt_mask4(pt.cush_ax,pt.cush_az,pt.cush_bx,pt.cush_bz),b0),
+            vandq_u32(pt_mask4(pt.cush_ax+4,pt.cush_az+4,pt.cush_bx+4,pt.cush_bz+4),b1))) & pt.cushion_mask;
+        for(; cm; cm&=cm-1) {
+            const Prim& part=scene.p[pt.cushion_idx[__builtin_ctz(cm)]];
+            Span unused{};
+            if(clip_table_part<false>(unused,{point,{}},part,margin)) {
+                mat=CushionCloth;
+                shape=part.shape;
+                return true;
+            }
+        }
+        uint32_t rm=vaddvq_u32(vandq_u32(pt_mask4(pt.rail_ax,pt.rail_az,pt.rail_bx,pt.rail_bz),b0)) & pt.rail_mask;
+        for(; rm; rm&=rm-1) {
+            const Prim& part=scene.p[pt.rail_idx[__builtin_ctz(rm)]];
+            Span unused{};
+            if(clip_table_part<false>(unused,{point,{}},part,margin)) return true;
+        }
+        return false;
+    }
+#endif
+    bool timber=false;
+    for(int i=0;i<scene.size;++i) {
+        const Prim& part=scene.p[i];
+        const bool cloth=is_cushion(part.shape);
+        if(!cloth && !is_rail(part.shape)) continue;
+        const Box b=part.box;
+        if(point.x<b.a.x-margin || point.x>b.b.x+margin ||
+           point.z<b.a.z-margin || point.z>b.b.z+margin) continue;
+        Span unused{};
+        if(!clip_table_part<false>(unused,{point,{}},part,margin)) continue;
+        if(cloth) {
+            mat=CushionCloth;
+            shape=part.shape;
+            return true;
+        }
+        timber=true;
+    }
+    return timber;
+}
+#else
 ACG_HD inline bool backed_liner(Vec point,Surface& mat,int& shape) {
     const StaticScene& scene=room();
     constexpr float margin=.25f*eps;
@@ -1184,54 +1288,86 @@ ACG_HD inline bool backed_liner(Vec point,Surface& mat,int& shape) {
     }
     return timber;
 }
+#endif
 
-template<bool NeedNormal>
+template<bool NeedNormal,bool TieRank=false>
 ACG_HD inline
-void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h) {
+void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h,int prim_rank=0,int* best_rank=nullptr) {
+    auto beats=[&](float t) -> bool {
+        if constexpr(TieRank) return t<h.t || (t==h.t && prim_rank<*best_rank);
+        else return t<h.t;
+    };
+    auto commit=[&](float t,Vec n,Surface mat,int id=-1) {
+        record(h,t,n,mat,id);
+        if constexpr(TieRank) *best_rank=prim_rank;
+    };
+#if !defined(ACG_NO_FAST_HOTPATH)
+    const BoxCrossings bc=box_crossings(b,r,inv);
+    if(bc.exit<bc.entry || bc.exit<=t0 || (TieRank?(bc.entry>h.t):(bc.entry>=h.t))) return;
+    float ymin=-1.e9f, ymax=1.e9f;
+    if(!ACG_UNLIKELY(!(fabsf(r.o.y)<=16.f && bc.exit<=32.f))) {
+        const float te=hi(t0,bc.entry), tx=lo(h.t,bc.exit);
+        const float ya=r.o.y+r.d.y*te, yb=r.o.y+r.d.y*tx;
+        if(ya<=yb || yb<ya) {
+            ymin=lo(ya,yb)-1.e-4f;
+            ymax=hi(ya,yb)+1.e-4f;
+        }
+    }
+    const bool test_below=(ymin<=0.f);
+    const bool test_above=(ymax>=0.f);
+#else
+    constexpr float ymin=-1.e9f, ymax=1.e9f;
+    constexpr bool test_below=true, test_above=true;
+#endif
     const PocketFrame frame=pocket_at((b.a+b.b)*.5f);
     const Vec v=r.o-frame.center;
     // Only the slate shelf closes the playing-side face. Above the bed
     // the mouth opens between the two cloth-covered cushion facings.
-    const float den=dot(r.d,frame.out);
-    if(fabsf(den)>1.e-12f) {
-        const float t=(frame.mouth+frame.shelf-dot(r.o,frame.out))/den;
-        if(t>t0 && t<h.t) {
-            const Vec point=r.o+r.d*t;
-            if(point.y>=pocket_floor_y && point.y<=0) {
-                const float opening=pocket_opening(point.y);
-                if(pocket_distance2(point,frame)<opening*opening)
-                    record(h,t,NeedNormal?frame.out:Vec{},Leather);
+    if(test_below) {
+        const float den=dot(r.d,frame.out);
+        if(fabsf(den)>1.e-12f) {
+            const float t=(frame.mouth+frame.shelf-dot(r.o,frame.out))/den;
+            if(t>t0 && beats(t)) {
+                const Vec point=r.o+r.d*t;
+                if(point.y>=pocket_floor_y && point.y<=0) {
+                    const float opening=pocket_opening(point.y);
+                    if(pocket_distance2(point,frame)<opening*opening)
+                        commit(t,NeedNormal?frame.out:Vec{},Leather);
+                }
             }
         }
-    }
-    const float bottom=(b.a.y-r.o.y)*inv.y;
-    if(bottom>t0 && bottom<h.t) {
-        const Vec p=v+r.d*bottom;
-        if(p.x*p.x+p.z*p.z<=pocket_floor_radius*pocket_floor_radius &&
-           dot(r.o+r.d*bottom,frame.out)>=frame.mouth+frame.shelf)
-            record(h,bottom,NeedNormal?Vec{0,1,0}:Vec{},Ebony);
+        const float bottom=(b.a.y-r.o.y)*inv.y;
+        if(bottom>t0 && beats(bottom)) {
+            const Vec p=v+r.d*bottom;
+            if(p.x*p.x+p.z*p.z<=pocket_floor_radius*pocket_floor_radius &&
+               dot(r.o+r.d*bottom,frame.out)>=frame.mouth+frame.shelf)
+                commit(bottom,NeedNormal?Vec{0,1,0}:Vec{},Ebony);
+        }
     }
     // Close the cut at the flared sides where the jaw is narrower than the slot.
-    for(int side=-1;side<=1;side+=2) {
-        const Vec normal=frame.across*float(side)-frame.out*frame.flare;
-        const float d=dot(normal,r.d);
-        if(fabsf(d)<1.e-12f) continue;
-        const float boundary=frame.half_mouth+dot(frame.center,frame.across)*side-frame.flare*frame.mouth;
-        const float t=(boundary-dot(normal,r.o))/d;
-        if(t<=t0 || t>=h.t) continue;
-        const Vec point=r.o+r.d*t;
-        if(point.y<=0 || point.y>rail_top || dot(point,frame.out)<frame.mouth) continue;
-        const float opening=pocket_opening(point.y);
-        Surface mat=Leather;
-        int shape=-1;
-        if(pocket_distance_to_slot2(point,frame)<=opening*opening && backed_liner(point,mat,shape))
-            record(h,t,NeedNormal?unit(-normal):Vec{},mat,shape);
+    if(test_above) {
+        for(int side=-1;side<=1;side+=2) {
+            const Vec normal=frame.across*float(side)-frame.out*frame.flare;
+            const float d=dot(normal,r.d);
+            if(fabsf(d)<1.e-12f) continue;
+            const float boundary=frame.half_mouth+dot(frame.center,frame.across)*side-frame.flare*frame.mouth;
+            const float t=(boundary-dot(normal,r.o))/d;
+            if(t<=t0 || !beats(t)) continue;
+            const Vec point=r.o+r.d*t;
+            if(point.y<=0 || point.y>rail_top || dot(point,frame.out)<frame.mouth) continue;
+            const float opening=pocket_opening(point.y);
+            Surface mat=Leather;
+            int shape=-1;
+            if(pocket_distance_to_slot2(point,frame)<=opening*opening && backed_liner(point,mat,shape))
+                commit(t,NeedNormal?unit(-normal):Vec{},mat,shape);
+        }
     }
     // The two upper stages extend the straight slot into the curved back.
     // Below the bed only the closed, stepped taper remains.
     for(int part=0;part<4;++part) {
         const float y0=part==3?pocket_seam:(part==2?0.f:(part==1?pocket_neck_y:pocket_floor_y));
         const float y1=part==3?pocket_mouth_y:(part==2?pocket_seam:(part==1?0.f:pocket_neck_y));
+        if(ymax<y0 || ymin>y1) continue;
         const float k=part==3?pocket_slope:(part?pocket_upper_slope:pocket_lower_slope);
         const float section_radius=pocket_opening(y0),r0=section_radius+k*(r.o.y-y0),rd=k*r.d.y;
         const Vec shear=part>=2?frame.out*pocket_tilt:Vec{};
@@ -1241,14 +1377,14 @@ void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h) {
             const float den=dot(n,r.d)-rd;
             if(fabsf(den)<1.e-12f) continue;
             const float t=(r0-dot(n,v))/den;
-            if(t<=t0 || t>=h.t) continue;
+            if(t<=t0 || !beats(t)) continue;
             const Vec point=r.o+r.d*t,local=o+d*t;
             const float depth=dot(point,frame.out)-frame.mouth;
             if(point.y<=0 || point.y<y0 || point.y>y1 || depth<0 || dot(local,frame.out)>0 ||
                fabsf(dot(local,frame.across))>frame.half_mouth+frame.flare*depth) continue;
             Surface mat=Leather;
             int shape=-1;
-            if(backed_liner(point,mat,shape)) record(h,t,NeedNormal?unit(Vec{-n.x,k,-n.z}):Vec{},mat,shape);
+            if(backed_liner(point,mat,shape)) commit(t,NeedNormal?unit(Vec{-n.x,k,-n.z}):Vec{},mat,shape);
         }
         const float a=d.x*d.x+d.z*d.z-rd*rd;
         const float beta=o.x*d.x+o.z*d.z-r0*rd;
@@ -1260,7 +1396,7 @@ void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h) {
         for(int j=0;j<2;++j) {
             if((linear && (j || fabsf(beta)<1.e-9f)) || (j && q==0)) continue;
             const float t=linear?-cc/(2*beta):(j?cc/q:q/a);
-            if(t<=t0 || t>=h.t) continue;
+            if(t<=t0 || !beats(t)) continue;
             const float y=r.o.y+r.d.y*t;
             if(y<y0 || y>y1) continue;
             const Vec point=r.o+r.d*t;
@@ -1273,9 +1409,9 @@ void intersect_well(Box b,Ray r,Vec inv,float t0,Hit& h) {
                        !backed_liner(point,mat,shape))) continue;
             if constexpr(NeedNormal) {
                 const Vec inward={-local.x,k*(section_radius+k*(y-y0))-dot(local,shear),-local.z};
-                record(h,t,unit(inward),mat,shape);
+                commit(t,unit(inward),mat,shape);
             } else {
-                record(h,t,{},mat,shape);
+                commit(t,{},mat,shape);
             }
         }
     }
@@ -1723,8 +1859,8 @@ ACG_HD ACG_NOINLINE void intersect_table_static(const StaticScene& s,Ray r,Vec i
                                 (slab_mask4_xz(pt.well_ax+4,pt.well_az+4,pt.well_bx+4,pt.well_bz+4,ox,oz,ix,iz,yav,ybv)<<4))
                                 & pt.well_mask;
                     for(; wm; wm&=wm-1) {
-                        const Prim& wp=s.p[pt.well_idx[__builtin_ctz(wm)]];
-                        intersect_well<NeedNormal>(wp.box,r,inv,t0,h);
+                        const int pidx=pt.well_idx[__builtin_ctz(wm)];
+                        intersect_well<NeedNormal,true>(s.p[pidx].box,r,inv,t0,h,pidx,&best_rank);
                     }
                 }
             }
@@ -1746,10 +1882,145 @@ ACG_HD ACG_NOINLINE void intersect_table_static(const StaticScene& s,Ray r,Vec i
     intersect_static<NeedNormal>(s.p,tt.n,tt.size,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
 }
 
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+template<bool NeedNormal>
+ACG_HD ACG_NOINLINE bool intersect_with_inverse_general(const Ray& r,Vec inv,const Balls &balls,int stage,float t0,float t1,
+                                                      Hit &h,bool interior,bool skip_static,bool test_emitter) {
+    h.t=t1;
+    const bool ordered_interval=!isnan(t0) && !isnan(t1);
+    const bool miss_balls=ordered_interval && t0>=0.f && (
+        (r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f));
+#if defined(ACG_PACKED_ROOM)
+    if(!miss_balls) {
+        if(balls.tree && ordered_interval && packed_full_ray(r.o,inv)) {
+            const PackedSlabs slabs{r.o,inv,t0};
+            intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h,&slabs);
+        } else {
+            intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+        }
+    }
+#else
+    if(!miss_balls) intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+#endif
+    if(!skip_static) {
+        const StaticScene &s=room();
+        if constexpr(room_decomp_valid) {
+            if(!interior && ordered_interval && t0>0 && inside_room_point(r.o)) {
+                const RoomDecomposition& d=room_decomposition();
+                const bool balls_below_screen=!room_has_screen || balls.box.b.y<d.screen.box.a.y;
+                if(balls_below_screen && intersect_room_shell<NeedNormal>(r,inv,t0,h)) {
+                    if constexpr(room_has_screen) {
+                        if(stage!=0) intersect_room_screen<NeedNormal>(d.screen.box,r,inv,t0,h);
+                    }
+                    if constexpr(room_has_table) {
+#if defined(ACG_PACKED_ROOM)
+                        if(!(inv.y>0 && (r.o.y>=pocket_top || (r.o.y>=0 && clears_table_center(r.o,inv,h.t))))) {
+                            const bool pr=packed_full_ray(r.o,inv);
+                            if(pr ? overlaps_finite(d.table_box,r.o,inv,t0,h.t)
+                                  : overlaps(d.table_box,r,inv,t0,h.t))
+                                intersect_table_static<NeedNormal>(s,r,inv,stage,t0,h,pr);
+                        }
+#else
+                        const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
+                                              (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
+                                              !overlaps(d.table_box,r,inv,t0,h.t);
+                        if(!skip_table) intersect_table_static<NeedNormal>(s,r,inv,stage,t0,h,false);
+#endif
+                    }
+                    if(stage==2 && test_emitter) {
+                        const float t=emitter_hit(r,inv.y,t0,h.t);
+                        if(t<h.t) record(h,t,NeedNormal?Vec{0,-1,0}:Vec{},Lamp);
+                    }
+                    return h.t<t1;
+                }
+            }
+        }
+#if defined(ACG_PACKED_ROOM)
+        intersect_static_fallback<NeedNormal>(s,r,inv,stage,t0,h,interior,ordered_interval,
+                                              ordered_interval && packed_full_ray(r.o,inv));
+#else
+        intersect_static_fallback<NeedNormal>(s,r,inv,stage,t0,h,interior,ordered_interval,false);
+#endif
+    }
+    if(stage==2 && test_emitter) {
+        const float t=emitter_hit(r,inv.y,t0,h.t);
+        if(t<h.t) record(h,t,NeedNormal?Vec{0,-1,0}:Vec{},Lamp);
+    }
+    return h.t<t1;
+}
+
+template<bool NeedNormal>
+ACG_HD ACG_NOINLINE bool intersect_interior_objects(const Ray& r,Vec inv,const Balls& balls,
+                                                    int stage,float t0,float t1,Hit& h,
+                                                    bool test_balls,bool test_table,bool packed_ray) {
+    if(test_balls) {
+#ifdef ACG_PACKED_ROOM
+        if(balls.tree && packed_ray) {
+            const PackedSlabs slabs{r.o,inv,t0};
+            intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h,&slabs);
+        } else {
+            intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+        }
+#else
+        (void)packed_ray;
+        intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+#endif
+    }
+    if(test_table) {
+#ifdef ACG_PACKED_ROOM
+        intersect_table_static<NeedNormal>(room(),r,inv,stage,t0,h,packed_ray);
+#else
+        intersect_table_static<NeedNormal>(room(),r,inv,stage,t0,h,false);
+#endif
+    }
+    return h.t<t1;
+}
+#endif
+
 // Visibility needs the same nearest hit and material, but never reads its normal.
 template<bool NeedNormal=true>
 ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int stage,float t0,float t1,
                                           Hit &h,bool interior=false,bool skip_static=false,bool test_emitter=true) {
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+    if constexpr(room_decomp_valid) {
+        const bool ordered_interval=!isnan(t0) && !isnan(t1);
+        const RoomDecomposition& d=room_decomposition();
+        const bool objects_below_upper=(!room_has_screen || balls.box.b.y<d.screen.box.a.y) &&
+                                       (stage!=2 || !test_emitter ||
+                                        (balls.box.b.y<light_y && (!room_has_table || d.table_box.b.y<light_y)));
+        if(ACG_UNLIKELY(skip_static || interior || !ordered_interval || !(t0>0) || !inside_room_point(r.o) || !objects_below_upper))
+            return intersect_with_inverse_general<NeedNormal>(r,inv,balls,stage,t0,t1,h,interior,skip_static,test_emitter);
+        h.t=t1;
+        if(ACG_UNLIKELY(!intersect_room_shell<NeedNormal>(r,inv,t0,h)))
+            return intersect_with_inverse_general<NeedNormal>(r,inv,balls,stage,t0,t1,h,interior,skip_static,test_emitter);
+        if constexpr(room_has_screen) {
+            if(stage!=0) intersect_room_screen<NeedNormal>(d.screen.box,r,inv,t0,h);
+        }
+        if(stage==2 && test_emitter) {
+            const float t=emitter_hit(r,inv.y,t0,h.t);
+            if(t<h.t) record(h,t,NeedNormal?Vec{0,-1,0}:Vec{},Lamp);
+        }
+        const bool test_balls=!((r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f));
+        bool test_table=false;
+        bool packed_ray=false;
+        if constexpr(room_has_table) {
+            if(!(inv.y>0 && (r.o.y>=pocket_top || (r.o.y>=0 && clears_table_center(r.o,inv,h.t))))) {
+#ifdef ACG_PACKED_ROOM
+                packed_ray=packed_full_ray(r.o,inv);
+                test_table=packed_ray ? overlaps_finite(d.table_box,r.o,inv,t0,h.t)
+                                      : overlaps(d.table_box,r,inv,t0,h.t);
+#else
+                test_table=overlaps(d.table_box,r,inv,t0,h.t);
+#endif
+            }
+        }
+        if(!test_balls && !test_table) return h.t<t1;
+#ifdef ACG_PACKED_ROOM
+        if(!test_table && balls.tree) packed_ray=packed_full_ray(r.o,inv);
+#endif
+        return intersect_interior_objects<NeedNormal>(r,inv,balls,stage,t0,t1,h,test_balls,test_table,packed_ray);
+    }
+#endif
     h.t=t1;
     const bool ordered_interval=!isnan(t0) && !isnan(t1);
 #if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
@@ -1800,10 +2071,12 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
                 }
                 if constexpr(room_has_table) {
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
-                    const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
-                                          (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
-                                          !overlaps_finite(d.table_box,r.o,inv,t0,h.t);
-                    if(!skip_table) intersect_table_static<NeedNormal>(s,r,inv,stage,t0,h,packed_full_ray(r.o,inv));
+                    if(!(inv.y>0 && (r.o.y>=pocket_top || (r.o.y>=0 && clears_table_center(r.o,inv,h.t))))) {
+                        const bool pr=packed_full_ray(r.o,inv);
+                        if(pr ? overlaps_finite(d.table_box,r.o,inv,t0,h.t)
+                              : overlaps(d.table_box,r,inv,t0,h.t))
+                            intersect_table_static<NeedNormal>(s,r,inv,stage,t0,h,pr);
+                    }
 #else
                     const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
                                           (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
@@ -2340,6 +2613,21 @@ ACG_HD ACG_NOINLINE inline Material material_detail(Hit h,Vec p,float footprint)
     return varnish(leather*(tone*(1-.25f*seam)),.76f+.07f*pebble.height,pebble.gradient+stipple.gradient);
 }
 
+ACG_HD ACG_NOINLINE inline Material material_cloth_far(Vec p,Vec normal,bool cushion,bool end,float footprint) {
+    const Vec yarn=end?Vec{p.z,p.y,p.x}:p;
+    const Vec yn=end?Vec{normal.z,normal.y,normal.x}:normal;
+    const Relief warp=relief_wave(yarn,{495,240,188},footprint,.00032f,yn);
+    const Relief weft=relief_wave(yarn,{171,260,-540},footprint,.00024f,yn);
+    const Vec slope=warp.gradient+weft.gradient;
+    const Relief weave={.62f*warp.height+.38f*weft.height,end?Vec{slope.z,slope.y,slope.x}:slope};
+    const float nap=.035f*fast_sin_rad(39.f*p.x+17.f*p.z+.8f*fast_sin_rad(12.f*p.z));
+    const float tone=.94f+nap+(cushion?.15f:.16f)*weave.height;
+    const float across=end?fabsf(p.x)-table_nose_x:fabsf(p.z)-table_nose_z;
+    const float binding=cushion?1-.16f*hi(0,1-fabsf(across-featherstrip)/.002f):1;
+    const Vec base=cushion?Vec{.029f,.205f,.112f}:Vec{.026f,.236f,.139f};
+    return {base*(tone*binding),grey(.022f),.78f+.10f*weave.height,weave.gradient};
+}
+
 ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage,float footprint=0,
                                 float ball_footprint=0) {
     if(stage==0) {
@@ -2359,26 +2647,21 @@ ACG_HD inline Material material(Hit h,Vec p,const Balls &balls,float t,int stage
         case CushionCloth: {
             const bool cushion=h.mat==CushionCloth;
             const bool end=cushion && h.id==CushionZ;
+            // Bounded Cody-Waite phase range check (|dot(yarn, fw/ff)| <= 15536 <= 16384 for |p| <= 16 m).
+            if(ACG_UNLIKELY(!(fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f)))
+                return material_cloth_far(p,h.normal,cushion,end,footprint);
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
-            // Bounded Cody-Waite phase range check (|dot(yarn, fw/ff)| <= 16384 for |p| <= 20 m).
-            Relief weave;
-            float nap;
-            if(fabsf(p.x)<=20.f && fabsf(p.y)<=20.f && fabsf(p.z)<=20.f) {
-                const Vec yarn=end?Vec{p.z,p.y,p.x}:p;
-                const Vec yn=end?Vec{h.normal.z,h.normal.y,h.normal.x}:h.normal;
-                constexpr Vec fw={495,240,188}, ff={171,260,-540};
-                const Vec tw=fw-yn*dot(fw,yn), tf=ff-yn*dot(ff,yn);
-                const float bw=texture_band((fabsf(tw.x)+fabsf(tw.y)+fabsf(tw.z))*footprint);
-                const float bf=texture_band((fabsf(tf.x)+fabsf(tf.y)+fabsf(tf.z))*footprint);
-                const SinCos4 sc=fast_sincos_rad_bounded4(float32x4_t{dot(yarn,fw),dot(yarn,ff),12.f*p.z,0.f});
-                const float wh=bw*vgetq_lane_f32(sc.s,0), fh=bf*vgetq_lane_f32(sc.s,1);
-                const Vec wslope=fw*(bw*.00032f*vgetq_lane_f32(sc.c,0))+ff*(bf*.00024f*vgetq_lane_f32(sc.c,1));
-                weave={.62f*wh+.38f*fh,end?Vec{wslope.z,wslope.y,wslope.x}:wslope};
-                nap=.035f*fast_sin_rad_bounded(39.f*p.x+17.f*p.z+.8f*vgetq_lane_f32(sc.s,2));
-            } else {
-                weave=cloth_weave(p,end,footprint,h.normal);
-                nap=.035f*fast_sin_rad(39.f*p.x+17.f*p.z+.8f*fast_sin_rad(12.f*p.z));
-            }
+            const Vec yarn=end?Vec{p.z,p.y,p.x}:p;
+            const Vec yn=end?Vec{h.normal.z,h.normal.y,h.normal.x}:h.normal;
+            constexpr Vec fw={495,240,188}, ff={171,260,-540};
+            const Vec tw=fw-yn*dot(fw,yn), tf=ff-yn*dot(ff,yn);
+            const float bw=texture_band((fabsf(tw.x)+fabsf(tw.y)+fabsf(tw.z))*footprint);
+            const float bf=texture_band((fabsf(tf.x)+fabsf(tf.y)+fabsf(tf.z))*footprint);
+            const SinCos4 sc=fast_sincos_rad_bounded4(float32x4_t{dot(yarn,fw),dot(yarn,ff),12.f*p.z,0.f});
+            const float wh=bw*vgetq_lane_f32(sc.s,0), fh=bf*vgetq_lane_f32(sc.s,1);
+            const Vec wslope=fw*(bw*.00032f*vgetq_lane_f32(sc.c,0))+ff*(bf*.00024f*vgetq_lane_f32(sc.c,1));
+            const Relief weave={.62f*wh+.38f*fh,end?Vec{wslope.z,wslope.y,wslope.x}:wslope};
+            const float nap=.035f*fast_sin_rad_bounded(39.f*p.x+17.f*p.z+.8f*vgetq_lane_f32(sc.s,2));
 #else
             const Relief weave=cloth_weave(p,end,footprint,h.normal);
 #if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
@@ -2491,12 +2774,6 @@ ACG_HD ACG_NOINLINE inline BrdfEval brdf_grazing_fallback_eval(const Material& m
     const float pdf=base_pdf+view.specular_probability*visible_density;
     const Vec F=fresnel(m.f0,dot(wi,h_raw)*inv_h);
     return {(grey(1)-F)*view.diffuse_over_pi+F*(visible_density*(2.f/denom_b)),pdf};
-}
-ACG_HD ACG_NOINLINE inline Vec brdf_grazing_fallback(const Material& m,Vec n,Vec wo,Vec wi,const BrdfView& view,
-                                              float denom_b,float &pdf) {
-    const BrdfEval ev=brdf_grazing_fallback_eval(m,n,wo,wi,view,denom_b,pdf);
-    pdf=ev.pdf;
-    return ev.f;
 }
 
 // Register-packed leaf BRDF evaluator (7 float args, zero stack frame, tail-called grazing fallback).
@@ -2846,10 +3123,12 @@ ACG_HD inline float visibility_with_inverse(Ray r,Vec inv,float limit,const Ball
             if constexpr(room_has_table) {
                 const RoomDecomposition& d=room_decomposition();
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
-                const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
-                                      (r.o.y>=0 && clears_table_center(r.o,inv,limit)))) ||
-                                      !overlaps_finite(d.table_box,r.o,inv,eps,limit);
-                if(!skip_table && any_hit_table_dispatch(s,r,inv,limit,packed_full_ray(r.o,inv))) return 0.f;
+                if(!(inv.y>0 && (r.o.y>=pocket_top || (r.o.y>=0 && clears_table_center(r.o,inv,limit))))) {
+                    const bool pr=packed_full_ray(r.o,inv);
+                    if((pr ? overlaps_finite(d.table_box,r.o,inv,eps,limit)
+                           : overlaps(d.table_box,r,inv,eps,limit)) &&
+                       any_hit_table_dispatch(s,r,inv,limit,pr)) return 0.f;
+                }
 #else
                 const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
                                       (r.o.y>=0 && clears_table_center(r.o,inv,limit)))) ||
@@ -3073,8 +3352,17 @@ bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,const Material& m,const BrdfV
     if(soft_visible(slice,q.x)) {
         Vec d=q-p; float d2=dot(d,d); Vec wi=d*(1/sqrtf(d2));
         const float cos_n=dot(n,wi);
+#if !defined(ACG_NO_FAST_HOTPATH)
+        float pdf=0.f;
+        Vec weighted_f=grey(0);
+        if(cos_n>0.f) {
+            const BrdfEval ev=brdf_eval<true>(m,n,wo,wi,cos_n,view);
+            weighted_f=ev.f; pdf=ev.pdf;
+        }
+#else
         float pdf=0.f;
         Vec weighted_f=cos_n>0.f?brdf(m,n,wo,wi,cos_n,view,pdf):grey(0);
+#endif
         if(cos_n>0.f && compete) {
             const float lp=d2/(wi.y*light_area);
             weighted_f=weighted_f*power_weight(area_samples*lp,pdf);

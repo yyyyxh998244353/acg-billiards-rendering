@@ -117,14 +117,14 @@ inline float32x4_t fast_exp_neg4(float32x4_t x) {
     return vbslq_f32(valid, res, zero);
 }
 
-// Evaluates 2^(Bias - 127) * 2^(-y) for y >= 0 (returns 0 for y >= 16 * log2(e) or NaN).
+// Evaluates 2^(Bias - 127) * 2^(-max(0, y)) (returns 0 for y >= 16 * log2(e) or NaN).
 // Folding kw = 0.125 (Bias=124) and kw = 0.0625 (Bias=123) into IEEE-754 exponent bits
 // eliminates both per-tap log2(e) scaling and per-tap kernel-weight multiplication.
 template<int Bias>
 inline float32x4_t fast_exp2_neg4_biased(float32x4_t y) {
     const float32x4_t zero = vdupq_n_f32(0.f);
     const uint32x4_t valid = vcltq_f32(y, vdupq_n_f32(23.08312065f));
-    const float32x4_t yc = vminnmq_f32(y, vdupq_n_f32(23.08f));
+    const float32x4_t yc = vminnmq_f32(vmaxnmq_f32(y, zero), vdupq_n_f32(23.08f));
     const int32x4_t k = vcvtq_s32_f32(yc);
     const float32x4_t f = vsubq_f32(yc, vcvtq_f32_s32(k));
     const float32x4_t f2 = vmulq_f32(f, f);
@@ -239,7 +239,8 @@ public:
                     float32x4_t rv = vbslq_f32(vcltq_f32(vabsq_f32(rgb.val[0]), inf_v), vmaxnmq_f32(zero_v, rgb.val[0]), zero_v);
                     float32x4_t gv = vbslq_f32(vcltq_f32(vabsq_f32(rgb.val[1]), inf_v), vmaxnmq_f32(zero_v, rgb.val[1]), zero_v);
                     float32x4_t bv = vbslq_f32(vcltq_f32(vabsq_f32(rgb.val[2]), inf_v), vmaxnmq_f32(zero_v, rgb.val[2]), zero_v);
-                    const int dsum = g0.demodulate + g1.demodulate + g2.demodulate + g3.demodulate;
+                    const int dsum = (g0.demodulate != 0) + (g1.demodulate != 0) +
+                                     (g2.demodulate != 0) + (g3.demodulate != 0);
                     if (dsum == 4) {
                         const float32x4_t ar = {g0.ar, g1.ar, g2.ar, g3.ar};
                         const float32x4_t ag = {g0.ag, g1.ag, g2.ag, g3.ag};

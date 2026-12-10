@@ -2536,20 +2536,28 @@ int main() {
                     if(i%20==1) rd.y=0.f;
                     if(i%20==2) rd.z=0.f;
                     const Ray r={ro,rd};
-                    const Vec inv=(i%50==0)?Vec{pinf,1.f,-pinf}:((i%50==1)?Vec{qnan,1.f,1.f}:invdir(rd));
+                    const Vec inv=invdir(rd);
                     const float t0=lerpf(eps,.5f,rng.next()), t1=lerpf(.2f,6.f,rng.next());
                     if(overlaps_finite(tb,ro,inv,t0,t1)!=overlaps(tb,r,inv,t0,t1)) {
                         std::fprintf(stderr,"overlaps_finite mismatch at i=%d\n",i);
                         return 1;
                     }
                 }
-                // Exact 0*inf edge on table_box face
+                // Adversarial +-inf / NaN inv sweep: packed_full_ray must reject and route callers to scalar overlaps.
                 {
-                    const Ray r={{tb.a.x,0.f,0.f},{0.f,1.f,0.f}};
-                    const Vec inv={pinf,1.f,pinf};
-                    if(overlaps_finite(tb,r.o,inv,eps,10.f)!=overlaps(tb,r,inv,eps,10.f)) {
-                        std::fprintf(stderr,"overlaps_finite 0*inf mismatch\n");
-                        return 1;
+                    const Vec bad_invs[]={
+                        {pinf,1.f,1.f},{-pinf,1.f,1.f},{1.f,pinf,1.f},{1.f,-pinf,1.f},{1.f,1.f,pinf},{1.f,1.f,-pinf},
+                        {pinf,1.f,-pinf},{qnan,1.f,1.f},{1.f,qnan,1.f},{1.f,1.f,qnan}
+                    };
+                    const Vec bad_orgs[]={
+                        {tb.a.x,0.f,0.f},{tb.b.x,0.f,0.f},{0.f,tb.a.y,0.f},{0.f,tb.b.y,0.f},
+                        {0.f,0.f,tb.a.z},{0.f,0.f,tb.b.z},{0.f,0.5f,0.f}
+                    };
+                    for(const Vec& ro:bad_orgs) for(const Vec& inv:bad_invs) {
+                        if(packed_full_ray(ro,inv)) {
+                            std::fprintf(stderr,"packed_full_ray accepted non-finite inv\n");
+                            return 1;
+                        }
                     }
                 }
 #endif
@@ -2681,6 +2689,171 @@ int main() {
                     for(float v:rgb) {
                         if(!std::isfinite(v)) {
                             std::fprintf(stderr,"SVGF produced non-finite output after NaN/Inf/negative input\n");
+                            return 1;
+                        }
+                    }
+                }
+                // Round 18 + Rounds 15-17 Audit regression checks:
+                // (a) PackedTable4 Well TieRank exact y=rail_top pocket rim seam (all 6 pockets + reviewer repro).
+                {
+                    auto check_table_ray=[&](Ray r,const char* tag) -> bool {
+                        const Vec inv=invdir(r.d);
+                        Hit h_fast{}, h_ref{};
+                        h_fast.t=h_ref.t=far_t;
+                        intersect_table_static<true>(sc,r,inv,2,eps,h_fast,true);
+                        intersect_static<true>(sc.p,tt.n,tt.size,r,inv,2,eps,h_ref,ScalarSlabs{r,inv,eps});
+                        if(h_fast.t!=h_ref.t || (h_fast.t<far_t && (h_fast.mat!=h_ref.mat || h_fast.id!=h_ref.id ||
+                           h_fast.normal.x!=h_ref.normal.x || h_fast.normal.y!=h_ref.normal.y || h_fast.normal.z!=h_ref.normal.z))) {
+                            std::fprintf(stderr,"PackedTable4 %s mismatch t=%.8f/%.8f mat=%d/%d id=%d/%d\n",
+                                         tag,h_fast.t,h_ref.t,int(h_fast.mat),int(h_ref.mat),h_fast.id,h_ref.id);
+                            return false;
+                        }
+                        return true;
+                    };
+                    const Vec repro_o={0.f,0.8f,0.f};
+                    const Vec repro_aim={-1.224529f,rail_top,-0.687566f};
+                    if(!check_table_ray({repro_o,unit(repro_aim-repro_o)},"well-rail_top-repro")) return 1;
+                    for(int p=0;p<6;++p) {
+                        const int col=(p%3)-1;
+                        const float sz=(p<3)?-1.f:1.f;
+                        const float cx=col*pocket_x, cz=sz*(col?pocket_z:side_pocket_z);
+                        for(int k=0;k<40;++k) {
+                            const float ang=2.f*pi*float(k)/40.f;
+                            const float rad=pocket_bound*(0.35f+0.60f*rng.next());
+                            const Vec aim={cx+rad*cosf(ang),rail_top,cz+rad*sinf(ang)};
+                            const Vec org={lerpf(-1.f,1.f,rng.next()),lerpf(0.3f,1.2f,rng.next()),lerpf(-0.8f,0.8f,rng.next())};
+                            if(!check_table_ray({org,unit(aim-org)},"well-rail_top-sweep")) return 1;
+                        }
+                    }
+                }
+                // (b) NEON packed_full_ray, packed_ball_ray, single-vaddvq ball candidate masks, and backed_liner parity.
+#ifdef ACG_PACKED_ROOM
+                {
+                    auto scalar_pfr=[](Vec o,Vec iv) {
+                        return fabsf(o.x)<=0x1p60f && fabsf(o.y)<=0x1p60f && fabsf(o.z)<=0x1p60f &&
+                               fabsf(iv.x)<=0x1p67f && fabsf(iv.y)<=0x1p67f && fabsf(iv.z)<=0x1p67f;
+                    };
+                    auto scalar_pbr=[](Ray r) {
+                        return fabsf(r.o.x)<=8 && fabsf(r.o.y)<=8 && fabsf(r.o.z)<=8 &&
+                               fabsf(r.d.x)<=1.001f && fabsf(r.d.y)<=1.001f && fabsf(r.d.z)<=1.001f;
+                    };
+                    const float vals[]={0.f,-8.f,8.f,8.001f,1.001f,-1.002f,0x1p60f,0x1p61f,0x1p67f,0x1p68f,pinf,-pinf,qnan};
+                    for(float a:vals) for(float b:vals) {
+                        if(packed_full_ray({a,0.f,0.f},{b,1.f,1.f})!=scalar_pfr({a,0.f,0.f},{b,1.f,1.f}) ||
+                           packed_full_ray({0.f,a,0.f},{1.f,b,1.f})!=scalar_pfr({0.f,a,0.f},{1.f,b,1.f}) ||
+                           packed_full_ray({0.f,0.f,a},{1.f,1.f,b})!=scalar_pfr({0.f,0.f,a},{1.f,1.f,b}) ||
+                           packed_ball_ray({{a,0.f,0.f},{b,0.f,0.f}})!=scalar_pbr({{a,0.f,0.f},{b,0.f,0.f}}) ||
+                           packed_ball_ray({{0.f,a,0.f},{0.f,b,0.f}})!=scalar_pbr({{0.f,a,0.f},{0.f,b,0.f}}) ||
+                           packed_ball_ray({{0.f,0.f,a},{0.f,0.f,b}})!=scalar_pbr({{0.f,0.f,a},{0.f,0.f,b}})) {
+                            std::fprintf(stderr,"NEON packed_full_ray / packed_ball_ray mismatch\n");
+                            return 1;
+                        }
+                    }
+                    // Verify packed_ball_candidates and packed_overhead_candidates against full 16-ball intersection.
+                    Balls b18{}; place_balls(b18,2.2f,nullptr);
+                    PackedBalls pb18{}; prepare_packed_balls(b18,pb18);
+                    for(int i=0;i<1000;++i) {
+                        const Vec ro={lerpf(-1.5f,1.5f,rng.next()),lerpf(0.01f,1.5f,rng.next()),lerpf(-0.9f,0.9f,rng.next())};
+                        const Vec aim=b18.c[i%16]+Vec{lerpf(-.08f,.08f,rng.next()),lerpf(-.04f,.04f,rng.next()),lerpf(-.08f,.08f,rng.next())};
+                        const Ray r={ro,unit(aim-ro)}; const Vec inv=invdir(r.d);
+                        Hit h_packed{}, h_scan{}; h_packed.t=h_scan.t=far_t;
+                        intersect_balls<true>(r,inv,b18,2,eps,h_packed);
+                        Balls b_nopack=b18; b_nopack.packed=nullptr;
+                        intersect_balls<true>(r,inv,b_nopack,2,eps,h_scan);
+                        if(h_packed.t!=h_scan.t || (h_packed.t<far_t && h_packed.id!=h_scan.id)) {
+                            std::fprintf(stderr,"packed_ball_candidates single-vaddvq mismatch at i=%d\n",i);
+                            return 1;
+                        }
+                    }
+                }
+#endif
+                // (c) Zero-stack leaf intersect_with_inverse oracle vs direct scene scan (incl. emitter/screen/balls/table/bad-inv).
+                {
+                    Balls b18{}; place_balls(b18,2.2f,nullptr);
+                    for(int i=0;i<1500;++i) {
+                        const Vec ro={lerpf(-2.4f,2.4f,rng.next()),lerpf(-0.6f,2.0f,rng.next()),lerpf(-1.7f,1.7f,rng.next())};
+                        Vec rd=unit({lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next())});
+                        const Ray r={ro,rd}; const Vec inv=invdir(rd);
+                        Hit h_fast{}, h_ref{};
+                        const bool ok_fast=intersect_with_inverse<true>(r,inv,b18,2,eps,far_t,h_fast);
+                        h_ref.t=far_t;
+                        intersect_balls<true>(r,inv,b18,2,eps,h_ref);
+                        intersect_static<true>(sc.p,sc.n,sc.nodes,r,inv,2,eps,h_ref,ScalarSlabs{r,inv,eps});
+                        const float et=emitter_hit(r,inv.y,eps,h_ref.t);
+                        if(et<h_ref.t) record(h_ref,et,{0,-1,0},Lamp);
+                        const bool ok_ref=(h_ref.t<far_t);
+                        if(ok_fast!=ok_ref || (ok_fast && (h_fast.t!=h_ref.t || h_fast.mat!=h_ref.mat || h_fast.id!=h_ref.id))) {
+                            std::fprintf(stderr,"leaf intersect_with_inverse mismatch at i=%d t=%.8f/%.8f mat=%d/%d\n",
+                                         i,h_fast.t,h_ref.t,int(h_fast.mat),int(h_ref.mat));
+                            return 1;
+                        }
+                    }
+                    // Adversarial 0*inf on table_box.b.x with downward ray (inv.y < 0 so table_box test runs!).
+                    {
+                        const Box tb=room_decomposition().table_box;
+                        const Ray r_adv={{tb.b.x,0.f,0.f},{0.f,-1.f,0.f}};
+                        const Vec iv_adv={pinf,-1.f,pinf};
+                        Hit h1{}, h2{};
+                        const bool a1=intersect_with_inverse<true>(r_adv,iv_adv,b18,2,eps,10.f,h1);
+                        h2.t=10.f;
+                        intersect_balls<true>(r_adv,iv_adv,b18,2,eps,h2);
+                        intersect_static<true>(sc.p,sc.n,sc.nodes,r_adv,iv_adv,2,eps,h2,ScalarSlabs{r_adv,iv_adv,eps});
+                        const float et=emitter_hit(r_adv,iv_adv.y,eps,h2.t);
+                        if(et<h2.t) record(h2,et,{0,-1,0},Lamp);
+                        if(a1!=(h2.t<10.f) || (a1 && h1.mat!=h2.mat)) {
+                            std::fprintf(stderr,"intersect_with_inverse adversarial 0*inf mismatch\n");
+                            return 1;
+                        }
+                        const float v1=visibility_with_inverse(r_adv,iv_adv,10.f,b18,2,false,true,true,false);
+                        const float v2=visibility_static_any_hit(sc.p,sc.n,sc.nodes,r_adv,iv_adv,2,eps,10.f,ScalarSlabs{r_adv,iv_adv,eps});
+                        if((v1>0.f)!=(v2>0.f && !(emitter_hit(r_adv,iv_adv.y,eps,10.f)<10.f) && !any_hit_balls(r_adv,iv_adv,b18,2,eps,10.f))) {
+                            std::fprintf(stderr,"visibility_with_inverse adversarial 0*inf mismatch\n");
+                            return 1;
+                        }
+                    }
+                }
+                // (d) Audit #3: Cloth material at extreme |p| > 16 m (no UB, finite output).
+                {
+                    Balls dummy{};
+                    Hit hf{1.f,{0,1,0},Felt,BoredBlock};
+                    Hit hc{1.f,{0,0,1},CushionCloth,CushionZ};
+                    const Vec far_pts[]={{20.f,20.f,-20.f},{1.e9f,0.f,0.f},{-1.e8f,1.e7f,5.e8f}};
+                    for(const Vec& fp:far_pts) {
+                        const Material mf=material(hf,fp,dummy,0.f,2,0.001f,0.f);
+                        const Material mc=material(hc,fp,dummy,0.f,2,0.001f,0.f);
+                        if(!std::isfinite(mf.diffuse.x) || !std::isfinite(mf.rough) ||
+                           !std::isfinite(mc.diffuse.x) || !std::isfinite(mc.rough)) {
+                            std::fprintf(stderr,"cloth material non-finite at extreme p\n");
+                            return 1;
+                        }
+                    }
+                }
+                // (e) Audit #4 & #5: SVGF demodulate={4,0,0,0} boolean semantics & fast_exp2_neg4_biased negative inputs.
+                {
+#ifdef ACG_SVGF_NEON
+                    const float32x4_t yneg={-200.f,-1.f,0.f,qnan};
+                    alignas(16) float o124[4], o123[4];
+                    vst1q_f32(o124,acg_svgf::fast_exp2_neg4_biased<124>(yneg));
+                    vst1q_f32(o123,acg_svgf::fast_exp2_neg4_biased<123>(yneg));
+                    if(o124[0]!=0.125f || o124[1]!=0.125f || o124[2]!=0.125f || o124[3]!=0.f ||
+                       o123[0]!=0.0625f || o123[1]!=0.0625f || o123[2]!=0.0625f || o123[3]!=0.f) {
+                        std::fprintf(stderr,"fast_exp2_neg4_biased negative/NaN clamp failed\n");
+                        return 1;
+                    }
+#endif
+                    acg_svgf::FilterState st4;
+                    st4.reset(4,1);
+                    std::vector<float> rgb4(12,0.4f);
+                    std::vector<acg_svgf::GBufferPixel> gb4(4);
+                    for(int i=0;i<4;++i) { gb4[i].ny=1.f; gb4[i].depth=2.f; gb4[i].ar=gb4[i].ag=gb4[i].ab=0.5f; gb4[i].mesh_id=static_cast<int16_t>(i); }
+                    gb4[0].demodulate=4; gb4[1].demodulate=0; gb4[2].demodulate=0; gb4[3].demodulate=0;
+                    float z16[16]{};
+                    st4.process(rgb4.data(),gb4.data(),z16,z16,2,0,3);
+                    // With levels=0 and frame 0, pixel 0 demodulates 0.4/0.5=0.8 then remodulates *0.5=0.4;
+                    // pixels 1..3 must NOT demodulate (stay 0.4, NOT 0.8!).
+                    for(int i=0;i<4;++i) {
+                        if(std::fabs(rgb4[3*i]-0.4f)>1.e-5f) {
+                            std::fprintf(stderr,"SVGF demodulate={4,0,0,0} corrupted pixel %d: got %.6f expected 0.4\n",i,rgb4[3*i]);
                             return 1;
                         }
                     }
