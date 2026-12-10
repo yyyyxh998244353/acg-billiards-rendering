@@ -6130,6 +6130,435 @@ int main() {
             }
         }
     std::puts("SVGF velocity-adaptive glass temporal accumulation passed.");
+    // Wave 3C: SVGF velocity-adaptive opaque-ball temporal accumulation & spatial bypass (ACG_SVGF_BALL_TEMPORAL).
+    {
+        // (1) compute_ball_temporal_caps(): stationary, moving, swept-segment neighbor invalidation,
+        //     r_infl==0 bypass, sub-threshold jitter, and NaN/invalid parameter defense.
+        {
+            const float fp = 0.00215f;
+            const float R = acg_scene_detail::radius;
+            const float r_infl = 2.5f * R;
+            float base_c[16][3]{};
+            for (int b = 0; b < 16; ++b) {
+                base_c[b][0] = -0.80f + 0.11f * float(b); // spaced 3.85*R apart (> r_infl)
+                base_c[b][1] = R;
+                base_c[b][2] = 0.f;
+            }
+            int caps[16]{};
+
+            // No previous frame -> all 1.
+            acg_svgf::compute_ball_temporal_caps(caps, base_c, base_c, false, fp, 8, 0.015f, r_infl);
+            for (int b = 0; b < 16; ++b) {
+                if (caps[b] != 1) {
+                    std::fprintf(stderr, "Ball temporal has_prev=false expected cap=1 on slot %d, got %d\n", b, caps[b]);
+                    return 1;
+                }
+            }
+
+            // Stationary rack -> all 8.
+            acg_svgf::compute_ball_temporal_caps(caps, base_c, base_c, true, fp, 8, 0.015f, r_infl);
+            for (int b = 0; b < 16; ++b) {
+                if (caps[b] != 8) {
+                    std::fprintf(stderr, "Ball temporal stationary expected cap=8 on slot %d, got %d\n", b, caps[b]);
+                    return 1;
+                }
+            }
+
+            // Sub-threshold jitter (0.010 px <= 0.015 px) -> still 8.
+            float jit_c[16][3];
+            std::memcpy(jit_c, base_c, sizeof(base_c));
+            jit_c[4][0] += 0.010f * fp;
+            acg_svgf::compute_ball_temporal_caps(caps, jit_c, base_c, true, fp, 8, 0.015f, r_infl);
+            if (caps[4] != 8 || caps[5] != 8) {
+                std::fprintf(stderr, "Ball temporal sub-threshold jitter failed: (%d,%d)\n", caps[4], caps[5]);
+                return 1;
+            }
+
+            // Swept-segment mid-pass invalidation: slot 0 moves past slot 4 (endpoints outside r_infl,
+            // midpoint passes within 1.5*R < r_infl of slot 4), while slot 12 stays far away.
+            float prev_s[16][3], curr_s[16][3];
+            std::memcpy(prev_s, base_c, sizeof(base_c));
+            std::memcpy(curr_s, base_c, sizeof(base_c));
+            prev_s[0][0] = base_c[4][0] - 5.f * R; prev_s[0][2] = 1.5f * R;
+            curr_s[0][0] = base_c[4][0] + 5.f * R; curr_s[0][2] = 1.5f * R;
+            acg_svgf::compute_ball_temporal_caps(caps, curr_s, prev_s, true, fp, 8, 0.015f, r_infl);
+            if (caps[0] != 1 || caps[4] != 1 || caps[12] != 8) {
+                std::fprintf(stderr, "Ball temporal swept-segment invalidation failed: c0=%d c4=%d c12=%d\n",
+                             caps[0], caps[4], caps[12]);
+                return 1;
+            }
+
+            // r_infl == 0: moving slot 0 gets 1, stationary slot 4 is NOT invalidated.
+            acg_svgf::compute_ball_temporal_caps(caps, curr_s, prev_s, true, fp, 8, 0.015f, 0.f);
+            if (caps[0] != 1 || caps[4] != 8 || caps[12] != 8) {
+                std::fprintf(stderr, "Ball temporal r_infl=0 failed: c0=%d c4=%d c12=%d\n",
+                             caps[0], caps[4], caps[12]);
+                return 1;
+            }
+
+            // NaN & invalid parameter defense.
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            float nan_c[16][3];
+            std::memcpy(nan_c, base_c, sizeof(base_c));
+            nan_c[2][0] = qnan;
+            acg_svgf::compute_ball_temporal_caps(caps, nan_c, base_c, true, fp, 8, 0.015f, r_infl);
+            for (int b = 0; b < 16; ++b) {
+                if (caps[b] != 1) {
+                    std::fprintf(stderr, "Ball temporal NaN defense failed on slot %d: got %d\n", b, caps[b]);
+                    return 1;
+                }
+            }
+            acg_svgf::compute_ball_temporal_caps(caps, base_c, base_c, true, qnan, 8, 0.015f, r_infl);
+            if (caps[0] != 1 || caps[4] != 1) {
+                std::fputs("Ball temporal NaN footprint failed.\n", stderr);
+                return 1;
+            }
+            acg_svgf::compute_ball_temporal_caps(caps, base_c, base_c, true, fp, 8, -0.01f, r_infl);
+            if (caps[0] != 1 || caps[4] != 1) {
+                std::fputs("Ball temporal negative v_px_thresh failed.\n", stderr);
+                return 1;
+            }
+        }
+
+        // (2) 0-byte exact parity when ball_temporal==false across odd 19x13 dims, FP16/FP32,
+        //     2D/Separable, levels=0/1/3, and glass_temporal=false/true!
+        const float bdx[16]{}, bdy[16]{};
+        const int bw = 19, bh = 13;
+        const size_t bn = static_cast<size_t>(bw) * static_cast<size_t>(bh);
+        std::vector<acg_svgf::GBufferPixel> bgb(bn);
+        for (int y = 0; y < bh; ++y) {
+            for (int x = 0; x < bw; ++x) {
+                auto& g = bgb[static_cast<size_t>(y) * bw + x];
+                g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 2.5f;
+                g.ar = 0.08f; g.ag = 0.28f; g.ab = 0.12f;
+                g.mesh_id = 0; g.demodulate = 1u; g.is_glass = 0u;
+            }
+        }
+        auto set_opaque_ball = [&](int x, int y, std::int16_t mid, std::uint8_t is_gl = 0u) {
+            auto& g = bgb[static_cast<size_t>(y) * bw + x];
+            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 2.4f;
+            g.ar = g.ag = g.ab = 1.f; g.mesh_id = mid; g.demodulate = 0u; g.is_glass = is_gl;
+        };
+        // Stationary opaque ball slot 4 (2x2), moving opaque ball slot 2 (2x2),
+        // glass ball slot 6 (1x1), glass-halo-overlapped opaque ball slot 5 (1x1), out-of-range mid=120 (1x1).
+        set_opaque_ball(4, 4, 104); set_opaque_ball(5, 4, 104);
+        set_opaque_ball(4, 5, 104); set_opaque_ball(5, 5, 104);
+        set_opaque_ball(11, 4, 102); set_opaque_ball(12, 4, 102);
+        set_opaque_ball(11, 5, 102); set_opaque_ball(12, 5, 102);
+        set_opaque_ball(8, 8, 106, 1u);
+        set_opaque_ball(9, 8, 105, 1u);
+        set_opaque_ball(15, 9, 120, 0u);
+        const size_t idx_op4_a = static_cast<size_t>(4) * bw + 4;
+        const size_t idx_op4_b = static_cast<size_t>(4) * bw + 5;
+        const size_t idx_op4_felt = static_cast<size_t>(4) * bw + 3; // Felt touching opaque ball 104
+        const size_t idx_op2_a = static_cast<size_t>(4) * bw + 11;
+        const size_t idx_gl6 = static_cast<size_t>(8) * bw + 8;
+        const size_t idx_op5_ghalo = static_cast<size_t>(8) * bw + 9;
+        const size_t idx_oob_mid = static_cast<size_t>(9) * bw + 15;
+
+        for (int combo = 0; combo < 8; ++combo) {
+            const bool use_fp16 = (combo & 1) != 0;
+            const bool use_sep = (combo & 2) != 0;
+            const bool use_gt = (combo & 4) != 0;
+            for (int lvls : {0, 1, 3}) {
+                acg_svgf::FilterState st_def, st_off;
+                st_def.reset(bw, bh);
+                st_off.reset(bw, bh);
+                acg_svgf::Options opt_def{use_fp16, use_sep, 3, nullptr, 0.05f, nullptr, use_gt, {8, 8}};
+                acg_svgf::Options opt_off = opt_def;
+                opt_off.ball_temporal = false;
+                for (int b = 0; b < 16; ++b) opt_off.ball_temporal_cap[b] = 8;
+                for (int f = 0; f < 4; ++f) {
+                    std::vector<float> r0(bn * 3), r1(bn * 3);
+                    for (size_t i = 0; i < bn; ++i) {
+                        const float v = 0.18f + 0.09f * float((i * 23 + f * 41) % 13) / 12.f;
+                        r0[3 * i + 0] = v; r0[3 * i + 1] = v * 0.9f; r0[3 * i + 2] = v * 1.1f;
+                    }
+                    r1 = r0;
+                    st_def.process(r0.data(), bgb.data(), bdx, bdy, 2, lvls, 3, opt_def);
+                    st_off.process(r1.data(), bgb.data(), bdx, bdy, 2, lvls, 3, opt_off);
+                    if (std::memcmp(r0.data(), r1.data(), r0.size() * sizeof(float)) != 0 ||
+                        std::memcmp(st_def.prev_history(), st_off.prev_history(), bn * sizeof(acg_svgf::HistoryPixel)) != 0) {
+                        std::fprintf(stderr, "SVGF ball_temporal=false deviated from default (combo=%d, lvls=%d, f=%d)\n",
+                                     combo, lvls, f);
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        // (3) Stationary cap=8 running mean, ZERO spatial a-trous blur across >65504 specular (80000.f),
+        //     exact FP16==FP32 parity across levels={0,1,3} and 2D/Separable, moving cap=1 zero smearing,
+        //     glass_halo-overlapped opaque ball accumulation & fallback, and out-of-range mid>=116 safety.
+        for (int combo = 0; combo < 4; ++combo) {
+            const bool use_fp16 = (combo & 1) != 0;
+            const bool use_sep = (combo & 2) != 0;
+            for (int lvls : {0, 1, 3}) {
+                acg_svgf::FilterState st, st_fp32;
+                st.reset(bw, bh);
+                st_fp32.reset(bw, bh);
+                acg_svgf::Options opt_stat{use_fp16, use_sep, 3, nullptr, 0.05f, nullptr, true, {8, 8}, nullptr, 0, true, {}};
+                for (int b = 0; b < 16; ++b) opt_stat.ball_temporal_cap[b] = 8;
+                opt_stat.ball_temporal_cap[2] = 1; // Moving opaque ball slot 2
+                acg_svgf::Options opt_ref = opt_stat;
+                opt_ref.use_fp16 = false;
+
+                const float noise8[8] = {+0.32f, -0.28f, +0.16f, -0.20f, +0.24f, -0.16f, -0.12f, +0.04f};
+                double run_op4 = 0.0, run_op5 = 0.0;
+                for (int f = 0; f < 8; ++f) {
+                    std::vector<float> rgb(bn * 3, 0.14f);
+                    const float val_op4 = 0.50f + noise8[f];
+                    const float val_op2 = 0.25f + 0.08f * float(f);
+                    const float val_op5 = 0.42f + 0.25f * noise8[f];
+                    const float val_oob = 0.31f + 0.05f * float(f);
+                    rgb[3 * idx_op4_a + 0] = val_op4; rgb[3 * idx_op4_a + 1] = val_op4; rgb[3 * idx_op4_a + 2] = val_op4;
+                    rgb[3 * idx_op4_b + 0] = 80000.f; rgb[3 * idx_op4_b + 1] = 75000.f; rgb[3 * idx_op4_b + 2] = 70000.f;
+                    rgb[3 * idx_op2_a + 0] = val_op2; rgb[3 * idx_op2_a + 1] = val_op2 * 0.5f; rgb[3 * idx_op2_a + 2] = val_op2 * 0.25f;
+                    rgb[3 * idx_gl6 + 0] = 0.60f; rgb[3 * idx_gl6 + 1] = 0.35f; rgb[3 * idx_gl6 + 2] = 0.15f;
+                    rgb[3 * idx_op5_ghalo + 0] = val_op5; rgb[3 * idx_op5_ghalo + 1] = val_op5; rgb[3 * idx_op5_ghalo + 2] = val_op5;
+                    rgb[3 * idx_oob_mid + 0] = val_oob; rgb[3 * idx_oob_mid + 1] = val_oob; rgb[3 * idx_oob_mid + 2] = val_oob;
+                    std::vector<float> rgb_ref = rgb;
+
+                    st.process(rgb.data(), bgb.data(), bdx, bdy, 2, lvls, 3, opt_stat);
+                    st_fp32.process(rgb_ref.data(), bgb.data(), bdx, bdy, 2, lvls, 3, opt_ref);
+
+                    run_op4 += val_op4;
+                    run_op5 += val_op5;
+                    const float exp_op4 = float(run_op4 / double(f + 1));
+                    const float exp_op5 = float(run_op5 / double(f + 1));
+                    if (std::fabs(rgb[3 * idx_op4_a] - exp_op4) > 1.e-4f ||
+                        rgb[3 * idx_op4_b + 0] != 80000.f || rgb[3 * idx_op4_b + 1] != 75000.f ||
+                        rgb[3 * idx_op2_a + 0] != val_op2 ||
+                        std::fabs(rgb[3 * idx_op5_ghalo] - exp_op5) > 1.e-4f ||
+                        rgb[3 * idx_oob_mid + 0] != val_oob ||
+                        std::fabs(rgb[3 * idx_op4_felt] - 0.14f) > 1.e-2f ||
+                        st.prev_history_len(idx_op4_a) != float(f + 1) ||
+                        !(st.prev_history()[idx_op4_a].history_len < 0.f) ||
+                        st.prev_history_len(idx_op2_a) != 1.f ||
+                        st.prev_history_len(idx_op5_ghalo) != float(f + 1) ||
+                        st.prev_history_len(idx_oob_mid) != 1.f) {
+                        std::fprintf(stderr, "SVGF ball_temporal stationary mismatch (combo=%d lvls=%d f=%d): op4=%.5f(exp %.5f) spec=%.1f op2=%.5f(exp %.5f) op5=%.5f(exp %.5f) felt=%.5f lens=(%.1f,%.1f,%.1f)\n",
+                                     combo, lvls, f, rgb[3 * idx_op4_a], exp_op4, rgb[3 * idx_op4_b],
+                                     rgb[3 * idx_op2_a], val_op2, rgb[3 * idx_op5_ghalo], exp_op5,
+                                     rgb[3 * idx_op4_felt], st.prev_history_len(idx_op4_a),
+                                     st.prev_history_len(idx_op2_a), st.prev_history_len(idx_op5_ghalo));
+                        return 1;
+                    }
+                    // Bit-exact FP16 == FP32 parity on all opaque-ball pixels (including >65504 specular!).
+                    for (size_t bi : {idx_op4_a, idx_op4_b, idx_op2_a, idx_op5_ghalo, idx_oob_mid}) {
+                        for (int ch = 0; ch < 3; ++ch) {
+                            if (rgb[3 * bi + ch] != rgb_ref[3 * bi + ch]) {
+                                std::fprintf(stderr, "SVGF ball_temporal FP16!=FP32 at combo=%d lvls=%d f=%d i=%zu ch=%d: %.6f vs %.6f\n",
+                                             combo, lvls, f, bi, ch, rgb[3 * bi + ch], rgb_ref[3 * bi + ch]);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                // Frame 8: slot 4 starts moving (cap=1) and glass slot 9 moves (glass_cap={8,1}) ->
+                // bit-exact current frame on slot 4 AND glass-halo-overlapped slot 5, zero smearing!
+                acg_svgf::Options opt_mov = opt_stat;
+                opt_mov.ball_temporal_cap[4] = 1;
+                opt_mov.glass_temporal_cap[1] = 1;
+                std::vector<float> rgb_m(bn * 3, 0.14f);
+                rgb_m[3 * idx_op4_a + 0] = 0.93f; rgb_m[3 * idx_op4_a + 1] = 0.17f; rgb_m[3 * idx_op4_a + 2] = 0.81f;
+                rgb_m[3 * idx_op5_ghalo + 0] = 0.77f; rgb_m[3 * idx_op5_ghalo + 1] = 0.22f; rgb_m[3 * idx_op5_ghalo + 2] = 0.11f;
+                st.process(rgb_m.data(), bgb.data(), bdx, bdy, 2, lvls, 3, opt_mov);
+                if (rgb_m[3 * idx_op4_a + 0] != 0.93f || rgb_m[3 * idx_op4_a + 1] != 0.17f || rgb_m[3 * idx_op4_a + 2] != 0.81f ||
+                    rgb_m[3 * idx_op5_ghalo + 0] != 0.77f || rgb_m[3 * idx_op5_ghalo + 1] != 0.22f || rgb_m[3 * idx_op5_ghalo + 2] != 0.11f ||
+                    st.prev_history_len(idx_op4_a) != 1.f || st.prev_history_len(idx_op5_ghalo) != 1.f) {
+                    std::fprintf(stderr, "SVGF ball_temporal moving fallback failed (combo=%d lvls=%d)\n", combo, lvls);
+                    return 1;
+                }
+            }
+        }
+
+        // (4) Empirical ~1/N stationary MC variance drop on opaque balls across 64 independent noise frames.
+        {
+            acg_svgf::FilterState st_v;
+            st_v.reset(8, 8);
+            std::vector<acg_svgf::GBufferPixel> vgb(64);
+            for (auto& g : vgb) {
+                g.ny = 1.f; g.depth = 2.4f; g.mesh_id = 104; g.demodulate = 0u; g.is_glass = 0u;
+            }
+            acg_svgf::Options vopt{false, false, 2, nullptr, 0.05f, nullptr, false, {0, 0}, nullptr, 0, true, {}};
+            for (int b = 0; b < 16; ++b) vopt.ball_temporal_cap[b] = 8;
+            Rng vrng{0x13579bdfu};
+            double raw_mse = 0.0, ema_mse = 0.0;
+            for (int f = 0; f < 64; ++f) {
+                std::vector<float> vrgb(64 * 3);
+                for (int i = 0; i < 64; ++i) {
+                    const float x = 1.0f + (vrng.next() - 0.5f);
+                    vrgb[3 * i + 0] = x; vrgb[3 * i + 1] = x; vrgb[3 * i + 2] = x;
+                    if (f >= 16) raw_mse += double(x - 1.0f) * double(x - 1.0f);
+                }
+                st_v.process(vrgb.data(), vgb.data(), bdx, bdy, 2, 2, 3, vopt);
+                if (f >= 16) {
+                    for (int i = 0; i < 64; ++i) {
+                        ema_mse += double(vrgb[3 * i] - 1.0f) * double(vrgb[3 * i] - 1.0f);
+                    }
+                }
+            }
+            const double ratio = ema_mse / raw_mse;
+            if (!(ratio > 0.03 && ratio < 0.125)) {
+                std::fprintf(stderr, "SVGF ball_temporal stationary variance ratio unexpected: %.4f (expected ~0.067)\n", ratio);
+                return 1;
+            }
+        }
+
+        // (5) Bidirectional non-ball isolation with negative history_len, adversarial static_safe + -1.f
+        //     amortized sentinel, depth/normal rejection, demodulate=1 FP16 parity, and glass_temporal=false orthogonality.
+        {
+            acg_svgf::FilterState st_iso;
+            st_iso.reset(bw, bh);
+            std::vector<acg_svgf::GBufferPixel> igb(bn);
+            for (auto& g : igb) {
+                g.ny = 1.f; g.depth = 2.5f; g.ar = 0.25f; g.ag = 0.50f; g.ab = 0.25f;
+                g.mesh_id = 0; g.demodulate = 1u; g.is_glass = 0u;
+            }
+            const size_t p_iso = static_cast<size_t>(6) * bw + 6;
+            const size_t p_amort = static_cast<size_t>(6) * bw + 13;
+            acg_svgf::Options iopt{true, true, 3, nullptr, 0.05f, nullptr, false, {0, 0}, nullptr, 0, true, {}};
+            for (int b = 0; b < 16; ++b) iopt.ball_temporal_cap[b] = 8;
+
+            // Frames 0..2: Felt at 1.0 builds positive history.
+            for (int f = 0; f < 3; ++f) {
+                std::vector<float> irgb(bn * 3, 1.0f);
+                st_iso.process(irgb.data(), igb.data(), bdx, bdy, 2, 2, 3, iopt);
+            }
+            // Frame 3: Opaque ball 104 arrives on p_iso & p_amort at 0.10 -> must NOT read Felt history.
+            for (size_t p : {p_iso, p_amort}) {
+                igb[p].mesh_id = 104; igb[p].demodulate = 0u; igb[p].is_glass = 0u;
+                igb[p].ar = igb[p].ag = igb[p].ab = 1.f;
+            }
+            std::vector<float> irgb3(bn * 3, 1.0f);
+            irgb3[3 * p_iso + 0] = irgb3[3 * p_iso + 1] = irgb3[3 * p_iso + 2] = 0.10f;
+            irgb3[3 * p_amort + 0] = irgb3[3 * p_amort + 1] = irgb3[3 * p_amort + 2] = 0.10f;
+            st_iso.process(irgb3.data(), igb.data(), bdx, bdy, 2, 2, 3, iopt);
+            if (irgb3[3 * p_iso] != 0.10f || st_iso.prev_history_len(p_iso) != 1.f ||
+                !(st_iso.prev_history()[p_iso].history_len < 0.f)) {
+                std::fprintf(stderr, "SVGF opaque ball contaminated by prior Felt: out=%.5f raw_len=%.1f\n",
+                             irgb3[3 * p_iso], st_iso.prev_history()[p_iso].history_len);
+                return 1;
+            }
+            // Frame 4: Opaque ball leaves both pixels -> returning Felt + adversarial static_safe + -1.f sentinel
+            // must NEVER read negative ball history!
+            for (size_t p : {p_iso, p_amort}) {
+                igb[p].mesh_id = 0; igb[p].demodulate = 1u; igb[p].is_glass = 0u;
+                igb[p].ar = 0.25f; igb[p].ag = 0.50f; igb[p].ab = 0.25f;
+            }
+            std::vector<std::uint8_t> smask(bn, 0u);
+            smask[p_amort] = 1u;
+            acg_svgf::Options iopt_s = iopt;
+            iopt_s.static_safe = smask.data();
+            std::vector<float> irgb4(bn * 3, 0.80f);
+            irgb4[3 * p_amort + 0] = -1.f; irgb4[3 * p_amort + 1] = 0.f; irgb4[3 * p_amort + 2] = 0.f;
+            st_iso.process(irgb4.data(), igb.data(), bdx, bdy, 2, 0, 3, iopt_s);
+            const float felt_hist_r = st_iso.prev_history()[p_iso].r * igb[p_iso].ar;
+            if (std::fabs(felt_hist_r - 0.80f) > 1.e-4f ||
+                st_iso.prev_history_len(p_iso) != 1.f ||
+                !(st_iso.prev_history()[p_iso].history_len > 0.f) ||
+                st_iso.prev_history_len(p_amort) != 1.f ||
+                !std::isfinite(irgb4[3 * p_amort]) || irgb4[3 * p_amort] < 0.f) {
+                std::fprintf(stderr, "SVGF Felt contaminated by prior opaque ball negative history: hist=%.5f len=(%.1f,%.1f)\n",
+                             felt_hist_r, st_iso.prev_history()[p_iso].history_len, st_iso.prev_history()[p_amort].history_len);
+                return 1;
+            }
+            // Depth jump & normal flip on stationary opaque ball must reject stale history cleanly.
+            igb[p_iso].mesh_id = 104; igb[p_iso].demodulate = 0u; igb[p_iso].is_glass = 0u;
+            igb[p_iso].depth = 2.4f; igb[p_iso].nx = 0.f; igb[p_iso].ny = 1.f; igb[p_iso].nz = 0.f;
+            std::vector<float> irgb5(bn * 3, 0.20f);
+            st_iso.process(irgb5.data(), igb.data(), bdx, bdy, 2, 2, 3, iopt);
+            igb[p_iso].depth = 2.6f; // +0.2m jump > z_tol
+            std::vector<float> irgb6(bn * 3, 0.90f);
+            st_iso.process(irgb6.data(), igb.data(), bdx, bdy, 2, 2, 3, iopt);
+            if (irgb6[3 * p_iso] != 0.90f || st_iso.prev_history_len(p_iso) != 1.f) {
+                std::fprintf(stderr, "SVGF opaque ball depth-jump failed to reset history: out=%.5f len=%.1f\n",
+                             irgb6[3 * p_iso], st_iso.prev_history_len(p_iso));
+                return 1;
+            }
+            igb[p_iso].nx = 0.70710678f; igb[p_iso].ny = 0.70710678f; // ndot = 0.707 < 0.90
+            std::vector<float> irgb7(bn * 3, 0.45f);
+            st_iso.process(irgb7.data(), igb.data(), bdx, bdy, 2, 2, 3, iopt);
+            if (irgb7[3 * p_iso] != 0.45f || st_iso.prev_history_len(p_iso) != 1.f) {
+                std::fprintf(stderr, "SVGF opaque ball normal-flip failed to reset history: out=%.5f len=%.1f\n",
+                             irgb7[3 * p_iso], st_iso.prev_history_len(p_iso));
+                return 1;
+            }
+            // Orthogonal glass_temporal=false + ball_temporal=true: glass pixel writes positive history_len=1.f
+            // and never reads negative history, while opaque ball accumulates independently.
+            igb[p_amort].mesh_id = 106; igb[p_amort].demodulate = 0u; igb[p_amort].is_glass = 1u;
+            std::vector<float> irgb8(bn * 3, 0.55f);
+            st_iso.process(irgb8.data(), igb.data(), bdx, bdy, 2, 2, 3, iopt);
+            if (!(st_iso.prev_history()[p_amort].history_len > 0.f) ||
+                st_iso.prev_history_len(p_iso) != 2.f) {
+                std::fprintf(stderr, "SVGF ball_temporal/glass_temporal orthogonality failed: gl_len=%.1f op_len=%.1f\n",
+                             st_iso.prev_history()[p_amort].history_len, st_iso.prev_history_len(p_iso));
+                return 1;
+            }
+        }
+        // (6) Synergy with W3-A incremental G-buffer dirty rects + in-place history + process_to_rgb8:
+        //     0-byte exact parity between incremental dirty-rect updates and full-refresh across moving/stationary
+        //     opaque balls, plus safe mid-sequence ball_temporal toggle.
+        {
+            const int sw = 23, sh = 17;
+            const size_t sn = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+            std::vector<acg_svgf::GBufferPixel> sgb_base(sn);
+            for (size_t i = 0; i < sn; ++i) {
+                sgb_base[i].nx = 0.f; sgb_base[i].ny = 1.f; sgb_base[i].nz = 0.f;
+                sgb_base[i].depth = 2.5f; sgb_base[i].ar = 0.12f; sgb_base[i].ag = 0.34f; sgb_base[i].ab = 0.16f;
+                sgb_base[i].mesh_id = 0; sgb_base[i].demodulate = 1u; sgb_base[i].is_glass = 0u;
+            }
+            acg_svgf::FilterState st_full, st_inc;
+            st_full.reset(sw, sh);
+            st_inc.reset(sw, sh);
+            acg_svgf::BallStampRect prev_r[2] = {{3, 5, 4, 6}, {12, 14, 7, 9}};
+            Rng srng{0x2468ace1u};
+            for (int f = 0; f < 6; ++f) {
+                std::vector<acg_svgf::GBufferPixel> sgb = sgb_base;
+                const int bx0 = 3 + (f >= 3 ? (f - 2) : 0);
+                const acg_svgf::BallStampRect curr_r[2] = {{bx0, bx0 + 2, 4, 6}, {12, 14, 7, 9}};
+                for (int y = curr_r[0].y0; y <= curr_r[0].y1; ++y)
+                    for (int x = curr_r[0].x0; x <= curr_r[0].x1; ++x) {
+                        auto& g = sgb[static_cast<size_t>(y) * sw + x];
+                        g.depth = 2.38f; g.ar = g.ag = g.ab = 1.f; g.mesh_id = 104; g.demodulate = 0u;
+                    }
+                for (int y = curr_r[1].y0; y <= curr_r[1].y1; ++y)
+                    for (int x = curr_r[1].x0; x <= curr_r[1].x1; ++x) {
+                        auto& g = sgb[static_cast<size_t>(y) * sw + x];
+                        g.depth = 2.38f; g.ar = g.ag = g.ab = 1.f; g.mesh_id = 105; g.demodulate = 0u;
+                    }
+                acg_svgf::BallStampRect dirty[4] = {prev_r[0], prev_r[1], curr_r[0], curr_r[1]};
+                const bool bt_on = (f != 4); // toggle OFF on f=4 and back ON on f=5
+                acg_svgf::Options o_full{true, true, 3, nullptr, 0.05f, nullptr, true, {8, 8}, nullptr, 0, bt_on, {}};
+                for (int b = 0; b < 16; ++b) o_full.ball_temporal_cap[b] = 8;
+                if (f >= 3) o_full.ball_temporal_cap[4] = 1;
+                acg_svgf::Options o_inc = o_full;
+                o_inc.gbuf_dirty_rects = dirty;
+                o_inc.gbuf_dirty_count = 4;
+                std::vector<float> lin0(sn * 3), lin1(sn * 3);
+                for (size_t i = 0; i < sn * 3; ++i) lin0[i] = 0.05f + 1.5f * srng.next();
+                lin1 = lin0;
+                std::vector<std::uint8_t> out0(sn * 3), out1(sn * 3);
+                auto tm = [](const float* s, std::uint8_t* d, int n) noexcept {
+                    for (int k = 0; k < n; ++k) {
+                        const float v = std::max(0.f, std::min(1.f, s[k] / (1.f + s[k])));
+                        d[k] = static_cast<std::uint8_t>(std::lround(255.f * v));
+                    }
+                };
+                st_full.process_to_rgb8(lin0.data(), out0.data(), tm, sgb.data(), bdx, bdy, 2, 2, 3, o_full);
+                st_inc.process_to_rgb8(lin1.data(), out1.data(), tm, sgb.data(), bdx, bdy, 2, 2, 3, o_inc);
+                if (out0 != out1 ||
+                    std::memcmp(st_full.prev_history(), st_inc.prev_history(), sn * sizeof(acg_svgf::HistoryPixel)) != 0) {
+                    std::fprintf(stderr, "SVGF ball_temporal + incremental dirty-rect parity failed on f=%d\n", f);
+                    return 1;
+                }
+                prev_r[0] = curr_r[0];
+                prev_r[1] = curr_r[1];
+            }
+        }
+    }
+    std::puts("SVGF velocity-adaptive opaque-ball temporal accumulation passed.");
     // Wave 2D: CUDA H100 8x4 tile launch_map.h, CudaFrameParams layout, FP16 helper, and GPU-SVGF math parity.
     {
         // (1) acg_tile_pixel bijective coverage + exact 8x4 warp tile layout + felt-cell containment.

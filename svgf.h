@@ -307,6 +307,8 @@ struct Options {
     int glass_temporal_cap[2] = {0, 0}; // per-slot cap: [0]=slot 6 (clear), [1]=slot 9 (amber)
     const BallStampRect* gbuf_dirty_rects = nullptr;
     int gbuf_dirty_count = 0;
+    bool ball_temporal = false;
+    int ball_temporal_cap[16] = {};     // per-slot cap (0..15) for opaque balls (mid=100+slot, !is_glass)
 };
 
 // Compute per-glass-ball temporal accumulation caps for slots 6 (clear) and 9 (amber).
@@ -361,6 +363,57 @@ inline void compute_glass_temporal_caps(
     }
 }
 
+// Compute per-opaque-ball temporal accumulation caps for slots 0..15.
+// `curr_c[16][3]` and `prev_c[16][3]` hold world-space ball centers in meters.
+// An opaque ball accumulates up to `max_cap` frames only if `has_prev`, its own motion satisfies
+// u / footprint <= v_px_thresh, and (when `r_infl > 0`) no other moving ball passes within `r_infl`
+// meters along its swept segment [prev_c[j], curr_c[j]]; otherwise its cap is 1 (exact current frame).
+inline void compute_ball_temporal_caps(
+    int out_cap[16], const float curr_c[16][3], const float prev_c[16][3],
+    bool has_prev, float footprint, int max_cap = 8,
+    float v_px_thresh = 0.015f, float r_infl = 2.5f * 0.028575f) {
+    for (int s = 0; s < 16; ++s) out_cap[s] = 1;
+    if (!has_prev || max_cap <= 1 || !(footprint > 0.f) || !(v_px_thresh >= 0.f) || !(r_infl >= 0.f)) return;
+    const float u_thresh = v_px_thresh * footprint;
+    const float u2_thresh = u_thresh * u_thresh;
+    const float r_infl2 = r_infl * r_infl;
+    float move2[16];
+    for (int b = 0; b < 16; ++b) {
+        const float dx = curr_c[b][0] - prev_c[b][0];
+        const float dy = curr_c[b][1] - prev_c[b][1];
+        const float dz = curr_c[b][2] - prev_c[b][2];
+        move2[b] = dx * dx + dy * dy + dz * dz;
+    }
+    for (int s = 0; s < 16; ++s) {
+        if (!(move2[s] <= u2_thresh)) continue;
+        bool blocked = false;
+        if (r_infl > 0.f) {
+            const float gx = curr_c[s][0], gy = curr_c[s][1], gz = curr_c[s][2];
+            for (int j = 0; j < 16; ++j) {
+                if (j == s) continue;
+                if (move2[j] <= u2_thresh) continue;
+                const float ax = prev_c[j][0], ay = prev_c[j][1], az = prev_c[j][2];
+                const float vx = curr_c[j][0] - ax, vy = curr_c[j][1] - ay, vz = curr_c[j][2] - az;
+                const float vv = move2[j];
+                float t = 0.f;
+                if (vv > 0.f) {
+                    t = ((gx - ax) * vx + (gy - ay) * vy + (gz - az) * vz) / vv;
+                    if (t < 0.f) t = 0.f;
+                    else if (t > 1.f) t = 1.f;
+                }
+                const float ex = gx - (ax + t * vx);
+                const float ey = gy - (ay + t * vy);
+                const float ez = gz - (az + t * vz);
+                if (!(ex * ex + ey * ey + ez * ez > r_infl2)) {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        if (!blocked) out_cap[s] = max_cap;
+    }
+}
+
 struct Stats {
     double accept_rate = 0.0;
     double clamp_rate = 0.0;
@@ -372,7 +425,11 @@ struct Stats {
 };
 
 inline float luma(float r, float g, float b) {
+#if !defined(ACG_SVGF_NEON) && defined(__FMA__)
+    return std::fmaf(b, 0.0722f, std::fmaf(g, 0.7152f, r * 0.2126f));
+#else
     return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+#endif
 }
 
 inline float luma_neon_order(float r, float g, float b) {
@@ -675,6 +732,7 @@ public:
         full_refresh_countdown_ = 2;
         prev_dirty_count_ = 0;
         albedo16_valid_ = false;
+        prev_ball_temporal_ = false;
         total_ball_px_ = 0;
         bad_norm_px_ = 0;
         mesh_has_ref_ = 0u;
@@ -812,6 +870,9 @@ private:
         const int glass_cap0 = std::max(1, opts.glass_temporal_cap[0]);
         const int glass_cap1 = std::max(1, opts.glass_temporal_cap[1]);
         const int glass_halo_cap = std::min(glass_cap0, glass_cap1);
+        const bool ball_temporal = opts.ball_temporal;
+        int ball_cap[16];
+        for (int b = 0; b < 16; ++b) ball_cap[b] = std::max(1, opts.ball_temporal_cap[b]);
 
 #ifdef ACG_SVGF_HAS_FP16
         if constexpr (UseFp16) {
@@ -918,7 +979,8 @@ private:
             }
         }
 
-        bool full_refresh = (!valid_dirty_arg || !has_prev_ || full_refresh_countdown_ > 0);
+        bool full_refresh = (!valid_dirty_arg || !has_prev_ || full_refresh_countdown_ > 0 ||
+                             ball_temporal != prev_ball_temporal_);
         if constexpr (UseFp16) {
             if (!albedo16_valid_) full_refresh = true;
         } else {
@@ -1224,7 +1286,7 @@ private:
                             }
                             grad_z_[i] = gz;
                             std::uint8_t flg = static_cast<std::uint8_t>(flags_[i] & ~8u);
-                            if (inner_y && x > 0 && x + 1 < w && mid >= 0 && !(flg & 2u)) {
+                            if (inner_y && x > 0 && x + 1 < w && mid >= 0 && !(flg & 2u) && !(ball_temporal && mid >= 100)) {
                                 const std::int16_t* const r0 = mids_all + i - w;
                                 const std::int16_t* const r1 = mids_all + i;
                                 const std::int16_t* const r2 = mids_all + i + w;
@@ -1961,6 +2023,8 @@ private:
 #endif
                     const std::uint8_t flg = flgs_r[i];
                     const bool is_glass = (flg & 2u) != 0u;
+                    const bool is_ball_bypass = ball_temporal && (mid >= 100) && !is_glass;
+                    const bool is_bypass = is_glass || is_ball_bypass;
                     const bool is_flat = (mid >= 0 && mid < 32 && (((flat_mask >> mid) & 1u) != 0u));
 
                     float gz;
@@ -1984,8 +2048,8 @@ private:
 
                     bool uniform_3x3 = false;
                     if (!do_full) {
-                        uniform_3x3 = (flg & 8u) != 0u;
-                    } else if (inner_y && x > 0 && x + 1 < w && mid >= 0 && !is_glass) {
+                        uniform_3x3 = !is_bypass && ((flg & 8u) != 0u);
+                    } else if (inner_y && x > 0 && x + 1 < w && mid >= 0 && !is_bypass) {
                         const std::int16_t* const r0 = mids_all + i - w;
                         const std::int16_t* const r1 = mids_all + i;
                         const std::int16_t* const r2 = mids_all + i + w;
@@ -2004,7 +2068,7 @@ private:
 
                     bool valid_hist = false;
                     float pr = 0.f, pg = 0.f, pb = 0.f, pm1 = 0.f, pm2 = 0.f, plen = 0.f;
-                    if (has_prev_ && mid >= 0 && !is_glass) {
+                    if (has_prev_ && mid >= 0 && !is_bypass) {
                         if (mid < 100) {
                             // Static geometry: zero screen-space motion (exact integer pixel lookup).
                             if (!do_full && !(flg & 0x40u)) {
@@ -2086,6 +2150,8 @@ private:
                         if (mid == 106) gcap = glass_cap0;
                         else if (mid == 109) gcap = glass_cap1;
                         else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
+                        else if (ball_temporal && mid >= 100 && mid < 116)
+                            gcap = std::min(ball_cap[mid - 100], glass_halo_cap);
                         bool glass_ok = false;
                         if (has_prev_ && gcap > 1 && mid >= 0 && prev_mids[i] == mid) {
                             const HistoryPixel& hp = read_prev_hist(i);
@@ -2115,6 +2181,42 @@ private:
                             }
                         }
                         if (!glass_ok) {
+                            out.r = cr; out.g = cg; out.b = cb;
+                            out.m1 = clum; out.m2 = clum * clum;
+                            out.history_len = -1.f;
+                        }
+                    } else if (ball_temporal && is_ball_bypass) {
+                        const int slot = mid - 100;
+                        const int bcap = (slot >= 0 && slot < 16) ? ball_cap[slot] : 1;
+                        bool ball_ok = false;
+                        if (has_prev_ && bcap > 1 && prev_mids[i] == mid) {
+                            const HistoryPixel& hp = read_prev_hist(i);
+                            // Negative history_len tags ball-bypass history so non-ball SVGF never reads it
+                            // and opaque balls never read spatially filtered SVGF history.
+                            if (hp.history_len < 0.f) {
+                                const AtrousGeom& pgeom = prev_geoms[i];
+                                const AtrousGeom& cur_g = geoms_all[i];
+                                const float z_tol = std::max(0.025f, 3.0f * gz);
+                                if (std::fabs(pgeom.depth - cur_g.depth) <= z_tol) {
+                                    const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
+                                    if (ndot >= 0.90f) {
+                                        const float prev_n = std::max(1.f, -hp.history_len);
+                                        const float new_n = std::min(prev_n + 1.f, static_cast<float>(bcap));
+                                        const float alpha = 1.f / new_n;
+                                        out.r = (1.f - alpha) * hp.r + alpha * cr;
+                                        out.g = (1.f - alpha) * hp.g + alpha * cg;
+                                        out.b = (1.f - alpha) * hp.b + alpha * cb;
+                                        const float olum = luma(out.r, out.g, out.b);
+                                        out.m1 = olum;
+                                        out.m2 = olum * olum;
+                                        out.history_len = -new_n;
+                                        ++l_acc;
+                                        ball_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (!ball_ok) {
                             out.r = cr; out.g = cg; out.b = cb;
                             out.m1 = clum; out.m2 = clum * clum;
                             out.history_len = -1.f;
@@ -2276,7 +2378,7 @@ private:
                         out.m1 = clum; out.m2 = clum * clum;
                         out.history_len = 1.f;
                     }
-                    if (out.history_len < 4.f && mid >= 0 && !is_glass) {
+                    if (out.history_len < 4.f && mid >= 0 && !is_bypass) {
                         flags_[i] |= 4u;
                         ++l_sh;
                         if (x < p3_min) p3_min = x;
@@ -2496,7 +2598,7 @@ private:
                             continue;
                         }
                         const std::int16_t mid = mids_all[i];
-                        if (mid < 0 || (flg & 2u)) {
+                        if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
                             smooth_var_[i] = separable
                                 ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
                                    (4.0f * std::sqrt(std::max(0.f, src_var[i])) + 1.e-4f))
@@ -2532,36 +2634,36 @@ private:
                     if (compact_3x3) {
                         if (write_var) {
                             swapped_to_dst = run_atrous_separable_omp<1, true, false, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal);
                         } else {
                             swapped_to_dst = run_atrous_separable_omp<1, false, true, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal);
                         }
                     } else {
                         if (write_var) {
                             swapped_to_dst = run_atrous_separable_omp<2, true, false, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal);
                         } else {
                             swapped_to_dst = run_atrous_separable_omp<2, false, true, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal);
                         }
                     }
                 } else {
                     if (compact_3x3) {
                         if (write_var) {
                             run_atrous_level_omp<1, true, false, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal);
                         } else {
                             run_atrous_level_omp<1, false, true, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal);
                         }
                     } else {
                         if (write_var) {
                             run_atrous_level_omp<2, true, false, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal);
                         } else {
                             run_atrous_level_omp<2, false, true, UseFp16>(
-                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal);
+                                src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal);
                         }
                     }
                 }
@@ -2587,7 +2689,8 @@ private:
                     const size_t row_off = static_cast<size_t>(y) * w;
                     for (int x = 0; x < w; ++x) {
                         const size_t i = row_off + static_cast<size_t>(x);
-                        if (glass_temporal && (flags_[i] & 2u)) {
+                        const std::uint8_t flg = flags_[i];
+                        if ((glass_temporal && (flg & 2u)) || (ball_temporal && mesh_id_[i] >= 100 && !(flg & 2u))) {
                             const HistoryPixel& nh = hist_out_all[i];
                             const GBufferPixel& g = gbuf[i];
                             if (g.demodulate) {
@@ -2649,6 +2752,7 @@ private:
             prev_dirty_count_ = 0;
             full_refresh_countdown_ = 1;
         }
+        prev_ball_temporal_ = ball_temporal;
         return stats;
     }
 
@@ -2660,7 +2764,8 @@ private:
                               RemodSink sink, const GBufferPixel* gbuf,
                               const std::uint8_t* static_safe,
                               HistoryPixel* nhist,
-                              bool glass_temporal = false) {
+                              bool glass_temporal = false,
+                              bool ball_temporal = false) {
         static_assert(Radius == 1 || Radius == 2);
         constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
                                  Radius == 1 ? 0.25f : 1.f / 4.f,
@@ -2709,7 +2814,8 @@ private:
                 pack_col_scalar(&dst_col[idx], dr, dg, db, luma(dr, dg, db));
             }
             if (write_history) {
-                if (glass_temporal && (flgs[idx] & 2u)) {
+                if ((glass_temporal && (flgs[idx] & 2u)) ||
+                    (ball_temporal && mids[idx] >= 100 && !(flgs[idx] & 2u))) {
                     // Keep exact FP32 temporal EMA written in Pass 2 without FP16 round-trip.
                 } else if (!static_safe || !static_safe[idx] || mids[idx] < 0 || mids[idx] >= 100 || (flgs[idx] & 2u)) {
                     nhist[idx].r = dr; nhist[idx].g = dg; nhist[idx].b = db;
@@ -2727,9 +2833,10 @@ private:
                 const size_t i = row_i + x;
                 const std::int16_t mid = mids[i];
                 const std::uint8_t flg = flgs[i];
-                if (mid < 0 || (flg & 2u)) {
+                if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
                     if constexpr (FuseRemod) {
-                        if (glass_temporal && (flg & 2u)) {
+                        if ((glass_temporal && (flg & 2u)) ||
+                            (ball_temporal && mid >= 100 && !(flg & 2u))) {
                             const HistoryPixel& nh = nhist[i];
                             const GBufferPixel& gb = gbuf[i];
                             if (gb.demodulate) {
@@ -3085,7 +3192,8 @@ private:
                                   RemodSink sink, const GBufferPixel* gbuf,
                                   const std::uint8_t* static_safe,
                                   HistoryPixel* nhist,
-                                  bool glass_temporal = false) {
+                                  bool glass_temporal = false,
+                                  bool ball_temporal = false) {
         static_assert(Radius == 1 || Radius == 2);
         using ColT = WorkingColor<UseFp16>;
         constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
@@ -3140,7 +3248,7 @@ private:
                 const size_t i = row_i + x;
                 const std::int16_t mid = mids[i];
                 const std::uint8_t flg = flgs[i];
-                if (mid < 0 || (flg & 2u)) {
+                if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
                     out_col[x] = src_col[i];
                     if constexpr (WriteVar) out_var[x] = src_var[i];
                     continue;
@@ -3352,7 +3460,8 @@ private:
                     pack_col_scalar(&final_dst_col[idx], dr, dg, db, luma(dr, dg, db));
                 }
                 if (write_history) {
-                    if (glass_temporal && (flgs[idx] & 2u)) {
+                    if ((glass_temporal && (flgs[idx] & 2u)) ||
+                        (ball_temporal && mids[idx] >= 100 && !(flgs[idx] & 2u))) {
                         // Keep exact FP32 temporal EMA written in Pass 2 without FP16 round-trip.
                     } else if (!static_safe || !static_safe[idx] || mids[idx] < 0 || mids[idx] >= 100 || (flgs[idx] & 2u)) {
                         nhist[idx].r = dr; nhist[idx].g = dg; nhist[idx].b = db;
@@ -3373,9 +3482,10 @@ private:
                 const size_t i = row_i + x;
                 const std::int16_t mid = mids[i];
                 const std::uint8_t flg = flgs[i];
-                if (mid < 0 || (flg & 2u)) {
+                if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
                     if constexpr (FuseRemod) {
-                        if (glass_temporal && (flg & 2u)) {
+                        if ((glass_temporal && (flg & 2u)) ||
+                            (ball_temporal && mid >= 100 && !(flg & 2u))) {
                             const HistoryPixel& nh = nhist[i];
                             const GBufferPixel& gb = gbuf[i];
                             if (gb.demodulate) {
@@ -3678,6 +3788,7 @@ private:
     int w_ = 0, h_ = 0;
     bool has_prev_ = false;
     bool albedo16_valid_ = false;
+    bool prev_ball_temporal_ = false;
     int full_refresh_countdown_ = 2;
     BallStampRect prev_dirty_rects_[64]{};
     int prev_dirty_count_ = 0;
