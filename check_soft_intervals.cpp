@@ -1286,6 +1286,70 @@ int main() {
             }
         }
     }
+    {
+        // Verify sibling-box overlap detection and adaptive BVH refit/rebuild.
+        float grid_a[32], grid_b[32];
+        for(int i=0;i<16;++i) {
+            const float x=-0.9f+0.12f*i, z=(i&1)?0.25f:-0.25f;
+            grid_a[2*i]=x; grid_a[2*i+1]=z;
+            // Interleave left and right halves to force severe sibling overlap under refit.
+            const int swapped=((i&1)?(i+8):(i))%16;
+            grid_b[2*i]=-0.9f+0.12f*swapped; grid_b[2*i+1]=(i&1)?-0.25f:0.25f;
+        }
+        Balls balls_a{}, balls_b{};
+        place_balls(balls_a,0,grid_a);
+        place_balls(balls_b,0,grid_b);
+        BallBVH tree_refit{}, tree_auto{}, tree_fresh{};
+        build_ball_bvh(tree_refit,balls_a);
+        build_ball_bvh(tree_auto,balls_a);
+        build_ball_bvh(tree_fresh,balls_b);
+        const BallBVHQuality qa=bvh_sibling_overlap(tree_refit);
+        if(!(qa.root_sa>0.f && qa.overlap_ratio>=0.f && qa.overlap_ratio<0.05f)) {
+            std::fputs("Well-separated ball BVH reported unexpected sibling overlap.\n",stderr);
+            return 1;
+        }
+        // Small jitter below threshold must keep refit topology without rebuilding.
+        float jitter[32];
+        for(int i=0;i<32;++i) jitter[i]=grid_a[i]+(i%2==0?0.005f:-0.003f);
+        Balls balls_jitter{};
+        place_balls(balls_jitter,0,jitter);
+        float before_j=0.f, after_j=0.f;
+        if(refit_or_rebuild_ball_bvh(tree_auto,balls_jitter,0.30f,&before_j,&after_j) ||
+           before_j!=after_j || !(before_j<0.05f)) {
+            std::fputs("Adaptive BVH rebuilt unnecessarily on tiny jitter.\n",stderr);
+            return 1;
+        }
+        // Large interleave must spike overlap and trigger rebuild.
+        refit_ball_bvh(tree_refit,balls_b);
+        const BallBVHQuality q_bad=bvh_sibling_overlap(tree_refit);
+        float before_b=0.f, after_b=0.f;
+        if(!refit_or_rebuild_ball_bvh(tree_auto,balls_b,0.30f,&before_b,&after_b) ||
+           !(q_bad.overlap_ratio>0.50f) || !(before_b>0.50f) || !(after_b<0.10f)) {
+            std::fputs("Adaptive BVH failed to detect severe sibling overlap and rebuild.\n",stderr);
+            return 1;
+        }
+        // Exact ray equivalence across scan, rebuild, refit, and auto trees.
+        Balls scan_b=balls_b, rebuild_b=balls_b, refit_b=balls_b, auto_b=balls_b;
+        rebuild_b.tree=&tree_fresh; refit_b.tree=&tree_refit; auto_b.tree=&tree_auto;
+        Rng rng={0x12345678u};
+        for(int k=0;k<256;++k) {
+            const Ray r={{-1.1f+2.2f*rng.next(),0.5f+0.8f*rng.next(),-0.6f+1.2f*rng.next()},
+                         unit({-0.5f+rng.next(),-0.2f-0.8f*rng.next(),-0.5f+rng.next()})};
+            Hit h0,h1,h2,h3;
+            const bool b0=intersect(r,scan_b,2,eps,far_t,h0);
+            const bool b1=intersect(r,rebuild_b,2,eps,far_t,h1);
+            const bool b2=intersect(r,refit_b,2,eps,far_t,h2);
+            const bool b3=intersect(r,auto_b,2,eps,far_t,h3);
+            if(b0!=b1 || b0!=b2 || b0!=b3 ||
+               (b0 && (h0.id!=h1.id || h0.id!=h2.id || h0.id!=h3.id ||
+                       h0.mat!=h1.mat || h0.mat!=h2.mat || h0.mat!=h3.mat ||
+                       h0.t!=h1.t || h0.t!=h2.t || h0.t!=h3.t))) {
+                std::fputs("Adaptive BVH diverged from scan/rebuild/refit intersection.\n",stderr);
+                return 1;
+            }
+        }
+    }
+    std::puts("Adaptive sibling-overlap BVH rebuild passed.");
     std::puts("Felt pyramid support and linear lighting split passed.");
     std::puts("Open mouths, slate shelf, recessed liner and timber bevels passed.");
     std::puts("Overhead slate endpoints and ball priority passed.");

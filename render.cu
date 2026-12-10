@@ -659,6 +659,15 @@ int integer(const char* text, int low, int high, const char* name) {
     return v;
 }
 
+float nonnegative_float(const char* text, const char* name) {
+    char* end = nullptr;
+    errno = 0;
+    const float v = std::strtof(text, &end);
+    if (errno == ERANGE || end == text || *end != '\0' || !std::isfinite(v) || v < 0.f)
+        throw std::invalid_argument(std::string("invalid ") + name + ": " + text);
+    return v;
+}
+
 float scene_time(const char* text) {
     char* end = nullptr;
     errno = 0;
@@ -823,9 +832,16 @@ int main(int argc, char** argv) try {
 #endif
     const char* query=std::getenv("ACG_BVH");
     const bool refit=query && std::strcmp(query,"refit")==0;
-    const bool use_tree=refit || (query && std::strcmp(query,"rebuild")==0);
+    const bool auto_bvh=query && std::strcmp(query,"auto")==0;
+    const bool use_tree=refit || auto_bvh || (query && std::strcmp(query,"rebuild")==0);
     if(query && !use_tree && std::strcmp(query,"scan")!=0)
-        throw std::runtime_error("ACG_BVH must be scan, rebuild or refit");
+        throw std::runtime_error("ACG_BVH must be scan, rebuild, refit or auto");
+    float bvh_overlap_threshold=0.30f;
+    if(const char* thresh=std::getenv("ACG_BVH_OVERLAP_THRESHOLD")) {
+        if(!auto_bvh)
+            throw std::runtime_error("ACG_BVH_OVERLAP_THRESHOLD requires ACG_BVH=auto");
+        bvh_overlap_threshold=nonnegative_float(thresh,"bvh overlap threshold");
+    }
     BallBVH trees[64];
     const std::uint64_t count64 = static_cast<std::uint64_t>(w) * h;
     if (count64 > std::numeric_limits<size_t>::max() / sizeof(RGB8) ||
@@ -887,6 +903,9 @@ int main(int argc, char** argv) try {
 #ifdef ACG_PACKED_ROOM
     acg_scene_detail::PackedBalls packed_balls[64];
 #endif
+    double bvh_decide_ms=0.0;
+    float bvh_overlap_before=0.f,bvh_overlap_after=0.f;
+    unsigned bvh_rebuilds=0;
     for(unsigned i=0;i<poses;++i) {
         auto& state=prepared[i];
         place_balls(state,time,balls+32*i);
@@ -899,12 +918,26 @@ int main(int argc, char** argv) try {
 #endif
             continue;
         }
-        if((i || frame) && refit) {
+        if((i || frame) && (refit || auto_bvh)) {
             // A sequence has one pose. Refit its existing tree in place.
             // Shutter poses share topology, but refit overwrites every bound.
             if(i) std::copy_n(trees[i-1].tag,BallBVH::node_count,trees[i].tag);
-            refit_ball_bvh(trees[i],state);
-        } else build_ball_bvh(trees[i],state);
+            if(auto_bvh) {
+                refit_ball_bvh(trees[i],state);
+                const auto decide_start=Clock::now();
+                const float overlap=acg_scene_detail::bvh_sibling_overlap(trees[i]).overlap_ratio;
+                const bool need_rebuild=!(overlap<=bvh_overlap_threshold);
+                bvh_decide_ms+=elapsed_ms(decide_start);
+                bvh_overlap_before=overlap;
+                if(need_rebuild) {
+                    build_ball_bvh(trees[i],state);
+                    ++bvh_rebuilds;
+                }
+            } else refit_ball_bvh(trees[i],state);
+        } else {
+            build_ball_bvh(trees[i],state);
+            if(auto_bvh) ++bvh_rebuilds;
+        }
         state.tree=trees+i;
     }
     FeltPreviewBounds preview_bounds{};
@@ -913,7 +946,16 @@ int main(int argc, char** argv) try {
                                                filter_preview>=4?4:(filter_preview==3?2:1),
                                                sampling.felt_preview_feather);
     const double prepare_ms=elapsed_ms(total_start);
-    std::cerr << "balls=" << (query?query:"scan") << " prepare_ms=" << prepare_ms << '\n';
+    std::cerr << "balls=" << (query?query:"scan") << " prepare_ms=" << prepare_ms;
+    if(auto_bvh) {
+        bvh_overlap_after=acg_scene_detail::bvh_sibling_overlap(trees[poses-1]).overlap_ratio;
+        if(!frame && poses==1) bvh_overlap_before=bvh_overlap_after;
+        std::cerr << " bvh_decide_ms=" << bvh_decide_ms
+                  << " bvh_overlap_before=" << bvh_overlap_before
+                  << " bvh_overlap_after=" << bvh_overlap_after
+                  << " bvh_rebuilds=" << bvh_rebuilds;
+    }
+    std::cerr << '\n';
     const auto cache_start=Clock::now();
     if(const char* setting=std::getenv("ACG_INTERPOLATE"); setting && poses==1) {
         using namespace acg_scene_detail;

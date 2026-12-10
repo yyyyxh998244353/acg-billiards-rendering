@@ -163,7 +163,7 @@ ffmpeg -v error -xerror -nostdin -i outputs/break-hevc444-encode.mp4 \
 
 - [`physics.py`](physics.py)：可重复的开球模拟，输出各帧的球心坐标。
 - [`scene.h`](scene.h)：球桌、球袋、球体、程序材质、相机和路径积分。渲染器根据球的位置估算纹理转动，并计算镜面反射和阴影。
-- [`render.cu`](render.cu) 和 [`ball_bvh.h`](ball_bvh.h)：CPU/CUDA 渲染入口，球体相交加速，以及输出计时。可用 `ACG_BVH=scan|rebuild|refit` 对比线扫、逐帧建树和仅更新包围盒。
+- [`render.cu`](render.cu) 和 [`ball_bvh.h`](ball_bvh.h)：CPU/CUDA 渲染入口，球体相交加速，以及输出计时。可用 `ACG_BVH=scan|rebuild|refit|auto` 对比线扫、逐帧建树、仅更新包围盒与基于兄弟包围盒重叠度的自适应重建（`ACG_BVH_OVERLAP_THRESHOLD` 默认 `0.30`）。
 - [`check_soft_intervals.cpp`](check_soft_intervals.cpp)：几何和光照回归，覆盖袋口、木轨接缝、遮挡和软阴影积分。
 
 ## 实测结果

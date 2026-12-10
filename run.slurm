@@ -58,7 +58,7 @@ names=(point materials area)
 for stage in 0 1 2; do
     for snapshot in before after; do
         stem="stage${stage}_${names[$stage]}_${snapshot}"
-        cmd=(env -u ACG_PRIMARY_SOBOL -u ACG_FELT_PREVIEW_FILTER -u ACG_RAIL_SPP -u ACG_FAR_RAIL_SPP -u ACG_FAR_RAIL_FILTER
+        cmd=(env -u ACG_PRIMARY_SOBOL -u ACG_FELT_PREVIEW_FILTER -u ACG_RAIL_SPP -u ACG_FAR_RAIL_SPP -u ACG_FAR_RAIL_FILTER -u ACG_BVH_OVERLAP_THRESHOLD
              ./render "$stage" "$width" "$height" "$spp" "$stem.ppm" "$time" "$snapshot.txt")
         printf 'render:'; printf ' %q' "${cmd[@]}"; printf '\n'
         "${cmd[@]}" > "$stem.csv"

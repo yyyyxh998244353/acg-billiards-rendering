@@ -106,6 +106,62 @@ inline void refit_ball_bvh(BallBVH &tree,const Balls &balls) {
     }
 }
 
+struct BallBVHQuality {
+    float sibling_overlap_sa=0.f;
+    float root_sa=0.f;
+    float overlap_ratio=0.f; // Expected extra sibling-box overlap tests per root hit under SAH.
+};
+
+namespace ball_bvh_detail {
+inline float surface_area(Box b) {
+    const Vec d=b.b-b.a;
+    if(!(d.x>0.f && d.y>0.f && d.z>0.f)) return 0.f;
+    return 2.f*(d.x*d.y+d.y*d.z+d.z*d.x);
+}
+
+inline float overlap_surface_area(Box a,Box b) {
+    const float dx=lo(a.b.x,b.b.x)-hi(a.a.x,b.a.x);
+    if(!(dx>0.f)) return 0.f;
+    const float dy=lo(a.b.y,b.b.y)-hi(a.a.y,b.a.y);
+    if(!(dy>0.f)) return 0.f;
+    const float dz=lo(a.b.z,b.b.z)-hi(a.a.z,b.a.z);
+    if(!(dz>0.f)) return 0.f;
+    return 2.f*(dx*dy+dy*dz+dz*dx);
+}
+} // namespace ball_bvh_detail
+
+// Compute sibling-box overlap surface area normalized by root surface area.
+// Under SAH, P(hit node i | hit root) * P(hit L & R | hit node i) = SA(L ∩ R) / SA(root).
+inline BallBVHQuality bvh_sibling_overlap(const BallBVH &tree) {
+    using namespace ball_bvh_detail;
+    const float root_sa=surface_area(load_box(tree.box[0]));
+    float overlap=0.f;
+    for(int i=0;i<BallBVH::node_count;++i) {
+        if(tree.tag[i]>=0) continue;
+        const int left=i+1;
+        const int right=tree.tag[left]<0?-tree.tag[left]:left+1;
+        overlap+=overlap_surface_area(load_box(tree.box[left]),load_box(tree.box[right]));
+    }
+    const float ratio=root_sa>0.f?overlap/root_sa:0.f;
+    return {overlap,root_sa,ratio};
+}
+
+// Refit the existing topology, then rebuild if sibling-box overlap exceeds threshold.
+// Returns true if a full rebuild was triggered.
+inline bool refit_or_rebuild_ball_bvh(BallBVH &tree,const Balls &balls,float overlap_threshold,
+                                      float *overlap_before=nullptr,float *overlap_after=nullptr) {
+    refit_ball_bvh(tree,balls);
+    const BallBVHQuality q=bvh_sibling_overlap(tree);
+    if(overlap_before) *overlap_before=q.overlap_ratio;
+    if(!(q.overlap_ratio<=overlap_threshold)) {
+        build_ball_bvh(tree,balls);
+        if(overlap_after) *overlap_after=bvh_sibling_overlap(tree).overlap_ratio;
+        return true;
+    }
+    if(overlap_after) *overlap_after=q.overlap_ratio;
+    return false;
+}
+
 namespace ball_bvh_detail {
 template<bool NeedNormal,class Slabs>
 ACG_HD inline bool intersect(const BallBVH &tree,const Balls &balls,Ray r,int stage,float t0,Hit &h,
