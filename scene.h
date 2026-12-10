@@ -301,33 +301,98 @@ ACG_HD constexpr StaticScene make_room() {
 }
 static constexpr StaticScene host_room=make_room<1>();
 
-#if !defined(__CUDA_ARCH__)
 constexpr Box room_interior={{-3.6f,-.82f,-2.65f},{3.6f,2.55f,3.65f}};
 
-constexpr bool outside_room(Box box) {
+ACG_HD constexpr bool outside_room(Box box) {
     return box.b.x<=room_interior.a.x || box.a.x>=room_interior.b.x ||
            box.b.y<=room_interior.a.y || box.a.y>=room_interior.b.y ||
            box.b.z<=room_interior.a.z || box.a.z>=room_interior.b.z;
 }
+
+ACG_HD constexpr bool strictly_inside_room(Box box) {
+    return box.a.x>room_interior.a.x && box.b.x<room_interior.b.x &&
+           box.a.y>room_interior.a.y && box.b.y<room_interior.b.y &&
+           box.a.z>room_interior.a.z && box.b.z<room_interior.b.z;
+}
+
+// Compile-time partition of StaticScene into:
+//   1) 6 flush outer room walls/floor/ceiling (exact O(1) interior box exit),
+//   2) at most one floating Screen strictly above pocket_top,
+//   3) opaque table geometry with box.b.y <= pocket_top.
+struct RoomDecomposition {
+    bool valid=false;
+    bool has_screen=false;
+    bool has_table=false;
+    Prim screen{};
+    Box table_box{};
+    float interior_max_y=room_interior.a.y;
+    // Primitive order indices in StaticScene::p[] for exact corner tie-breaking:
+    // 0: -X wall, 1: +X wall, 2: -Y floor, 3: +Y ceiling, 4: -Z wall, 5: +Z wall.
+    int face_rank[6]={-1,-1,-1,-1,-1,-1};
+};
+
+ACG_HD constexpr RoomDecomposition analyze_room(const StaticScene& s) {
+    RoomDecomposition d{};
+    for(int i=0;i<s.size;++i) {
+        const Prim& p=s.p[i];
+        const Box b=p.box;
+        if(p.shape==Block && outside_room(b)) {
+            if(p.side!=0) return {};
+            int face=-1;
+            const bool span_x=b.a.x<=room_interior.a.x && b.b.x>=room_interior.b.x;
+            const bool span_y=b.a.y<=room_interior.a.y && b.b.y>=room_interior.b.y;
+            const bool span_z=b.a.z<=room_interior.a.z && b.b.z>=room_interior.b.z;
+            if(b.b.x==room_interior.a.x && b.a.x<b.b.x && span_y && span_z && p.mat==Wall) face=0;
+            else if(b.a.x==room_interior.b.x && b.a.x<b.b.x && span_y && span_z && p.mat==Wall) face=1;
+            else if(b.b.y==room_interior.a.y && b.a.y<b.b.y && span_x && span_z && p.mat==Floor) face=2;
+            else if(b.a.y==room_interior.b.y && b.a.y<b.b.y && span_x && span_z && p.mat==Ceiling) face=3;
+            else if(b.b.z==room_interior.a.z && b.a.z<b.b.z && span_x && span_y && p.mat==Wall) face=4;
+            else if(b.a.z==room_interior.b.z && b.a.z<b.b.z && span_x && span_y && p.mat==Wall) face=5;
+            if(face<0 || d.face_rank[face]>=0) return {};
+            d.face_rank[face]=i;
+        } else if(p.shape==Screen) {
+            if(d.has_screen || p.mat!=Grille || p.side!=2) return {};
+            if(!strictly_inside_room(b) || !(b.a.y>pocket_top)) return {};
+            d.has_screen=true;
+            d.screen=p;
+            d.interior_max_y=hi(d.interior_max_y,b.b.y);
+        } else {
+            if(!uses_box_span(p.shape) || p.side==2 || b.b.y>pocket_top || !strictly_inside_room(b))
+                return {};
+            d.table_box=d.has_table?unite(d.table_box,b):b;
+            d.has_table=true;
+            d.interior_max_y=hi(d.interior_max_y,b.b.y);
+        }
+    }
+    for(int f=0;f<6;++f) if(d.face_rank[f]<0) return {};
+    d.valid=true;
+    return d;
+}
+
+static constexpr RoomDecomposition host_room_decomp=analyze_room(host_room);
+static constexpr bool room_decomp_valid=host_room_decomp.valid;
+static constexpr bool room_has_screen=host_room_decomp.has_screen;
+static constexpr bool room_has_table=host_room_decomp.has_table;
+static constexpr float room_interior_max_y=host_room_decomp.interior_max_y;
 
 // Group surviving leaves by surface area without changing their bounds or order.
 struct OrderedTree {
     Node n[sizeof(host_room.n)/sizeof(Node)]{};
     int size=0;
 
-    static constexpr float half_area(Box box) {
+    ACG_HD static constexpr float half_area(Box box) {
         const Vec extent=box.b-box.a;
         return extent.x*extent.y+extent.x*extent.z+extent.y*extent.z;
     }
 
-    constexpr void build(const Node* leaves,int count) {
+    ACG_HD constexpr void build(const Node* leaves,int count) {
         const int entry=size++;
         if(count==1) {
             n[entry]=leaves[0];
             n[entry].escape=size;
             return;
         }
-        Box suffix[host_room.size]{};
+        Box suffix[static_scene_capacity]{};
         suffix[count-1]=leaves[count-1].box;
         for(int i=count-2;i>=0;--i)
             suffix[i]=unite(leaves[i].box,suffix[i+1]);
@@ -345,6 +410,83 @@ struct OrderedTree {
     }
 };
 
+ACG_HD constexpr OrderedTree make_table_tree(const StaticScene& src) {
+    Node leaves[static_scene_capacity]{};
+    int count=0;
+    const auto excluded=[&](int idx) {
+        const Prim& p=src.p[idx];
+        return p.shape==Screen || (p.shape==Block && outside_room(p.box));
+    };
+    for(int i=0;i<src.nodes;++i) {
+        const Node& leaf=src.n[i];
+        if(!leaf.count) continue;
+        int j=leaf.first;
+        const int end=leaf.first+leaf.count;
+        while(j<end) {
+            while(j<end && excluded(j)) ++j;
+            const int start=j;
+            while(j<end && !excluded(j)) ++j;
+            if(j>start) {
+                Box b=src.p[start].box;
+                for(int k=start+1;k<j;++k) b=unite(b,src.p[k].box);
+                leaves[count++]={b,start,j-start,0};
+            }
+        }
+    }
+    OrderedTree tree{};
+    if(count) tree.build(leaves,count);
+    return tree;
+}
+
+static constexpr OrderedTree host_table_tree=make_table_tree(host_room);
+
+ACG_HD inline bool inside_slab(float origin,float inverse,float lo_b,float hi_b,float limit) {
+    return origin>lo_b && origin<hi_b && limit<((inverse>0?hi_b:lo_b)-origin)*inverse;
+}
+
+ACG_HD inline bool inside_room(Vec origin,Vec inverse,float limit) {
+    // Use the same signed reciprocal and slab arithmetic as intersection.
+    return inside_slab(origin.x,inverse.x,room_interior.a.x,room_interior.b.x,limit) &&
+           inside_slab(origin.y,inverse.y,room_interior.a.y,room_interior.b.y,limit) &&
+           inside_slab(origin.z,inverse.z,room_interior.a.z,room_interior.b.z,limit);
+}
+
+ACG_HD inline bool inside_room_point(Vec p) {
+    return p.x>room_interior.a.x && p.x<room_interior.b.x &&
+           p.y>room_interior.a.y && p.y<room_interior.b.y &&
+           p.z>room_interior.a.z && p.z<room_interior.b.z;
+}
+
+ACG_HD inline bool inside_room_point_inset(Vec p,float margin) {
+    return p.x>room_interior.a.x+margin && p.x<room_interior.b.x-margin &&
+           p.y>room_interior.a.y+margin && p.y<room_interior.b.y-margin &&
+           p.z>room_interior.a.z+margin && p.z<room_interior.b.z-margin;
+}
+
+// Certify that every interior primitive extending above the slate (up to pocket_top)
+// lies outside the central rectangle in XZ.
+constexpr bool table_center_is_clear() {
+    for(int i=0;i<host_room.size;++i) {
+        const Prim& p=host_room.p[i];
+        if(!uses_box_span(p.shape) || (p.shape==Block && outside_room(p.box))) continue;
+        const Box b=p.box;
+        if(b.b.y<=0 || b.b.y>pocket_top) continue;
+        if(b.a.x<table_clear_x && b.b.x>-table_clear_x &&
+           b.a.z<table_clear_z && b.b.z>-table_clear_z) return false;
+    }
+    return true;
+}
+static constexpr bool table_center_clear=table_center_is_clear();
+
+ACG_HD inline bool clears_table_center(Vec origin,Vec inverse,float limit) {
+    if constexpr(!table_center_clear) return false;
+    if(!(origin.y>=0)) return false;
+    const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
+    return inside_slab(origin.x,inverse.x,-table_clear_x,table_clear_x,below_rails) &&
+           inside_slab(origin.z,inverse.z,-table_clear_z,table_clear_z,below_rails);
+}
+
+#if !defined(__CUDA_ARCH__)
 constexpr OrderedTree make_interior_tree() {
     Node leaves[host_room.size]{};
     int count=0;
@@ -416,6 +558,8 @@ constexpr OrderedTree promote_children(const OrderedTree& source) {
 
 static constexpr OrderedTree wide_interior=promote_children(interior_tree);
 static constexpr auto packed_interior=pack_tree<wide_interior.size>(wide_interior.n);
+static constexpr OrderedTree wide_table=promote_children(host_table_tree);
+static constexpr auto packed_table=pack_tree<wide_table.size>(wide_table.n);
 static constexpr OrderedTree grouped_room=[] {
     Node leaves[host_room.size]{};
     int count=0;
@@ -480,50 +624,31 @@ struct PackedSlabs {
     }
 };
 #endif
-
-inline bool inside_slab(float origin,float inverse,float lo,float hi,float limit) {
-    return origin>lo && origin<hi && limit<((inverse>0?hi:lo)-origin)*inverse;
-}
-
-inline bool inside_room(Vec origin,Vec inverse,float limit) {
-    // Use the same signed reciprocal and slab arithmetic as intersection.
-    return inside_slab(origin.x,inverse.x,room_interior.a.x,room_interior.b.x,limit) &&
-           inside_slab(origin.y,inverse.y,room_interior.a.y,room_interior.b.y,limit) &&
-           inside_slab(origin.z,inverse.z,room_interior.a.z,room_interior.b.z,limit);
-}
-
-#ifdef ACG_PACKED_ROOM
-// Certify that every pruned primitive extending above the slate lies outside
-// the central rectangle in XZ.
-constexpr bool table_center_is_clear() {
-    for(int i=0;i<host_room.size;++i) {
-        const Prim& p=host_room.p[i];
-        if(!uses_box_span(p.shape) || (p.shape==Block && outside_room(p.box))) continue;
-        const Box b=p.box;
-        if(b.b.y<=0 || b.b.y>pocket_top) continue;
-        if(b.a.x<table_clear_x && b.b.x>-table_clear_x &&
-           b.a.z<table_clear_z && b.b.z>-table_clear_z) return false;
-    }
-    return true;
-}
-
-inline bool clears_table_center(Vec origin,Vec inverse,float limit) {
-    if constexpr(!table_center_is_clear()) return false;
-    if(!(origin.y>=0)) return false;
-    const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
-    return inside_slab(origin.x,inverse.x,-table_clear_x,table_clear_x,below_rails) &&
-           inside_slab(origin.z,inverse.z,-table_clear_z,table_clear_z,below_rails);
-}
-#endif
 #endif
 #if defined(__CUDACC__) || defined(__CUDA__)
 static __device__ __constant__ const StaticScene device_room=make_room();
+static __device__ __constant__ const RoomDecomposition device_room_decomp=analyze_room(make_room());
+static __device__ __constant__ const OrderedTree device_table_tree=make_table_tree(make_room());
 #endif
 ACG_HD inline const StaticScene& room() {
 #if defined(__CUDA_ARCH__)
     return device_room;
 #else
     return host_room;
+#endif
+}
+ACG_HD inline const RoomDecomposition& room_decomposition() {
+#if defined(__CUDA_ARCH__)
+    return device_room_decomp;
+#else
+    return host_room_decomp;
+#endif
+}
+ACG_HD inline const OrderedTree& table_bvh() {
+#if defined(__CUDA_ARCH__)
+    return device_table_tree;
+#else
+    return host_table_tree;
 #endif
 }
 
@@ -1170,6 +1295,44 @@ ACG_HD inline float emitter_hit(Ray r,float inverse_y,float t0,float t1) {
     return fabsf(p.x)<light_hx && fabsf(p.z-light_z)<light_hz?t:t1;
 }
 
+template<bool NeedNormal>
+ACG_HD inline bool intersect_room_shell(Ray r,Vec inv,float t0,Hit &h) {
+    const RoomDecomposition& d=room_decomposition();
+    const int fx=inv.x>0?1:0;
+    const int fy=inv.y>0?3:2;
+    const int fz=inv.z>0?5:4;
+    const float tx=((fx?room_interior.b.x:room_interior.a.x)-r.o.x)*inv.x;
+    const float ty=((fy==3?room_interior.b.y:room_interior.a.y)-r.o.y)*inv.y;
+    const float tz=((fz==5?room_interior.b.z:room_interior.a.z)-r.o.z)*inv.z;
+    const int rx=d.face_rank[fx];
+    const int ry=d.face_rank[fy];
+    const int rz=d.face_rank[fz];
+    float best_t=tx;
+    int best_face=fx;
+    int best_rank=rx;
+    if(ty<best_t || (ty==best_t && ry<best_rank)) {
+        best_t=ty; best_face=fy; best_rank=ry;
+    }
+    if(tz<best_t || (tz==best_t && rz<best_rank)) {
+        best_t=tz; best_face=fz; best_rank=rz;
+    }
+    if(!(best_t>t0)) return false;
+    if(best_t<h.t) {
+        Surface mat=Wall;
+        Vec n{};
+        if(best_face==2) { mat=Floor; if constexpr(NeedNormal) n={0,1,0}; }
+        else if(best_face==3) { mat=Ceiling; if constexpr(NeedNormal) n={0,-1,0}; }
+        else if constexpr(NeedNormal) {
+            if(best_face==0) n={1,0,0};
+            else if(best_face==1) n={-1,0,0};
+            else if(best_face==4) n={0,0,1};
+            else n={0,0,-1};
+        }
+        record(h,best_t,n,mat,Block);
+    }
+    return true;
+}
+
 // Visibility needs the same nearest hit and material, but never reads its normal.
 template<bool NeedNormal=true>
 ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int stage,float t0,float t1,
@@ -1178,36 +1341,78 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
 #ifdef ACG_PACKED_ROOM
     const bool ordered_interval=!isnan(t0) && !isnan(t1);
     const bool packed_ray=ordered_interval && packed_full_ray(r.o,inv);
-    const PackedSlabs slabs{r.o,inv,t0};
-    intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h,packed_ray?&slabs:nullptr);
+    if(balls.tree && packed_ray) {
+        const PackedSlabs slabs{r.o,inv,t0};
+        intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h,&slabs);
+    } else {
+        intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+    }
 #else
+    const bool ordered_interval=!isnan(t0) && !isnan(t1);
     intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
 #endif
     if(skip_static) return h.t<t1;
     const StaticScene &s=room();
-#if defined(ACG_PACKED_ROOM)
-    if(ordered_interval && (interior || packed_ray)) {
-        if(interior && inv.y>0 && t0>0 &&
-           (r.o.y>=pocket_top || clears_table_center(r.o,inv,h.t))) {
-            intersect_static<NeedNormal>(s.p,packed_above_rails.data(),static_cast<int>(packed_above_rails.size()),
-                             r,inv,stage,t0,h,slabs);
-        } else {
-            const PackedNode* nodes=interior?packed_interior.data():packed_room.data();
-            const int count=interior?static_cast<int>(packed_interior.size()):static_cast<int>(packed_room.size());
-            intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,slabs);
+    bool handled_static=false;
+#ifndef ACG_NO_FAST_ROOM
+    if constexpr(room_decomp_valid) {
+        if(ordered_interval && t0>0 && inside_room_point(r.o)) {
+            if(interior || intersect_room_shell<NeedNormal>(r,inv,t0,h)) {
+                const RoomDecomposition& d=room_decomposition();
+                if constexpr(room_has_screen) {
+                    if(stage!=0) primitive<NeedNormal>(d.screen,r,inv,t0,h);
+                }
+                if constexpr(room_has_table) {
+                    const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
+                                          (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
+                                          !overlaps(d.table_box,r,inv,t0,h.t);
+                    if(!skip_table) {
+#ifdef ACG_PACKED_ROOM
+                        if(packed_ray) {
+                            const PackedSlabs slabs{r.o,inv,t0};
+                            intersect_static<NeedNormal>(s.p,packed_table.data(),
+                                                         static_cast<int>(packed_table.size()),
+                                                         r,inv,stage,t0,h,slabs);
+                        } else
+#endif
+                        {
+                            const OrderedTree& tt=table_bvh();
+                            intersect_static<NeedNormal>(s.p,tt.n,tt.size,r,inv,stage,t0,h,
+                                                         ScalarSlabs{r,inv,t0});
+                        }
+                    }
+                }
+                handled_static=true;
+            }
         }
-    } else {
+    }
+#endif
+    if(!handled_static) {
+#if defined(ACG_PACKED_ROOM)
+        if(ordered_interval && (interior || packed_ray)) {
+            const PackedSlabs slabs{r.o,inv,t0};
+            if(interior && inv.y>0 && t0>0 &&
+               (r.o.y>=pocket_top || clears_table_center(r.o,inv,h.t))) {
+                intersect_static<NeedNormal>(s.p,packed_above_rails.data(),static_cast<int>(packed_above_rails.size()),
+                                 r,inv,stage,t0,h,slabs);
+            } else {
+                const PackedNode* nodes=interior?packed_interior.data():packed_room.data();
+                const int count=interior?static_cast<int>(packed_interior.size()):static_cast<int>(packed_room.size());
+                intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,slabs);
+            }
+        } else {
+            const Node* nodes=interior?interior_tree.n:s.n;
+            const int count=interior?interior_tree.size:s.nodes;
+            intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
+        }
+#elif !defined(__CUDA_ARCH__)
         const Node* nodes=interior?interior_tree.n:s.n;
         const int count=interior?interior_tree.size:s.nodes;
         intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
-    }
-#elif !defined(__CUDA_ARCH__)
-    const Node* nodes=interior?interior_tree.n:s.n;
-    const int count=interior?interior_tree.size:s.nodes;
-    intersect_static<NeedNormal>(s.p,nodes,count,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
 #else
-    intersect_static<NeedNormal>(s.p,s.n,s.nodes,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
+        intersect_static<NeedNormal>(s.p,s.n,s.nodes,r,inv,stage,t0,h,ScalarSlabs{r,inv,t0});
 #endif
+    }
     if(stage==2 && test_emitter) {
         const float t=emitter_hit(r,inv.y,t0,h.t);
         if(t<h.t) record(h,t,NeedNormal?Vec{0,-1,0}:Vec{},Lamp);
@@ -1795,16 +2000,42 @@ ACG_HD inline float visibility_static_any_hit(const Prim* primitives,const TreeN
     return through;
 }
 
+template<class TreeNode,class Slabs>
+ACG_HD inline bool any_hit_table_static(const Prim* primitives,const TreeNode* nodes,int count,
+                                        Ray ray,Vec inv,float t0,float limit,const Slabs& slabs) {
+    for(int i=0;i<count;) {
+        const TreeNode& node=nodes[i];
+        const NodeIndices indices=node_indices(node);
+        if(!slabs(node,limit)) { i=indices.escape; continue; }
+        for(int j=indices.first;j<indices.first+indices.count;++j) {
+            Hit h;
+            h.t=limit;
+            primitive<false>(primitives[j],ray,inv,t0,h);
+            if(h.t<limit) return true;
+        }
+        ++i;
+    }
+    return false;
+}
+
+ACG_HD inline float visibility_room_screen(Ray r,Vec inv,float t0,float limit) {
+    if(fabsf(r.d.z)<1.e-12f) return 1.f;
+    const Box b=room_decomposition().screen.box;
+    const float t=(b.b.z-r.o.z)*inv.z;
+    if(t>t0 && t<limit) {
+        const Vec v=r.o+r.d*t;
+        if(v.x>=b.a.x && v.x<=b.b.x && v.y>=b.a.y && v.y<=b.b.y)
+            return 1.f-coverage(v);
+    }
+    return 1.f;
+}
+
 ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bool skip_static=false,
-                               bool test_emitter=true) {
+                               bool test_emitter=true,bool known_interior=false,bool skip_balls=false) {
     const Vec inv=invdir(r.d);
 #ifdef ACG_NO_ANY_HIT_SHADOW
     Hit h;
-#if !defined(__CUDA_ARCH__)
-    const bool interior=!skip_static && inside_room(r.o,inv,limit);
-#else
-    constexpr bool interior=false;
-#endif
+    const bool interior=!skip_static && (known_interior || inside_room(r.o,inv,limit));
     if(!intersect_with_inverse<false>(r,inv,balls,stage,eps,limit,h,interior,skip_static,test_emitter)) return 1;
     if(h.mat!=Grille) return 0; // A thick refractor is not a straight shadow path.
     float through=1-coverage(r.o+r.d*h.t);
@@ -1818,20 +2049,59 @@ ACG_HD inline float visibility(Ray r,float limit,const Balls &balls,int stage,bo
 #ifdef ACG_PACKED_ROOM
     const bool ordered_interval=!isnan(limit);
     const bool packed_ray=ordered_interval && packed_full_ray(r.o,inv);
-    const PackedSlabs slabs{r.o,inv,eps};
-    if(any_hit_balls(r,inv,balls,stage,eps,limit,packed_ray?&slabs:nullptr)) return 0.f;
+    if(!skip_balls) {
+        if(balls.tree && packed_ray) {
+            const PackedSlabs slabs{r.o,inv,eps};
+            if(any_hit_balls(r,inv,balls,stage,eps,limit,&slabs)) return 0.f;
+        } else {
+            if(any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
+        }
+    }
 #else
-    if(any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
+    const bool ordered_interval=!isnan(limit);
+    if(!skip_balls && any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
 #endif
     if(skip_static) return 1.f;
     const StaticScene &s=room();
-#if !defined(__CUDA_ARCH__)
-    const bool interior=inside_room(r.o,inv,limit);
-#else
-    constexpr bool interior=false;
+    const bool interior=known_interior || inside_room(r.o,inv,limit);
+#ifndef ACG_NO_FAST_ROOM
+    if constexpr(room_decomp_valid) {
+        if(interior && ordered_interval) {
+            float through=1.f;
+            if constexpr(room_has_screen) {
+                if(stage!=0) {
+                    through=visibility_room_screen(r,inv,eps,limit);
+                    if(through==0.f) return 0.f;
+                }
+            }
+            if constexpr(room_has_table) {
+                const RoomDecomposition& d=room_decomposition();
+                const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
+                                      (r.o.y>=0 && clears_table_center(r.o,inv,limit)))) ||
+                                      !overlaps(d.table_box,r,inv,eps,limit);
+                if(!skip_table) {
+#ifdef ACG_PACKED_ROOM
+                    if(packed_ray) {
+                        const PackedSlabs slabs{r.o,inv,eps};
+                        if(any_hit_table_static(s.p,packed_table.data(),
+                                                static_cast<int>(packed_table.size()),
+                                                r,inv,eps,limit,slabs)) return 0.f;
+                    } else
+#endif
+                    {
+                        const OrderedTree& tt=table_bvh();
+                        if(any_hit_table_static(s.p,tt.n,tt.size,r,inv,eps,limit,
+                                                ScalarSlabs{r,inv,eps})) return 0.f;
+                    }
+                }
+            }
+            return through;
+        }
+    }
 #endif
 #if defined(ACG_PACKED_ROOM)
     if(ordered_interval && (interior || packed_ray)) {
+        const PackedSlabs slabs{r.o,inv,eps};
         if(interior && inv.y>0 && (r.o.y>=pocket_top || clears_table_center(r.o,inv,limit))) {
             return visibility_static_any_hit(s.p,packed_above_rails.data(),
                                              static_cast<int>(packed_above_rails.size()),
@@ -1860,6 +2130,28 @@ constexpr bool shadow_column_clear=clear_slate_column(point_light_position.y+sha
 #endif
 
 ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls,int stage) {
+    bool known_interior=false;
+    bool skip_balls=false;
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW)
+    if constexpr(room_decomp_valid) {
+        constexpr float room_margin=.001f;
+        known_interior=inside_room_point(origin) && inside_room_point_inset(source,room_margin);
+        if(known_interior) {
+            const float above_all_y=hi(balls.box.b.y,room_interior_max_y)+room_margin;
+            if(origin.y>above_all_y && source.y>above_all_y) {
+                const bool straddles_lamp=stage==2 &&
+                    ((source.y>light_y && origin.y<light_y) || (origin.y>light_y && source.y<light_y));
+                if(!straddles_lamp) return 1.f;
+                const Vec delta=source-origin;
+                const float distance=sqrtf(dot(delta,delta));
+                const Ray ray={origin,delta*(1/distance)};
+                const float limit=distance-3*eps;
+                return emitter_hit(ray,recip(ray.d.y),eps,limit)<limit?0.f:1.f;
+            }
+            skip_balls=origin.y>balls.box.b.y+room_margin && source.y>balls.box.b.y+room_margin;
+        }
+    }
+#endif
     const Vec delta=source-origin;
     const float distance=sqrtf(dot(delta,delta));
     const Ray ray={origin,delta*(1/distance)};
@@ -1871,12 +2163,10 @@ ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls
         if(emitter_hit(ray,recip(ray.d.y),eps,limit)<limit) return 0;
         test_emitter=false;
     }
-#if !defined(__CUDACC__) && !defined(__CUDA__)
     // At 16 m, binary32 rounding in the normalized plane depth and shadow
     // limit costs under 5 micrometres, within the 3*eps endpoint inset.
     if(source.y==light_y && distance>=eps && distance<=16.f)
         test_emitter=false;
-#endif
     bool skip_static=false;
 #if !defined(__CUDACC__) && !defined(__CUDA__)
     if constexpr(shadow_column_clear) {
@@ -1890,7 +2180,7 @@ ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls
             origin.y>0 && source.y>origin.y && source.y<=point_light_position.y && limit>=eps;
     }
 #endif
-    return visibility(ray,limit,balls,stage,skip_static,test_emitter);
+    return visibility(ray,limit,balls,stage,skip_static,test_emitter,known_interior,skip_balls);
 }
 #ifndef ACG_AREA_SAMPLES
 #define ACG_AREA_SAMPLES 2

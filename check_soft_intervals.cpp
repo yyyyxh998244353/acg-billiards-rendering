@@ -1744,6 +1744,106 @@ int main() {
             }
         }
     }
+    {
+        // Verify compile-time room decomposition, O(1) room shell, table-only BVH,
+        // and above-all shadow bypass against a brute-force scan of host_room.
+        if(!room_decomp_valid || !room_has_screen || !room_has_table || host_table_tree.size<=0) {
+            std::fputs("Room decomposition metadata invalid.\n",stderr);
+            return 1;
+        }
+        Balls balls;
+        place_balls(balls,2.1f,nullptr);
+        BallBVH bvh;
+        build_ball_bvh(bvh,balls);
+        balls.tree=&bvh;
+        const auto lerpf=[](float a,float b,float f){ return a+(b-a)*f; };
+        const auto brute_intersect=[&](Ray r,int stage,float t0,float t1,Hit& h) -> bool {
+            h.t=t1;
+            const Vec inv=invdir(r.d);
+            intersect_balls<true>(r,inv,balls,stage,t0,h);
+            for(int i=0;i<host_room.size;++i) {
+                const Prim& p=host_room.p[i];
+                if(stage!=0 || p.side!=2) primitive<true>(p,r,inv,t0,h);
+            }
+            if(stage==2) {
+                const float t=emitter_hit(r,inv.y,t0,h.t);
+                if(t<h.t) record(h,t,{0,-1,0},Lamp);
+            }
+            return h.t<t1;
+        };
+        const auto brute_visibility=[&](Vec org,Vec src,int stage) -> float {
+            const Vec delta=src-org;
+            const float dist=sqrtf(dot(delta,delta));
+            const Ray r={org,delta*(1.f/dist)};
+            const float limit=dist-3.f*eps;
+            float t0=eps, through=1.f;
+            while(through>0.f) {
+                Hit h;
+                if(!brute_intersect(r,stage,t0,limit,h)) return through;
+                if(h.mat!=Grille) return 0.f;
+                through*=1.f-coverage(r.o+r.d*h.t);
+                t0=h.t+eps;
+            }
+            return 0.f;
+        };
+        Rng rng{0x51a7f31du};
+        // Exact corner-tie rays and grazing near-wall rays.
+        const Ray corner_rays[]={
+            {{0.f,0.f,0.f},unit({3.6f,2.55f,3.65f})},
+            {{0.f,0.f,0.f},unit({-3.6f,-.82f,-2.65f})},
+            {{3.5999f,2.5499f,3.6499f},unit({1.f,1.f,1.f})},
+            {{-3.5999f,-.8199f,-2.6499f},unit({-1.f,-1.f,-1.f})},
+            {{4.5f,1.0f,0.f},unit({-1.f,-0.2f,0.1f})}, // exterior origin
+            {{0.75f,0.18f,-0.5f},{0.f,0.f,-1.f}},      // straight through Screen
+        };
+        for(const Ray& r:corner_rays) {
+            for(int stage=0;stage<=2;++stage) {
+                for(float t0:{eps, 0.5f, 15.f}) {
+                    Hit h_fast{}, h_ref{};
+                    const Vec inv=invdir(r.d);
+                    const bool f_fast=intersect_with_inverse<true>(r,inv,balls,stage,t0,far_t,h_fast);
+                    const bool f_ref=brute_intersect(r,stage,t0,far_t,h_ref);
+                    if(f_fast!=f_ref || (f_fast && (h_fast.t!=h_ref.t || h_fast.mat!=h_ref.mat ||
+                       h_fast.id!=h_ref.id || h_fast.normal.x!=h_ref.normal.x ||
+                       h_fast.normal.y!=h_ref.normal.y || h_fast.normal.z!=h_ref.normal.z))) {
+                        std::fprintf(stderr,"Room fast-path corner mismatch (stage=%d t0=%.4f)\n",stage,t0);
+                        return 1;
+                    }
+                }
+            }
+        }
+        // 4000 randomized closest-hit & shadow rays across full interior volume.
+        for(int i=0;i<4000;++i) {
+            const float ox=lerpf(-3.59f,3.59f,rng.next());
+            const float oy=(i%4==0)?eps:lerpf(-.81f,2.54f,rng.next());
+            const float oz=lerpf(-2.64f,3.64f,rng.next());
+            const float dz=2.f*rng.next()-1.f;
+            const float phi=2.f*pi*rng.next();
+            const float rr=sqrtf(hi(0.f,1.f-dz*dz));
+            const Ray r={{ox,oy,oz},unit({rr*cosf(phi),dz,rr*sinf(phi)})};
+            const int stage=i%3;
+            Hit h_fast{}, h_ref{};
+            const Vec inv=invdir(r.d);
+            const bool f_fast=intersect_with_inverse<true>(r,inv,balls,stage,eps,far_t,h_fast);
+            const bool f_ref=brute_intersect(r,stage,eps,far_t,h_ref);
+            if(f_fast!=f_ref || (f_fast && (h_fast.t!=h_ref.t || h_fast.mat!=h_ref.mat ||
+               h_fast.id!=h_ref.id || h_fast.normal.x!=h_ref.normal.x ||
+               h_fast.normal.y!=h_ref.normal.y || h_fast.normal.z!=h_ref.normal.z))) {
+                std::fprintf(stderr,"Room fast-path random intersect mismatch at i=%d stage=%d\n",i,stage);
+                return 1;
+            }
+            const Vec target=(i&1)?point_light_position
+                :Vec{lerpf(-light_hx,light_hx,rng.next()),light_y,light_z+lerpf(-light_hz,light_hz,rng.next())};
+            const float vf=visibility_to_light({ox,oy,oz},target,balls,stage);
+            const float vr=brute_visibility({ox,oy,oz},target,stage);
+            if(fabsf(vf-vr)>1.e-6f) {
+                std::fprintf(stderr,"Room fast-path shadow mismatch at i=%d stage=%d vf=%.6f vr=%.6f\n",
+                             i,stage,vf,vr);
+                return 1;
+            }
+        }
+    }
+    std::puts("Compile-time room decomposition and above-all shadow bypass passed.");
     std::puts("Inline binary32 Cody-Waite sincos passed.");
     std::puts("SVGF edge-stopping and shadow-ghosting clamp passed.");
     std::puts("Swept-bounds temporal shadow reuse oracle passed.");
