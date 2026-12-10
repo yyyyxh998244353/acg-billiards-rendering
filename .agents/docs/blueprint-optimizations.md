@@ -283,3 +283,50 @@ $$r_{\text{overlap}} = \frac{\sum_{i \in \text{internal}} \mathrm{SA}(B_{L(i)} \
 | R23–R27 独立代码审计 | `task-reviewer` (`pro`, 本地只读) | `feb7b66..ce0e213` 跨特性、无偏性、CI 就绪度与 ASan/UBSan 矩阵 | 0 Critical / 0 Important / 1 Minor（已修复 `bench_replay.py`） |
 | R23–R27 正交盲审 | `claude-opus-5-5-medium` (`agy-experts`) | 跨特性边缘条件与数学无偏性盲审 | 全部 C1/C2/I2/M4–M9 逐条对照源码证实安全 |
 | Wave-2 理论与架构顾问 ×5 | `claude-opus-5-5-high`, `claude-opus-5-5-medium` (×2), `claude-sonnet-5-5-high` (×2) (`agy-experts`) | W2-A 去遮挡/非对称钳制、W2-B 8×8 Tile 球掩码与 Felt 格点复用、W2-C 玻璃时域累积、W2-D CUDA H100 8×4 瓦片与 GPU-SVGF、W2-E 2×1 X 轴面光分层与流量 MIS | 采纳 5 条高 ROI 路线并启动 5 路隔离工作树 `implementer`；提前从理论上否决 `camera4`、Ureña 立体角采样与对称 `(1-u,1-v)` 采样 |
+
+---
+
+## 8. Wave 2 突破 60+ FPS 与全链路画质跃升（Rounds 28–32：8.1 FPS → 63.9–69.2 FPS @ 720p 15 核 CPU）
+
+Wave 2 由 5 路隔离工作树 `implementer` 并行实现并经 5 方独立正交盲审与多平台复验后依次落地（`e3be476`..`9447286`），在保持关闭新开关时 40/40 图像 0 字节逐位一致的前提下，全面突破 60 FPS 并将玻璃噪点与移动阴影拖尾同步压低一个量级。
+
+### 8.1 Rounds 28–32 里程碑摘要
+
+| 轮次 / 提交 | 核心改动 | 关键收益与验证结论 |
+|---|---|---|
+| R28 (`e3be476`, W2-B) | 精确正交+景深 8×8 屏幕空间主光线球掩码（打包入既有 `PenumbraHint` 填充位，`sizeof==28` 不变，剔除 98.4% 瓦片，构建 `<0.002 ms`）+ 0 栈帧 `intersect_primary_static_fast`；`material*` 改传 `const Hit&`；0-ULP 4-lane NEON `eval_felt_slate4` 与 `camera_stage2_batch4` 批处理（覆盖 1-spp 与 ≥4-spp） | **100% 0-byte 精确加速**：`1t_def_640_4s` **−5.05%**、`1t_rt_720_p1` render **−7.07%**、`15t_8spp_scan` **−2.37%**、`15t_8spp_reb` **−2.91%**、`15t_R27_FULL_g16` render **−5.67%**（将 R27 预设单靠微架构直接推至 **62.7 FPS**） |
+| R29 (`c6f49ea`, W2-E + sB) | 压缩 `PathControl` 至 6 B（`int8_t`）；新增严格无偏 `ACG_AREA_STRATIFY=1`（24-bit 对称自适应 2×1 反偶配对）、`ACG_FLUX_NEE=1`（四角面光有效判定 + 灯罩遮挡 + 通量比例选光并同步至 `next_area_scale` 保证 BSDF→灯 MIS 无偏）及 **`ACG_GLASS_SPLIT=3`**（在 `delta==true` 玻璃出射弹跳上跳过 `depth>=3` RR，0 ms 额外开销） | 16,384 样本无偏检验全部 `≤4.5σ`；**`ACG_GLASS_SPLIT=3` 将移动 720p `Glass(+2px)` RMSE 暴降 −39.7%（`0.05327 → 0.03212`）**；离线/raw 2–8 spp 下 `ACG_AREA_STRATIFY=1` 降 MSE 35%–74%；同步补齐 `trace_primary_felt_precomputed` 透传与 `run.slurm` 48/48 对齐 |
+| R30 (`01580c5`, W2-A) | 新增 `ACG_RT_DISOCCLUDE=1|2`：零额外 pass 几何去遮挡（`disocclude_restore_rects` / `disocclude_classify_rects` 位标记）、闭式凹二次曲面阴影尾迹判定（`eval_area_shadow_rect` + `eval_area_shadow_nearest_q`）、确定性 `≤0.03·W·H` 额外采样预算阶梯（保留 `render_row_fast` 4-lane NEON 批处理）及 SVGF Pass 2 非对称钳制（`LIGHTEN`/`DARKEN`/`AMBIG` + `static_safe` 优先） | 15t 720p 仅增 **`+0.25 ms` 总耗时**（`gbuffer_ms +0.24 ms`，`render/svgf ≈ 0 ms`），移动球尾迹 `Ghost` RMSE 下降 **−20.0%（`0.01358 → 0.01085`）**、第 27 帧热力图弧形拖尾彻底消除；16 帧奇尺寸 `191×107` ASan/UBSan 全栈通过 |
+| R31 (`364d545`, W2-C) | 新增 `ACG_SVGF_GLASS_TEMPORAL=0|1`：复用既有 `prev_hist_` 以负 `history_len = -n` 哨兵实现零额外显存/内存的玻璃速度自适应时域累积（全 FP32 精度、零空间模糊、与非玻璃/阴影尾迹完全隔离，`R_infl=10·R` 扫掠邻球失效） | 静止开球球架（`f0`）配合 `glass_split=3` 将 `Glass(+2px)` RMSE 从 **`0.07337 → 0.05000`（−31.9%）**；运动玻璃帧（`f22..27`）自动退回 `cap=1` 实现 **0.000 拖影**；`run.slurm` 50/50 对齐 |
+| R32 (`f9c055b`, W2-D) | 新增 `launch_map.h`（128 线程 4-warp → 8×4 相干瓦片、按 NVCC≥11.7 守卫 `ACG_GRID_CONSTANT`、`ACG_LAUNCH_BOUNDS(128,4)`、`CudaFrameParams`）与 `svgf_cuda.cuh`（GPU 驻留 FP16/FP32 分离式 SVGF + `-DACG_CUDA_EMU` CPU 对拍）及 `ACG_CUDA_TIMING=1`；同步更新 `run.slurm` 源码表与 51/51 `env -u` | CPU 侧 40/40 0-byte 完全一致且二进制体积严格不变（`760,192 B`）；本机与 `i1` GCC 14 `-DACG_CUDA_EMU` 全通过；`task-reviewer` mock `__CUDACC__` 主机+`sm_90` 设备语法检查通过 |
+| Audit Fix (`9447286`) | 落定 5 方盲审全部 4 项边角加固：`ACG_AREA_STRATIFY` 改为精确 23-bit 整数拼装消除 `u==1.0f` 舍入边界；`DisoccludeDirtyRects` 扩容 64 槽并加溢出全清兜底；`render_row_fast` 跳过 `is_glass` 去遮挡加采样守住 3% 预算；修正 `-DACG_NO_FAST_ROOM`/`-DACG_COUNT_TRAVERSAL` 单测期望区间 | 40/40 0-byte 回归、4 模式本机 ASan/UBSan（含 `NO_FAST_ROOM`/`COUNT_TRAVERSAL`/`CUDA_EMU`）与 3 模式 `i1` GCC 14 全通过 |
+
+### 8.2 Wave 2 1024-spp A/B 去噪底帕累托与 Leave-One-Out（720p，稳态帧 22–27，`ACG_TEMPORAL_SEED_ROTATE=1`，Apple M5 Pro 15 核）
+
+所有实时档位均使用 R27 同款核心路径参数（`ACG_BVH=rebuild`、`ACG_ANALYTIC_MODE=hybrid`、`ACG_PRIMARY_NEE=2`、`ACG_INDIRECT_NEE=2`、`ACG_RR_START=0`、`ACG_RT_ADAPTIVE=2`、`ACG_RT_GLASS_HALO=2`、`ACG_STBN=1`、`ACG_SVGF=2`、`L2 k3 step_base=3 FP16 Separable StaticCap Amortize`）；`R32_60_*` 叠加 Wave 2 全套开关（`ACG_GLASS_SPLIT=3`、`ACG_RT_DISOCCLUDE=2`、`ACG_SVGF_GLASS_TEMPORAL=1`、`ACG_AREA_STRATIFY=1`、`ACG_FLUX_NEE=1`）。
+
+| 配置 | 冷却耗时 / **FPS** (15t `TIMING_ONLY`) | `ren` / `svgf` / `gbuf` (ms) | avgSPP | **Full RMSE** | **BallROI** | **Glass(+2px)** | **Ghost** | **Flicker** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `def_k5_L4_2spp`（原基线） | 123.50 ms / **8.1 FPS** | 94.74 / 28.33 / 0.16 | 2.000 | `0.01255` | `0.03851` | `0.17028` | `0.01401` | `0.01005` |
+| `R27_60_g16`（R27 预设跑在 R32 二进制） | 15.94 ms / **62.7 FPS** | 11.68 / 3.78 / 0.25 | 0.705 | `0.00963` | `0.02485` | `0.05324` | `0.01359` | `0.00624` |
+| **`R32_60_1spp_g8`（极速 69-FPS 档）** | **14.46 ms / 69.2 FPS** | 9.59 / 4.13 / 0.49 | **0.632** | `0.00931` | `0.02216` | `0.04340` | `0.01096` | `0.00545` |
+| **`R32_60_g8`（推荐 64-FPS 均衡档）** | **15.65 ms / 63.9 FPS** | 10.95 / 4.00 / 0.48 | **0.705** | **`0.00919`** | **`0.02173`** | **`0.04340`** | **`0.01087`** | **`0.00539`** |
+| **`R32_60_g16`（59-FPS 高质玻璃档）** | **17.05 ms / 58.6 FPS** | 12.34 / 3.99 / 0.49 | **0.716** | **`0.00913`** | **`0.02107`** | **`0.03212`** | **`0.01085`** | **`0.00519`** |
+| **`R32_60_g32`（电影级玻璃 48-FPS 档）** | **20.76 ms / 48.2 FPS** | 15.37 / 4.50 / 0.50 | **0.737** | **`0.00909`** | **`0.02071`** | **`0.02401`** | **`0.01083`** | **`0.00508`** |
+| LOO：`R32_60_g16 − disocclude` | — | — | 0.705 | `0.00944` (+3.4%) | `0.02331` (+10.6%) | `0.03212` | `0.01358` (+25.2%) | `0.00576` (+11.0%) |
+| LOO：`R32_60_g16 − glass_split=3` | — | — | 0.716 | `0.00926` (+1.4%) | `0.02241` (+6.4%) | `0.05327` (+65.8%) | `0.01086` | `0.00560` (+7.9%) |
+| LOO：`R32_60_g16 − W2-E (strat+flux)` | — | — | 0.716 | `0.00919` | `0.02144` | `0.03224` | `0.01091` | `0.00531` |
+
+- **静止开球球架（`frame_000000`，10 帧稳态 vs 128 spp 无偏参考）**：`Glass(+2px)` RMSE 由 R27（`sp2, gt=0`）`0.07337` → `sp3, gt=0` `0.06609` → **`sp3, gt=1` `0.05000`（−31.9%）**，运动帧无拖影。
+- **综合帕累托跃升**：相较原基线 `def_k5_L4_2spp`（8.1 FPS），`R32_60_g8` 实现 **7.9× 加速（63.9 FPS）** 且五项指标全面领先（`Full −26.8%`、`BallROI −43.6%`、`Glass −74.5%`、`Ghost −22.4%`、`Flicker −46.4%`）；`R32_60_1spp_g8` 更达 **69.2 FPS（8.5× 加速）** 同时五项指标仍严格优于 R27；`R32_60_g16` 将 `Glass(+2px)` 压至 `0.03212`（较基线 **−81.1%**，较 R27 **−39.7%**）。
+- **可视化验证产物**（仓库外 `~/study/docs/acg-group-report/rt-pareto-720p-f27-r32.png`）：四联图 + 8× 误差热力图直观证实左中琥珀玻璃球高亮热点与移动球弧形拖尾已被几乎完全消除，残余误差收敛至移动不透明球高光/边缘与上下木质库边（为 Wave 3 优化提供直接靶点）。
+
+### 8.3 Rounds 28–32 五方独立盲审 Consultation Receipt Table
+
+| 顾问 / 代理 | 模型与池 | 职责范围 | 独立发现与采纳裁决 |
+|---|---|---|---|
+| 本地独立代码审计 | `task-reviewer` (`pro`, 本地只读) | `7f98264..f9c055b` 全量 diff、11×2 宏组合编译、mock `__CUDACC__` (`sm_90`)、奇尺寸 `1x1..157x89` ASan/UBSan、`run.slurm` 51/51 | **0 Critical / 0 Important / 3 Minor**；采纳修复 #1（`ind_felt_lamp_occ` 宏守卫）与 #2（`!gb.is_glass` 预算对齐）并复验通过 |
+| SVGF 去遮挡与玻璃时域盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R30–R31 `svgf.h` 凹二次曲面边界、脏矩形、负 `history_len` 隔离与 NEON/标量对称性 | 数学验证 `eval_area_shadow_rect` 全部奇点安全；采纳 C1 建议将 `DisoccludeDirtyRects` 扩容至 64 槽并加溢出全清兜底；其余 C2/I1/I2/I4/I5 对照源码逐项证实安全 |
+| 场景遍历与无偏 MC 数学盲审 | `claude-sonnet-5-5-high` (`agy-experts`) | R28–R29 `scene.h` 8×8 Tile 景深界、4-lane NEON、`ACG_AREA_STRATIFY`/`ACG_FLUX_NEE` 无偏性与 `ACG_GLASS_SPLIT=3` | 独立发现 `ACG_AREA_STRATIFY` `u==1.0f` IEEE-754 舍入边界并采纳 23-bit 整数拼装修复；核实 `ACG_GLASS_SPLIT=3` 严格无偏且 `camera_screen_z` 垂直投影界严密 |
+| CUDA H100 与 NVCC 盲审 | `claude-opus-5-5-high` (`agy-experts`) | R32 `launch_map.h`、`svgf_cuda.cuh`、`__grid_constant__`/`__launch_bounds__`、同步与 FP16 溢出检查点 | 确认 `const __grid_constant__` 传 `const&` 合法且 `svgf_cuda.cuh` 零 `__syncthreads()` 死锁风险，记录真机 H100 `compute-sanitizer` 验收清单 |
+| 外部跨组件契约盲审 ×2 | `gpt-6.2-sol` (`pal-gpt`) | R28–R29 `scene.h` 与 R32 CUDA 独立边界审计 | 独立定位并复现 `ACG_AREA_STRATIFY` `u=(half+jx)*.5f` 在 `half=1, jx=1-2^-24` 舍入至 `1.0f` 的端点缺陷（已采纳修复） |
