@@ -226,3 +226,60 @@ $$r_{\text{overlap}} = \frac{\sum_{i \in \text{internal}} \mathrm{SA}(B_{L(i)} \
 - **可视化对比产物**（位于项目外 `~/study/docs/acg-group-report/`，不随代码仓库分发）：
   - `blueprint-svgf-ghosting-720p-f27.png`（第 27 帧 2 spp Raw / SVGF std / SVGF clamp / 64 spp 参考与 8× 误差热力图）
   - `blueprint-adaptive-16spp-720p-f45.png`（第 45 帧 16 spp Uniform / Pilot-Luminance / Pilot-Variance / 128 spp 参考与 10× 误差热力图）
+  - `rt-pareto-720p-f27-r21.png`（R21 实时帕累托对比，暴露玻璃球 2 spp 噪点主导 `BallROI` MSE）
+  - `rt-pareto-720p-f27-r27.png`（R27 第 27 帧四联图：`def_k5_L4` 8.3 FPS / `R22A` 41.2 FPS / `R27 FULL` 57.3 FPS / 1024 spp A/B 参考与 8× 绝对误差热力图）
+
+---
+
+## 7. 实时路径追踪全栈演进（Rounds 7–27：8.3 FPS → 57.3 FPS @ 720p 15 核 CPU）
+
+在完成第 1–6 节基础蓝图验证后，Rounds 7–27 围绕两条主线推进：**（A）0 字节精确 CPU 微架构与遍历热路径优化**（服务全部离线与实时路径），以及 **（B）面向 60 FPS 的实时 SVGF / 采样 / 玻璃光学全栈协同优化**（所有新策略严格 opt-in，关闭时 40/40 图像 0 字节逐位一致，随机估计器均经 16,384 样本蒙特卡洛 4.5σ 无偏检验）。
+
+### 7.1 关键里程碑摘要（Rounds 7–27）
+
+| 轮次 / 提交 | 核心改动 | 关键收益与验证结论 |
+|---|---|---|
+| R7–R14 (`8fa4d12`..`b7f0d2b`) | `svgf.h` 单 OpenMP 并行区、4-wide NEON Pass 1/2/4 向量化、`O(1)` 历史指针交换、`fast_exp2`、编译期房间几何分解与 `above_all_balls` 阴影旁路、`Cody-Waite` 内联 `sincos` | 15t 720p SVGF `88.5 ms → ~6.3 ms`；主路径渲染与遍历大幅降噪减压，全部经 4 轮独立 `task-reviewer` 审计关闭 |
+| R15–R20 (`d9a4c11`..`9d11fc8`) | `ACG_RR_START=0..3`、`ACG_INDIRECT_NEE=1|2`、`ACG_PRIMARY_NEE=1|2`、`ShadePoint` const& 打包降溢出、`ACG_SVGF_KERNEL=3` / `ACG_SVGF_LEVELS=3` | 720p 15t 实时路径突破 30+ FPS，离线与默认模式零回归 |
+| R21 (`185a3b4`) | `ACG_NOINLINE render_row_fast`（8 px `PenumbraHint` 提升）、`ACG_RT_ADAPTIVE=1|2`、结构体填充位 1 字节 `Balls::inside_room` | `1t_rt_720_p1` **−2.55% wall / −2.02% CPU**，默认 `1t_def_640_4s` +0.06%（零开销）；视觉复核定位玻璃球占 `BallROI` MSE >50% |
+| R22A (`feb7b66`) | `ACG_RT_GLASS_SPP`（玻璃球独立 Sobol + `PathControl{3,0,0}`）+ `schedule(dynamic, 2)` 消除玻璃行尾拖滞 + R21 审计修复（`CushionCloth` `mesh_id=12`、`run.slurm` 38/38 `env -u` 对齐） | 720p 15t `rta2 + hybrid + g32` 达 **39.4–41.2 FPS**，全面压制 `def_k5_L4`（8.3 FPS） |
+| R23 (`54766fa`) | `downward_hits_clear_slate` NEON 单调平板旁路（跳过 20.1% `intersect_table_static`）+ `trace_felt_pass` 深度 0 / `trace_primary_continue` / `trace_primary_glass` / `trace_bounce_loop` 拆分（代码体积 −40.7%、栈溢出 −60.8%） | 100% 0-byte 等价；`1t_rt_720_p1` **−4.91%**、`15t_8spp_reb` **−4.58%**、`15t_8spp_scan` **−3.03%**、`1t_def_640_4s` **−1.16%** |
+| R24 (`41f5173`) | 严格无偏 `ACG_GLASS_SPLIT=1|2`（depth 0 入射 + depth 1 内反射确定性 Fresnel 分裂）+ `ACG_RT_GLASS_HALO=1|2`（M0 玻璃边缘膨胀隔离）+ R22A 审计 Minor #1 修复 | `15t g16 h2 sp2`（20.44 ms）快于 `g32 h0 sp0`（21.69 ms），玻璃 RMSE 较 `g16 h0 sp0` 暴降 **−44%**（1024-spp 参考下 `0.09261 → 0.05148`） |
+| R25 (`bb08d03`) | `ACG_STBN=1`（1 KB L1 驻留 32×32 Void-and-Cluster 蓝噪声 LUT + 9 通道解耦 + 无理数时域 Cranley-Patterson 移位，保持 `sizeof(FirstSample)==16`） | 100% 0-byte（关闭时）、无偏（多样本与时域双 16,384 样本验证）、零运行开销（`stbn=1` 反而略快），全图与闪烁误差双降 |
+| R26 (`dc2b3db`) | `ACG_SVGF_FP16=1`（8 B `AtrousColor16`/`Albedo16` 减半 DRAM 流量）、L1 环形缓冲 `ACG_SVGF_SEPARABLE=1`、`ACG_SVGF_STEP_BASE=3`（`L2 step=(1,3)` 无空洞 9×9 覆盖） | 15t `svgf_ms` 从 **`9.71 ms → 4.44 ms`（−54.3%，2.18× 加速）**（FP16 单独在 15t 带宽墙上即提速 −35.8%）；默认 `L3 k3 FP32 2D` 亦提速 −4.67% |
+| R27 (`ce0e213`) | `ACG_SVGF_STATIC_CAP=1`（预计算静态安全掩码 + ±36 px 扫掠剔除：跳过误裁剪、`history_cap=64`、`alpha_min=0.05`、取消 lvl-0 历史模糊回写、精确有限 $L$ EMA 方差缩放）+ `ACG_RT_AMORTIZE=1`（收敛静态像素棋盘格跳帧，`-1.f` 哨兵逐位保历史），与 R26 FP16/Separable 全组合 | 误裁剪率 `4.78% → 0.65%`（−86%），`avg_spp 1.143 → 0.740`（−35.3%），冷却 15t 全栈达 **`17.47 ms = 57.3 FPS`**，零棋盘格闪烁 |
+
+*(注：本轮研发中同样通过实测与证伪否决了若干负收益方向并立即回退，包括：全 SoA SVGF（23 路并发流打爆 L1D/DTLB，+80%..+106% 退化）、3 行 36 寄存器 NEON 滑动窗口（+14.7% 溢栈）、`material()` Felt `bw==0&&bf==0`（仅 0.19% 命中且膨胀 +292 B）、`rail_grain()` `warp` 跳过（0% 可跳）、IGN 蓝噪声（在曲面球与玻璃上混叠劣于 VAC32）。)*
+
+### 7.2 1024 spp A/B 分裂参考去噪底帕累托与 Leave-One-Out（720p，稳态帧 22–27，Apple M5 Pro 15 核）
+
+为消除旧 64 spp 参考在玻璃球随机 Fresnel 上约 `0.047` 的参考噪声底，使用两个独立种子（`A=20261126`、`B=20261210`）各渲染 512 spp 暴力无偏路径追踪（`ACG_SVGF=0`、`ACG_PRIMARY_NEE=0`、`ACG_RR_START=3`、`ACG_GLASS_SPLIT=0`）合成 **1024 spp A/B 分裂参考** $\bar{R}=(R_A+R_B)/2$（缓存于仓库外 `~/study/docs/acg-group-report/ref_1024_ab/`），按精确去噪底公式 $\widehat{\text{RMSE}}=\sqrt{\max(0,\text{MSE}(I,\bar{R})-\frac{1}{4}\text{MSE}(R_A,R_B))}$ 评测。参考噪声底 $\sigma_{\text{ref}}$：`Full=0.00111`、`BallROI=0.00245`、`Glass(+2px)=0.01325`、`Ghost=0.00255`。
+
+| 配置 | 冷却耗时 / FPS (15t `TIMING_ONLY`) | avgSPP | **Full RMSE** | **BallROI** | **Glass(+2px)** | **Ghost** | **Flicker** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `def_k5_L4_2spp`（原基线） | ~120 ms / **8.3 FPS** | 2.000 | `0.01255` | `0.02787` | `0.16475` | `0.03049` | `0.00987` |
+| `R22A_g32_L3_FP32` | 24.25 ms / **41.2 FPS** | 1.153 | `0.01167` | `0.01997` | `0.06683` | `0.02067` | `0.00660` |
+| `R27_no_amort`（`am=0`） | 23.49 ms / **42.6 FPS** | 1.143 | **`0.00939`** | `0.01878` | `0.05148` | `0.01924` | `0.00598` |
+| **`R27_FULL_g16`（推荐 60-FPS 档）** | **17.47 ms / 57.3 FPS** | **0.740** | **`0.00961`** | **`0.01879`** | **`0.05148`** | **`0.01924`** | **`0.00595`** |
+| **`R27_FULL_g32`（高质玻璃档）** | **~18.5 ms / ~54 FPS** | **0.762** | **`0.00956`** | **`0.01843`** | **`0.04316`** | **`0.01879`** | **`0.00577`** |
+| LOO：`R27_FULL_g16 − W1 (glass split+halo)` | — | 0.735 | `0.01004` | `0.02129` | `0.09261` (+80%) | `0.02238` | `0.00708` |
+| LOO：`R27_FULL_g16 − W5 (STBN)` | — | 0.742 | `0.00987` | `0.01905` | `0.05185` | `0.01951` | `0.00613` |
+| LOO：`R27_FULL_g16 − W2+W5 (StaticCap+Amort)` | — | 1.143 | `0.01104` (+15%) | `0.01881` | `0.05148` | `0.01926` | `0.00645` |
+
+与原基线 `def_k5_L4_2spp` 相比，`R27_FULL_g16` 实现 **6.88× 帧率提升（8.3 → 57.3 FPS）** 且五项质量指标全部严格领先：**Full −23.4%、BallROI −32.6%、Glass −68.8%（`g32` −73.8%）、Ghost −36.9%、Flicker −39.7%**。
+
+### 7.3 Rounds 23–27 跨平台验证、多代理审计与 Consultation Receipt
+
+- **本地 & 跨平台测试矩阵**：Rounds 23–27 逐轮通过 40/40 0-byte 回归、本地 macOS ARM64 ASan/UBSan（覆盖 `def`、`ACG_NO_FAST_HOTPATH`、`ACG_NO_FAST_ROOM`、`ACG_NO_REFRACTION`、`ACG_GLASS_EXIT`、`ACG_SOBOL_PREFIX`、`ACG_COUNT_TRAVERSAL`、`ACG_BSDF_LUT`、`FP16+OpenMP`、`-march=armv8-a` 非 FP16 回退及 16 帧全栈端到端渲染）、以及 `i1` Linux x86-64 GCC 14.3.1 全套单测与 `render.cu` 编译。
+- **独立双盲审计（`feb7b66..ce0e213`）**：
+  - 本地独立只读 `task-reviewer`（`pro`）：审查全量 diff + 6 组 ASan/UBSan/OpenMP 跨特性矩阵与 `x86_64` 交叉编译，结论 **0 Critical、0 Important、1 Minor**（`bench_replay.py` 环境变量白名单滞后于 `run.slurm` 46/46 清单，已改为通配清理 `ACG_*` 仅保留 `ACG_GPU_ALLOCATION_APPROVED`）。
+  - 云端正交盲审（`claude-opus-5-5-medium`）：独立核查跨特性交互（FP16 溢出截断、`static_safe` 与 `-1.f` 哨兵顺序、2-pass 全局回退同步、Sobol 首两点与玻璃无偏性），经源码逐条核验均已满足安全不变量。
+
+#### Consultation Receipt Table (Waves 1–2)
+
+| 顾问 / 代理 | 模型与池 | 职责范围 | 采纳与核验结论 |
+|---|---|---|---|
+| Wave-1 架构与优化顾问 ×4 | `claude-opus-5-5-high`, `claude-opus-5-5-medium`, `claude-sonnet-5-5-high` (`agy-experts`) | R23 遍历/拆分、自适应/静态稳态、SVGF FP16/Separable、1024-spp 评测协议 | 5 条并行工作树实现（W1–W5）5/5 验真合并为 R23–R27；PMU 证伪并剔除 Felt `bw==0&&bf==0` 与 `rail_grain` `warp` |
+| R23–R27 独立代码审计 | `task-reviewer` (`pro`, 本地只读) | `feb7b66..ce0e213` 跨特性、无偏性、CI 就绪度与 ASan/UBSan 矩阵 | 0 Critical / 0 Important / 1 Minor（已修复 `bench_replay.py`） |
+| R23–R27 正交盲审 | `claude-opus-5-5-medium` (`agy-experts`) | 跨特性边缘条件与数学无偏性盲审 | 全部 C1/C2/I2/M4–M9 逐条对照源码证实安全 |
+| Wave-2 理论与架构顾问 ×5 | `claude-opus-5-5-high`, `claude-opus-5-5-medium` (×2), `claude-sonnet-5-5-high` (×2) (`agy-experts`) | W2-A 去遮挡/非对称钳制、W2-B 8×8 Tile 球掩码与 Felt 格点复用、W2-C 玻璃时域累积、W2-D CUDA H100 8×4 瓦片与 GPU-SVGF、W2-E 2×1 X 轴面光分层与流量 MIS | 采纳 5 条高 ROI 路线并启动 5 路隔离工作树 `implementer`；提前从理论上否决 `camera4`、Ureña 立体角采样与对称 `(1-u,1-v)` 采样 |
