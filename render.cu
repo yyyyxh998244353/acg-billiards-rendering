@@ -894,12 +894,13 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 }
                 if(gb.is_glass && rt_glass_spp>0) {
                     if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
+                    if(rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
                     px_sobol=!random_light;
-                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0};
+                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp};
                 } else if(rt_ball_spp>0 && ((mid>=100 && !gb.is_glass) || is_ball_halo)) {
                     if(rt_ball_spp>px_spp) px_spp=rt_ball_spp;
                     px_sobol=!random_light;
-                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0};
+                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp};
                 }
                 samples_total+=static_cast<std::uint64_t>(px_spp);
             }
@@ -2106,9 +2107,11 @@ int main(int argc, char** argv) try {
         if(!svgf_mode) throw std::runtime_error("ACG_SVGF_FP16 requires ACG_SVGF=1|2");
         svgf_fp16=integer(sf,0,1,"SVGF FP16 a-trous buffers");
     }
+    bool svgf_separable_set=false;
     if(const char* ss=std::getenv("ACG_SVGF_SEPARABLE")) {
         if(!svgf_mode) throw std::runtime_error("ACG_SVGF_SEPARABLE requires ACG_SVGF=1|2");
         svgf_separable=integer(ss,0,1,"SVGF separable a-trous mode");
+        svgf_separable_set=true;
     }
     if(const char* sb=std::getenv("ACG_SVGF_STEP_BASE")) {
         if(!svgf_mode) throw std::runtime_error("ACG_SVGF_STEP_BASE requires ACG_SVGF=1|2");
@@ -2238,13 +2241,15 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
         if(rt_adaptive || rt_amortize || rt_disocclude || svgf_glass_temporal || svgf_ball_temporal || svgf_adaptive_levels)
             throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_ADAPTIVE, ACG_RT_AMORTIZE, ACG_RT_DISOCCLUDE, ACG_SVGF_GLASS_TEMPORAL, ACG_SVGF_BALL_TEMPORAL, ACG_SVGF_ADAPTIVE_LEVELS)");
-        // GPU CudaSvgfState always executes separable 1D-H + 1D-V a-trous cleanly for both
-        // ACG_SVGF_SEPARABLE=0|1 and validates ACG_SVGF_FP16=0|1, ACG_SVGF_LEVELS=0..5,
+        if(svgf_separable_set && svgf_separable==0)
+            throw std::runtime_error("ACG_CUDA_SVGF=1 only supports separable a-trous (omit ACG_SVGF_SEPARABLE or set ACG_SVGF_SEPARABLE=1)");
+        // GPU CudaSvgfState validates ACG_SVGF_FP16=0|1, ACG_SVGF_LEVELS=0..5,
         // ACG_SVGF_KERNEL=3|5, ACG_SVGF_STEP_BASE=2|3, and ACG_SVGF_STATIC_CAP=0|1 above.
 #endif
     }
 #ifndef __CUDACC__
     (void)cuda_svgf;
+    (void)svgf_separable_set;
 #endif
     if(const char* rr=std::getenv("ACG_RR_START"))
         sampling.path_control.rr_start=static_cast<std::int8_t>(integer(rr,0,3,"Russian roulette start depth"));
@@ -2743,9 +2748,12 @@ int main(int argc, char** argv) try {
         if(cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pilot_begin));
         pilot_pixel_stats<<<tile_grid_dim, tile_block>>>(pilot_fp);
         CUDA_CHECK(cudaGetLastError());
-        if(cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pilot_end));
         CUDA_CHECK(cudaMemcpy(host_pilot_stats.data(),device_pilot_stats.get(),count*sizeof(float2),cudaMemcpyDeviceToHost));
-        if(cuda_timing) CUDA_CHECK(cudaEventElapsedTime(&pilot_gpu_ms, ev_pilot_begin, ev_pilot_end));
+        if(cuda_timing) {
+            CUDA_CHECK(cudaEventRecord(ev_pilot_end));
+            CUDA_CHECK(cudaEventSynchronize(ev_pilot_end));
+            CUDA_CHECK(cudaEventElapsedTime(&pilot_gpu_ms, ev_pilot_begin, ev_pilot_end));
+        }
         pilot_ms=elapsed_ms(pilot_start);
         const auto alloc_start=Clock::now();
         for(int ty=0;ty<adaptive_ty;++ty) {

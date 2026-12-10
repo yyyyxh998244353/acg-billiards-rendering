@@ -623,13 +623,13 @@ static constexpr bool table_cross_clear=
 
 ACG_HD ACG_ALWAYS_INLINE bool clears_table_center(Vec origin,Vec inverse,float limit) {
     if constexpr(table_cross_clear) {
-        if(!(origin.y>=0)) return false;
+        if(!(origin.y>=0 && inverse.y>0)) return false;
         const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
         return inside_slab(origin.x,inverse.x,-clear_cross_x0,clear_cross_x0,below_rails) &&
                inside_slab(origin.z,inverse.z,-clear_cross_z0,clear_cross_z0,below_rails);
     }
     if constexpr(!table_center_clear) return false;
-    if(!(origin.y>=0)) return false;
+    if(!(origin.y>=0 && inverse.y>0)) return false;
     const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
     return inside_slab(origin.x,inverse.x,-table_clear_x,table_clear_x,below_rails) &&
            inside_slab(origin.z,inverse.z,-table_clear_z,table_clear_z,below_rails);
@@ -637,7 +637,7 @@ ACG_HD ACG_ALWAYS_INLINE bool clears_table_center(Vec origin,Vec inverse,float l
 
 ACG_HD ACG_ALWAYS_INLINE bool clears_table_cross(Vec origin,Vec inverse,float limit) {
     if constexpr(!table_cross_clear) return clears_table_center(origin,inverse,limit);
-    if(!(origin.y>=0)) return false;
+    if(!(origin.y>=0 && inverse.y>0)) return false;
     const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
     if(inside_slab(origin.x,inverse.x,-clear_cross_x0,clear_cross_x0,below_rails) &&
        inside_slab(origin.z,inverse.z,-clear_cross_z0,clear_cross_z0,below_rails))
@@ -1697,7 +1697,8 @@ constexpr bool certify_primary_slate_cross() {
         if(b.b.y>pocket_top) return false;
         if(p.shape==BoredBlock) {
             if(have_slate || p.mat!=Felt || p.side==2 || !(b.a.y<0.f) || b.b.y!=0.f) return false;
-            if(!(b.a.x<-clear_cross_x0 && b.b.x>clear_cross_x0 &&
+            const float cross_max_x=hi(clear_cross_x0,clear_cross_corner_x);
+            if(!(b.a.x<-cross_max_x && b.b.x>cross_max_x &&
                  b.a.z<-clear_cross_z1 && b.b.z>clear_cross_z1)) return false;
             have_slate=true;
         }
@@ -1730,6 +1731,10 @@ constexpr bool certify_timber_top() {
     if(!(timber_corner_px1<timber_rz_x1 && timber_miter_rx_max+timber_rx_z1<rail_x+rail_half_width-timber_top_margin))
         return false;
     if(!(timber_rz_x1-timber_miter_rz_min<rail_z+rail_half_width-timber_top_margin)) return false;
+    // Prove RailX main/side regions stay strictly on the RailX side of the 45-degree corner miter
+    // and RailZ main region stays strictly on the RailZ side of the corner miter.
+    if(!(timber_corner_px0-timber_rx_z0<timber_miter_rx_max &&
+         timber_rz_x0-timber_corner_pz0>timber_miter_rz_min)) return false;
     int rx_mask=0, rz_mask=0;
     constexpr float pad=.0005f;
     // Check that box b in quadrant-reflected coordinates does not overlap any certified Timber strip.
@@ -4402,9 +4407,14 @@ ACG_HD ACG_NOINLINE inline Vec lighting_indirect_nee_sp(
 // (vis=1.f guaranteed by PenumbraHint). Supports n_area==2 (2x1 symmetry-adaptive antithetic
 // pairing) and n_area==4 (2x2 + 4x1 + 1x4 antithetic multi-jittered quadrants).
 // Updates *out_nee_scale = float(n_area) so BSDF->Lamp MIS weights sum identically to 1.
+template<FeltPass Pass=FeltPass::Full>
 ACG_HD ACG_NOINLINE inline Vec eval_unocc_area_sp(
     const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls& balls,int stage,
     Rng& rng,bool compete,FirstSample first,float* out_nee_scale,int unocc_area_spp) {
+#if !defined(ACG_NO_FAST_HOTPATH)
+    (void)balls;
+    (void)stage;
+#endif
     const int n_area=(unocc_area_spp>=4)?4:2;
     const float nee_scale=float(n_area);
     if(out_nee_scale) *out_nee_scale=nee_scale;
@@ -4430,10 +4440,10 @@ ACG_HD ACG_NOINLINE inline Vec eval_unocc_area_sp(
         const float vv=float(vi)*0x1p-24f;
         const Vec q={(2.f*uu-1.f)*light_hx,light_y,light_z+(2.f*vv-1.f)*light_hz};
 #if !defined(ACG_NO_FAST_HOTPATH)
-        return direct_sample_sp_area_vis1<FeltPass::Full>(sp,q,m,view,compete,nee_scale);
+        return direct_sample_sp_area_vis1<Pass>(sp,q,m,view,compete,nee_scale);
 #else
-        return direct_sample_typed<FeltPass::Full,true>(sp.p,sp.n,sp.wo,sp.origin,q,emission(),m,view,balls,stage,
-                                                        1.f,compete,sp.geometric,nullptr,1,nee_scale);
+        return direct_sample_typed<Pass,true>(sp.p,sp.n,sp.wo,sp.origin,q,emission(),m,view,balls,stage,
+                                              1.f,compete,sp.geometric,nullptr,1,nee_scale);
 #endif
     };
     if(n_area==2) {
@@ -4674,7 +4684,7 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
                 }
             }
             if(ACG_UNLIKELY(certified_unoccluded && unocc_area_spp>=4))
-                return out+eval_unocc_area_sp(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
+                return out+eval_unocc_area_sp<Pass>(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
         }
         const bool r2=first.sample!=~0u;
         const Vec stratum=first.sobol?Vec{primary_sobol(first,EmitterX),0,primary_sobol(first,EmitterZ)}:

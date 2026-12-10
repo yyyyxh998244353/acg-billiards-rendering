@@ -1207,6 +1207,11 @@ public:
         free_ptr(d_ping_var_);
         free_ptr(d_pong_var_);
         free_ptr(d_smooth_var_);
+        if (last_done_) {
+            (void)cudaEventDestroy(last_done_);
+            last_done_ = nullptr;
+        }
+        last_stream_ = nullptr;
         w_ = 0;
         h_ = 0;
         n_ = 0;
@@ -1328,6 +1333,15 @@ private:
         const dim3 block(acg_launch::kTileBlockThreads);
         const dim3 grid(static_cast<unsigned>(tg.gx), static_cast<unsigned>(tg.gy));
 
+        // Guard cross-stream callers so consecutive process() calls on different nonblocking
+        // streams serialize history/scratch access without forcing a host sync.
+        if (has_prev_ && last_done_ && stream != last_stream_) {
+            cuda_check(cudaStreamWaitEvent(stream, last_done_, 0), "cudaStreamWaitEvent");
+        }
+        if (!last_done_) {
+            cuda_check(cudaEventCreateWithFlags(&last_done_, cudaEventDisableTiming), "cudaEventCreateWithFlags");
+        }
+
         CudaSvgfParams p{};
         p.linear_rgb = d_linear_rgb;
         p.gbuf = d_gbuf;
@@ -1417,6 +1431,8 @@ private:
         }
 
         // O(1) device pointer swap for next frame (zero D2D copy, zero host roundtrip).
+        cuda_check(cudaEventRecord(last_done_, stream), "cudaEventRecord(last_done)");
+        last_stream_ = stream;
         std::swap(d_geom_, d_prev_geom_);
         std::swap(d_mesh_id_, d_prev_mesh_id_);
         std::swap(d_next_hist_, d_prev_hist_);
@@ -1426,6 +1442,8 @@ private:
     int w_ = 0, h_ = 0;
     std::size_t n_ = 0;
     bool has_prev_ = false;
+    cudaEvent_t last_done_ = nullptr;
+    cudaStream_t last_stream_ = nullptr;
     acg_svgf::AtrousGeom* d_geom_ = nullptr;
     acg_svgf::AtrousGeom* d_prev_geom_ = nullptr;
     std::int16_t* d_mesh_id_ = nullptr;

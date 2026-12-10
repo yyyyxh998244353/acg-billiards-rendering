@@ -74,6 +74,22 @@ struct Albedo32 {
 static_assert(sizeof(Albedo32) == 12, "Albedo32 must be 12 bytes");
 static_assert(sizeof(HistoryPixel) == 24, "HistoryPixel must be 24 bytes");
 
+inline std::uint8_t load_u8_relaxed(const std::uint8_t* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(p, __ATOMIC_RELAXED);
+#else
+    return *p;
+#endif
+}
+
+inline void store_u8_relaxed(std::uint8_t* p, std::uint8_t v) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(p, v, __ATOMIC_RELAXED);
+#else
+    *p = v;
+#endif
+}
+
 // Sparse per-pixel disocclusion & shadow-wake bitmask (ACG_RT_DISOCCLUDE=1|2).
 constexpr std::uint8_t kDisGeoUncover = 1u << 0; // prev was ball (>=100), curr is static (<100)
 constexpr std::uint8_t kDisGeoChange  = 1u << 1; // static -> ball or ball A -> ball B
@@ -1162,8 +1178,8 @@ private:
                                 }
 #endif
                             }
-                            const bool self_ok = std::isfinite(g.depth) &&
-                                (g.nx * g.nx + g.ny * g.ny + g.nz * g.nz >= 0.90f);
+                            const float n2 = g.nx * g.nx + g.ny * g.ny + g.nz * g.nz;
+                            const bool self_ok = std::isfinite(g.depth) && std::isfinite(n2) && (n2 >= 0.90f);
                             if (nm >= 100) {
                                 ++l_dc_ball;
                             } else if (nm >= 0 && !g.is_glass && !self_ok) {
@@ -1394,8 +1410,8 @@ private:
                         mesh_id_[i + 2] = g2.mesh_id;
                         mesh_id_[i + 3] = g3.mesh_id;
                         const auto mk_flg = [&](const GBufferPixel& gp) -> std::uint8_t {
-                            const bool sok = std::isfinite(gp.depth) &&
-                                (gp.nx * gp.nx + gp.ny * gp.ny + gp.nz * gp.nz >= 0.90f);
+                            const float n2 = gp.nx * gp.nx + gp.ny * gp.ny + gp.nz * gp.nz;
+                            const bool sok = std::isfinite(gp.depth) && std::isfinite(n2) && (n2 >= 0.90f);
                             if (gp.mesh_id >= 100) {
                                 ++l_ball_px;
                             } else if (gp.mesh_id >= 0 && !gp.is_glass && !sok) {
@@ -1479,8 +1495,8 @@ private:
                         }
                         geom_[i] = {g.nx, g.ny, g.nz, g.depth};
                         mesh_id_[i] = g.mesh_id;
-                        const bool sok = std::isfinite(g.depth) &&
-                            (g.nx * g.nx + g.ny * g.ny + g.nz * g.nz >= 0.90f);
+                        const float n2 = g.nx * g.nx + g.ny * g.ny + g.nz * g.nz;
+                        const bool sok = std::isfinite(g.depth) && std::isfinite(n2) && (n2 >= 0.90f);
                         if (g.mesh_id >= 100) {
                             ++l_ball_px;
                         } else if (g.mesh_id >= 0 && !g.is_glass && !sok) {
@@ -1590,15 +1606,16 @@ private:
             const HistoryPixel* const nhist_r = next_hist_.data();
             HistoryPixel* const hist_out_all = in_place_hist ? prev_hist_.data() : next_hist_.data();
             auto read_prev_hist = [&](size_t idx) -> const HistoryPixel& {
-                return (in_place_hist && (flgs_r[idx] & 0x40u)) ? nhist_r[idx] : phist_all[idx];
+                return (in_place_hist && (load_u8_relaxed(flgs_r + idx) & 0x40u)) ? nhist_r[idx] : phist_all[idx];
             };
             auto eval_irrad_pixel = [&](size_t idx, int px, bool* out_skip = nullptr) -> AtrousColor {
                 const float raw_r = linear_rgb[3 * idx + 0];
+                const std::uint8_t f_loc = load_u8_relaxed(flgs_r + idx);
                 if (static_safe && has_prev_ && raw_r < 0.f && std::isfinite(raw_r) && static_safe[idx]) {
                     const std::int16_t cm = mids_all[idx];
-                    if (cm >= 0 && cm < 100 && !(flgs_r[idx] & 2u) &&
+                    if (cm >= 0 && cm < 100 && !(f_loc & 2u) &&
                         prev_mids[idx] == cm) {
-                        const HistoryPixel& ph = read_prev_hist(idx);
+                        const HistoryPixel& ph = (in_place_hist && (f_loc & 0x40u)) ? nhist_r[idx] : phist_all[idx];
                         if (ph.history_len > 0.f) {
                             if (out_skip) *out_skip = true;
                             return {ph.r, ph.g, ph.b, luma(ph.r, ph.g, ph.b)};
@@ -1610,7 +1627,7 @@ private:
                 const float gr = std::isfinite(linear_rgb[3 * idx + 1]) ? std::max(0.f, linear_rgb[3 * idx + 1]) : 0.f;
                 const float b = std::isfinite(linear_rgb[3 * idx + 2]) ? std::max(0.f, linear_rgb[3 * idx + 2]) : 0.f;
                 float ir = r, ig = gr, ib = b;
-                if (flgs_r[idx] & 1u) {
+                if (f_loc & 1u) {
                     const Albedo32& a = alb32_all[idx];
                     ir = safe_div(r, a.r);
                     ig = safe_div(gr, a.g);
@@ -1626,9 +1643,11 @@ private:
                 float32x4_t rv = vbslq_f32(vcltq_f32(vabsq_f32(rgb.val[0]), inf_v), vmaxnmq_f32(zero_v, rgb.val[0]), zero_v);
                 float32x4_t gv = vbslq_f32(vcltq_f32(vabsq_f32(rgb.val[1]), inf_v), vmaxnmq_f32(zero_v, rgb.val[1]), zero_v);
                 float32x4_t bv = vbslq_f32(vcltq_f32(vabsq_f32(rgb.val[2]), inf_v), vmaxnmq_f32(zero_v, rgb.val[2]), zero_v);
-                std::uint32_t f4_loc;
-                std::memcpy(&f4_loc, flgs_r + idx, sizeof(f4_loc));
-                if ((f4_loc & 0x01010101u) != 0u) {
+                const std::uint8_t fl0 = load_u8_relaxed(flgs_r + idx + 0);
+                const std::uint8_t fl1 = load_u8_relaxed(flgs_r + idx + 1);
+                const std::uint8_t fl2 = load_u8_relaxed(flgs_r + idx + 2);
+                const std::uint8_t fl3 = load_u8_relaxed(flgs_r + idx + 3);
+                if ((fl0 | fl1 | fl2 | fl3) & 1u) {
                     const float32x4x3_t alb = vld3q_f32(&alb32_all[idx].r);
                     rv = safe_div4(rv, alb.val[0]);
                     gv = safe_div4(gv, alb.val[1]);
@@ -1641,6 +1660,7 @@ private:
                         std::uint32_t s4_loc;
                         std::memcpy(&s4_loc, static_safe + idx, sizeof(s4_loc));
                         if (s4_loc != 0u) {
+                            const std::uint8_t fls[4] = {fl0, fl1, fl2, fl3};
                             alignas(16) float tr[4], tg[4], tb[4];
                             vst1q_f32(tr, rv); vst1q_f32(tg, gv); vst1q_f32(tb, bv);
                             for (int k = 0; k < 4; ++k) {
@@ -1648,9 +1668,9 @@ private:
                                 const float rr = linear_rgb[3 * ik];
                                 if (static_safe[ik] && rr < 0.f && std::isfinite(rr)) {
                                     const std::int16_t cm = mids_all[ik];
-                                    if (cm >= 0 && cm < 100 && !(flgs_r[ik] & 2u) &&
+                                    if (cm >= 0 && cm < 100 && !(fls[k] & 2u) &&
                                         prev_mids[ik] == cm) {
-                                        const HistoryPixel& ph = read_prev_hist(ik);
+                                        const HistoryPixel& ph = (in_place_hist && (fls[k] & 0x40u)) ? nhist_r[ik] : phist_all[ik];
                                         if (ph.history_len > 0.f) {
                                             tr[k] = ph.r; tg[k] = ph.g; tb[k] = ph.b;
                                         }
@@ -1810,8 +1830,8 @@ private:
                                     const float32x4_t one_v = vdupq_n_f32(1.f);
                                     if (do_full) {
                                         vst1q_f32(grad_z_.data() + i, zero_v);
-                                        const std::uint32_t f4_u = f4 | 0x08080808u;
-                                        std::memcpy(flags_.data() + i, &f4_u, sizeof(f4_u));
+                                        for (int k = 0; k < 4; ++k)
+                                            store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>(flags_[i + k] | 8u));
                                     }
                                     const float32x4_t inf_v = vdupq_n_f32(std::numeric_limits<float>::infinity());
                                     const float32x4x3_t rgb = vld3q_f32(linear_rgb + 3 * i);
@@ -1872,6 +1892,8 @@ private:
                                     if (!in_place_hist) {
                                         store_hist4(hist_out_all + i, or4, og4, ob4, om1, om2, new_len);
                                     } else if (!all_skip) {
+                                        // Under in_place_hist, Pass 1A snapshots prev_hist_ -> next_hist_ without
+                                        // mutating prev_hist_, so skipped lanes already hold exact pr4..plen in prev_hist_.
                                         if (vmaxvq_u32(skip_m) != 0u) {
                                             store_hist4_masked(hist_out_all + i, skip_m, or4, og4, ob4, om1, om2, new_len);
                                         } else {
@@ -1889,7 +1911,7 @@ private:
                                                 if (m1 && alen[k] >= 8.f) af |= 0x10u;
                                                 if (m0 && alen[k] >= 12.f &&
                                                     (!disocclude || (disocclude[i + k] & kDisWakeMask) == 0u)) af |= 0x90u;
-                                                flags_[i + k] = static_cast<std::uint8_t>((flags_[i + k] & ~0x90u) | af);
+                                                store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>((flags_[i + k] & ~0x90u) | af));
                                             }
                                         }
                                     }
@@ -1899,7 +1921,7 @@ private:
                                         vst1q_f32(alen, new_len);
                                         for (int k = 0; k < 4; ++k) {
                                             if (alen[k] < 4.f) {
-                                                flags_[i + k] |= 4u;
+                                                store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>(flags_[i + k] | 4u));
                                                 ++l_sh;
                                                 if (x + k < p3_min) p3_min = x + k;
                                                 if (x + k > p3_max) p3_max = x + k;
@@ -1961,8 +1983,8 @@ private:
                                         const float32x4_t one_v = vdupq_n_f32(1.f);
                                         if (do_full) {
                                             vst1q_f32(grad_z_.data() + i, zero_v);
-                                            const std::uint32_t f4_u = f4 | 0x08080808u;
-                                            std::memcpy(flags_.data() + i, &f4_u, sizeof(f4_u));
+                                            for (int k = 0; k < 4; ++k)
+                                                store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>(flags_[i + k] | 8u));
                                         }
                                         if (vec_win_x == x - 4) {
                                             vp1r = vc1r; vp1g = vc1g; vp1b = vc1b;
@@ -2042,7 +2064,7 @@ private:
                                                     if (m1 && alen[k] >= 8.f) af |= 0x10u;
                                                     if (m0 && alen[k] >= 12.f &&
                                                         (!disocclude || (disocclude[i + k] & kDisWakeMask) == 0u)) af |= 0x90u;
-                                                    flags_[i + k] = static_cast<std::uint8_t>((flags_[i + k] & ~0x90u) | af);
+                                                    store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>((flags_[i + k] & ~0x90u) | af));
                                                 }
                                             }
                                         }
@@ -2052,7 +2074,7 @@ private:
                                             vst1q_f32(alen, new_len);
                                             for (int k = 0; k < 4; ++k) {
                                                 if (alen[k] < 4.f) {
-                                                    flags_[i + k] |= 4u;
+                                                    store_u8_relaxed(&flags_[i + k], static_cast<std::uint8_t>(flags_[i + k] | 4u));
                                                     ++l_sh;
                                                     if (x + k < p3_min) p3_min = x + k;
                                                     if (x + k > p3_max) p3_max = x + k;
@@ -2105,7 +2127,7 @@ private:
                                          (r2[-1] ^ mid) | (r2[0] ^ mid) | (r2[1] ^ mid);
                         if (diff == 0) {
                             uniform_3x3 = true;
-                            flags_[i] = static_cast<std::uint8_t>(flg | 8u);
+                            store_u8_relaxed(&flags_[i], static_cast<std::uint8_t>(flg | 8u));
                         }
                     }
 
@@ -2426,7 +2448,7 @@ private:
                         out.history_len = 1.f;
                     }
                     if (out.history_len < 4.f && mid >= 0 && !is_bypass) {
-                        flags_[i] |= 4u;
+                        store_u8_relaxed(&flags_[i], static_cast<std::uint8_t>(flags_[i] | 4u));
                         ++l_sh;
                         if (x < p3_min) p3_min = x;
                         if (x > p3_max) p3_max = x;
@@ -2442,7 +2464,7 @@ private:
                                 out.history_len >= 12.f && (!disocclude || (disocclude[i] & kDisWakeMask) == 0u)) af |= 0x90u;
                         }
                         if (af || (!do_full && (flg & 0x90u))) {
-                            flags_[i] = static_cast<std::uint8_t>((flags_[i] & ~0x90u) | af);
+                            store_u8_relaxed(&flags_[i], static_cast<std::uint8_t>((flags_[i] & ~0x90u) | af));
                         }
                     }
                     pack_col_scalar(&ping_col_base[i], out.r, out.g, out.b, luma(out.r, out.g, out.b));

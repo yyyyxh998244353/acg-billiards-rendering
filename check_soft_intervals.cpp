@@ -8327,6 +8327,67 @@ int main() {
                     prev_r = curr_r;
                 }
             }
+            // Wave-3 hardening checks: tightened compile-time geometry certs, FeltPass template on eval_unocc_area_sp,
+            // and +Inf normal guard in SVGF Pass 1A/1B self_ok.
+            static_assert(primary_slate_cross_clear, "Tightened primary_slate_cross_clear certificate must hold");
+            static_assert(timber_top_cert_valid, "Tightened timber_top_cert_valid miter certificate must hold");
+            {
+                const Balls empty_balls{};
+                const Vec p{0.18f, 0.f, -0.14f}, n = unit({0.06f, 0.996f, -0.05f}), wo = unit({0.05f, 0.96f, 0.27f});
+                const ShadePoint sp{p, n, wo, {0, 1, 0}, p + Vec{0, eps, 0}};
+                const Hit hh{1.2f, {0, 1, 0}, Felt, BoredBlock};
+                const Material m = material(hh, p, empty_balls, 1.2f, 2);
+                const BrdfView vw = prepare_brdf_view(m, n, wo);
+                const Vec basis_alb = felt_diffuse_basis(m);
+                for (int uas : {2, 4}) {
+                    Rng r_full{0x31415926u}, r_bas{0x31415926u}, r_res{0x31415926u};
+                    float s_full = 0.f, s_bas = 0.f, s_res = 0.f;
+                    const Vec vf = eval_unocc_area_sp<FeltPass::Full>(sp, m, vw, empty_balls, 2, r_full, true, {}, &s_full, uas);
+                    const Vec vb = eval_unocc_area_sp<FeltPass::Basis>(sp, m, vw, empty_balls, 2, r_bas, true, {}, &s_bas, uas);
+                    const Vec vr = eval_unocc_area_sp<FeltPass::Residual>(sp, m, vw, empty_balls, 2, r_res, true, {}, &s_res, uas);
+                    const Vec recon = basis_alb * vb + vr;
+                    const float err = std::max({std::fabs(vf.x - recon.x),
+                                                std::fabs(vf.y - recon.y),
+                                                std::fabs(vf.z - recon.z)});
+                    if (!(err < 1e-6f && s_full == float(uas) && s_bas == s_full && s_res == s_full)) {
+                        std::fprintf(stderr, "eval_unocc_area_sp<FeltPass> split mismatch uas=%d err=%.3e\n", uas, err);
+                        return 1;
+                    }
+                }
+            }
+            {
+                // +Inf normal must be rejected by self_ok in Pass 1B and Pass 1A without poisoning output.
+                const int iw = 16, ih = 16;
+                const size_t in = size_t(iw) * ih;
+                acg_svgf::FilterState st_inf;
+                st_inf.reset(iw, ih);
+                std::vector<acg_svgf::GBufferPixel> ginf(in);
+                for (size_t i = 0; i < in; ++i) {
+                    ginf[i] = {0.f, 1.f, 0.f, 2.5f, 0.25f, 0.5f, 0.35f, 0, 1u, 0u};
+                }
+                const float pinf = std::numeric_limits<float>::infinity();
+                ginf[5 * iw + 5].nx = pinf;
+                const float z16[16]{};
+                for (int f = 0; f < 3; ++f) {
+                    std::vector<float> lin(in * 3, 0.35f);
+                    acg_svgf::BallStampRect dr{4, 7, 4, 7};
+                    acg_svgf::Options opts{};
+                    opts.use_fp16 = true;
+                    opts.separable = true;
+                    if (f >= 2) {
+                        ginf[6 * iw + 6].nx = pinf;
+                        opts.gbuf_dirty_rects = &dr;
+                        opts.gbuf_dirty_count = 1;
+                    }
+                    st_inf.process(lin.data(), ginf.data(), z16, z16, 2, 2, 3, opts);
+                    for (size_t k = 0; k < lin.size(); ++k) {
+                        if (!std::isfinite(lin[k])) {
+                            std::fprintf(stderr, "SVGF +Inf normal produced non-finite output on f=%d idx=%zu\n", f, k);
+                            return 1;
+                        }
+                    }
+                }
+            }
         }
     }
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");
