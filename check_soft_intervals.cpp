@@ -2914,8 +2914,14 @@ int main() {
                             choice=r.next(); u=r.next(); v=r.next();
                         }
                         const float rad=sqrtf(u);
+#ifdef ACG_BSDF_LUT
+                        const auto circle=azimuth_direction(v);
+                        const float scale=rad*(1.5f-.5f*(circle.x*circle.x+circle.z*circle.z));
+                        const float dx=scale*circle.x, dy=scale*circle.z;
+#else
                         const SinCos sc=fast_sincos_turn(v);
                         const float dx=rad*sc.c, dy=rad*sc.s;
+#endif
                         if(choice>=spec_p) return world(f,{dx,dy,sqrtf(1.f-u)});
                         const float a=rough*rough;
                         const Vec view=local(f,wo);
@@ -3062,6 +3068,207 @@ int main() {
                        fabsf(r1.x-2.f*r2.x)>1.e-5f || fabsf(r1.y-2.f*r2.y)>1.e-5f || fabsf(r1.z-2.f*r2.z)>1.e-5f) {
                         std::fputs("Round 20 analytic_area_sample nee_pdf_scale=1 scaling failed.\n",stderr);
                         return 1;
+                    }
+                    // Rounds 18-20 Audit fixes coverage:
+                    // (1) Direct backed_liner() NEON-vs-scalar parity across 600 points around all 6 pockets.
+                    {
+                        auto scalar_backed_liner=[&](Vec point,Surface& mat,int& shape) -> bool {
+                            const StaticScene& s_ref=room();
+                            constexpr float margin=.25f*eps;
+                            bool timber=false;
+                            for(int i=0;i<s_ref.size;++i) {
+                                const Prim& part=s_ref.p[i];
+                                const bool cloth=is_cushion(part.shape);
+                                if(!cloth && !is_rail(part.shape)) continue;
+                                const Box b=part.box;
+                                if(point.x<b.a.x-margin || point.x>b.b.x+margin ||
+                                   point.z<b.a.z-margin || point.z>b.b.z+margin) continue;
+                                Span unused{};
+                                if(!clip_table_part<false>(unused,{point,{}},part,margin)) continue;
+                                if(cloth) {
+                                    mat=CushionCloth;
+                                    shape=part.shape;
+                                    return true;
+                                }
+                                timber=true;
+                            }
+                            return timber;
+                        };
+                        int hit_cloth=0, hit_timber=0, hit_none=0;
+                        for(int p=0;p<6;++p) {
+                            const int col=(p%3)-1;
+                            const float sz=(p<3)?-1.f:1.f;
+                            const float cx=col*pocket_x, cz=sz*(col?pocket_z:side_pocket_z);
+                            for(int k=0;k<120;++k) {
+                                const Vec pt={cx+lerpf(-pocket_bound*1.4f,pocket_bound*1.4f,rng.next()),
+                                              lerpf(rail_bottom-.01f,rail_top+.01f,rng.next()),
+                                              cz+lerpf(-pocket_bound*1.4f,pocket_bound*1.4f,rng.next())};
+                                Surface mf=Leather, ms=Leather; int shf=-1, shs=-1;
+                                const bool okf=backed_liner(pt,mf,shf);
+                                const bool oks=scalar_backed_liner(pt,ms,shs);
+                                if(okf!=oks || mf!=ms || shf!=shs) {
+                                    std::fprintf(stderr,"backed_liner parity mismatch at p=%d k=%d ok=%d/%d mat=%d/%d sh=%d/%d\n",
+                                                 p,k,int(okf),int(oks),int(mf),int(ms),shf,shs);
+                                    return 1;
+                                }
+                                if(!okf) ++hit_none;
+                                else if(mf==CushionCloth) ++hit_cloth;
+                                else ++hit_timber;
+                            }
+                        }
+                        if(hit_cloth==0 || hit_timber==0 || hit_none==0) {
+                            std::fprintf(stderr,"backed_liner test coverage incomplete (cloth=%d timber=%d none=%d)\n",
+                                         hit_cloth,hit_timber,hit_none);
+                            return 1;
+                        }
+                    }
+                    // (2) Real PenumbraGridView (All/Hybrid/Penumbra) + FirstSample (Sobol & R2) + TemporalShadowAccess
+                    //     unbiasedness for primary_nee=1|2!
+                    {
+                        const int gw=320, gh=180, cell_px=8;
+                        const int gx=(gw+cell_px-1)/cell_px, gy=(gh+cell_px-1)/cell_px;
+                        const float gfp=camera_pixel_width(gw,gh);
+                        std::vector<PenumbraCell> pcells(size_t(gx)*gy);
+                        init_penumbra_static(pcells.data(),gw,gh,cell_px,gfp);
+                        update_penumbra_balls(pcells.data(),gx,gy,b20,soft_lamp,false);
+                        // Pick one penumbra felt pixel and one unoccluded felt pixel from the real PenumbraGrid.
+                        int px_pen=-1, py_pen=-1, px_unocc=-1, py_unocc=-1;
+                        for(int y=16;y<gh-16 && (px_pen<0 || px_unocc<0);y+=3) {
+                            for(int x=16;x<gw-16 && (px_pen<0 || px_unocc<0);x+=3) {
+                                const PenumbraCell& c=pcells[size_t(y/cell_px)*gx+(x/cell_px)];
+                                if(!c.static_clear) continue;
+                                if(px_pen<0 && c.blocker_mask!=0 && c.contact_mask==0) { px_pen=x; py_pen=y; }
+                                if(px_unocc<0 && c.blocker_mask==0 && c.contact_mask==0) { px_unocc=x; py_unocc=y; }
+                            }
+                        }
+                        if(px_pen<0 || px_unocc<0) {
+                            std::fputs("Failed to locate real PenumbraGrid penumbra/unoccluded test cells.\n",stderr);
+                            return 1;
+                        }
+                        const int pts[2][2]={{px_pen,py_pen},{px_unocc,py_unocc}};
+                        const AnalyticMode amodes[3]={AnalyticMode::All,AnalyticMode::Hybrid,AnalyticMode::Penumbra};
+                        constexpr int N_pg=4096;
+                        for(int pi=0;pi<2;++pi) {
+                            const int px=pts[pi][0], py=pts[pi][1];
+                            const Ray ray=camera_guide(camera_plane(px+0.5f,py+0.5f,gw,gh,gfp),2);
+                            for(AnalyticMode am:amodes) {
+                                PenumbraGridView gv{pcells.data(),gx,gy,cell_px,am};
+                                const PenumbraHint ph=lookup_penumbra_hint(gv,px,py);
+                                for(int pnee:{1,2}) {
+                                    for(int sob:{0,1}) {
+                                        double sb[3]={}, so[3]={}, qb[3]={}, qo[3]={};
+                                        for(int s=0;s<N_pg;++s) {
+                                            Rng r0{hash32(0x11223344u^uint32_t((pi*13+pnee*3+sob)*4099+s))};
+                                            Rng r1{hash32(0x55667788u^uint32_t((pi*13+pnee*3+sob)*4099+s))};
+                                            const FirstSample fs{uint32_t(s),0x9e3779b9u^uint32_t(px*31+py),sob!=0};
+                                            const Vec c0=trace_felt_pass<FeltPass::Full,2>(ray,b20,2,0.f,r0,false,-1.f,{},gfp,{},{},{},{3,0,0});
+                                            const Vec c1=trace_felt_pass<FeltPass::Full,2>(ray,b20,2,0.f,r1,am!=AnalyticMode::Off,-1.f,{},gfp,fs,ph,{},{0,2,pnee});
+                                            const float a0[3]={c0.x,c0.y,c0.z}, a1[3]={c1.x,c1.y,c1.z};
+                                            for(int ch=0;ch<3;++ch) {
+                                                sb[ch]+=a0[ch]; qb[ch]+=double(a0[ch])*a0[ch];
+                                                so[ch]+=a1[ch]; qo[ch]+=double(a1[ch])*a1[ch];
+                                            }
+                                        }
+                                        for(int ch=0;ch<3;++ch) {
+                                            const double m0=sb[ch]/N_pg, m1=so[ch]/N_pg;
+                                            const double v0=std::max(0.0,qb[ch]/N_pg-m0*m0), v1=std::max(0.0,qo[ch]/N_pg-m1*m1);
+                                            const double se=std::sqrt((v0+v1)/N_pg)+1.e-6;
+                                            if(std::fabs(m0-m1)>4.5*se) {
+                                                std::fprintf(stderr,"Round 20 PenumbraGrid primary_nee=%d am=%d sob=%d pi=%d ch=%d failed: %.6f vs %.6f\n",
+                                                             pnee,int(am),sob,pi,ch,m0,m1);
+                                                return 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // (3) TemporalShadowAccess + primary_nee=1|2 parity: cached light_idx=0,1 reuse matches uncached.
+                        {
+                            TemporalShadowState ts{};
+                            std::vector<TemporalCellMask> tcells(size_t(gx)*gy);
+                            ts.cells=tcells.data(); ts.gx=gx; ts.gy=gy; ts.cell_px=cell_px;
+                            ts.active=true; ts.cached_spp=4; ts.moved_mask=0u;
+                            for(auto& tc:tcells) {
+                                tc.valid_rect=1; tc.rx0=-2.f; tc.rx1=2.f; tc.rz0=-2.f; tc.rz1=2.f;
+                                tc.point_dirty_mask=0u; tc.area_dirty_mask=0u;
+                            }
+                            uint8_t packed=0u; uint64_t th=0, tm=0, tst=0;
+                            TemporalShadowAccess ta{&packed,&ts,&tcells[size_t(py_unocc/cell_px)*gx+(px_unocc/cell_px)],&th,&tm,&tst};
+                            const Ray ray=camera_guide(camera_plane(px_unocc+0.5f,py_unocc+0.5f,gw,gh,gfp),2);
+                            for(int pnee:{1,2}) {
+                                packed=0u; th=tm=tst=0;
+                                Rng ra{0x778899aau^uint32_t(pnee)}, rb=ra;
+                                ts.store_frame=true;
+                                const Vec c_rec=trace_felt_pass<FeltPass::Full,2>(ray,b20,2,0.f,ra,false,-1.f,{},gfp,{},{},ta,{0,2,pnee});
+                                ts.store_frame=false;
+                                const Vec c_use=trace_felt_pass<FeltPass::Full,2>(ray,b20,2,0.f,rb,false,-1.f,{},gfp,{},{},ta,{0,2,pnee});
+                                if(!std::isfinite(c_rec.x) || fabsf(c_rec.x-c_use.x)>1.e-5f || fabsf(c_rec.y-c_use.y)>1.e-5f || tst==0 || th==0) {
+                                    std::fprintf(stderr,"Round 20 TemporalShadowAccess + primary_nee=%d failed (tst=%llu th=%llu)\n",
+                                                 pnee,(unsigned long long)tst,(unsigned long long)th);
+                                    return 1;
+                                }
+                            }
+                        }
+                        // (4) Wall-embedded ball tie-break in intersect_with_inverse (Audit Minor #2):
+                        //     balls crossing room_min_x must clear inside_room and resolve exact wall/ball tie to Ball.
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                        {
+                            Balls b_wall{};
+                            float wall_pos[32];
+                            for(int i=0;i<16;++i) { wall_pos[2*i]=b20.c[i].x; wall_pos[2*i+1]=b20.c[i].z; }
+                            wall_pos[0]=room_min_x-radius; wall_pos[1]=0.f;
+                            place_balls(b_wall,0.f,wall_pos);
+                            if(b_wall.inside_room || !b20.inside_room) {
+                                std::fputs("Balls::inside_room flag classification failed.\n",stderr);
+                                return 1;
+                            }
+                            const Ray r_tie={{room_min_x+1.f,radius,0.f},{-1.f,0.f,0.f}};
+                            const Vec iv_tie=invdir(r_tie.d);
+                            Hit h_wall_only{};
+                            intersect_with_inverse_general<true>(r_tie,iv_tie,b20,2,eps,far_t,h_wall_only,false,false,true);
+                            auto check_tie=[&](const char* label) -> bool {
+                                Hit hf{}, hg{};
+                                const bool okf=intersect_with_inverse<true>(r_tie,iv_tie,b_wall,2,eps,far_t,hf);
+                                const bool okg=intersect_with_inverse_general<true>(r_tie,iv_tie,b_wall,2,eps,far_t,hg,false,false,true);
+                                if(okf!=okg || hf.mat!=hg.mat || hf.mat!=Ball || hf.t!=hg.t ||
+                                   fabsf(hf.t-h_wall_only.t)>2.e-6f) {
+                                    std::fprintf(stderr,"Wall-embedded ball tie-break (%s) mismatch mat=%d/%d t=%.8f/%.8f wall=%.8f\n",
+                                                 label,int(hf.mat),int(hg.mat),hf.t,hg.t,h_wall_only.t);
+                                    return false;
+                                }
+                                const Ray r_miss={{room_min_x+1.f,radius+0.3f,0.f},{-1.f,0.f,0.f}};
+                                Hit hfm{}, hgm{};
+                                const bool okfm=intersect_with_inverse<true>(r_miss,iv_tie,b_wall,2,eps,far_t,hfm);
+                                const bool okgm=intersect_with_inverse_general<true>(r_miss,iv_tie,b_wall,2,eps,far_t,hgm,false,false,true);
+                                if(okfm!=okgm || hfm.mat!=hgm.mat || hfm.mat!=Wall || hfm.t!=hgm.t) {
+                                    std::fprintf(stderr,"Wall-embedded ball miss (%s) mismatch mat=%d/%d t=%.8f/%.8f\n",
+                                                 label,int(hfm.mat),int(hgm.mat),hfm.t,hgm.t);
+                                    return false;
+                                }
+                                return true;
+                            };
+                            if(!check_tie("scan")) return 1;
+#ifdef ACG_PACKED_ROOM
+                            PackedBalls p_wall{};
+                            prepare_packed_balls(b_wall,p_wall);
+                            if(!check_tie("packed")) return 1;
+#endif
+                            BallBVH t_wall{};
+                            build_ball_bvh(t_wall,b_wall);
+                            b_wall.tree=&t_wall;
+                            if(!check_tie("bvh")) return 1;
+                            // Also verify default-constructed Balls defaults inside_room=false and sync_ball_bounds updates it.
+                            Balls b_manual{};
+                            if(b_manual.inside_room) { std::fputs("Default Balls::inside_room must be false.\n",stderr); return 1; }
+                            for(int i=0;i<16;++i) b_manual.c[i]=b20.c[i];
+                            sync_ball_bounds(b_manual);
+                            if(!b_manual.inside_room) { std::fputs("sync_ball_bounds failed to set inside_room=true.\n",stderr); return 1; }
+                            b_manual.c[0]={room_min_x-radius,radius,0.f};
+                            sync_ball_bounds(b_manual);
+                            if(b_manual.inside_room) { std::fputs("sync_ball_bounds failed to clear inside_room.\n",stderr); return 1; }
+                        }
+#endif
                     }
                 }
             }

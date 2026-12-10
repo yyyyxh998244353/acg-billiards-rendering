@@ -909,6 +909,7 @@ struct Balls {
     Box box;
     const BallBVH* tree=nullptr;
     bool from_snapshot=false;
+    bool inside_room=false;
 #if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
     unsigned glass_exit_mask=0;
 #endif
@@ -916,6 +917,18 @@ struct Balls {
     const PackedBalls* packed=nullptr;
 #endif
 };
+ACG_HD inline bool inside_room_box(Box b) {
+    return b.a.x>room_min_x && b.b.x<room_max_x && b.a.x<=b.b.x &&
+           b.a.y>room_min_y && b.b.y<room_max_y && b.a.y<=b.b.y &&
+           b.a.z>room_min_z && b.b.z<room_max_z && b.a.z<=b.b.z;
+}
+ACG_HD inline void sync_ball_bounds(Balls& balls) {
+    balls.box={balls.c[0],balls.c[0]};
+    for(int i=1;i<16;++i) balls.box=unite(balls.box,{balls.c[i],balls.c[i]});
+    balls.box.a=balls.box.a-grey(radius+eps);
+    balls.box.b=balls.box.b+grey(radius+eps);
+    balls.inside_room=inside_room_box(balls.box);
+}
 ACG_HD inline void place_balls(Balls &balls,float t,const float *positions) {
 #if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
     balls.glass_exit_mask=0;
@@ -931,6 +944,7 @@ ACG_HD inline void place_balls(Balls &balls,float t,const float *positions) {
             if(i==0) balls.box={p,p}; else balls.box=unite(balls.box,{p,p});
         }
         balls.box.a=balls.box.a-grey(radius+eps); balls.box.b=balls.box.b+grey(radius+eps);
+        balls.inside_room=inside_room_box(balls.box);
         return;
     }
     float spread=ease_out((t-contact_t)/2.85f),late=ease_out((t-3.97f)/1.45f);
@@ -950,6 +964,7 @@ ACG_HD inline void place_balls(Balls &balls,float t,const float *positions) {
         if(i==0) balls.box={p,p}; else balls.box=unite(balls.box,{p,p});
     }
     balls.box.a=balls.box.a-grey(radius+eps); balls.box.b=balls.box.b+grey(radius+eps);
+    balls.inside_room=inside_room_box(balls.box);
 }
 struct Hit { float t; Vec normal; Surface mat; int id; };
 ACG_HD inline void record(Hit &h,float t,Vec n,Surface mat,int id=-1) { h={t,n,mat,id}; }
@@ -2052,7 +2067,8 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
     if constexpr(room_decomp_valid) {
         const bool ordered_interval=!isnan(t0) && !isnan(t1);
         const RoomDecomposition& d=room_decomposition();
-        const bool objects_below_upper=(!room_has_screen || balls.box.b.y<d.screen.box.a.y) &&
+        const bool objects_below_upper=balls.inside_room &&
+                                       (!room_has_screen || balls.box.b.y<d.screen.box.a.y) &&
                                        (stage!=2 || !test_emitter ||
                                         (balls.box.b.y<light_y && (!room_has_table || d.table_box.b.y<light_y)));
         if(ACG_UNLIKELY(skip_static || interior || !ordered_interval || !(t0>0) || !inside_room_point(r.o) || !objects_below_upper))
