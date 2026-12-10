@@ -2499,6 +2499,141 @@ int main() {
                     return 1;
                 }
             }
+            // 3. Round 16 checks: NEON overlaps_finite / inside_room_point / intersect_room_shell ties /
+            //    brdf_eval<true/false> parity / Y-band ball-reject oracle.
+            {
+                const float qnan=std::numeric_limits<float>::quiet_NaN();
+                const float pinf=std::numeric_limits<float>::infinity();
+                auto scalar_in_room=[](Vec p) {
+                    return p.x>room_min_x && p.x<room_max_x &&
+                           p.y>room_min_y && p.y<room_max_y &&
+                           p.z>room_min_z && p.z<room_max_z;
+                };
+                auto scalar_in_inset=[](Vec p,float m) {
+                    return p.x>room_min_x+m && p.x<room_max_x-m &&
+                           p.y>room_min_y+m && p.y<room_max_y-m &&
+                           p.z>room_min_z+m && p.z<room_max_z-m;
+                };
+                const Vec pts[]={
+                    {0.f,0.5f,0.f},{room_min_x,0.f,0.f},{room_max_x,0.f,0.f},
+                    {0.f,room_min_y,0.f},{0.f,room_max_y,0.f},{0.f,0.f,room_min_z},{0.f,0.f,room_max_z},
+                    {room_min_x+.001f,0.f,0.f},{room_max_x-.0005f,0.f,0.f},
+                    {qnan,0.f,0.f},{0.f,qnan,0.f},{0.f,0.f,qnan},{-pinf,0.f,0.f},{0.f,pinf,0.f}
+                };
+                for(const Vec& pt:pts) {
+                    if(inside_room_point(pt)!=scalar_in_room(pt) ||
+                       inside_room_point_inset(pt,.001f)!=scalar_in_inset(pt,.001f)) {
+                        std::fprintf(stderr,"inside_room_point NEON/scalar mismatch\n");
+                        return 1;
+                    }
+                }
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+                const Box tb=room_decomposition().table_box;
+                for(int i=0;i<2000;++i) {
+                    const Vec ro={lerpf(-3.f,3.f,rng.next()),lerpf(-.8f,2.f,rng.next()),lerpf(-3.f,3.f,rng.next())};
+                    Vec rd={lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next())};
+                    if(i%20==0) rd.x=0.f;
+                    if(i%20==1) rd.y=0.f;
+                    if(i%20==2) rd.z=0.f;
+                    const Ray r={ro,rd};
+                    const Vec inv=(i%50==0)?Vec{pinf,1.f,-pinf}:((i%50==1)?Vec{qnan,1.f,1.f}:invdir(rd));
+                    const float t0=lerpf(eps,.5f,rng.next()), t1=lerpf(.2f,6.f,rng.next());
+                    if(overlaps_finite(tb,ro,inv,t0,t1)!=overlaps(tb,r,inv,t0,t1)) {
+                        std::fprintf(stderr,"overlaps_finite mismatch at i=%d\n",i);
+                        return 1;
+                    }
+                }
+                // Exact 0*inf edge on table_box face
+                {
+                    const Ray r={{tb.a.x,0.f,0.f},{0.f,1.f,0.f}};
+                    const Vec inv={pinf,1.f,pinf};
+                    if(overlaps_finite(tb,r.o,inv,eps,10.f)!=overlaps(tb,r,inv,eps,10.f)) {
+                        std::fprintf(stderr,"overlaps_finite 0*inf mismatch\n");
+                        return 1;
+                    }
+                }
+#endif
+                // Exact corner/edge tie in intersect_room_shell (tx == ty == tz)
+                {
+                    const Vec corner={room_max_x,room_max_y,room_max_z};
+                    const Vec ro={corner.x-1.f,corner.y-1.f,corner.z-1.f};
+                    const Vec dir=unit({1.f,1.f,1.f});
+                    const Ray r={ro,dir};
+                    const Vec inv=invdir(dir);
+                    Hit h_shell{}; h_shell.t=far_t;
+                    intersect_room_shell<true>(r,inv,eps,h_shell);
+                    Hit h_ref{}; h_ref.t=far_t;
+                    for(int i=0;i<sc.size;++i) {
+                        if(sc.p[i].shape==Block && outside_room(sc.p[i].box))
+                            primitive<true>(sc.p[i],r,inv,eps,h_ref);
+                    }
+                    if(h_shell.t!=h_ref.t || h_shell.mat!=h_ref.mat ||
+                       h_shell.normal.x!=h_ref.normal.x || h_shell.normal.y!=h_ref.normal.y || h_shell.normal.z!=h_ref.normal.z) {
+                        std::fprintf(stderr,"intersect_room_shell corner tie mismatch mat=%d/%d\n",
+                                     int(h_shell.mat),int(h_ref.mat));
+                        return 1;
+                    }
+                }
+#ifndef ACG_NO_FAST_HOTPATH
+                // brdf_eval<true> / brdf_eval<false> exact parity vs brdf across diffuse, specular, grazing
+                {
+                    const Material mats[]={
+                        {grey(.4f),grey(0.f),.9f,{}},
+                        {{.06f,.36f,.19f},grey(.02f),.84f,{}},
+                        {{.8f,.2f,.1f},grey(.04f),.08f,{}},
+                        {{.1f,.1f,.1f},{.95f,.78f,.35f},.22f,{}},
+                    };
+                    for(const Material& m:mats) {
+                        for(int i=0;i<200;++i) {
+                            const Vec n=unit({lerpf(-1.f,1.f,rng.next()),lerpf(.2f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next())});
+                            const Vec wo=unit({lerpf(-1.f,1.f,rng.next()),lerpf(.05f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next())});
+                            const Vec wi=(i%10==0)?(wo*(-1.f)+n*1.e-4f):
+                                         unit({lerpf(-1.f,1.f,rng.next()),lerpf(.05f,1.f,rng.next()),lerpf(-1.f,1.f,rng.next())});
+                            const float b=dot(n,wi);
+                            const BrdfView view=prepare_brdf_view(m,n,wo);
+                            float pdf_ref=0.f;
+                            const Vec f_ref=brdf(m,n,wo,wi,b,view,pdf_ref);
+                            const BrdfEval ev_t=brdf_eval<true>(m,n,wo,wi,b,view);
+                            const BrdfEval ev_f=brdf_eval<false>(m,n,wo,wi,b,view);
+                            if(ev_t.pdf!=pdf_ref || ev_t.f.x!=f_ref.x || ev_t.f.y!=f_ref.y || ev_t.f.z!=f_ref.z ||
+                               ev_f.f.x!=f_ref.x || ev_f.f.y!=f_ref.y || ev_f.f.z!=f_ref.z || ev_f.pdf!=0.f) {
+                                std::fprintf(stderr,"brdf_eval parity mismatch at i=%d\n",i);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+#endif
+                // Y-band ball reject oracle vs direct intersect_balls / any_hit_balls
+                {
+                    Balls b_test{}; place_balls(b_test,2.2f,nullptr);
+                    for(int i=0;i<1000;++i) {
+                        const float oy=(i%3==0)?lerpf(b_test.box.b.y+.0001f,1.5f,rng.next()):
+                                       ((i%3==1)?lerpf(-.6f,b_test.box.a.y-.0001f,rng.next()):
+                                                 lerpf(-.05f,.12f,rng.next()));
+                        const float dy=(i%3==0)?lerpf(0.f,1.f,rng.next()):
+                                       ((i%3==1)?lerpf(-1.f,0.f,rng.next()):
+                                                 lerpf(-1.f,1.f,rng.next()));
+                        const Vec ro={lerpf(-1.2f,1.2f,rng.next()),oy,lerpf(-.7f,.7f,rng.next())};
+                        const Vec rd=unit({lerpf(-1.f,1.f,rng.next()),dy,lerpf(-1.f,1.f,rng.next())});
+                        const Ray r={ro,rd}; const Vec inv=invdir(rd);
+                        Hit h_full{}; h_full.t=far_t;
+                        intersect_balls<true>(r,inv,b_test,2,eps,h_full);
+                        Hit h_int{}; h_int.t=far_t;
+                        intersect_with_inverse<true>(r,inv,b_test,2,eps,far_t,h_int,false,true,false);
+                        if(h_full.t!=h_int.t || (h_full.t<far_t && h_full.id!=h_int.id)) {
+                            std::fprintf(stderr,"Y-band ball reject closest-hit mismatch at i=%d\n",i);
+                            return 1;
+                        }
+                        const bool ah_full=any_hit_balls(r,inv,b_test,2,eps,5.f);
+                        const float vis_int=visibility_with_inverse(r,inv,5.f,b_test,2,true,false,false,false);
+                        if(ah_full!=(vis_int==0.f)) {
+                            std::fprintf(stderr,"Y-band ball reject any-hit mismatch at i=%d\n",i);
+                            return 1;
+                        }
+                    }
+                }
+            }
         }
     }
     std::puts("Compile-time room decomposition and above-all shadow bypass passed.");

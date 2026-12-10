@@ -46,6 +46,14 @@
 #  endif
 #endif
 
+#ifndef ACG_UNLIKELY
+#  if defined(__GNUC__) || defined(__clang__)
+#    define ACG_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  else
+#    define ACG_UNLIKELY(x) (x)
+#  endif
+#endif
+
 struct Vec { float x, y, z; };
 
 namespace acg_scene_detail {
@@ -222,6 +230,21 @@ ACG_HD inline bool overlaps(Box b,Ray r,Vec inv,float t0,float t1) {
     return hi(t0,hi(lo(l.x,h.x),hi(lo(l.y,h.y),lo(l.z,h.z)))) <=
            lo(t1,lo(hi(l.x,h.x),lo(hi(l.y,h.y),hi(l.z,h.z))));
 }
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+// NEON 4-lane AABB overlap with NaN-suppressing minnm/maxnm matching scalar lo()/hi()
+// for all finite, infinite, and 0*inf inputs when t0/t1 are non-NaN (ordered_interval).
+inline bool overlaps_finite(Box b,Vec ro,Vec inv,float t0,float t1) {
+    const float32x4_t o={ro.x,ro.y,ro.z,ro.z};
+    const float32x4_t iv={inv.x,inv.y,inv.z,inv.z};
+    const float32x4_t ba={b.a.x,b.a.y,b.a.z,b.a.z};
+    const float32x4_t bb={b.b.x,b.b.y,b.b.z,b.b.z};
+    const float32x4_t l=vmulq_f32(vsubq_f32(ba,o),iv);
+    const float32x4_t h=vmulq_f32(vsubq_f32(bb,o),iv);
+    const float enter=hi(t0,vmaxnmvq_f32(vminnmq_f32(l,h)));
+    const float exit=lo(t1,vminnmvq_f32(vmaxnmq_f32(l,h)));
+    return enter<=exit;
+}
+#endif
 
 enum Surface { Felt, Timber, Brass, Ebony, Leather, Floor, Wall, Ceiling, Grille, Ball, Lamp, CushionCloth };
 enum Shape { Block, BoredBlock, CushionX, CushionZ, Well, Screen, RailX, RailZ };
@@ -536,15 +559,29 @@ ACG_HD inline bool inside_room(Vec origin,Vec inverse,float limit) {
 }
 
 ACG_HD inline bool inside_room_point(Vec p) {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    const float32x4_t v={p.x,p.y,p.z,0.f};
+    const float32x4_t lo_b={room_min_x,room_min_y,room_min_z,-1.f};
+    const float32x4_t hi_b={room_max_x,room_max_y,room_max_z,1.f};
+    return vminvq_u32(vandq_u32(vcgtq_f32(v,lo_b),vcltq_f32(v,hi_b)))!=0u;
+#else
     return p.x>room_min_x && p.x<room_max_x &&
            p.y>room_min_y && p.y<room_max_y &&
            p.z>room_min_z && p.z<room_max_z;
+#endif
 }
 
 ACG_HD inline bool inside_room_point_inset(Vec p,float margin) {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    const float32x4_t v={p.x,p.y,p.z,0.f};
+    const float32x4_t lo_b={room_min_x+margin,room_min_y+margin,room_min_z+margin,-1.f};
+    const float32x4_t hi_b={room_max_x-margin,room_max_y-margin,room_max_z-margin,1.f};
+    return vminvq_u32(vandq_u32(vcgtq_f32(v,lo_b),vcltq_f32(v,hi_b)))!=0u;
+#else
     return p.x>room_min_x+margin && p.x<room_max_x-margin &&
            p.y>room_min_y+margin && p.y<room_max_y-margin &&
            p.z>room_min_z+margin && p.z<room_max_z-margin;
+#endif
 }
 
 // Certify that every interior primitive extending above the slate (up to pocket_top)
@@ -1541,6 +1578,27 @@ ACG_HD inline bool intersect_room_shell(Ray r,Vec inv,float t0,Hit &h) {
     const int fx=inv.x>0?1:0;
     const int fy=inv.y>0?3:2;
     const int fz=inv.z>0?5:4;
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    const float32x4_t iv={inv.x,inv.y,inv.z,0.f};
+    const float32x4_t ro={r.o.x,r.o.y,r.o.z,0.f};
+    const float32x4_t bmin={room_min_x,room_min_y,room_min_z,0.f};
+    const float32x4_t bmax={room_max_x,room_max_y,room_max_z,0.f};
+    const float32x4_t bnd=vbslq_f32(vcgtq_f32(iv,vdupq_n_f32(0.f)),bmax,bmin);
+    const float32x4_t tv=vmulq_f32(vsubq_f32(bnd,ro),iv);
+    const float tx=vgetq_lane_f32(tv,0), ty=vgetq_lane_f32(tv,1), tz=vgetq_lane_f32(tv,2);
+    float best_t=tx;
+    int best_face=fx;
+    if(ty<best_t) {
+        best_t=ty; best_face=fy;
+    } else if(ACG_UNLIKELY(ty==best_t)) {
+        if(d.face_rank[fy]<d.face_rank[best_face]) best_face=fy;
+    }
+    if(tz<best_t) {
+        best_t=tz; best_face=fz;
+    } else if(ACG_UNLIKELY(tz==best_t)) {
+        if(d.face_rank[fz]<d.face_rank[best_face]) best_face=fz;
+    }
+#else
     const float tx=((fx?room_max_x:room_min_x)-r.o.x)*inv.x;
     const float ty=((fy==3?room_max_y:room_min_y)-r.o.y)*inv.y;
     const float tz=((fz==5?room_max_z:room_min_z)-r.o.z)*inv.z;
@@ -1556,6 +1614,7 @@ ACG_HD inline bool intersect_room_shell(Ray r,Vec inv,float t0,Hit &h) {
     if(tz<best_t || (tz==best_t && rz<best_rank)) {
         best_t=tz; best_face=fz; best_rank=rz;
     }
+#endif
     if(!(best_t>t0)) return false;
     if(best_t<h.t) {
         Surface mat=Wall;
@@ -1692,19 +1751,35 @@ template<bool NeedNormal=true>
 ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int stage,float t0,float t1,
                                           Hit &h,bool interior=false,bool skip_static=false,bool test_emitter=true) {
     h.t=t1;
-#ifdef ACG_PACKED_ROOM
     const bool ordered_interval=!isnan(t0) && !isnan(t1);
+#if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+    const bool miss_balls=ordered_interval && t0>=0.f && (
+        (r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f));
+#else
+    constexpr bool miss_balls=false;
+#endif
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    if(!miss_balls) {
+        if(balls.tree && ordered_interval && packed_full_ray(r.o,inv)) {
+            const PackedSlabs slabs{r.o,inv,t0};
+            intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h,&slabs);
+        } else {
+            intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+        }
+    }
+#elif defined(ACG_PACKED_ROOM)
     const bool packed_ray=ordered_interval && packed_full_ray(r.o,inv);
-    if(balls.tree && packed_ray) {
-        const PackedSlabs slabs{r.o,inv,t0};
-        intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h,&slabs);
-    } else {
-        intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+    if(!miss_balls) {
+        if(balls.tree && packed_ray) {
+            const PackedSlabs slabs{r.o,inv,t0};
+            intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h,&slabs);
+        } else {
+            intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+        }
     }
 #else
-    const bool ordered_interval=!isnan(t0) && !isnan(t1);
     constexpr bool packed_ray=false;
-    intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
+    if(!miss_balls) intersect_balls<NeedNormal>(r,inv,balls,stage,t0,h);
 #endif
     if(skip_static) return h.t<t1;
     const StaticScene &s=room();
@@ -1724,18 +1799,31 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
                     }
                 }
                 if constexpr(room_has_table) {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+                    const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
+                                          (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
+                                          !overlaps_finite(d.table_box,r.o,inv,t0,h.t);
+                    if(!skip_table) intersect_table_static<NeedNormal>(s,r,inv,stage,t0,h,packed_full_ray(r.o,inv));
+#else
                     const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
                                           (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
                                           !overlaps(d.table_box,r,inv,t0,h.t);
                     if(!skip_table) intersect_table_static<NeedNormal>(s,r,inv,stage,t0,h,packed_ray);
+#endif
                 }
                 handled_static=true;
             }
         }
     }
 #endif
-    if(!handled_static)
+    if(!handled_static) {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+        intersect_static_fallback<NeedNormal>(s,r,inv,stage,t0,h,interior,ordered_interval,
+                                              ordered_interval && packed_full_ray(r.o,inv));
+#else
         intersect_static_fallback<NeedNormal>(s,r,inv,stage,t0,h,interior,ordered_interval,packed_ray);
+#endif
+    }
     if(stage==2 && test_emitter) {
         const float t=emitter_hit(r,inv.y,t0,h.t);
         if(t<h.t) record(h,t,NeedNormal?Vec{0,-1,0}:Vec{},Lamp);
@@ -1804,6 +1892,17 @@ ACG_HD inline bool misses_primary_ball_root(Ray ray,float depth,float inverse_y,
 ACG_HD inline bool intersect_primary(Ray r,const Balls &balls,int stage,float t0,float t1,Hit &h) {
 #ifndef ACG_NO_PRIMARY_SLATE
     if(stage==2) {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+        const Vec inv=invdir(r.d);
+        const float inverse_y=inv.y;
+        const float depth=primary_slate_depth(r,inverse_y,t0,t1);
+#ifdef ACG_PRIMARY_ROOT_REJECT
+        if(depth<t1 && misses_primary_ball_root(r,depth,inverse_y,balls)) {
+            record(h,depth,{0,1,0},Felt,BoredBlock);
+            return true;
+        }
+#endif
+#else
         const float inverse_y=recip(r.d.y);
         const float depth=primary_slate_depth(r,inverse_y,t0,t1);
 #ifdef ACG_PRIMARY_ROOT_REJECT
@@ -1813,6 +1912,7 @@ ACG_HD inline bool intersect_primary(Ray r,const Balls &balls,int stage,float t0
         }
 #endif
         const Vec inv={recip(r.d.x),inverse_y,recip(r.d.z)};
+#endif
         if(depth<t1) {
             h.t=t1;
             intersect_balls(r,inv,balls,stage,t0,h);
@@ -1854,9 +1954,15 @@ ACG_HD inline bool intersect_primary_static(Ray r,int stage,float t0,float t1,Hi
                     if(stage!=0) intersect_room_screen<true>(d.screen.box,r,inv,t0,h);
                 }
                 if constexpr(room_has_table) {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+                    const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
+                                          (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
+                                          !overlaps_finite(d.table_box,r.o,inv,t0,h.t);
+#else
                     const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
                                           (r.o.y>=0 && clears_table_center(r.o,inv,h.t)))) ||
                                           !overlaps(d.table_box,r,inv,t0,h.t);
+#endif
                     if(!skip_table) intersect_table_static<true>(s,r,inv,stage,t0,h,packed_ray);
                 }
                 handled_static=true;
@@ -2374,16 +2480,55 @@ ACG_HD inline BrdfView prepare_brdf_view(const Material& m,Vec n,Vec wo) {
             (alpha_squared*inv_pi)*pdf_view_factor,m.diffuse*inv_pi};
 }
 #ifndef ACG_NO_FAST_HOTPATH
-ACG_HD ACG_NOINLINE inline Vec brdf_grazing_fallback(const Material& m,Vec n,Vec wo,Vec wi,const BrdfView& view,
-                                              float denom_b,float &pdf) {
+struct BrdfEval { Vec f; float pdf; };
+ACG_HD ACG_NOINLINE inline BrdfEval brdf_grazing_fallback_eval(const Material& m,Vec n,Vec wo,const Vec& wi,
+                                                               const BrdfView& view,float denom_b,float base_pdf) {
     const Vec h_raw=wo+wi;
     const float inv_h=1.f/sqrtf(dot(h_raw,h_raw));
     const float nh=clamp(dot(n,h_raw)*inv_h,0.f,1.f);
     const float d=1.f-(nh*nh)*view.one_minus_a2;
     const float visible_density=view.d_view_factor/(d*d);
-    pdf+=view.specular_probability*visible_density;
+    const float pdf=base_pdf+view.specular_probability*visible_density;
     const Vec F=fresnel(m.f0,dot(wi,h_raw)*inv_h);
-    return (grey(1)-F)*view.diffuse_over_pi+F*(visible_density*(2.f/denom_b));
+    return {(grey(1)-F)*view.diffuse_over_pi+F*(visible_density*(2.f/denom_b)),pdf};
+}
+ACG_HD ACG_NOINLINE inline Vec brdf_grazing_fallback(const Material& m,Vec n,Vec wo,Vec wi,const BrdfView& view,
+                                              float denom_b,float &pdf) {
+    const BrdfEval ev=brdf_grazing_fallback_eval(m,n,wo,wi,view,denom_b,pdf);
+    pdf=ev.pdf;
+    return ev.f;
+}
+
+// Register-packed leaf BRDF evaluator (7 float args, zero stack frame, tail-called grazing fallback).
+// When NeedPdf is false (point lights), omits PDF accumulation completely.
+template<bool NeedPdf=true>
+ACG_HD inline BrdfEval brdf_eval(const Material& m,Vec n,Vec wo,const Vec& wi,float b,const BrdfView& view) {
+    const float a=view.cosine;
+    if(a<=0 || b<=0) return {grey(0),0.f};
+    const float ps=view.specular_probability;
+    const float base_pdf=NeedPdf?(view.diffuse_pdf_factor*b):0.f;
+    if(ps==0) return {view.diffuse_over_pi,base_pdf};
+    const Vec h_raw=wo+wi;
+    const float h2=dot(h_raw,h_raw);
+    const float smith_arg=view.alpha_squared+(view.one_minus_a2*b)*b;
+#ifdef ACG_PACKED_ROOM
+    const float32x2_t sr=vsqrt_f32(float32x2_t{smith_arg,h2});
+    const float denom_b=b+vget_lane_f32(sr,0);
+    if(ACG_UNLIKELY(!(h2>1.e-6f))) return brdf_grazing_fallback_eval(m,n,wo,wi,view,denom_b,base_pdf);
+    const float h_len=vget_lane_f32(sr,1);
+#else
+    const float denom_b=b+sqrtf(smith_arg);
+    if(ACG_UNLIKELY(!(h2>1.e-6f))) return brdf_grazing_fallback_eval(m,n,wo,wi,view,denom_b,base_pdf);
+    const float h_len=sqrtf(h2);
+#endif
+    const float nh_raw=hi(dot(n,h_raw),0.f);
+    const float nh_sq=lo(nh_raw*nh_raw,h2);
+    const float t=h2-nh_sq*view.one_minus_a2;
+    const float inv_prod=1.f/(t*t*denom_b);
+    const float scale=(view.d_view_factor*(h2*h2))*inv_prod;
+    const float pdf=NeedPdf?(base_pdf+ps*(scale*denom_b)):0.f;
+    const Vec F=fresnel(m.f0,.5f*h_len);
+    return {(grey(1)-F)*view.diffuse_over_pi+F*(2.f*scale),pdf};
 }
 #endif
 
@@ -2391,26 +2536,14 @@ ACG_HD ACG_NOINLINE inline Vec brdf_grazing_fallback(const Material& m,Vec n,Vec
 // density in solid angle is D(h) G1(wo) / (4 n.wo).
 // Reuse the incoming cosine from the hemisphere test when available.
 ACG_HD inline Vec brdf(const Material& m,Vec n,Vec wo,Vec wi,float b,const BrdfView& view,float &pdf) {
+#ifndef ACG_NO_FAST_HOTPATH
+    const BrdfEval ev=brdf_eval<true>(m,n,wo,wi,b,view);
+    pdf=ev.pdf;
+    return ev.f;
+#else
     const float a=view.cosine;
     pdf=0; if(a<=0 || b<=0) return grey(0);
     const float ps=view.specular_probability;
-#ifndef ACG_NO_FAST_HOTPATH
-    pdf=view.diffuse_pdf_factor*b;
-    if(ps==0) return view.diffuse_over_pi;
-    const Vec h_raw=wo+wi;
-    const float h2=dot(h_raw,h_raw);
-    const float a2=view.alpha_squared;
-    const float denom_b=smith_denominator(b,a2);
-    if(!(h2>1.e-6f)) return brdf_grazing_fallback(m,n,wo,wi,view,denom_b,pdf);
-    const float nh_raw=hi(dot(n,h_raw),0.f);
-    const float nh_sq=lo(nh_raw*nh_raw,h2);
-    const float t=h2-nh_sq*view.one_minus_a2;
-    const float inv_prod=1.f/(t*t*denom_b);
-    const float scale=(view.d_view_factor*(h2*h2))*inv_prod;
-    pdf+=ps*(scale*denom_b);
-    const Vec F=fresnel(m.f0,.5f*sqrtf(h2));
-    return (grey(1)-F)*view.diffuse_over_pi+F*(2.f*scale);
-#else
     pdf=(1-ps)*b/pi;
     if(ps==0) return m.diffuse*(1/pi);
     const Vec h=unit(wo+wi); const float nh=clamp(dot(n,h),0,1);
@@ -2667,10 +2800,25 @@ ACG_HD inline float visibility_with_inverse(Ray r,Vec inv,float limit,const Ball
     return through;
 #else
     if(stage==2 && test_emitter && !skip_static && emitter_hit(r,inv.y,eps,limit)<limit) return 0.f;
-#ifdef ACG_PACKED_ROOM
     const bool ordered_interval=!isnan(limit);
+#if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+    const bool miss_balls=skip_balls || (ordered_interval && (
+        (r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f)));
+#else
+    const bool miss_balls=skip_balls;
+#endif
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    if(!miss_balls) {
+        if(balls.tree && ordered_interval && packed_full_ray(r.o,inv)) {
+            const PackedSlabs slabs{r.o,inv,eps};
+            if(any_hit_balls(r,inv,balls,stage,eps,limit,&slabs)) return 0.f;
+        } else {
+            if(any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
+        }
+    }
+#elif defined(ACG_PACKED_ROOM)
     const bool packed_ray=ordered_interval && packed_full_ray(r.o,inv);
-    if(!skip_balls) {
+    if(!miss_balls) {
         if(balls.tree && packed_ray) {
             const PackedSlabs slabs{r.o,inv,eps};
             if(any_hit_balls(r,inv,balls,stage,eps,limit,&slabs)) return 0.f;
@@ -2679,9 +2827,8 @@ ACG_HD inline float visibility_with_inverse(Ray r,Vec inv,float limit,const Ball
         }
     }
 #else
-    const bool ordered_interval=!isnan(limit);
     constexpr bool packed_ray=false;
-    if(!skip_balls && any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
+    if(!miss_balls && any_hit_balls(r,inv,balls,stage,eps,limit)) return 0.f;
 #endif
     if(skip_static) return 1.f;
     const StaticScene &s=room();
@@ -2698,16 +2845,28 @@ ACG_HD inline float visibility_with_inverse(Ray r,Vec inv,float limit,const Ball
             }
             if constexpr(room_has_table) {
                 const RoomDecomposition& d=room_decomposition();
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+                const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
+                                      (r.o.y>=0 && clears_table_center(r.o,inv,limit)))) ||
+                                      !overlaps_finite(d.table_box,r.o,inv,eps,limit);
+                if(!skip_table && any_hit_table_dispatch(s,r,inv,limit,packed_full_ray(r.o,inv))) return 0.f;
+#else
                 const bool skip_table=(inv.y>0 && (r.o.y>=pocket_top ||
                                       (r.o.y>=0 && clears_table_center(r.o,inv,limit)))) ||
                                       !overlaps(d.table_box,r,inv,eps,limit);
                 if(!skip_table && any_hit_table_dispatch(s,r,inv,limit,packed_ray)) return 0.f;
+#endif
             }
             return through;
         }
     }
 #endif
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    return visibility_static_fallback(s,r,inv,stage,limit,interior,ordered_interval,
+                                      ordered_interval && packed_full_ray(r.o,inv));
+#else
     return visibility_static_fallback(s,r,inv,stage,limit,interior,ordered_interval,packed_ray);
+#endif
 #endif
 }
 
@@ -2860,7 +3019,12 @@ ACG_HD inline Vec direct_sample_typed(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec 
             vis=visibility_to_light(org,source,balls,stage);
     }
     if(vis==0) return grey(0);
+#ifndef ACG_NO_FAST_HOTPATH
+    const BrdfEval ev=brdf_eval<Area>(m,n,wo,wi,c,view);
+    const Vec f=ev.f; const float pdf=ev.pdf;
+#else
     float pdf; const Vec f=brdf(m,n,wo,wi,c,view,pdf);
+#endif
 #ifndef ACG_NO_FAST_HOTPATH
     const float inv_d2=inv_dist*inv_dist;
     if constexpr (!Area) return f*intensity*(vis*c*inv_d2); // radiant intensity, inverse square
@@ -3292,7 +3456,12 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             wi=sample_direction(n,wo,m.rough,view.specular_probability,rng,depth==0?first:FirstSample{});
             const float c=dot(n,wi);
             if(c<=0 || dot(wi,geometric)<=0) break;
+#ifndef ACG_NO_FAST_HOTPATH
+            const BrdfEval ev=brdf_eval<true>(m,n,wo,wi,c,view);
+            Vec f=ev.f; prev_pdf=ev.pdf; if(prev_pdf<=0) break;
+#else
             Vec f=brdf(m,n,wo,wi,c,view,prev_pdf); if(prev_pdf<=0) break;
+#endif
             // Keep the same sampling PDF and both sides of the emitter MIS
             // partition for the basis and signed residual.
             if(felt) f=area_brdf<Pass>(f,m);
