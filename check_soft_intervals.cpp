@@ -14532,6 +14532,122 @@ int main() {
 #endif
                 std::puts("Wave-6E CUDA H100 Wave-5 100% parity (ball_reproj=1|2, rt_static_ball_spp, static_safe=2u penumbra) passed.");
             }
+            // Wave-6 Hardening regression tests (6-way audit fixes):
+            // (1) intersect_table_static finite t1 < h.t contract with check_timber_top=true,
+            // (2) ACG_UNOCC_CUSHION=1 with unocc_area_spp=0 strict MC unbiasedness (<= 4.5 sigma),
+            // (3) gpu_rt_adaptive_budget base spp floor when base_spp > rt_static_ball_spp,
+            // (4) SVGF adaptive_levels=4 Path A dynamic stale-0x90 clearing & vgated_mesh+m0 guard.
+            {
+                // (1) intersect_table_static finite t1 contract with downward clear Timber hit
+                {
+                    const Ray r{{0.0f, rail_top + 0.5f, rail_z}, {0.f, -1.f, 0.f}};
+                    const Vec inv = invdir(r.d);
+                    Hit h_short;
+                    h_short.t = far_t;
+                    const bool hit_short = intersect_table_static<true>(
+                        room(), r, inv, 2, eps, h_short, false, 0.25f, true);
+                    if (hit_short) {
+                        std::fprintf(stderr, "W6-H1 intersect_table_static returned true when timber_t=%.4f >= t1=0.25\n", h_short.t);
+                        return 1;
+                    }
+                    Hit h_long;
+                    h_long.t = far_t;
+                    const bool hit_long = intersect_table_static<true>(
+                        room(), r, inv, 2, eps, h_long, false, 1.0f, true);
+                    if (!hit_long || h_long.mat != Timber || !(h_long.t > 0.49f && h_long.t < 0.51f)) {
+                        std::fprintf(stderr, "W6-H1 intersect_table_static missed valid clear Timber top hit: hit=%d mat=%d t=%.4f\n",
+                                     int(hit_long), int(h_long.mat), h_long.t);
+                        return 1;
+                    }
+                }
+                // (2) ACG_UNOCC_CUSHION=1 with unocc_area_spp=0 (falls back cleanly to 2x1 antithetic) unbiasedness
+                {
+                    Balls balls{};
+                    place_balls(balls, 0.f, nullptr);
+                    const Ray ray{{-0.35f, 0.45f, 0.20f}, unit({0.f, -0.42f, table_nose_z + 0.02f - 0.20f})};
+                    Hit ch{};
+                    if (!intersect(ray, balls, 2, eps, far_t, ch) || ch.mat != CushionCloth) {
+                        std::fprintf(stderr, "W6-H2 failed to hit CushionCloth test point\n");
+                        return 1;
+                    }
+                    const PathControl pc_ref{3, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                    const PathControl pc_uc0{3, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+                    double ref_sum = 0.0, ref_sq = 0.0, uc_sum = 0.0, uc_sq = 0.0;
+                    constexpr int N = 16384;
+                    for (int s = 0; s < N; ++s) {
+                        Rng r0{hash32(0x6c8e9cf5u ^ static_cast<uint32_t>(s) * 2654435761u)};
+                        Rng r1{hash32(0x1b873593u ^ static_cast<uint32_t>(s) * 2246822519u)};
+                        const Vec v0 = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r0, false, -1.f, {}, 0.f, {}, {}, {}, pc_ref);
+                        const Vec v1 = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r1, false, -1.f, {}, 0.f, {}, {}, {}, pc_uc0);
+                        const double l0 = 0.2126 * v0.x + 0.7152 * v0.y + 0.0722 * v0.z;
+                        const double l1 = 0.2126 * v1.x + 0.7152 * v1.y + 0.0722 * v1.z;
+                        ref_sum += l0; ref_sq += l0 * l0;
+                        uc_sum += l1; uc_sq += l1 * l1;
+                    }
+                    const double m0 = ref_sum / N, m1 = uc_sum / N;
+                    const double v0 = std::max(0.0, ref_sq / N - m0 * m0);
+                    const double v1 = std::max(0.0, uc_sq / N - m1 * m1);
+                    const double se = std::sqrt((v0 + v1) / N + 1e-18);
+                    const double z = std::fabs(m1 - m0) / se;
+                    if (!(m0 > 0.01 && z <= 4.5)) {
+                        std::fprintf(stderr, "W6-H2 ACG_UNOCC_CUSHION=1 (uas=0) bias check failed: m0=%.6f m1=%.6f z=%.2f\n", m0, m1, z);
+                        return 1;
+                    }
+                }
+                // (3) gpu_rt_adaptive_budget base spp floor when base_spp > rt_static_ball_spp
+#ifdef ACG_CUDA_EMU
+                {
+                    acg_svgf::GBufferPixel gb{};
+                    gb.mesh_id = 103;
+                    gb.is_glass = false;
+                    int px_spp = 0;
+                    bool px_sobol = false;
+                    PathControl px_pc{};
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(
+                        gb, false, false, 16, 1, 16, 8, false, true, PathControl{0, 2, 2, 3, 1, 1, 2, 3, 1, 1, 4, 1},
+                        px_spp, px_sobol, px_pc, 0u, 0, 0, 2, static_cast<std::uint16_t>(1u << 3));
+                    if (px_spp != 16 || px_pc.unocc_cushion != 1) {
+                        std::fprintf(stderr, "W6-H3 gpu_rt_adaptive_budget under-sampled base_spp=16: got px_spp=%d unocc_cushion=%u\n",
+                                     px_spp, unsigned(px_pc.unocc_cushion));
+                        return 1;
+                    }
+                }
+#endif
+                // (4) SVGF adaptive_levels=4 dynamic adaptive_lvl0_mask overlap & stale 0x90 flag reset
+                {
+                    constexpr int tw = 16, th = 16;
+                    constexpr size_t tn = tw * th;
+                    std::vector<acg_svgf::GBufferPixel> gb(tn);
+                    std::vector<float> lin(tn * 3, 0.f);
+                    std::vector<std::uint8_t> safe(tn, 1u);
+                    for (size_t i = 0; i < tn; ++i) {
+                        gb[i] = {0.f, 1.f, 0.f, 1.0f, 0.5f, 0.5f, 0.5f, 2, true, false}; // flat-top Timber
+                    }
+                    acg_svgf::FilterState st;
+                    st.reset(tw, th);
+                    // Frames 0..13 with adaptive_levels=4 and custom adaptive_lvl0_mask including Timber (bit 2),
+                    // then frames 14..15 with empty masks so Path A must clear stale 0x90 bits.
+                    for (int f = 0; f < 16; ++f) {
+                        for (size_t i = 0; i < tn; ++i) {
+                            lin[3 * i + 0] = 0.25f; lin[3 * i + 1] = 0.20f; lin[3 * i + 2] = 0.15f;
+                        }
+                        acg_svgf::Options opts{};
+                        opts.separable = true; opts.use_fp16 = false;
+                        opts.adaptive_levels = (f < 14) ? 4 : 1;
+                        opts.adaptive_lvl1_mask = (f < 14) ? (1u << 2) : 0u;
+                        opts.adaptive_lvl0_mask = (f < 14) ? (1u << 2) : 0u;
+                        opts.static_safe = (f > 0) ? safe.data() : nullptr;
+                        (void)st.process(lin.data(), gb.data(), nullptr, nullptr, 2, 2, 3, opts);
+                    }
+                    for (size_t i = 0; i < tn * 3; ++i) {
+                        if (!(lin[i] > 0.10f && lin[i] < 0.30f)) {
+                            std::fprintf(stderr, "W6-H4 SVGF Path A stale flag / vgated_mesh+m0 corrupted output[%zu]=%.6f\n", i, lin[i]);
+                            return 1;
+                        }
+                    }
+                }
+                std::puts("Wave-6 Hardening (6-way blind audit fixes: t1 contract, unocc_cushion uas=0, base spp floor, Path A stale flags) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");

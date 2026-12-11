@@ -2168,7 +2168,7 @@ private:
                                     if (adaptive_levels > 0 && mid < 32) {
                                         const bool m1 = (((adaptive_lvl1_mask >> mid) & 1u) != 0u);
                                         const bool m0 = (adaptive_levels >= 2) && (((adaptive_lvl0_mask >> mid) & 1u) != 0u);
-                                        if (m1 || m0) {
+                                        if (m1 || m0 || (!do_full && (f4 & 0x90909090u) != 0u)) {
                                             const std::uint32_t ss1_4 = (s4 == 0x01010101u)
                                                 ? 0xFFFFFFFFu
                                                 : vget_lane_u32(vreinterpret_u32_u8(
@@ -2177,38 +2177,38 @@ private:
                                                 (adaptive_levels >= 3 && mid == 2) ||
                                                 (adaptive_levels >= 4 && mid == 6);
                                             std::uint32_t af4 = 0u;
-                                            if (vgated_mesh && !m0) {
-                                                // Variance-gated L1 skip: converged flat-top Timber (mode>=3, rel var<=0.02)
-                                                // and direct-lit flat Floor (mode>=4, lum>0.06 & rel var<=0.10, protecting umbra).
-                                                const float32x4_t ny4 = (((flat_mask >> mid) & 1u) != 0u)
-                                                    ? vdupq_n_f32(g_ny[mid])
-                                                    : float32x4_t{geoms_all[i + 0].ny, geoms_all[i + 1].ny,
-                                                                  geoms_all[i + 2].ny, geoms_all[i + 3].ny};
-                                                const float32x4_t lum2_eps = vfmaq_f32(vdupq_n_f32(1.e-4f), olum, olum);
-                                                uint32x4_t flat_ok4 = vcgtq_f32(ny4, vdupq_n_f32(0.99f));
-                                                const float v_rat = (mid == 6) ? 0.10f : 0.02f;
-                                                if (mid == 6) {
-                                                    flat_ok4 = vandq_u32(flat_ok4, vcgtq_f32(olum, vdupq_n_f32(0.06f)));
-                                                }
-                                                const uint32x4_t gate1 = vandq_u32(
-                                                    vandq_u32(flat_ok4, vcleq_f32(ovar, vmulq_n_f32(lum2_eps, v_rat))),
-                                                    vcgeq_f32(new_len, vdupq_n_f32(8.f)));
-                                                af4 = (pack_mask4_u8(gate1) & ss1_4) & 0x10101010u;
-                                            } else {
-                                                if (m1) {
+                                            if (m1) {
+                                                if (vgated_mesh) {
+                                                    // Variance-gated L1 skip: converged flat-top Timber (mode>=3, rel var<=0.02)
+                                                    // and direct-lit flat Floor (mode>=4, lum>0.06 & rel var<=0.10, protecting umbra).
+                                                    const float32x4_t ny4 = (((flat_mask >> mid) & 1u) != 0u)
+                                                        ? vdupq_n_f32(g_ny[mid])
+                                                        : float32x4_t{geoms_all[i + 0].ny, geoms_all[i + 1].ny,
+                                                                      geoms_all[i + 2].ny, geoms_all[i + 3].ny};
+                                                    const float32x4_t lum2_eps = vfmaq_f32(vdupq_n_f32(1.e-4f), olum, olum);
+                                                    uint32x4_t flat_ok4 = vcgtq_f32(ny4, vdupq_n_f32(0.99f));
+                                                    const float v_rat = (mid == 6) ? 0.10f : 0.02f;
+                                                    if (mid == 6) {
+                                                        flat_ok4 = vandq_u32(flat_ok4, vcgtq_f32(olum, vdupq_n_f32(0.06f)));
+                                                    }
+                                                    const uint32x4_t gate1 = vandq_u32(
+                                                        vandq_u32(flat_ok4, vcleq_f32(ovar, vmulq_n_f32(lum2_eps, v_rat))),
+                                                        vcgeq_f32(new_len, vdupq_n_f32(8.f)));
+                                                    af4 |= (pack_mask4_u8(gate1) & ss1_4) & 0x10101010u;
+                                                } else {
                                                     af4 |= (pack_mask4_u8(vcgeq_f32(new_len, vdupq_n_f32(8.f))) & ss1_4) & 0x10101010u;
                                                 }
-                                                if (m0) {
-                                                    std::uint32_t d4_w = 0u;
-                                                    if (disocclude) std::memcpy(&d4_w, disocclude + i, sizeof(d4_w));
-                                                    const std::uint32_t nowake4 = (d4_w == 0u)
-                                                        ? 0xFFFFFFFFu
-                                                        : vget_lane_u32(vreinterpret_u32_u8(vceq_u8(
-                                                            vand_u8(vreinterpret_u8_u32(vdup_n_u32(d4_w)),
-                                                                    vdup_n_u8(kDisWakeMask)),
-                                                            vdup_n_u8(0u))), 0);
-                                                    af4 |= (pack_mask4_u8(vcgeq_f32(new_len, vdupq_n_f32(12.f))) & ss1_4 & nowake4) & 0x90909090u;
-                                                }
+                                            }
+                                            if (m0) {
+                                                std::uint32_t d4_w = 0u;
+                                                if (disocclude) std::memcpy(&d4_w, disocclude + i, sizeof(d4_w));
+                                                const std::uint32_t nowake4 = (d4_w == 0u)
+                                                    ? 0xFFFFFFFFu
+                                                    : vget_lane_u32(vreinterpret_u32_u8(vceq_u8(
+                                                        vand_u8(vreinterpret_u8_u32(vdup_n_u32(d4_w)),
+                                                                vdup_n_u8(kDisWakeMask)),
+                                                        vdup_n_u8(0u))), 0);
+                                                af4 |= (pack_mask4_u8(vcgeq_f32(new_len, vdupq_n_f32(12.f))) & ss1_4 & nowake4) & 0x90909090u;
                                             }
                                             if ((f4 & 0x90909090u) != af4) {
                                                 f4 = (f4 & ~0x90909090u) | af4;

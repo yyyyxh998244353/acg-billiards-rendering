@@ -1047,7 +1047,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion};
                     } else if(rt_ball_spp>0 && ((mid>=100 && !is_glass_px) || is_ball_halo)) {
                         if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
-                            px_spp=dis_flg?std::max(px_spp,rt_static_ball_spp):rt_static_ball_spp;
+                            if(rt_static_ball_spp>px_spp) px_spp=rt_static_ball_spp;
                         } else if(rt_ball_spp>px_spp) {
                             px_spp=rt_ball_spp;
                         }
@@ -1185,7 +1185,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion};
                 } else if(rt_ball_spp>0 && ((mid>=100 && !gb.is_glass) || is_ball_halo)) {
                     if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
-                        px_spp=dis_flg?std::max(px_spp,rt_static_ball_spp):rt_static_ball_spp;
+                        if(rt_static_ball_spp>px_spp) px_spp=rt_static_ball_spp;
                     } else if(rt_ball_spp>px_spp) {
                         px_spp=rt_ball_spp;
                     }
@@ -2357,9 +2357,6 @@ void update_svgf_gbuffer_cpu(
             const Vec cc = curr_balls.c[slot];
             const float dcx = cc.x - cp.x, dcz = cc.z - cp.z;
             if (dcx * dcx + dcz * dcz < 1.e-12f) continue;
-            if (std::fabs(cp.y - R) <= 1.e-3f && std::fabs(cc.y - R) <= 1.e-3f) {
-                wake_on_table_mask |= static_cast<std::uint16_t>(1u << slot);
-            }
             const float pax0 = (cp.x - R) + std::min(0.f, k_area * (cp.x - R - lx1));
             const float pax1 = (cp.x + R) + std::max(0.f, k_area * (cp.x + R - lx0));
             const float paz0 = (cp.z - R) + std::min(0.f, k_area * (cp.z - R - lz1));
@@ -2392,6 +2389,9 @@ void update_svgf_gbuffer_cpu(
             const int sy0 = std::max(0, int(std::floor((qz0 * camera_cos + camera_sin * R) * inv_fp + half_h - 1.5f)));
             const int sy1 = std::min(h - 1, int(std::ceil((qz1 * camera_cos + camera_sin * R) * inv_fp + half_h + 0.5f)));
             if (sx0 > sx1 || sy0 > sy1) continue;
+            if (std::fabs(cp.y - R) <= 1.e-3f && std::fabs(cc.y - R) <= 1.e-3f) {
+                wake_on_table_mask |= static_cast<std::uint16_t>(1u << slot);
+            }
             moving[n_moving++] = {cp.x, cp.z, cc.x, cc.z,
                                   pax0, pax1, paz0, paz1,
                                   cax0, cax1, caz0, caz1,
@@ -2693,7 +2693,7 @@ void update_svgf_gbuffer_cpu(
                                    scratch.prev_has_pen == has_pen &&
                                    scratch.prev_penumbra_clip == penumbra_clip &&
                                    scratch.prev_static_penumbra == svgf_static_penumbra &&
-                                   scratch.prev_do_wake == do_wake &&
+                                   (svgf_static_penumbra < 2 || scratch.prev_do_wake == do_wake) &&
                                    scratch.prev_w == w && scratch.prev_h == h &&
                                    (!has_pen || (scratch.prev_gx == pen_gx && scratch.prev_gy == pen_gy &&
                                                  scratch.prev_cpx == pen_cell_px));
@@ -2724,9 +2724,12 @@ void update_svgf_gbuffer_cpu(
                                 pc.blocker_mask != 0u) {
                                 if (svgf_static_penumbra >= 2 && do_wake) {
                                     // Under do_wake, Phase 2e clears exact moving-ball shadow pixels to 0u for
-                                    // on-table moving balls, so cells whose remaining blockers are unchanged
-                                    // and stationary stay clamp-free (mode 3).
-                                    const std::uint16_t wake_mov = static_cast<std::uint16_t>(moving_ball_mask & wake_on_table_mask);
+                                    // on-table opaque moving balls (excluding refractive glass balls), so cells
+                                    // whose remaining blockers are unchanged and stationary stay clamp-free (mode 3).
+                                    constexpr std::uint16_t kGlassMask =
+                                        static_cast<std::uint16_t>((1u << glass_ball_slot) | (1u << amber_ball_slot));
+                                    const std::uint16_t wake_mov = static_cast<std::uint16_t>(
+                                        moving_ball_mask & wake_on_table_mask & ~kGlassMask);
                                     const std::uint16_t non_wake_mov = static_cast<std::uint16_t>(moving_ball_mask & ~wake_mov);
                                     const std::uint16_t sm = static_cast<std::uint16_t>(~wake_mov);
                                     const std::uint16_t cur_s = static_cast<std::uint16_t>(pc.blocker_mask & sm);
@@ -3538,6 +3541,8 @@ int main(int argc, char** argv) try {
         rt_static_ball_spp=integer(rtsbs,0,16,"real-time stationary opaque ball spp");
         if(rt_static_ball_spp && (!rt_adaptive || rt_ball_spp<=0 || !svgf_ball_temporal))
             throw std::runtime_error("ACG_RT_STATIC_BALL_SPP requires ACG_RT_ADAPTIVE=1|2, ACG_RT_BALL_SPP > 0, and ACG_SVGF_BALL_TEMPORAL=1");
+        if(rt_static_ball_spp && rt_static_ball_spp>rt_ball_spp)
+            throw std::runtime_error("ACG_RT_STATIC_BALL_SPP cannot exceed ACG_RT_BALL_SPP");
     }
     if(svgf_mode) {
         if(stage!=2 || poses!=1 || filter_preview || sampling.far_rail_filter || std::getenv("ACG_FELT_CACHE"))
@@ -4270,7 +4275,8 @@ int main(int argc, char** argv) try {
         if (svgf_ball_temporal) {
             acg_svgf::compute_ball_temporal_caps(
                 cuda_ball_cap, curr_c, prev_c, svgf_have_prev, footprint,
-                svgf_ball_reproj >= 1 ? 16 : 8, 0.015f, 2.5f * acg_scene_detail::radius);
+                svgf_ball_reproj >= 1 ? 16 : 8, 0.015f, 2.5f * acg_scene_detail::radius,
+                svgf_ball_reproj >= 3 ? 6.0f * acg_scene_detail::radius : 0.f);
             if (rt_static_ball_spp > 0 && svgf_have_prev) {
                 for (int b = 0; b < 16; ++b) {
                     if (!acg_scene_detail::is_glass_ball(b) && cuda_ball_cap[b] >= 8)
@@ -4866,10 +4872,10 @@ int main(int argc, char** argv) try {
                     svgf_prev_penumbra_unocc[ci]=static_cast<std::uint8_t>(
                         ((c.valid_rect && c.static_clear && c.blocker_mask==0 && c.contact_mask==0)?1u:0u) |
                         ((c.edge_ball_clear!=0)?2u:0u));
-                    if(svgf_static_penumbra) svgf_prev_blocker_mask[ci]=c.blocker_mask;
+                    if(svgf_static_penumbra && ci<svgf_prev_blocker_mask.size()) svgf_prev_blocker_mask[ci]=c.blocker_mask;
                 }
                 svgf_have_prev_penumbra=true;
-                if(svgf_static_penumbra) svgf_have_prev_blocker_mask=true;
+                if(svgf_static_penumbra && !svgf_prev_blocker_mask.empty()) svgf_have_prev_blocker_mask=true;
             }
             std::cerr << "svgf=" << svgf_mode << " cuda_svgf=1 levels=" << svgf_levels
                       << " kernel=" << svgf_kernel;
@@ -5043,12 +5049,12 @@ int main(int argc, char** argv) try {
                         ((c.valid_rect && c.static_clear && c.blocker_mask==0 && c.contact_mask==0)?1u:0u) |
                         ((c.edge_ball_clear!=0)?2u:0u));
 #ifdef __CUDACC__
-                    if(svgf_static_penumbra) svgf_prev_blocker_mask[ci]=c.blocker_mask;
+                    if(svgf_static_penumbra && ci<svgf_prev_blocker_mask.size()) svgf_prev_blocker_mask[ci]=c.blocker_mask;
 #endif
                 }
                 svgf_have_prev_penumbra=true;
 #ifdef __CUDACC__
-                if(svgf_static_penumbra) svgf_have_prev_blocker_mask=true;
+                if(svgf_static_penumbra && !svgf_prev_blocker_mask.empty()) svgf_have_prev_blocker_mask=true;
 #endif
             }
             cerr_line.str("");

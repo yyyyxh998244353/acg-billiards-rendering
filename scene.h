@@ -2027,12 +2027,13 @@ constexpr bool certify_cushion_lamp() {
         if(p.shape==Screen) continue;
         if(b.b.y>rail_top) return false;
         if(p.shape==BoredBlock) {
-            if(b.b.y>0.f) return false;
+            if(p.mat==CushionCloth || b.b.y>0.f) return false;
         } else if(p.shape==RailX) {
-            if(!(b.b.z<=-cush_rail_inner_z || b.a.z>=cush_rail_inner_z)) return false;
+            if(p.mat==CushionCloth || !(b.b.z<=-cush_rail_inner_z || b.a.z>=cush_rail_inner_z)) return false;
         } else if(p.shape==RailZ) {
-            if(!(b.b.x<=-cush_rail_inner_x || b.a.x>=cush_rail_inner_x)) return false;
+            if(p.mat==CushionCloth || !(b.b.x<=-cush_rail_inner_x || b.a.x>=cush_rail_inner_x)) return false;
         } else if(p.shape==Well) {
+            if(p.mat==CushionCloth) return false;
             const bool side_ok=(b.a.x>=-cush_x_x0 && b.b.x<=cush_x_x0) &&
                                (b.b.z<=-cush_z_z1 || b.a.z>=cush_z_z1);
             const bool corner_ok=(b.b.x<=-cush_x_x1 || b.a.x>=cush_x_x1) &&
@@ -2469,16 +2470,15 @@ ACG_HD ACG_NOINLINE void intersect_static_fallback(const StaticScene& s,Ray r,Ve
 template<bool NeedNormal>
 ACG_HD ACG_NOINLINE bool intersect_table_static(const StaticScene& s,ACG_RAY_REF r,Vec inv,int stage,float t0,
                                                 Hit &h,bool packed_ray,float t1=far_t,bool check_timber_top=false) {
-    (void)check_timber_top;
-#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
     if(check_timber_top) {
         float timber_t=0.f;
         int rail_shape=0;
         if(downward_hits_clear_timber_top(r.o,r.d,inv,t0,h.t,timber_t,rail_shape)) {
             record(h,timber_t,NeedNormal?Vec{0,1,0}:Vec{},Timber,rail_shape);
-            return true;
+            return timber_t<t1;
         }
     }
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
     if constexpr(host_packed_table4.valid) {
         if(packed_ray) {
             const PackedTable4& pt=host_packed_table4;
@@ -2656,13 +2656,7 @@ ACG_HD ACG_NOINLINE bool intersect_interior_objects(const Ray& r,Vec inv,const B
 #ifdef ACG_PACKED_ROOM
         return intersect_table_static<NeedNormal>(room(),r,inv,stage,t0,h,packed_ray,t1,true);
 #else
-        float timber_t=0.f;
-        int rail_shape=0;
-        if(downward_hits_clear_timber_top(r.o,r.d,inv,t0,h.t,timber_t,rail_shape)) {
-            record(h,timber_t,NeedNormal?Vec{0,1,0}:Vec{},Timber,rail_shape);
-            return true;
-        }
-        return intersect_table_static<NeedNormal>(room(),r,inv,stage,t0,h,false,t1);
+        return intersect_table_static<NeedNormal>(room(),r,inv,stage,t0,h,false,t1,true);
 #endif
     } else if(analytic_slate_t>0.f && analytic_slate_t<h.t) {
         record(h,analytic_slate_t,NeedNormal?Vec{0,1,0}:Vec{},Felt,BoredBlock);
@@ -2738,13 +2732,7 @@ ACG_HD inline bool intersect_with_inverse(Ray r,Vec inv,const Balls &balls,int s
 #ifdef ACG_PACKED_ROOM
             return intersect_table_static<NeedNormal>(room(),r,inv,stage,t0,h,packed_ray,t1,true);
 #else
-            float timber_t=0.f;
-            int rail_shape=0;
-            if(downward_hits_clear_timber_top(r.o,r.d,inv,t0,h.t,timber_t,rail_shape)) {
-                record(h,timber_t,NeedNormal?Vec{0,1,0}:Vec{},Timber,rail_shape);
-                return true;
-            }
-            return intersect_table_static<NeedNormal>(room(),r,inv,stage,t0,h,false,t1);
+            return intersect_table_static<NeedNormal>(room(),r,inv,stage,t0,h,false,t1,true);
 #endif
         }
         return intersect_interior_objects<NeedNormal>(r,inv,balls,stage,t0,t1,h,test_balls,test_table,packed_ray,analytic_slate_t);
@@ -5070,9 +5058,11 @@ ACG_HD ACG_NOINLINE inline Vec lighting_indirect_nee_sp(
     if(indirect_nee>=2) {
         if(sp.p.y<light_y) {
             float p_area=.80f;
+#if !defined(ACG_NO_FAST_HOTPATH)
             Vec d_pt_saved{};
             float nd_pt_saved=0.f, raw_d2_pt_saved=0.f, dist_pt_saved=0.f;
             bool pt_precomp=false;
+#endif
             if(flux_nee) {
                 const Vec d_pt=point_light_position-sp.p;
                 const float nd_pt=dot(sp.n,d_pt);
@@ -5117,8 +5107,10 @@ ACG_HD ACG_NOINLINE inline Vec lighting_indirect_nee_sp(
                 const float dist_pt=sqrtf(d2_pt);
                 const float e_pt=I_luma*nd_pt/(d2_pt*dist_pt);
                 p_area=clamp(e_area/hi(e_area+e_pt,1.e-30f),.15f,.90f);
+#if !defined(ACG_NO_FAST_HOTPATH)
                 d_pt_saved=d_pt; nd_pt_saved=nd_pt; raw_d2_pt_saved=raw_d2_pt; dist_pt_saved=dist_pt;
                 pt_precomp=true;
+#endif
             }
             if(out_nee_scale) *out_nee_scale=p_area;
             float u_sel;
@@ -5726,8 +5718,10 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
         }
         if(ACG_UNLIKELY(timber_status==2 && unocc_timber>=3))
             return out+eval_unocc_area_sp<FeltPass::Full,true>(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,4);
-        if(ACG_UNLIKELY(cushion_unocc))
-            return out+eval_unocc_area_sp(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
+        if(ACG_UNLIKELY(cushion_unocc)) {
+            const int cush_n=(unocc_area_spp>=4)?4:2;
+            return out+eval_unocc_area_sp(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,cush_n);
+        }
         const bool r2=first.sample!=~0u;
         float u,v;
         if(r2) {
@@ -5874,8 +5868,10 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
                 timber_status=timber_top_lamp_status(p,origin,balls,stage);
             }
             else if(ACG_UNLIKELY(unocc_cushion>0) && cushion_lamp_cert_valid && hit.mat==CushionCloth && !tptr) {
-                if(cushion_lamp_unoccluded(p,origin,geometric,hit,balls,stage))
-                    return out+eval_unocc_area_sp<Pass>(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
+                if(cushion_lamp_unoccluded(p,origin,geometric,hit,balls,stage)) {
+                    const int cush_n=(unocc_area_spp>=4)?4:2;
+                    return out+eval_unocc_area_sp<Pass>(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,cush_n);
+                }
             }
             if(ACG_UNLIKELY(certified_unoccluded && unocc_area_spp>=4))
                 return out+eval_unocc_area_sp<Pass>(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
@@ -7059,7 +7055,11 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
         (p.x>=penumbra.rx0 && p.x<=penumbra.rx1 && p.z>=penumbra.rz0 && p.z<=penumbra.rz1);
     Vec out{};
     if(fast_unocc_felt) {
-        if(ACG_UNLIKELY(!occluded_by_lamp_fast(next_origin,point_light_position)))
+        bool eval_pt=true;
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+        if(occluded_by_lamp_fast(next_origin,point_light_position)) eval_pt=false;
+#endif
+        if(ACG_UNLIKELY(eval_pt))
             out=eval_primary_pt_nee_cold(sp,m,view,balls,2,rng,first,control.flux_nee!=0);
         next_area_scale=2.f;
         uint32_t u24, v24;

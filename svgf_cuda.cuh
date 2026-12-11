@@ -809,7 +809,7 @@ ACG_HD inline void gpu_rt_adaptive_budget(
                             base_pc.bounce_stbn, base_pc.rr_mode, base_pc.unocc_cushion};
     } else if (rt_ball_spp > 0 && ((mid >= 100 && !gb.is_glass) || is_ball_halo)) {
         if (rt_static_ball_spp > 0 && mid >= 100 && mid < 116 && ((rt_static_ball_mask >> (mid - 100)) & 1u)) {
-            px_spp = dis_flg ? (px_spp > rt_static_ball_spp ? px_spp : rt_static_ball_spp) : rt_static_ball_spp;
+            if (rt_static_ball_spp > px_spp) px_spp = rt_static_ball_spp;
         } else if (rt_ball_spp > px_spp) {
             px_spp = rt_ball_spp;
         }
