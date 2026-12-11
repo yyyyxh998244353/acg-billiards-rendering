@@ -1813,6 +1813,9 @@ constexpr bool certify_timber_top() {
     return rx_mask==3 && rz_mask==3;
 }
 static constexpr bool timber_top_cert_valid=certify_timber_top();
+static_assert(pocket_top==rail_top &&
+              (!room_decomp_valid || !room_has_table || host_room_decomp.table_box.b.y<=pocket_top),
+              "All static table geometry must stay at or below pocket_top == rail_top");
 
 // Analytic downward hit on the 4 flat Timber rail tops (y == rail_top) with bit-for-bit identical
 // t = (rail_top - origin.y) * inverse.y, normal {0,1,0}, mat=Timber, and id=RailX|RailZ.
@@ -5029,6 +5032,8 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
             if(ACG_UNLIKELY(analytic_stratify!=0)) {
                 // Two strictly unbiased antithetic z-slices (exact bijection on the 24-bit uniform grid)
                 // with stratified x-residual pairing and nee_pdf_scale=2.f for exact BSDF<->Lamp MIS.
+                // Note: soft_slice<true> failure depends only on (p.y, lamp, radius), independent of q.z,
+                // so both calls succeed or fail identically (preserving exact MIS weight conservation).
                 constexpr float kMaxU=1.f-0x1p-24f;
                 const float u1=(u>=.5f)?(u-.5f):(u+.5f);
                 const float v1=kMaxU-v;

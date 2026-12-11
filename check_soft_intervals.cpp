@@ -10428,6 +10428,56 @@ int main() {
                     }
                 }
 #endif
+                // (H1) Wave-4 hardening regressions:
+                //   - eval_area_shadow_rect NaN-lane parity (vmaxnmvq_f32 vs scalar std::max)
+                //   - Pass-2 in_flags_ race-free split + !self_ok (+Inf normal) with -1.f sentinel & dirty rects
+                {
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const acg_svgf::AreaShadowStatus s_nan =
+                        acg_svgf::eval_area_shadow_rect(0.f, 0.f, 0.f, 0.f, radius, qnan, 0.f, -0.1f, 0.1f, light_y);
+                    // With q00/q01 NaN and q10/q11 finite positive (m=0 -> -L^2*(-R^2) > 0), umb must be false and out must be true.
+                    if (s_nan.umb || !s_nan.out) {
+                        std::fprintf(stderr, "W4-H1 eval_area_shadow_rect NaN-lane parity failed: umb=%d out=%d\n",
+                                     int(s_nan.umb), int(s_nan.out));
+                        return 1;
+                    }
+                    const int hw = 32, hh = 24;
+                    const size_t hn = static_cast<size_t>(hw) * hh;
+                    std::vector<acg_svgf::GBufferPixel> hgb(hn);
+                    for (size_t i = 0; i < hn; ++i) {
+                        hgb[i] = {0.f, 1.f, 0.f, 2.5f, 0.25f, 0.50f, 0.30f, 0, 1u, 0u};
+                    }
+                    // Inject a !self_ok pixel (+Inf normal) next to normal pixels under dirty-rect + static_safe + -1.f sentinel.
+                    hgb[static_cast<size_t>(10) * hw + 12].ny = std::numeric_limits<float>::infinity();
+                    std::vector<std::uint8_t> hss(hn, 1u);
+                    acg_svgf::BallStampRect hrect{0, 3, 0, 3};
+                    acg_svgf::FilterState hst;
+                    hst.reset(hw, hh);
+                    for (int f = 0; f < 6; ++f) {
+                        std::vector<float> hlin(hn * 3, 0.3f);
+                        if (f >= 2) {
+                            hlin[3 * (static_cast<size_t>(10) * hw + 12)] = -1.f;
+                            hlin[3 * (static_cast<size_t>(10) * hw + 11)] = -1.f;
+                        }
+                        acg_svgf::Options hopt{};
+                        hopt.use_fp16 = true;
+                        hopt.separable = true;
+                        hopt.step_base = 3;
+                        hopt.static_safe = (f > 0) ? hss.data() : nullptr;
+                        hopt.adaptive_levels = 2;
+                        if (f >= 2) {
+                            hopt.gbuf_dirty_rects = &hrect;
+                            hopt.gbuf_dirty_count = 1;
+                        }
+                        hst.process(hlin.data(), hgb.data(), z16, z16, 2, 2, 3, hopt);
+                        for (size_t k = 0; k < hn * 3; ++k) {
+                            if (!std::isfinite(hlin[k])) {
+                                std::fprintf(stderr, "W4-H1 non-finite output on f=%d k=%zu\n", f, k);
+                                return 1;
+                            }
+                        }
+                    }
+                }
             }
     }
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");

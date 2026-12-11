@@ -2503,7 +2503,10 @@ void update_svgf_gbuffer_cpu(
 
             // Prepare incremental or full static_safe metadata + Phase 2 row list.
             bool phase2_all_rows = false;
-            if (do_static_safe) {
+            if (!do_static_safe) {
+                scratch.safe_valid = false;
+                scratch.reset_safe_dirty();
+            } else {
                 if (!safe_active) {
                     phase2_all_rows = true;
                     scratch.safe_valid = false;
