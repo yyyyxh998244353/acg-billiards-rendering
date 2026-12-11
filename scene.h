@@ -2469,6 +2469,7 @@ ACG_HD ACG_NOINLINE void intersect_static_fallback(const StaticScene& s,Ray r,Ve
 template<bool NeedNormal>
 ACG_HD ACG_NOINLINE bool intersect_table_static(const StaticScene& s,ACG_RAY_REF r,Vec inv,int stage,float t0,
                                                 Hit &h,bool packed_ray,float t1=far_t,bool check_timber_top=false) {
+    (void)check_timber_top;
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
     if(check_timber_top) {
         float timber_t=0.f;

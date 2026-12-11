@@ -1247,7 +1247,8 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     const std::uint8_t* ball_halo = nullptr,
     int rt_adaptive = 0, int rt_glass_spp = 0, int rt_ball_spp = 0,
     const std::uint8_t* disocclude = nullptr,
-    int dis_uncover_spp = 0, int dis_wake_spp = 0) {
+    int dis_uncover_spp = 0, int dis_wake_spp = 0,
+    int rt_static_ball_spp = 0, std::uint16_t rt_static_ball_mask = 0u) {
     acg_launch::CudaFrameParams fp{};
     fp.pixels = pixels;
     fp.pilot_stats = pilot_stats;
@@ -1286,6 +1287,8 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     fp.rt_adaptive = rt_adaptive;
     fp.rt_glass_spp = rt_glass_spp;
     fp.rt_ball_spp = rt_ball_spp;
+    fp.rt_static_ball_spp = rt_static_ball_spp;
+    fp.rt_static_ball_mask = rt_static_ball_mask;
     fp.dis_uncover_spp = dis_uncover_spp;
     fp.dis_wake_spp = dis_wake_spp;
     fp.stbn_seed = sampling.stbn_seed;
@@ -1487,7 +1490,8 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
                 sampling.random_light, sampling.primary_sobol, sampling.path_control,
                 px_spp, px_sobol, px_pc,
                 fp.disocclude != nullptr ? fp.disocclude[i] : static_cast<std::uint8_t>(0u),
-                fp.dis_uncover_spp, fp.dis_wake_spp);
+                fp.dis_uncover_spp, fp.dis_wake_spp,
+                fp.rt_static_ball_spp, fp.rt_static_ball_mask);
             sampling.primary_sobol = px_sobol;
             sampling.path_control = px_pc;
         }
@@ -2100,7 +2104,11 @@ void build_svgf_static_base_safe(std::uint8_t* base_safe, const acg_svgf::GBuffe
                             const acg_scene_detail::PenumbraCell* cur_penumbra,
                             const std::uint8_t* prev_penumbra_unocc,
                             int pen_gx, int pen_gy, int pen_cell_px,
-                            bool has_prev, bool penumbra_clip = false) {
+                            bool has_prev, bool penumbra_clip = false,
+                            bool svgf_static_penumbra = false,
+                            const std::uint16_t* prev_blocker_mask = nullptr,
+                            std::uint16_t moving_ball_mask = 0xFFFFu,
+                            const std::uint8_t* ball_halo_mask = nullptr) {
     const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
     if (!has_prev || !prev_mesh_id) {
         std::memset(out, 0, n);
@@ -2125,6 +2133,7 @@ void build_svgf_static_base_safe(std::uint8_t* base_safe, const acg_svgf::GBuffe
                 const int x1 = (x0 + pen_cell_px < w) ? (x0 + pen_cell_px) : w;
                 bool cell_unocc = false;
                 bool cell_edge_clear = false;
+                bool cell_static_penumbra = false;
                 if (cy_ok) {
                     const size_t ci = cell_row + static_cast<size_t>(cx);
                     const acg_scene_detail::PenumbraCell& pc = cur_penumbra[ci];
@@ -2134,11 +2143,26 @@ void build_svgf_static_base_safe(std::uint8_t* base_safe, const acg_svgf::GBuffe
                                   pc.blocker_mask == 0 && pc.contact_mask == 0 &&
                                   (prev_bits & 1u) != 0u);
                     cell_edge_clear = (penumbra_clip && pc.edge_ball_clear != 0 && (prev_bits & 2u) != 0u);
+                    cell_static_penumbra = (svgf_static_penumbra && prev_blocker_mask != nullptr &&
+                                            pc.valid_rect != 0 && pc.static_clear != 0 && pc.clipped == 0 &&
+                                            pc.blocker_mask != 0u &&
+                                            pc.blocker_mask == prev_blocker_mask[ci] &&
+                                            ((pc.blocker_mask & moving_ball_mask) == 0u));
                 }
                 if (cell_edge_clear) {
                     for (int x = x0; x < x1; ++x) dst[x] = (src[x] != 0u) ? 1u : 0u;
                 } else if (cell_unocc) {
                     for (int x = x0; x < x1; ++x) dst[x] = (src[x] == 1u || src[x] == 2u) ? 1u : 0u;
+                } else if (cell_static_penumbra) {
+                    if (ball_halo_mask) {
+                        const std::uint8_t* const halo = ball_halo_mask + row_off;
+                        for (int x = x0; x < x1; ++x) {
+                            const std::uint8_t s = (src[x] <= 2u) ? src[x] : 0u;
+                            dst[x] = (s == 2u && halo[x] != 0u) ? 0u : s;
+                        }
+                    } else {
+                        for (int x = x0; x < x1; ++x) dst[x] = (src[x] <= 2u) ? src[x] : 0u;
+                    }
                 } else {
                     for (int x = x0; x < x1; ++x) dst[x] = (src[x] == 1u) ? 1u : 0u;
                 }
@@ -3414,7 +3438,7 @@ int main(int argc, char** argv) try {
     if(const char* sp=std::getenv("ACG_SVGF_STATIC_PENUMBRA")) {
         svgf_static_penumbra=integer(sp,0,2,"SVGF static penumbra clamp bypass");
 #ifdef __CUDACC__
-        if(svgf_static_penumbra) throw std::runtime_error("ACG_SVGF_STATIC_PENUMBRA is currently CPU-only");
+        if(svgf_static_penumbra>1) throw std::runtime_error("ACG_SVGF_STATIC_PENUMBRA=2 is currently CPU-only");
 #endif
         if(svgf_static_penumbra && (svgf_mode!=2 || !svgf_static_cap))
             throw std::runtime_error("ACG_SVGF_STATIC_PENUMBRA requires ACG_SVGF=2 and ACG_SVGF_STATIC_CAP=1");
@@ -3512,9 +3536,6 @@ int main(int argc, char** argv) try {
     }
     if(const char* rtsbs=std::getenv("ACG_RT_STATIC_BALL_SPP")) {
         rt_static_ball_spp=integer(rtsbs,0,16,"real-time stationary opaque ball spp");
-#ifdef __CUDACC__
-        if(rt_static_ball_spp) throw std::runtime_error("ACG_RT_STATIC_BALL_SPP is currently CPU-only");
-#endif
         if(rt_static_ball_spp && (!rt_adaptive || rt_ball_spp<=0 || !svgf_ball_temporal))
             throw std::runtime_error("ACG_RT_STATIC_BALL_SPP requires ACG_RT_ADAPTIVE=1|2, ACG_RT_BALL_SPP > 0, and ACG_SVGF_BALL_TEMPORAL=1");
     }
@@ -3531,17 +3552,18 @@ int main(int argc, char** argv) try {
 #else
         if(!svgf_mode)
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
-        if(rt_amortize || svgf_ball_reproj || svgf_static_penumbra || svgf_adaptive_levels > 3)
-            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_SVGF_BALL_REPROJ, ACG_SVGF_STATIC_PENUMBRA, ACG_SVGF_ADAPTIVE_LEVELS=4)");
+        if(rt_amortize || svgf_ball_reproj > 2 || svgf_static_penumbra > 1 || svgf_adaptive_levels > 3)
+            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_SVGF_BALL_REPROJ=3, ACG_SVGF_STATIC_PENUMBRA=2, ACG_SVGF_ADAPTIVE_LEVELS=4)");
         if(rt_disocclude && svgf_mode!=2)
             throw std::runtime_error("ACG_RT_DISOCCLUDE on CUDA requires ACG_SVGF=2 and ACG_CUDA_SVGF=1");
         if(svgf_separable_set && svgf_separable==0)
             throw std::runtime_error("ACG_CUDA_SVGF=1 only supports separable a-trous (omit ACG_SVGF_SEPARABLE or set ACG_SVGF_SEPARABLE=1)");
         // GPU CudaSvgfState validates ACG_SVGF_FP16=0|1, ACG_SVGF_LEVELS=0..5,
         // ACG_SVGF_KERNEL=3|5, ACG_SVGF_STEP_BASE=2|3, ACG_SVGF_STATIC_CAP=0|1,
-        // ACG_SVGF_GLASS_TEMPORAL=0|1, ACG_SVGF_BALL_TEMPORAL=0|1,
+        // ACG_SVGF_STATIC_PENUMBRA=0|1, ACG_SVGF_GLASS_TEMPORAL=0|1,
+        // ACG_SVGF_BALL_TEMPORAL=0|1, ACG_SVGF_BALL_REPROJ=0..2,
         // ACG_SVGF_ADAPTIVE_LEVELS=0..3, ACG_SVGF_SPEC_DEMOD=0..2,
-        // ACG_RT_DISOCCLUDE=0..2, and
+        // ACG_RT_DISOCCLUDE=0..2, ACG_RT_STATIC_BALL_SPP=0..16, and
         // ACG_RT_ADAPTIVE/ACG_RT_GLASS_SPP/ACG_RT_GLASS_HALO/ACG_RT_BALL_SPP/ACG_RT_BALL_HALO above.
 #endif
     }
@@ -3795,9 +3817,13 @@ int main(int argc, char** argv) try {
     CudaBuffer<std::uint8_t> device_ball_halo;
     acg_svgf_cuda::CudaSvgfState cuda_svgf_state;
     std::vector<std::int16_t> svgf_host_prev_mesh_id;
+    std::vector<std::uint16_t> svgf_prev_blocker_mask;
+    bool svgf_have_prev_blocker_mask = false;
     bool cuda_gbuf_uploaded = false;
     if(svgf_mode)
         device_linear_hdr.alloc(count*3);
+    if(use_penumbra_grid && svgf_static_cap && svgf_static_penumbra)
+        svgf_prev_blocker_mask.assign(penumbra_cells.size(), 0u);
     if(cuda_svgf) {
         cuda_svgf_state.reset(w, h, svgf_fp16!=0);
         if(svgf_static_cap) {
@@ -4080,6 +4106,18 @@ int main(int argc, char** argv) try {
             const std::int16_t* const prev_mid_ptr =
                 cuda_svgf ? svgf_host_prev_mesh_id.data() : svgf_state.prev_mesh_id();
             const bool st_has_prev = cuda_svgf ? cuda_svgf_state.has_prev() : svgf_state.has_prev();
+            std::uint16_t moving_ball_mask = 0u;
+            if (!svgf_have_prev) {
+                moving_ball_mask = 0xFFFFu;
+            } else if (svgf_static_penumbra) {
+                for (int s = 0; s < 16; ++s) {
+                    const float dx = prepared[0].c[s].x - svgf_prev_balls.c[s].x;
+                    const float dy = prepared[0].c[s].y - svgf_prev_balls.c[s].y;
+                    const float dz = prepared[0].c[s].z - svgf_prev_balls.c[s].z;
+                    const float len2 = dx * dx + dy * dy + dz * dz;
+                    if (!(len2 <= 1.e-8f)) moving_ball_mask |= static_cast<std::uint16_t>(1u << s);
+                }
+            }
             build_svgf_static_safe(
                 svgf_static_safe.data(), svgf_static_base_safe.data(), svgf_gbuf.data(),
                 prev_mid_ptr, w, h,
@@ -4087,7 +4125,12 @@ int main(int argc, char** argv) try {
                 use_penumbra_grid ? penumbra_cells.data() : nullptr,
                 (use_penumbra_grid && svgf_have_prev_penumbra) ? svgf_prev_penumbra_unocc.data() : nullptr,
                 sampling.penumbra.gx, sampling.penumbra.gy, sampling.penumbra.cell_px,
-                frame > 0 && svgf_have_prev && had_prev_rects && st_has_prev, penumbra_clip);
+                frame > 0 && svgf_have_prev && had_prev_rects && st_has_prev, penumbra_clip,
+                svgf_static_penumbra != 0,
+                (use_penumbra_grid && svgf_static_penumbra && svgf_have_prev_blocker_mask)
+                    ? svgf_prev_blocker_mask.data() : nullptr,
+                moving_ball_mask,
+                active_ball_halo ? svgf_ball_halo.data() : nullptr);
             if (cuda_svgf) {
                 acg_svgf_cuda::copy_dirty_mesh_ids_host(
                     svgf_host_prev_mesh_id.data(), svgf_gbuf.data(), w, h, gbuf_dirty);
@@ -4205,6 +4248,37 @@ int main(int argc, char** argv) try {
                   << " min_spp=" << adaptive_summary.min_spp << " max_spp=" << adaptive_summary.max_spp
                   << " avg_total_spp=" << adaptive_summary.avg_total_spp << '\n';
     }
+    int cuda_glass_cap[2] = {0, 0};
+    int cuda_ball_cap[16]{};
+    std::uint16_t rt_static_ball_mask = 0u;
+    if (svgf_mode && (svgf_glass_temporal || svgf_ball_temporal) &&
+        (cuda_svgf || (rt_static_ball_spp > 0 && svgf_ball_temporal && svgf_have_prev))) {
+        float curr_c[16][3], prev_c[16][3];
+        for (int b = 0; b < 16; ++b) {
+            curr_c[b][0] = prepared[0].c[b].x;
+            curr_c[b][1] = prepared[0].c[b].y;
+            curr_c[b][2] = prepared[0].c[b].z;
+            prev_c[b][0] = svgf_prev_balls.c[b].x;
+            prev_c[b][1] = svgf_prev_balls.c[b].y;
+            prev_c[b][2] = svgf_prev_balls.c[b].z;
+        }
+        if (cuda_svgf && svgf_glass_temporal) {
+            acg_svgf::compute_glass_temporal_caps(
+                cuda_glass_cap, curr_c, prev_c, svgf_have_prev, footprint,
+                8, 0.015f, 10.f * acg_scene_detail::radius);
+        }
+        if (svgf_ball_temporal) {
+            acg_svgf::compute_ball_temporal_caps(
+                cuda_ball_cap, curr_c, prev_c, svgf_have_prev, footprint,
+                svgf_ball_reproj >= 1 ? 16 : 8, 0.015f, 2.5f * acg_scene_detail::radius);
+            if (rt_static_ball_spp > 0 && svgf_have_prev) {
+                for (int b = 0; b < 16; ++b) {
+                    if (!acg_scene_detail::is_glass_ball(b) && cuda_ball_cap[b] >= 8)
+                        rt_static_ball_mask |= static_cast<std::uint16_t>(1u << b);
+                }
+            }
+        }
+    }
     CUDA_CHECK(cudaEventRecord(begin));
     if(temporal_window>1 && temporal_state.store_frame)
         CUDA_CHECK(cudaMemset(device_temporal_vis.get(),0,count*temporal_pixel_stride));
@@ -4247,7 +4321,9 @@ int main(int argc, char** argv) try {
             use_gpu_rt_adaptive ? rt_ball_spp : 0,
             (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.disocclude_data() : nullptr,
             (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? dis_budget.uncover_spp : 0,
-            (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? dis_budget.wake_spp : 0);
+            (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? dis_budget.wake_spp : 0,
+            use_gpu_rt_adaptive ? rt_static_ball_spp : 0,
+            use_gpu_rt_adaptive ? rt_static_ball_mask : static_cast<std::uint16_t>(0u));
         if (poses == 1 && use_tree)
             render_pixels<true><<<tile_grid_dim, tile_block>>>(frame_fp);
         else
@@ -4256,30 +4332,7 @@ int main(int argc, char** argv) try {
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(end));
     float svgf_gpu_ms = 0.f;
-    int cuda_glass_cap[2] = {0, 0};
-    int cuda_ball_cap[16]{};
     if (cuda_svgf) {
-        if (svgf_glass_temporal || svgf_ball_temporal) {
-            float curr_c[16][3], prev_c[16][3];
-            for (int b = 0; b < 16; ++b) {
-                curr_c[b][0] = prepared[0].c[b].x;
-                curr_c[b][1] = prepared[0].c[b].y;
-                curr_c[b][2] = prepared[0].c[b].z;
-                prev_c[b][0] = svgf_prev_balls.c[b].x;
-                prev_c[b][1] = svgf_prev_balls.c[b].y;
-                prev_c[b][2] = svgf_prev_balls.c[b].z;
-            }
-            if (svgf_glass_temporal) {
-                acg_svgf::compute_glass_temporal_caps(
-                    cuda_glass_cap, curr_c, prev_c, svgf_have_prev, footprint,
-                    8, 0.015f, 10.f * acg_scene_detail::radius);
-            }
-            if (svgf_ball_temporal) {
-                acg_svgf::compute_ball_temporal_caps(
-                    cuda_ball_cap, curr_c, prev_c, svgf_have_prev, footprint,
-                    8, 0.015f, 2.5f * acg_scene_detail::radius);
-            }
-        }
         const std::uint32_t cuda_adaptive_lvl1_mask =
             acg_svgf_cuda::gpu_adaptive_lvl1_mask(svgf_adaptive_levels);
         constexpr std::uint32_t kCudaAdaptiveLvl0Mask = acg_svgf_cuda::kGpuAdaptiveLvl0MaskBase;
@@ -4291,6 +4344,7 @@ int main(int argc, char** argv) try {
         if (svgf_ball_temporal) {
             std::memcpy(gpu_ext.ball_temporal_cap, cuda_ball_cap, sizeof(cuda_ball_cap));
         }
+        gpu_ext.ball_reproj = svgf_ball_reproj;
         gpu_ext.adaptive_levels = svgf_adaptive_levels;
         gpu_ext.adaptive_lvl1_mask = cuda_adaptive_lvl1_mask;
         gpu_ext.adaptive_lvl0_mask = kCudaAdaptiveLvl0Mask;
@@ -4812,8 +4866,10 @@ int main(int argc, char** argv) try {
                     svgf_prev_penumbra_unocc[ci]=static_cast<std::uint8_t>(
                         ((c.valid_rect && c.static_clear && c.blocker_mask==0 && c.contact_mask==0)?1u:0u) |
                         ((c.edge_ball_clear!=0)?2u:0u));
+                    if(svgf_static_penumbra) svgf_prev_blocker_mask[ci]=c.blocker_mask;
                 }
                 svgf_have_prev_penumbra=true;
+                if(svgf_static_penumbra) svgf_have_prev_blocker_mask=true;
             }
             std::cerr << "svgf=" << svgf_mode << " cuda_svgf=1 levels=" << svgf_levels
                       << " kernel=" << svgf_kernel;
@@ -4840,11 +4896,13 @@ int main(int argc, char** argv) try {
                 }
                 std::cerr << " ball_temp=" << stat_balls;
             }
+            if(svgf_ball_reproj) std::cerr << " ball_reproj=" << svgf_ball_reproj;
             if(rt_adaptive) {
                 std::cerr << " rt_adaptive=" << rt_adaptive
                           << " rt_glass_spp=" << rt_glass_spp
                           << " rt_glass_halo=" << active_glass_halo;
                 if(rt_ball_spp) std::cerr << " rt_ball_spp=" << rt_ball_spp;
+                if(rt_static_ball_spp) std::cerr << " rt_static_ball_spp=" << rt_static_ball_spp;
                 if(active_ball_halo) std::cerr << " rt_ball_halo=" << active_ball_halo;
             }
             if(rt_disocclude) {
@@ -4889,6 +4947,18 @@ int main(int argc, char** argv) try {
                     svgf_have_gbuf_dirty=(svgf_gbuf_dirty_count>0);
                 }
                 if(svgf_static_cap) {
+                    std::uint16_t moving_ball_mask = 0u;
+                    if (!svgf_have_prev) {
+                        moving_ball_mask = 0xFFFFu;
+                    } else if (svgf_static_penumbra) {
+                        for (int s = 0; s < 16; ++s) {
+                            const float dx = prepared[0].c[s].x - svgf_prev_balls.c[s].x;
+                            const float dy = prepared[0].c[s].y - svgf_prev_balls.c[s].y;
+                            const float dz = prepared[0].c[s].z - svgf_prev_balls.c[s].z;
+                            const float len2 = dx * dx + dy * dy + dz * dz;
+                            if (!(len2 <= 1.e-8f)) moving_ball_mask |= static_cast<std::uint16_t>(1u << s);
+                        }
+                    }
                     build_svgf_static_safe(
                         svgf_static_safe.data(),svgf_static_base_safe.data(),svgf_gbuf.data(),
                         svgf_state.prev_mesh_id(),w,h,
@@ -4896,7 +4966,11 @@ int main(int argc, char** argv) try {
                         use_penumbra_grid?penumbra_cells.data():nullptr,
                         (use_penumbra_grid && svgf_have_prev_penumbra)?svgf_prev_penumbra_unocc.data():nullptr,
                         sampling.penumbra.gx,sampling.penumbra.gy,sampling.penumbra.cell_px,
-                        frame>0 && svgf_have_prev && had_prev_rects && svgf_state.has_prev(), penumbra_clip);
+                        frame>0 && svgf_have_prev && had_prev_rects && svgf_state.has_prev(), penumbra_clip,
+                        svgf_static_penumbra != 0,
+                        (use_penumbra_grid && svgf_static_penumbra && svgf_have_prev_blocker_mask)
+                            ? svgf_prev_blocker_mask.data() : nullptr,
+                        moving_ball_mask, nullptr);
                 }
                 gbuffer_ms=elapsed_ms(gb_start);
             }
@@ -4968,8 +5042,14 @@ int main(int argc, char** argv) try {
                     svgf_prev_penumbra_unocc[ci]=static_cast<std::uint8_t>(
                         ((c.valid_rect && c.static_clear && c.blocker_mask==0 && c.contact_mask==0)?1u:0u) |
                         ((c.edge_ball_clear!=0)?2u:0u));
+#ifdef __CUDACC__
+                    if(svgf_static_penumbra) svgf_prev_blocker_mask[ci]=c.blocker_mask;
+#endif
                 }
                 svgf_have_prev_penumbra=true;
+#ifdef __CUDACC__
+                if(svgf_static_penumbra) svgf_have_prev_blocker_mask=true;
+#endif
             }
             cerr_line.str("");
             cerr_line.clear();
@@ -5022,6 +5102,7 @@ int main(int argc, char** argv) try {
                           << " rt_glass_spp=" << rt_glass_spp
                           << " rt_glass_halo=" << active_glass_halo;
                 if(rt_ball_spp) cerr_line << " rt_ball_spp=" << rt_ball_spp;
+                if(rt_static_ball_spp) cerr_line << " rt_static_ball_spp=" << rt_static_ball_spp;
                 if(active_ball_halo) cerr_line << " rt_ball_halo=" << active_ball_halo;
             }
 #endif

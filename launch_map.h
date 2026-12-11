@@ -111,6 +111,7 @@ struct alignas(16) CudaFrameParams {
     int rt_adaptive = 0;
     int rt_glass_spp = 0;
     int rt_ball_spp = 0;
+    int rt_static_ball_spp = 0;
     int dis_uncover_spp = 0;
     int dis_wake_spp = 0;
     std::uint32_t stbn_seed = 0x63d83595u;
@@ -123,7 +124,7 @@ struct alignas(16) CudaFrameParams {
     std::uint8_t rail_sobol = 0;
     std::uint8_t primary_sobol = 0;
     std::uint8_t felt_preview_sparse = 0;
-    std::uint8_t pad_flags[2] = {0, 0};
+    std::uint16_t rt_static_ball_mask = 0u;
 
     // Scene sub-structures
     acg_scene_detail::PenumbraGridView penumbra{};
