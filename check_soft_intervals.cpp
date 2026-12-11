@@ -10480,6 +10480,353 @@ int main() {
                 }
             }
     }
+    // --- Wave-5 Track W5-A: adaptive_levels=3 (variance-gated flat-top Timber L1 skip),
+    //     static_safe=2u (clamp-free static penumbra), and compute_disocclude_budget wake_spp_override ---
+    {
+        // (W5A-1) compute_disocclude_budget(..., wake_spp_override)
+        {
+            const size_t N720 = 1280u * 720u;
+            const auto b_def5 = acg_svgf::compute_disocclude_budget(2, 2, N720, 2600, 14500);
+            const auto b_def6 = acg_svgf::compute_disocclude_budget(2, 2, N720, 2600, 14500, 0);
+            if (b_def5.uncover_spp != b_def6.uncover_spp || b_def5.wake_spp != b_def6.wake_spp ||
+                b_def5.uncover_spp != 4 || b_def5.wake_spp != 2) {
+                std::fprintf(stderr, "W5A-1 default override=0 mismatch: (%d,%d) vs (%d,%d)\n",
+                             b_def5.uncover_spp, b_def5.wake_spp, b_def6.uncover_spp, b_def6.wake_spp);
+                return 1;
+            }
+            const auto b_w4 = acg_svgf::compute_disocclude_budget(2, 2, N720, 2600, 14500, 4);
+            const auto b_w6 = acg_svgf::compute_disocclude_budget(2, 2, N720, 2600, 14500, 6);
+            if (b_w4.uncover_spp != 4 || b_w4.wake_spp != 4 ||
+                b_w6.uncover_spp != 4 || b_w6.wake_spp != 6) {
+                std::fprintf(stderr, "W5A-1 wake_spp_override=4/6 squashed: w4=(%d,%d) w6=(%d,%d)\n",
+                             b_w4.uncover_spp, b_w4.wake_spp, b_w6.uncover_spp, b_w6.wake_spp);
+                return 1;
+            }
+            const auto b_base6 = acg_svgf::compute_disocclude_budget(2, 6, N720, 1000, 5000, 4);
+            if (b_base6.uncover_spp != 6 || b_base6.wake_spp != 6) {
+                std::fprintf(stderr, "W5A-1 base_spp=6 override=4 mismatch: (%d,%d)\n",
+                             b_base6.uncover_spp, b_base6.wake_spp);
+                return 1;
+            }
+            const auto b_mode1 = acg_svgf::compute_disocclude_budget(1, 2, N720, 2600, 14500, 4);
+            if (b_mode1.uncover_spp != 4 || b_mode1.wake_spp != 0) {
+                std::fprintf(stderr, "W5A-1 mode=1 should keep wake_spp=0: (%d,%d)\n",
+                             b_mode1.uncover_spp, b_mode1.wake_spp);
+                return 1;
+            }
+            // Smooth step-down under large wake count (40,000 wake px -> 82,944 cap => wspp steps 4->3->2).
+            const auto b_step = acg_svgf::compute_disocclude_budget(2, 2, N720, 4000, 40000, 4);
+            if (b_step.uncover_spp != 4 || b_step.wake_spp != 2) {
+                std::fprintf(stderr, "W5A-1 smooth step-down mismatch: (%d,%d)\n",
+                             b_step.uncover_spp, b_step.wake_spp);
+                return 1;
+            }
+            // Hard safety ceiling under extreme flood (exceeds 13% cap = 119,808).
+            const auto b_flood = acg_svgf::compute_disocclude_budget(2, 2, N720, 200000, 200000, 6);
+            if (b_flood.uncover_spp != 0 || b_flood.wake_spp != 0) {
+                std::fprintf(stderr, "W5A-1 flood cap failed: (%d,%d)\n",
+                             b_flood.uncover_spp, b_flood.wake_spp);
+                return 1;
+            }
+        }
+
+        // (W5A-2) adaptive_levels=3: variance-gated flat-top Timber L1 skip (keep L0), protect Timber_Side,
+        //         noisy Timber_Top, dynamic static_safe=0 Timber_Top, and Floor; test incremental flag clearing.
+        {
+            const int tw = 37, th = 23; // odd width exercises both 4-wide NEON Path A and scalar tail
+            const size_t tn = static_cast<size_t>(tw) * th;
+            const float z16[16]{};
+            for (bool sep : {false, true}) {
+                for (bool fp16 : {false, true}) {
+                    std::vector<acg_svgf::GBufferPixel> gb(tn);
+                    std::vector<std::uint8_t> ssafe(tn, 1u);
+                    for (int y = 0; y < th; ++y) {
+                        for (int x = 0; x < tw; ++x) {
+                            const size_t idx = static_cast<size_t>(y) * tw + x;
+                            if (y < 7) {
+                                // Flat-top Timber (mid=2, ny=1.f): left half quiet, right half noisy/dynamic
+                                gb[idx] = {0.f, 1.f, 0.f, 2.2f + 0.001f * float(x), 0.45f, 0.30f, 0.16f, 2, 1u, 0u};
+                                if (x >= 26) ssafe[idx] = 0u; // dynamic Timber near moving ball
+                            } else if (y < 14) {
+                                // Timber side/bevel (mid=2, ny=0.f, nx=1.f)
+                                gb[idx] = {1.f, 0.f, 0.f, 2.3f + 0.001f * float(x), 0.45f, 0.30f, 0.16f, 2, 1u, 0u};
+                            } else {
+                                // Floor (mid=6, ny=1.f)
+                                gb[idx] = {0.f, 1.f, 0.f, 3.1f, 0.32f, 0.30f, 0.28f, 6, 1u, 0u};
+                            }
+                        }
+                    }
+                    acg_svgf::FilterState st_al3, st_al2, st_l1;
+                    st_al3.reset(tw, th);
+                    st_al2.reset(tw, th);
+                    st_l1.reset(tw, th);
+                    const acg_svgf::BallStampRect drc{0, 1, 0, 1};
+                    for (int f = 0; f < 14; ++f) {
+                        std::vector<float> lin3(tn * 3), lin2(tn * 3), lin_l1(tn * 3);
+                        for (int y = 0; y < th; ++y) {
+                            for (int x = 0; x < tw; ++x) {
+                                const size_t idx = static_cast<size_t>(y) * tw + x;
+                                // Small temporal oscillation gives non-zero sigma_l so L1 visibly blurs the 3px step
+                                // while staying far below the 0.02*(lum^2+1e-4) quiet Timber_Top variance gate.
+                                float base = 0.22f + (((x / 3) & 1) ? 0.03f : 0.f) + ((f & 1) ? 0.015f : -0.015f);
+                                // High temporal variance in noisy Timber_Top band x in [14, 24]
+                                if (y < 7 && x >= 14 && x <= 24) {
+                                    base = (f & 1) ? 0.55f : 0.02f;
+                                }
+                                // On f==13, inject a sudden variance spike on (x=6, y=3) AND clear static_safe on (x=10, y=3)
+                                // to verify incremental stale 0x10u flag clearing!
+                                if (f == 13 && y == 3 && x == 6) base = 1.80f;
+                                lin3[3 * idx + 0] = base;
+                                lin3[3 * idx + 1] = base * 0.9f;
+                                lin3[3 * idx + 2] = base * 0.8f;
+                            }
+                        }
+                        if (f == 13) ssafe[size_t(3) * tw + 10] = 0u;
+                        lin2 = lin3;
+                        lin_l1 = lin3;
+
+                        acg_svgf::Options o3{};
+                        o3.use_fp16 = fp16; o3.separable = sep; o3.step_base = 3;
+                        o3.static_safe = (f > 0) ? ssafe.data() : nullptr;
+                        o3.adaptive_levels = 3;
+                        if (f >= 2) { o3.gbuf_dirty_rects = &drc; o3.gbuf_dirty_count = 1; }
+
+                        acg_svgf::Options o2 = o3;
+                        o2.adaptive_levels = 2;
+
+                        acg_svgf::Options o_l1 = o3;
+                        o_l1.adaptive_levels = 0;
+
+                        const auto st3 = st_al3.process(lin3.data(), gb.data(), z16, z16, 2, 2, 3, o3);
+                        st_al2.process(lin2.data(), gb.data(), z16, z16, 2, 2, 3, o2);
+                        st_l1.process(lin_l1.data(), gb.data(), z16, z16, 2, 1, 3, o_l1);
+
+                        if (st3.adaptive_levels != 3) {
+                            std::fprintf(stderr, "W5A-2 stats.adaptive_levels=%d expected 3\n", st3.adaptive_levels);
+                            return 1;
+                        }
+                        if (f == 12) {
+                            // Quiet flat-top Timber (x=5, y=3) skips L1 => matches 1-level L0 output (within FP16
+                            // intermediate quantization when fp16=true), differs clearly from L0+L1 (al2)!
+                            const size_t iq = size_t(3) * tw + 5;
+                            const float l1_tol = fp16 ? 2.5e-4f : 1.e-5f;
+                            if (std::fabs(lin3[3 * iq] - lin_l1[3 * iq]) > l1_tol ||
+                                std::fabs(lin3[3 * iq] - lin2[3 * iq]) < 4.e-4f) {
+                                std::fprintf(stderr, "W5A-2 quiet Timber_Top did not skip L1 (sep=%d fp16=%d): al3=%.6f l1=%.6f al2=%.6f\n",
+                                             int(sep), int(fp16), lin3[3 * iq], lin_l1[3 * iq], lin2[3 * iq]);
+                                return 1;
+                            }
+                            // Quiet flat-top Timber on odd scalar tail (x=tw-1 if static_safe==1; use y=3,x=3 vs tail test below)
+                            // Noisy flat-top Timber (x=19, y=3) must NOT skip L1 => matches al2!
+                            const size_t in_px = size_t(3) * tw + 19;
+                            if (std::fabs(lin3[3 * in_px] - lin2[3 * in_px]) > 1e-5f) {
+                                std::fprintf(stderr, "W5A-2 noisy Timber_Top wrongly skipped L1 (sep=%d fp16=%d): al3=%.6f al2=%.6f\n",
+                                             int(sep), int(fp16), lin3[3 * in_px], lin2[3 * in_px]);
+                                return 1;
+                            }
+                            // Dynamic static_safe=0 flat-top Timber (x=31, y=3) must NOT skip L1 => matches al2!
+                            const size_t idyn = size_t(3) * tw + 31;
+                            if (std::fabs(lin3[3 * idyn] - lin2[3 * idyn]) > 1e-5f) {
+                                std::fprintf(stderr, "W5A-2 dynamic Timber_Top wrongly skipped L1 (sep=%d fp16=%d): al3=%.6f al2=%.6f\n",
+                                             int(sep), int(fp16), lin3[3 * idyn], lin2[3 * idyn]);
+                                return 1;
+                            }
+                            // Timber_Side (x=10, y=10) must NOT skip L1 => matches al2!
+                            const size_t iside = size_t(10) * tw + 10;
+                            if (std::fabs(lin3[3 * iside] - lin2[3 * iside]) > 1e-5f) {
+                                std::fprintf(stderr, "W5A-2 Timber_Side wrongly skipped L1 (sep=%d fp16=%d): al3=%.6f al2=%.6f\n",
+                                             int(sep), int(fp16), lin3[3 * iside], lin2[3 * iside]);
+                                return 1;
+                            }
+                            // Floor (x=10, y=18) must NOT skip L1 => matches al2!
+                            const size_t iflr = size_t(18) * tw + 10;
+                            if (std::fabs(lin3[3 * iflr] - lin2[3 * iflr]) > 1e-5f) {
+                                std::fprintf(stderr, "W5A-2 Floor wrongly skipped L1 (sep=%d fp16=%d): al3=%.6f al2=%.6f\n",
+                                             int(sep), int(fp16), lin3[3 * iflr], lin2[3 * iflr]);
+                                return 1;
+                            }
+                        }
+                        if (f == 13) {
+                            // After variance spike at (6,3) and static_safe->0 at (10,3), stale 0x10u MUST be cleared so L1 runs!
+                            const size_t isp = size_t(3) * tw + 6;
+                            const size_t id0 = size_t(3) * tw + 10;
+                            if (std::fabs(lin3[3 * isp] - lin_l1[3 * isp]) < 1e-4f ||
+                                std::fabs(lin3[3 * id0] - lin_l1[3 * id0]) < 1e-4f) {
+                                std::fprintf(stderr, "W5A-2 failed to clear stale 0x10u on spike/dynamic transition (sep=%d fp16=%d)\n",
+                                             int(sep), int(fp16));
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // (W5A-3) static_safe=2u static penumbra semantics:
+        //         clamp-free long history, no L0 history overwrite, no -1.f amortization hold,
+        //         no adaptive_levels spatial skip, and stale 0x90u clearing on 1u -> 2u transition.
+        {
+            const int pw = 29, ph = 15; // odd width tests both NEON Path A and scalar tail
+            const size_t pn = static_cast<size_t>(pw) * ph;
+            const float z16[16]{};
+            for (bool sep : {false, true}) {
+                for (bool fp16 : {false, true}) {
+                    std::vector<acg_svgf::GBufferPixel> gb(pn);
+                    std::vector<std::uint8_t> ssafe(pn, 1u);
+                    for (int y = 0; y < ph; ++y) {
+                        for (int x = 0; x < pw; ++x) {
+                            const size_t idx = static_cast<size_t>(y) * pw + x;
+                            gb[idx] = {0.f, 1.f, 0.f, 2.5f, 0.25f, 0.50f, 0.30f, 0, 1u, 0u};
+                            if (x >= 8 && x < 20) ssafe[idx] = 2u;      // static penumbra (4-wide NEON)
+                            else if (x == pw - 1) ssafe[idx] = 2u;      // static penumbra (scalar odd tail)
+                            else if (x >= 20 && x < 26) ssafe[idx] = 0u;// uncertified penumbra (clamped)
+                        }
+                    }
+                    acg_svgf::FilterState st;
+                    st.reset(pw, ph);
+                    const acg_svgf::BallStampRect drc{0, 1, 0, 1};
+                    float prev_r_ss2_neon = 0.f, prev_r_ss2_tail = 0.f, prev_r_ss1 = 0.f, prev_r_ss2_f13 = 0.f;
+                    for (int f = 0; f < 18; ++f) {
+                        std::vector<float> lin(pn * 3);
+                        for (int y = 0; y < ph; ++y) {
+                            for (int x = 0; x < pw; ++x) {
+                                const size_t idx = static_cast<size_t>(y) * pw + x;
+                                // Mild contrast step + small temporal noise so sigma_l > 0 and L0/L1 visibly blur
+                                // unskipped pixels while ss=2u keeps an unblurred temporal EMA in prev_hist_.
+                                float v = (((x & 1) == 0) ? 0.16f : 0.22f) + ((f & 1) ? 0.015f : -0.015f);
+                                // Frame 14: sudden bright 3x3 patch around (12,7) [ss=2] and (22,7) [ss=0]
+                                // to verify ss=2 bypasses 3x3 clamp (history_len==15) while ss=0 clamps to hist_cap=4!
+                                if (f == 14 && y >= 6 && y <= 8 &&
+                                    ((x >= 11 && x <= 13) || (x >= 21 && x <= 23))) {
+                                    v = 0.85f;
+                                }
+                                lin[3 * idx + 0] = v;
+                                lin[3 * idx + 1] = v;
+                                lin[3 * idx + 2] = v;
+                            }
+                        }
+                        // On f==15: test -1.f sentinel on ss=1 (x=4,y=7) vs ss=2 NEON (x=14,y=7) vs ss=2 scalar tail (x=pw-1,y=7).
+                        const size_t i_ss1 = size_t(7) * pw + 4;
+                        const size_t i_ss2_n = size_t(7) * pw + 14;
+                        const size_t i_ss2_t = size_t(7) * pw + (pw - 1);
+                        if (f == 14) {
+                            prev_r_ss2_f13 = st.prev_history()[i_ss2_n].r;
+                        }
+                        if (f == 15) {
+                            prev_r_ss1 = st.prev_history()[i_ss1].r;
+                            prev_r_ss2_neon = st.prev_history()[i_ss2_n].r;
+                            prev_r_ss2_tail = st.prev_history()[i_ss2_t].r;
+                            lin[3 * i_ss1] = -1.f;
+                            lin[3 * i_ss2_n] = -1.f;
+                            lin[3 * i_ss2_t] = -1.f;
+                        }
+                        // On f==16: transition x=4,y=7 from ss=1u (skipped 0x90u!) to ss=2u to verify stale 0x90u is cleared!
+                        if (f == 16) ssafe[i_ss1] = 2u;
+
+                        acg_svgf::Options opt{};
+                        opt.use_fp16 = fp16; opt.separable = sep; opt.step_base = 3;
+                        opt.static_safe = (f > 0) ? ssafe.data() : nullptr;
+                        opt.adaptive_levels = 3;
+                        if (f >= 2) { opt.gbuf_dirty_rects = &drc; opt.gbuf_dirty_count = 1; }
+                        st.process(lin.data(), gb.data(), z16, z16, 2, 2, 3, opt);
+
+                        if (f == 14) {
+                            // (a) ss=2u bypassed clamp -> history_len == 15; ss=0u clamped -> history_len <= 8 (reset to 4 on clamp).
+                            const float h_ss2 = st.prev_history()[size_t(7) * pw + 12].history_len;
+                            const float h_ss0 = st.prev_history()[size_t(7) * pw + 22].history_len;
+                            if (h_ss2 != 15.f || !(h_ss0 <= 8.f)) {
+                                std::fprintf(stderr, "W5A-3 clamp bypass check failed (sep=%d fp16=%d): h_ss2=%.1f h_ss0=%.1f\n",
+                                             int(sep), int(fp16), h_ss2, h_ss0);
+                                return 1;
+                            }
+                            // (b) ss=2u at (14,7) must NOT skip spatial filtering under al=3 (output > raw EMA*albedo)
+                            //     AND must NOT overwrite prev_hist with L0 blur (exact 1-frame FP32 EMA from f=13 -> f=14)!
+                            const float h_r = st.prev_history()[i_ss2_n].r;
+                            const float a14 = std::max(0.05f, 1.f / 15.f);
+                            const float exp_ema = (1.f - a14) * prev_r_ss2_f13 + a14 * ((0.16f - 0.015f) / 0.25f);
+                            if (std::fabs(h_r - exp_ema) > 1e-5f) {
+                                std::fprintf(stderr, "W5A-3 ss=2u history polluted by L0 blur (sep=%d fp16=%d): got=%.6f exp=%.6f\n",
+                                             int(sep), int(fp16), h_r, exp_ema);
+                                return 1;
+                            }
+                            // Neighbor (13,7) and (15,7) have v~0.22 vs center v~0.16 -> spatial filter lifts output above EMA*albedo!
+                            if (lin[3 * i_ss2_n] <= h_r * 0.25f + 0.005f) {
+                                std::fprintf(stderr, "W5A-3 ss=2u wrongly skipped spatial filtering (sep=%d fp16=%d): out=%.6f ema=%.6f\n",
+                                             int(sep), int(fp16), lin[3 * i_ss2_n], h_r * 0.25f);
+                                return 1;
+                            }
+                        }
+                        if (f == 15) {
+                            // (c) -1.f sentinel MUST hold history on ss=1u, but MUST NOT hold history on ss=2u (NEON & scalar tail)!
+                            const float new_r_ss1 = st.prev_history()[i_ss1].r;
+                            const float new_r_ss2_n = st.prev_history()[i_ss2_n].r;
+                            const float new_r_ss2_t = st.prev_history()[i_ss2_t].r;
+                            if (new_r_ss1 != prev_r_ss1 ||
+                                !(new_r_ss2_n < prev_r_ss2_neon - 1e-3f) ||
+                                !(new_r_ss2_t < prev_r_ss2_tail - 1e-3f)) {
+                                std::fprintf(stderr, "W5A-3 -1.f sentinel semantics failed (sep=%d fp16=%d): ss1 %.5f->%.5f ss2n %.5f->%.5f ss2t %.5f->%.5f\n",
+                                             int(sep), int(fp16), prev_r_ss1, new_r_ss1, prev_r_ss2_neon, new_r_ss2_n, prev_r_ss2_tail, new_r_ss2_t);
+                                return 1;
+                            }
+                        }
+                        if (f == 16) {
+                            // (d) Transition ss=1u -> 2u at (4,7) must clear stale 0x90u so spatial filtering runs!
+                            const float h_r1 = st.prev_history()[i_ss1].r;
+                            if (lin[3 * i_ss1] <= h_r1 * 0.25f + 0.001f) {
+                                std::fprintf(stderr, "W5A-3 ss=1u->2u failed to clear stale 0x90u (sep=%d fp16=%d): out=%.6f ema=%.6f\n",
+                                             int(sep), int(fp16), lin[3 * i_ss1], h_r1 * 0.25f);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // (W5A-4) PenumbraCell moving_ball_mask + prev_blocker_mask static-penumbra eligibility oracle.
+        {
+            const int pw = 320, ph = 180, cpx = 8;
+            const float fp = camera_pixel_width(pw, ph);
+            const int gx = (pw + cpx - 1) / cpx, gy = (ph + cpx - 1) / cpx;
+            std::vector<PenumbraCell> prev_cells(size_t(gx) * gy), cur_cells(size_t(gx) * gy);
+            init_penumbra_static(prev_cells.data(), pw, ph, cpx, fp, soft_lamp, true);
+            init_penumbra_static(cur_cells.data(), pw, ph, cpx, fp, soft_lamp, true);
+            Balls b_prev{}, b_cur{};
+            place_balls(b_prev, 0.f, nullptr);
+            b_cur = b_prev;
+            // Move only cue ball (slot 0) by 2 cm; keep all other 15 balls strictly static.
+            b_cur.c[0].x += 0.02f;
+            update_penumbra_balls(prev_cells.data(), gx, gy, b_prev, soft_lamp, true, true, pw, ph, cpx, fp);
+            update_penumbra_balls(cur_cells.data(), gx, gy, b_cur, soft_lamp, true, true, pw, ph, cpx, fp);
+            std::uint16_t mov_mask = 0u;
+            for (int s = 0; s < 16; ++s) {
+                const Vec d = b_cur.c[s] - b_prev.c[s];
+                if (!(dot(d, d) <= 1.e-8f)) mov_mask |= static_cast<std::uint16_t>(1u << s);
+            }
+            if (mov_mask != 1u) {
+                std::fprintf(stderr, "W5A-4 moving_ball_mask mismatch: got=0x%x expected=0x1\n", unsigned(mov_mask));
+                return 1;
+            }
+            int static_pen_cells = 0, moving_excl_cells = 0, prev_only_excl = 0;
+            for (size_t ci = 0; ci < cur_cells.size(); ++ci) {
+                const auto& pc = cur_cells[ci];
+                const std::uint16_t pb = prev_cells[ci].blocker_mask;
+                if (!pc.valid_rect || !pc.static_clear || pc.clipped || pc.blocker_mask == 0u) continue;
+                if (((pc.blocker_mask | pb) & mov_mask) == 0u) {
+                    ++static_pen_cells;
+                } else {
+                    ++moving_excl_cells;
+                    if ((pc.blocker_mask & mov_mask) == 0u && (pb & mov_mask) != 0u) ++prev_only_excl;
+                }
+            }
+            if (static_pen_cells <= 0 || moving_excl_cells <= 0) {
+                std::fprintf(stderr, "W5A-4 static penumbra classification degenerate: static=%d excl=%d prev_only=%d\n",
+                             static_pen_cells, moving_excl_cells, prev_only_excl);
+                return 1;
+            }
+        }
+    }
+    std::puts("Wave-5 Track W5-A (adaptive_levels=3 Timber_Top L1 skip, static_safe=2u penumbra, wake_spp budget) passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");

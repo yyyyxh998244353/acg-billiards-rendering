@@ -169,21 +169,36 @@ struct DisoccludeBudget {
     int wake_spp = 0;
 };
 
-// Deterministically cap extra disocclusion/wake samples per frame to <= 0.03 * total_pixels.
+// Deterministically cap extra disocclusion/wake samples per frame.
+// Default (wake_spp_override <= 0) keeps the strict <= 0.03 * total_pixels budget (0-byte exact).
+// Explicit wake_spp_override > 0 raises the cap smoothly and steps wake_spp down gracefully before dropping.
 inline DisoccludeBudget compute_disocclude_budget(int disocclude_mode, int base_spp,
                                                   size_t total_pixels,
                                                   size_t uncover_count,
-                                                  size_t wake_only_count) {
+                                                  size_t wake_only_count,
+                                                  int wake_spp_override = 0) {
     if (disocclude_mode <= 0 || total_pixels == 0) return {};
-    const std::uint64_t cap = static_cast<std::uint64_t>(0.03 * static_cast<double>(total_pixels));
+    const std::uint64_t default_cap = static_cast<std::uint64_t>(0.03 * static_cast<double>(total_pixels));
     int uspp = std::max(base_spp, 4);
-    int wspp = (disocclude_mode >= 2) ? std::max(base_spp, 2) : 0;
+    const bool has_wake_override = (disocclude_mode >= 2 && wake_spp_override > 0);
+    int wspp = (disocclude_mode >= 2)
+        ? std::max(base_spp, has_wake_override ? wake_spp_override : 2)
+        : 0;
+    std::uint64_t cap = default_cap;
+    if (has_wake_override) {
+        const double extra_w = (wspp > 1) ? static_cast<double>(wspp - 1) : 0.0;
+        const double cap_frac = std::min(0.25, std::max(0.08, 0.03 + 0.02 * extra_w));
+        cap = std::max(default_cap, static_cast<std::uint64_t>(cap_frac * static_cast<double>(total_pixels)));
+    }
     auto worst_extra = [&](int u, int w) -> std::uint64_t {
         const std::uint64_t du = (u > 1) ? static_cast<std::uint64_t>(u - 1) : 0ull;
         const std::uint64_t dw = (w > 1) ? static_cast<std::uint64_t>(w - 1) : 0ull;
         return du * static_cast<std::uint64_t>(uncover_count) +
                dw * static_cast<std::uint64_t>(wake_only_count);
     };
+    if (has_wake_override) {
+        while (wspp > base_spp && worst_extra(uspp, wspp) > cap) --wspp;
+    }
     if (worst_extra(uspp, wspp) > cap) uspp = std::max(base_spp, 3);
     if (worst_extra(uspp, wspp) > cap) wspp = 0;
     if (worst_extra(uspp, wspp) > cap) uspp = std::max(base_spp, 2);
@@ -321,8 +336,8 @@ struct Options {
     int gbuf_dirty_count = 0;
     bool ball_temporal = false;
     int ball_temporal_cap[16] = {};     // per-slot cap (0..15) for opaque balls (mid=100+slot, !is_glass)
-    int adaptive_levels = 0; // 0=off, 1=skip lvl>=1 on converged static_safe Felt/Cushion, 2=+skip lvl>=0 on converged static_safe Felt
-    std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12); // mesh_id mask (0=Felt, 12=CushionCloth)
+    int adaptive_levels = 0; // 0=off, 1=skip lvl>=1 on converged Felt/Cushion, 2=+skip lvl>=0 on converged Felt, 3=+variance-gated lvl>=1 skip on converged static_safe==1 flat-top Timber
+    std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12); // mesh_id mask (0=Felt, 12=CushionCloth; mode 3 adds 2=Timber top)
     std::uint32_t adaptive_lvl0_mask = (1u << 0);              // mesh_id mask (0=Felt)
 };
 
@@ -917,9 +932,12 @@ private:
         int ball_cap[16];
         for (int b = 0; b < 16; ++b) ball_cap[b] = std::max(1, opts.ball_temporal_cap[b]);
         const int adaptive_levels = (levels > 0)
-            ? ((opts.adaptive_levels >= 2) ? 2 : ((opts.adaptive_levels == 1) ? 1 : 0))
+            ? ((opts.adaptive_levels >= 3) ? 3
+               : ((opts.adaptive_levels == 2) ? 2 : ((opts.adaptive_levels == 1) ? 1 : 0)))
             : 0;
-        const std::uint32_t adaptive_lvl1_mask = opts.adaptive_lvl1_mask;
+        const std::uint32_t adaptive_lvl1_mask = (adaptive_levels >= 3)
+            ? (opts.adaptive_lvl1_mask | (1u << 2))
+            : opts.adaptive_lvl1_mask;
         const std::uint32_t adaptive_lvl0_mask = opts.adaptive_lvl0_mask;
         stats.adaptive_levels = adaptive_levels;
 
@@ -1646,7 +1664,7 @@ private:
             auto eval_irrad_pixel = [&](size_t idx, int px, bool* out_skip = nullptr) -> AtrousColor {
                 const float raw_r = linear_rgb[3 * idx + 0];
                 const std::uint8_t f_loc = in_flgs_r[idx];
-                if (static_safe && has_prev_ && raw_r < 0.f && std::isfinite(raw_r) && static_safe[idx]) {
+                if (static_safe && has_prev_ && raw_r < 0.f && std::isfinite(raw_r) && static_safe[idx] == 1u) {
                     const std::int16_t cm = mids_all[idx];
                     if (cm >= 0 && cm < 100 && !(f_loc & 2u) && (f_loc & 0x20u) &&
                         prev_mids[idx] == cm) {
@@ -1698,7 +1716,7 @@ private:
                             for (int k = 0; k < 4; ++k) {
                                 const size_t ik = idx + static_cast<size_t>(k);
                                 const float rr = linear_rgb[3 * ik];
-                                if (static_safe[ik] && rr < 0.f && std::isfinite(rr)) {
+                                if (static_safe[ik] == 1u && rr < 0.f && std::isfinite(rr)) {
                                     const std::uint8_t flk = in_flgs_r[ik];
                                     const std::int16_t cm = mids_all[ik];
                                     if (cm >= 0 && cm < 100 && !(flk & 2u) && (flk & 0x20u) &&
@@ -1868,8 +1886,17 @@ private:
                                     }
                                     const float32x4_t inf_v = vdupq_n_f32(std::numeric_limits<float>::infinity());
                                     const float32x4x3_t rgb = vld3q_f32(linear_rgb + 3 * i);
-                                    const uint32x4_t skip_m = vandq_u32(vcltq_f32(rgb.val[0], zero_v),
-                                                                        vcltq_f32(vabsq_f32(rgb.val[0]), inf_v));
+                                    uint32x4_t skip_m = vandq_u32(vcltq_f32(rgb.val[0], zero_v),
+                                                                  vcltq_f32(vabsq_f32(rgb.val[0]), inf_v));
+                                    if (s4 != 0x01010101u && vmaxvq_u32(skip_m) != 0u) {
+                                        const uint32x4_t ss1_m = {
+                                            static_safe[i + 0] == 1u ? ~0u : 0u,
+                                            static_safe[i + 1] == 1u ? ~0u : 0u,
+                                            static_safe[i + 2] == 1u ? ~0u : 0u,
+                                            static_safe[i + 3] == 1u ? ~0u : 0u
+                                        };
+                                        skip_m = vandq_u32(skip_m, ss1_m);
+                                    }
                                     const bool all_skip = (vminvq_u32(skip_m) != 0u);
                                     float32x4_t or4, og4, ob4, om1, om2, new_len;
                                     if (all_skip) {
@@ -1937,7 +1964,45 @@ private:
                                         const bool m1 = (((adaptive_lvl1_mask >> mid) & 1u) != 0u);
                                         const bool m0 = (adaptive_levels >= 2) && (((adaptive_lvl0_mask >> mid) & 1u) != 0u);
                                         if (m1 || m0) {
-                                            if (m1 && !m0 && vminvq_u32(vcgeq_f32(new_len, vdupq_n_f32(8.f))) != 0u) {
+                                            const bool all_ss1 = (s4 == 0x01010101u);
+                                            if (adaptive_levels >= 3 && mid == 2 && !m0) {
+                                                // Variance-gated L1 skip on converged flat-top Timber (ny > 0.99, rel std <= ~14%).
+                                                const float32x4_t ny4 = {geoms_all[i + 0].ny, geoms_all[i + 1].ny,
+                                                                         geoms_all[i + 2].ny, geoms_all[i + 3].ny};
+                                                const float32x4_t vthr4 = vmulq_n_f32(vfmaq_f32(vdupq_n_f32(1.e-4f), olum, olum), 0.02f);
+                                                const uint32x4_t gate4 = vandq_u32(
+                                                    vandq_u32(vcgtq_f32(ny4, vdupq_n_f32(0.99f)), vcleq_f32(ovar, vthr4)),
+                                                    vcgeq_f32(new_len, vdupq_n_f32(8.f)));
+                                                if (all_ss1 && vminvq_u32(gate4) != 0u) {
+                                                    if ((f4 & 0x90909090u) != 0x10101010u) {
+                                                        for (int k = 0; k < 4; ++k) {
+                                                            const std::uint8_t cur_f = flags_[i + k];
+                                                            if ((cur_f & 0x90u) != 0x10u) {
+                                                                flags_[i + k] = static_cast<std::uint8_t>((cur_f & ~0x90u) | 0x10u);
+                                                            }
+                                                        }
+                                                    }
+                                                } else if (vmaxvq_u32(gate4) == 0u) {
+                                                    if ((f4 & 0x90909090u) != 0u) {
+                                                        for (int k = 0; k < 4; ++k) {
+                                                            const std::uint8_t cur_f = flags_[i + k];
+                                                            if (cur_f & 0x90u) flags_[i + k] = static_cast<std::uint8_t>(cur_f & ~0x90u);
+                                                        }
+                                                    }
+                                                } else {
+                                                    alignas(16) std::uint32_t gm[4];
+                                                    vst1q_u32(gm, gate4);
+                                                    for (int k = 0; k < 4; ++k) {
+                                                        const bool ss1 = all_ss1 || (static_safe[i + k] == 1u);
+                                                        const std::uint8_t af = (ss1 && gm[k] != 0u)
+                                                            ? static_cast<std::uint8_t>(0x10u) : static_cast<std::uint8_t>(0u);
+                                                        const std::uint8_t cur_f = flags_[i + k];
+                                                        if ((cur_f & 0x90u) != af) {
+                                                            flags_[i + k] = static_cast<std::uint8_t>((cur_f & ~0x90u) | af);
+                                                        }
+                                                    }
+                                                }
+                                            } else if (all_ss1 && m1 && !m0 && vminvq_u32(vcgeq_f32(new_len, vdupq_n_f32(8.f))) != 0u) {
                                                 if ((f4 & 0x90909090u) != 0x10101010u) {
                                                     for (int k = 0; k < 4; ++k) {
                                                         const std::uint8_t cur_f = flags_[i + k];
@@ -1948,7 +2013,7 @@ private:
                                                 }
                                             } else {
                                                 bool fast_m0 = false;
-                                                if (m0 && vminvq_u32(vcgeq_f32(new_len, vdupq_n_f32(12.f))) != 0u) {
+                                                if (all_ss1 && m0 && vminvq_u32(vcgeq_f32(new_len, vdupq_n_f32(12.f))) != 0u) {
                                                     constexpr std::uint32_t kWakeMask4 =
                                                         static_cast<std::uint32_t>(kDisWakeMask) * 0x01010101u;
                                                     std::uint32_t d4_w = 0u;
@@ -1969,9 +2034,10 @@ private:
                                                     alignas(16) float alen[4];
                                                     vst1q_f32(alen, new_len);
                                                     for (int k = 0; k < 4; ++k) {
+                                                        const bool ss1 = all_ss1 || (static_safe[i + k] == 1u);
                                                         std::uint8_t af = 0u;
-                                                        if (m1 && alen[k] >= 8.f) af |= 0x10u;
-                                                        if (m0 && alen[k] >= 12.f &&
+                                                        if (ss1 && m1 && alen[k] >= 8.f) af |= 0x10u;
+                                                        if (ss1 && m0 && alen[k] >= 12.f &&
                                                             (!disocclude || (disocclude[i + k] & kDisWakeMask) == 0u)) af |= 0x90u;
                                                         const std::uint8_t cur_f = flags_[i + k];
                                                         if ((cur_f & 0x90u) != af) {
@@ -2121,14 +2187,23 @@ private:
                                         store_hist4(hist_out_all + i, or4, og4, ob4, om1, om2, new_len);
 
                                         if (adaptive_levels > 0) {
-                                            const bool m1 = (((adaptive_lvl1_mask >> mid) & 1u) != 0u);
+                                            const bool timber_mode3 = (adaptive_levels >= 3) && (mid == 2);
+                                            const bool tf_blocked = timber_mode3 && (static_safe != nullptr);
+                                            const bool m1 = !tf_blocked && (((adaptive_lvl1_mask >> mid) & 1u) != 0u);
                                             const bool m0 = (adaptive_levels >= 2) && (((adaptive_lvl0_mask >> mid) & 1u) != 0u);
-                                            if (m1 || m0) {
-                                                alignas(16) float alen[4];
+                                            if (m1 || m0 || (!do_full && (f4 & 0x90909090u) != 0u)) {
+                                                alignas(16) float alen[4], avar[4]{}, alum[4]{};
                                                 vst1q_f32(alen, new_len);
+                                                if (timber_mode3 && m1) {
+                                                    vst1q_f32(avar, ovar);
+                                                    vst1q_f32(alum, olum);
+                                                }
                                                 for (int k = 0; k < 4; ++k) {
                                                     std::uint8_t af = 0u;
-                                                    if (m1 && alen[k] >= 8.f) af |= 0x10u;
+                                                    const bool t_ok = !timber_mode3 || !m1 ||
+                                                        (geoms_all[i + k].ny > 0.99f &&
+                                                         avar[k] <= 0.02f * std::fmaf(alum[k], alum[k], 1.e-4f));
+                                                    if (m1 && t_ok && alen[k] >= 8.f) af |= 0x10u;
                                                     if (m0 && alen[k] >= 12.f &&
                                                         (!disocclude || (disocclude[i + k] & kDisWakeMask) == 0u)) af |= 0x90u;
                                                     flags_[i + k] = static_cast<std::uint8_t>((flags_[i + k] & ~0x90u) | af);
@@ -2523,24 +2598,30 @@ private:
                     if (!(in_place_hist && valid_hist && skip_amort && !(flg & 0x40u))) {
                         hist_out_all[i] = out;
                     }
-                    if (adaptive_levels > 0) {
-                        std::uint8_t af = 0u;
-                        if (mid >= 0 && mid < 32 && !is_glass) {
-                            if ((((adaptive_lvl1_mask >> mid) & 1u) != 0u) && out.history_len >= 8.f) af |= 0x10u;
-                            if (adaptive_levels >= 2 && (((adaptive_lvl0_mask >> mid) & 1u) != 0u) &&
-                                out.history_len >= 12.f && (!disocclude || (disocclude[i] & kDisWakeMask) == 0u)) af |= 0x90u;
-                        }
-                        if (af || (!do_full && (flg & 0x90u))) {
-                            flags_[i] = static_cast<std::uint8_t>((flags_[i] & ~0x90u) | af);
-                        }
-                    }
-                    pack_col_scalar(&ping_col_base[i], out.r, out.g, out.b, luma(out.r, out.g, out.b));
+                    const float ol_s = luma(out.r, out.g, out.b);
+                    pack_col_scalar(&ping_col_base[i], out.r, out.g, out.b, ol_s);
                     float ovar_s = std::max(0.f, out.m2 - out.m1 * out.m1);
                     if (valid_hist && static_safe && static_safe[i] && mid >= 0 && mid < 100 && !is_glass) {
                         const float vscale = std::min(1.f, std::max(s_var_floor, 1.f / std::max(1.f, out.history_len)));
                         ovar_s *= vscale;
                     }
                     ping_var_[i] = ovar_s;
+                    if (adaptive_levels > 0) {
+                        std::uint8_t af = 0u;
+                        if (mid >= 0 && mid < 32 && !is_glass) {
+                            const std::uint8_t ss = static_safe ? static_safe[i] : 0u;
+                            const bool allow_adapt = (!static_safe || ss != 2u);
+                            const bool timber_ok = !(adaptive_levels >= 3 && mid == 2) ||
+                                ((!static_safe || ss == 1u) && geoms_all[i].ny > 0.99f &&
+                                 ovar_s <= 0.02f * std::fmaf(ol_s, ol_s, 1.e-4f));
+                            if (allow_adapt && timber_ok && (((adaptive_lvl1_mask >> mid) & 1u) != 0u) && out.history_len >= 8.f) af |= 0x10u;
+                            if (allow_adapt && adaptive_levels >= 2 && (((adaptive_lvl0_mask >> mid) & 1u) != 0u) &&
+                                out.history_len >= 12.f && (!disocclude || (disocclude[i] & kDisWakeMask) == 0u)) af |= 0x90u;
+                        }
+                        if (af || (!do_full && (flg & 0x90u))) {
+                            flags_[i] = static_cast<std::uint8_t>((flags_[i] & ~0x90u) | af);
+                        }
+                    }
                 }
                 row_p3_min_[static_cast<size_t>(y)] = p3_min;
                 row_p3_max_[static_cast<size_t>(y)] = p3_max;
