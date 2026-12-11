@@ -12458,6 +12458,371 @@ int main() {
 #endif
                 std::puts("Wave-5 Hardening regressions (reproj UB/NaN, budget, timber pad fuzz, bounce_dir R2, GPU overlap & allow_adapt) passed.");
             }
+            {
+                // Wave-6C CPU hot-path exactness regressions (0-ULP bit-for-bit parity):
+                // 1. 4-lane NEON eval_unocc_area_sp<FeltPass::Full, /*TestScreen=*/true> vs fallback4
+                //    across clear (1.0), partial grille (0.35), and opaque frame (0.0) screen transmittance.
+                auto vec_bit_eq = [](Vec a, Vec b) {
+                    return std::memcmp(&a, &b, sizeof(Vec)) == 0;
+                };
+                Rng wrng{0x6c00cafeu};
+                auto rand_range = [&](float a, float b) { return a + (b - a) * wrng.next(); };
+                Balls wballs{};
+                place_balls(wballs, 0.f, nullptr);
+                BallBVH wbvh{};
+                build_ball_bvh(wbvh, wballs);
+                wballs.tree = &wbvh;
+
+                int scr_clear_hits = 0, scr_partial_hits = 0, scr_opaque_hits = 0;
+                for (int k = 0; k < 3000; ++k) {
+                    const float px = (k % 2 == 0) ? rand_range(0.55f, 1.18f) : rand_range(0.35f, 1.38f);
+                    const float pz = (k % 2 == 0) ? rand_range(-0.92f, -0.75f) : rand_range(-0.96f, -0.52f);
+                    const Vec p{px, rail_top, pz};
+                    const Vec geom{0.f, 1.f, 0.f};
+                    const Vec n = (k % 3 == 0) ? geom
+                        : unit({rand_range(-0.18f, 0.18f), 1.f, rand_range(-0.18f, 0.18f)});
+                    const Vec wo = unit({rand_range(-0.35f, 0.35f), rand_range(0.55f, 1.f), rand_range(-0.35f, 0.35f)});
+                    const Vec orig = p + geom * eps;
+                    const ShadePoint sp{p, n, wo, geom, orig};
+                    const bool colored_f0 = (k % 5 == 0);
+                    const Material m = colored_f0
+                        ? Material{Vec{0.05f, 0.12f, 0.08f}, Vec{0.83f, 0.592f, 0.283f}, rand_range(0.18f, 0.82f), {}}
+                        : varnish(Vec{0.22f, 0.09f, 0.03f}, rand_range(0.24f, 0.85f));
+                    const BrdfView view = prepare_brdf_view(m, n, wo);
+                    const int stage = (k % 11 == 0) ? 0 : 2;
+                    const bool compete = (k & 1) != 0;
+                    FirstSample fs{};
+                    if (k % 6 == 0) {
+                        fs.sample = ~0u;
+                    } else {
+                        fs.sample = static_cast<unsigned>(k % 8);
+                        fs.key = hash32(0x12345u + static_cast<uint32_t>(k));
+                        fs.stbn = static_cast<uint8_t>((k % 3) != 0 ? 1 : 0);
+                        fs.sobol = static_cast<uint8_t>((k % 7) == 0 ? 1 : 0);
+                        fs.px = static_cast<uint16_t>(k & 31);
+                        fs.py = static_cast<uint16_t>((k >> 5) & 31);
+                        fs.frame = static_cast<uint16_t>(k & 7);
+                    }
+                    Rng r_fast{hash32(0x70001u + static_cast<uint32_t>(k))};
+                    Rng r_ref = r_fast;
+                    float scale_fast = 0.f;
+                    const Vec c_fast = eval_unocc_area_sp<FeltPass::Full, true>(
+                        sp, m, view, wballs, stage, r_fast, compete, fs, &scale_fast, 4);
+                    // Reconstruct exact 24-bit multi-jittered coordinates for fallback4 oracle.
+                    uint32_t u24 = 0u, v24 = 0u;
+                    if (fs.sample != ~0u) {
+                        r_ref.advance_pair();
+                        if (fs.sobol) {
+                            u24 = static_cast<uint32_t>(primary_sobol(fs, EmitterX) * 0x1p24f) & 0xffffffu;
+                            v24 = static_cast<uint32_t>(primary_sobol(fs, EmitterZ) * 0x1p24f) & 0xffffffu;
+                        } else {
+                            const uint32_t bu = fs.stbn ? stbn_shift_u32(fs, EmitterX) : hash32(fs.key ^ 0xa4aba1c3u);
+                            const uint32_t bv = fs.stbn ? stbn_shift_u32(fs, EmitterZ) : hash32(fs.key ^ 0x392fe91bu);
+                            u24 = (bu + 0xc13fa9a9u * fs.sample) >> 8;
+                            v24 = (bv + 0x91e10da5u * fs.sample) >> 8;
+                        }
+                    } else {
+                        u24 = static_cast<uint32_t>(r_ref.next() * 0x1p24f) & 0xffffffu;
+                        v24 = static_cast<uint32_t>(r_ref.next() * 0x1p24f) & 0xffffffu;
+                    }
+                    const uint32_t fx0 = (u24 >> 23) & 1u, fx1 = (u24 >> 22) & 1u, jx_a = u24 & 0x3fffffu, jx_b = 0x3fffffu - jx_a;
+                    const uint32_t fz0 = (v24 >> 23) & 1u, fz1 = (v24 >> 22) & 1u, jz_a = v24 & 0x3fffffu, jz_b = 0x3fffffu - jz_a;
+                    const uint32_t ux_l0 = (fx0 << 22) | (fx0 ? jx_b : jx_a);
+                    const uint32_t ux_l1 = ((fx0 ^ 1u) << 22) | (fx0 ? jx_a : jx_b);
+                    const uint32_t ux_r0 = (1u << 23) | (fx1 << 22) | (fx1 ? jx_b : jx_a);
+                    const uint32_t ux_r1 = (1u << 23) | ((fx1 ^ 1u) << 22) | (fx1 ? jx_a : jx_b);
+                    const uint32_t vz_b0 = (fz0 << 22) | (fz0 ? jz_b : jz_a);
+                    const uint32_t vz_b1 = ((fz0 ^ 1u) << 22) | (fz0 ? jz_a : jz_b);
+                    const uint32_t vz_t0 = (1u << 23) | (fz1 << 22) | (fz1 ? jz_b : jz_a);
+                    const uint32_t vz_t1 = (1u << 23) | ((fz1 ^ 1u) << 22) | (fz1 ? jz_a : jz_b);
+                    const uint32_t uq[4] = {ux_l0, ux_r0, ux_l1, ux_r1};
+                    const uint32_t vq[4] = {vz_b0, vz_b1, vz_t0, vz_t1};
+                    if (stage != 0) {
+                        for (int j = 0; j < 4; ++j) {
+                            const Vec q{(2.f * (float(uq[j]) * 0x1p-24f) - 1.f) * light_hx,
+                                        light_y,
+                                        light_z + (2.f * (float(vq[j]) * 0x1p-24f) - 1.f) * light_hz};
+                            const Vec sd = q - orig;
+                            const float sdist = sqrtf(dot(sd, sd));
+                            const float v_scr = visibility_screen_only({orig, sd * (1.f / sdist)}, sdist, stage);
+                            if (v_scr == 1.f) ++scr_clear_hits;
+                            else if (v_scr == 0.f) ++scr_opaque_hits;
+                            else ++scr_partial_hits;
+                        }
+                    }
+                    const Vec c_ref = eval_unocc_area_sp_fallback4<FeltPass::Full, true>(
+                        sp, m, view, wballs, stage, compete, 4.f,
+                        ux_l0, vz_b0, ux_r0, vz_b1, ux_l1, vz_t0, ux_r1, vz_t1);
+                    if (!vec_bit_eq(c_fast, c_ref) || r_fast.s != r_ref.s || scale_fast != 4.f) {
+                        std::fprintf(stderr,
+                            "W6C-1 eval_unocc_area_sp<TestScreen=true> mismatch k=%d fast=(%.8g,%.8g,%.8g) ref=(%.8g,%.8g,%.8g)\n",
+                            k, c_fast.x, c_fast.y, c_fast.z, c_ref.x, c_ref.y, c_ref.z);
+                        return 1;
+                    }
+                }
+                if (scr_clear_hits < 100 || scr_opaque_hits < 50 || scr_partial_hits < 20) {
+                    std::fprintf(stderr, "W6C-1 insufficient screen transmittance coverage: clear=%d opaque=%d partial=%d\n",
+                                 scr_clear_hits, scr_opaque_hits, scr_partial_hits);
+                    return 1;
+                }
+
+                // 2. clip_table_part<true/false> exactness vs scalar clip_plane on every Rail and Cushion primitive.
+                auto clip_table_part_scalar_ref = [](Span& s, const Ray& ray, const Prim& part, float margin, bool need_normal) -> bool {
+                    const bool along_x = part.shape == CushionX || part.shape == RailX;
+                    const Vec along = along_x ? Vec{1, 0, 0} : Vec{0, 0, 1};
+                    const Vec out = along_x ? Vec{0, 0, float(part.side)} : Vec{float(part.side), 0, 0};
+                    const Vec up{0, 1, 0};
+                    auto cp = [&](const Vec& ro, Vec n, float off) -> bool {
+                        return need_normal ? clip_plane<true>(s, ro, ray.d, n, off)
+                                           : clip_plane<false>(s, ro, ray.d, n, off);
+                    };
+                    if (is_rail(part.shape)) {
+                        const Vec anchor = along_x ? Vec{0, rail_top, part.side * rail_z} : Vec{part.side * rail_x, rail_top, 0};
+                        const Vec ro = ray.o - anchor;
+                        const float miter_end = (along_x ? rail_x : rail_z) + margin;
+                        return cp(ro, along - out, miter_end) &&
+                               cp(ro, -along - out, miter_end) &&
+                               cp(ro, out + up, rail_half_width - .009f + margin) &&
+                               cp(ro, -out + up, rail_half_width - .0017f + margin);
+                    }
+                    Vec anchor = (part.box.a + part.box.b) * .5f;
+                    anchor = anchor - out * (cushion_width * .5f);
+                    anchor.y = cushion_nose_y;
+                    const Vec ro = ray.o - anchor;
+                    if (!cp(ro, -out + up * .38f, cushion_nose_round * .06977f + margin) ||
+                        !cp(ro, -out + up * 1.18f, cushion_nose_round * .54674f + margin) ||
+                        !cp(ro, -out - up * .94f, cushion_nose_round * .37244f + margin) ||
+                        !cp(ro, up - out * cushion_rise, cushion_shoulder + margin)) return false;
+                    const bool plus_corner = !along_x || anchor.x > 0;
+                    const bool minus_corner = !along_x || anchor.x < 0;
+                    const float tip = (along_x ? table_nose_x : table_nose_z) - corner_jaw_setback;
+                    const float plus_tip = plus_corner ? tip : -side_mouth_half;
+                    const float minus_tip = minus_corner ? -tip : side_mouth_half;
+                    const float center = dot(anchor, along);
+                    return cp(ro, along - out * (plus_corner ? 1.28f : .25f), plus_tip - center + margin) &&
+                           cp(ro, -along - out * (minus_corner ? 1.28f : .25f), center - minus_tip + margin);
+                };
+                const StaticScene& wscene = room();
+                int parts_checked = 0;
+                for (int pi_idx = 0; pi_idx < wscene.size; ++pi_idx) {
+                    const Prim& part = wscene.p[pi_idx];
+                    if (!is_rail(part.shape) && !is_cushion(part.shape)) continue;
+                    ++parts_checked;
+                    for (int k = 0; k < 250; ++k) {
+                        const Vec center = (part.box.a + part.box.b) * 0.5f;
+                        const Vec ext = (part.box.b - part.box.a) * 0.65f;
+                        const Vec org = {center.x + rand_range(-ext.x, ext.x),
+                                         center.y + rand_range(-ext.y, ext.y),
+                                         center.z + rand_range(-ext.z, ext.z)};
+                        Vec dir = (k % 25 == 0) ? Vec{0.f, 0.f, 0.f}
+                                                : unit({rand_range(-1.f, 1.f), rand_range(-1.f, 1.f), rand_range(-1.f, 1.f)});
+                        const Ray r{org, dir};
+                        const float margin = (k % 7 == 0) ? (.25f * eps) : 0.f;
+                        const float a0 = (k % 25 == 0) ? 0.f : rand_range(-0.2f, 0.3f);
+                        const float b0 = (k % 25 == 0) ? 0.f : a0 + rand_range(0.01f, 0.8f);
+                        Span s_fast{a0, b0, {0, 1, 0}, {0, -1, 0}};
+                        Span s_ref = s_fast;
+                        const bool ok_fast = clip_table_part<true>(s_fast, r, part, margin);
+                        const bool ok_ref = clip_table_part_scalar_ref(s_ref, r, part, margin, true);
+                        if (ok_fast != ok_ref ||
+                            (ok_fast && (s_fast.a != s_ref.a || s_fast.b != s_ref.b ||
+                                         !vec_bit_eq(s_fast.na, s_ref.na) || !vec_bit_eq(s_fast.nb, s_ref.nb)))) {
+                            std::fprintf(stderr, "W6C-2 clip_table_part<true> mismatch prim=%d k=%d\n", pi_idx, k);
+                            return 1;
+                        }
+                        Span sf2{a0, b0, {}, {}}, sr2 = sf2;
+                        const bool ok_f2 = clip_table_part<false>(sf2, r, part, margin);
+                        const bool ok_r2 = clip_table_part_scalar_ref(sr2, r, part, margin, false);
+                        if (ok_f2 != ok_r2 || (ok_f2 && (sf2.a != sr2.a || sf2.b != sr2.b))) {
+                            std::fprintf(stderr, "W6C-2 clip_table_part<false> mismatch prim=%d k=%d\n", pi_idx, k);
+                            return 1;
+                        }
+                    }
+                }
+                if (parts_checked < 8) {
+                    std::fprintf(stderr, "W6C-2 expected >=8 rail/cushion parts, got %d\n", parts_checked);
+                    return 1;
+                }
+
+#if !defined(ACG_NO_FAST_HOTPATH)
+                // 3. sample_direction_sp / sample_direction_uv_sp exact 0-ULP parity vs sample_direction / sample_direction_uv.
+                for (int k = 0; k < 2000; ++k) {
+                    Vec n;
+                    if (k % 10 == 0) n = {0.f, 1.f, 0.f};
+                    else if (k % 10 == 1) n = {1.f, 0.f, 0.f};
+                    else if (k % 10 == 2) n = {0.f, 0.f, -1.f};
+                    else n = unit({rand_range(-1.f, 1.f), rand_range(-1.f, 1.f), rand_range(-1.f, 1.f)});
+                    const Vec wo = unit({rand_range(-1.f, 1.f), rand_range(-1.f, 1.f), rand_range(-1.f, 1.f)});
+                    const ShadePoint sp{{}, n, wo, n, {}};
+                    const float rough = rand_range(0.05f, 0.95f);
+                    const float ps = (k % 8 == 0) ? 0.f : rand_range(0.16f, 0.85f);
+                    FirstSample fs{};
+                    if (k % 5 == 0) {
+                        fs.sample = ~0u;
+                    } else {
+                        fs.sample = static_cast<unsigned>(k % 20); // covers both <16 fast prefix16 and >=16 loop!
+                        fs.key = hash32(0x8811u + static_cast<uint32_t>(k));
+                        fs.stbn = static_cast<uint8_t>((k % 3) != 0 ? 1 : 0);
+                        fs.sobol = static_cast<uint8_t>((k % 4) == 0 ? 1 : 0);
+                        fs.px = static_cast<uint16_t>(k & 31);
+                        fs.py = static_cast<uint16_t>((k >> 5) & 31);
+                        fs.frame = static_cast<uint16_t>(k & 15);
+                    }
+                    Rng ra{hash32(0x9922u + static_cast<uint32_t>(k))}, rb = ra;
+                    const Vec wa = sample_direction_sp(sp, rough, ps, ra, fs);
+                    const Vec wb = sample_direction(n, wo, rough, ps, rb, fs);
+                    if (!vec_bit_eq(wa, wb) || ra.s != rb.s) {
+                        std::fprintf(stderr, "W6C-3 sample_direction_sp mismatch k=%d\n", k);
+                        return 1;
+                    }
+                    const float ch = wrng.next(), u = wrng.next(), v = wrng.next();
+                    const Vec wc = sample_direction_uv_sp(sp, rough, ps, ch, u, v);
+                    const Vec wd = sample_direction_uv(n, wo, rough, ps, ch, u, v);
+                    if (!vec_bit_eq(wc, wd)) {
+                        std::fprintf(stderr, "W6C-3 sample_direction_uv_sp mismatch k=%d\n", k);
+                        return 1;
+                    }
+                }
+#endif
+
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                // 4. trace_primary_felt_precomputed (fast_unocc_felt + eval_primary_pt_nee_cold + lighting_primary_felt_cold)
+                //    bit-for-bit parity vs trace_felt_pass<FeltPass::Full, 2>.
+                int pt_unocc_exercised = 0, fast_felt_exercised = 0, cold_felt_exercised = 0;
+                for (int k = 0; k < 400; ++k) {
+                    // Force 25% of hits onto extreme-left slate (p.x in [-1.269, -1.265]) where
+                    // !occluded_by_lamp_fast triggers eval_primary_pt_nee_cold!
+                    const bool left_edge = (k % 4 == 0);
+                    const float tx = left_edge ? rand_range(-1.269f, -1.265f) : rand_range(-1.05f, 1.05f);
+                    const float tz = left_edge ? rand_range(-0.40f, 0.40f) : rand_range(-0.48f, 0.48f);
+                    const Vec orig{tx, camera_height, tz + 0.15f};
+                    const Vec dir = unit(Vec{tx, 0.f, tz} - orig);
+                    const Ray r{orig, dir};
+                    const float direct_d = primary_slate_cross_depth_lazy(r, eps, far_t);
+                    if (!(direct_d < far_t)) continue;
+                    const Vec p = r.o + r.d * direct_d;
+                    const float pw = camera_pixel_width(1280, 720);
+                    const float fp = hi(.5f * pw, 0.f) / (-r.d.y);
+                    const FeltSlateEval fe = eval_felt_slate(p, fp);
+                    PenumbraHint ph{};
+                    ph.mode = (k % 9 == 0) ? AnalyticMode::Penumbra : AnalyticMode::Hybrid;
+                    ph.certified_cell = true;
+                    ph.primary_ball_mask = 0u;
+                    ph.blocker_mask = (k % 10 == 0) ? 1u : 0u;
+                    ph.contact_mask = 0u;
+                    ph.rx0 = p.x - 0.05f; ph.rx1 = p.x + 0.05f;
+                    ph.rz0 = p.z - 0.05f; ph.rz1 = p.z + 0.05f;
+                    PathControl pc{};
+                    pc.primary_nee = static_cast<uint8_t>((k % 13 == 0) ? 0 : 2);
+                    pc.indirect_nee = 2;
+                    pc.rr_start = 0;
+                    pc.area_stratify = 1;
+                    pc.flux_nee = static_cast<uint8_t>(k & 1);
+                    pc.unocc_area_spp = static_cast<uint8_t>((k % 7 == 0) ? 4 : 2);
+                    pc.unocc_timber = 3;
+                    pc.bounce_stbn = 1;
+                    pc.rr_mode = static_cast<uint8_t>(k % 4);
+                    FirstSample fs{};
+                    fs.sample = static_cast<unsigned>(k % 4);
+                    fs.key = hash32(0x6c44u + static_cast<uint32_t>(k));
+                    fs.stbn = static_cast<uint8_t>((k % 5) != 0 ? 1 : 0);
+                    fs.sobol = static_cast<uint8_t>((k % 11) == 0 ? 1 : 0);
+                    fs.px = static_cast<uint16_t>(k & 31);
+                    fs.py = static_cast<uint16_t>((k >> 5) & 31);
+                    fs.frame = static_cast<uint16_t>(k & 7);
+                    const bool is_fast = (pc.primary_nee >= 2) && (pc.unocc_area_spp == 2) &&
+                        (ph.mode != AnalyticMode::Penumbra) && (ph.blocker_mask == 0u);
+                    if (is_fast) {
+                        ++fast_felt_exercised;
+                        if (!occluded_by_lamp_fast(p + Vec{0, eps, 0}, point_light_position))
+                            ++pt_unocc_exercised;
+                    } else {
+                        ++cold_felt_exercised;
+                    }
+                    Rng ra{hash32(0x6c55u + static_cast<uint32_t>(k))}, rb = ra;
+                    const Vec va = trace_primary_felt_precomputed(r, direct_d, fe, wballs, 0.f, ra, false, -1.f, pw, fs, ph, {}, pc);
+                    const Vec vb = trace_felt_pass<FeltPass::Full, 2>(r, wballs, 2, 0.f, rb, false, -1.f, {}, pw, fs, ph, {}, pc);
+                    if (!vec_bit_eq(va, vb) || ra.s != rb.s) {
+                        std::fprintf(stderr, "W6C-4 trace_primary_felt_precomputed mismatch k=%d (fast=%d left=%d)\n",
+                                     k, is_fast ? 1 : 0, left_edge ? 1 : 0);
+                        return 1;
+                    }
+                }
+                if (fast_felt_exercised < 100 || pt_unocc_exercised < 25 || cold_felt_exercised < 20) {
+                    std::fprintf(stderr, "W6C-4 insufficient felt coverage: fast=%d pt_unocc=%d cold=%d\n",
+                                 fast_felt_exercised, pt_unocc_exercised, cold_felt_exercised);
+                    return 1;
+                }
+#endif
+
+                // 5. Tail-call table dispatch (intersect_bounce_stage2 / visibility_to_area_light)
+                //    + Ceiling above-all vis=1 bypass & direct_sample_sp_pt_ready_cold parity.
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                for (int k = 0; k < 1500; ++k) {
+                    const Vec orig{rand_range(-1.8f, 1.8f), rand_range(-0.1f, 1.8f), rand_range(-1.2f, 1.2f)};
+                    const Vec dir = unit({rand_range(-1.f, 1.f), rand_range(-1.f, 1.f), rand_range(-1.f, 1.f)});
+                    const Ray r{orig, dir};
+                    Hit hb{}, hr{};
+                    const bool ok_b = intersect_bounce_stage2(r, wballs, eps, hb);
+                    const bool ok_r = intersect_with_inverse<true>(r, invdir(r.d), wballs, 2, eps, far_t, hr);
+                    if (ok_b != ok_r || (ok_b && (hb.t != hr.t || hb.mat != hr.mat || hb.id != hr.id ||
+                                                  !vec_bit_eq(hb.normal, hr.normal)))) {
+                        std::fprintf(stderr, "W6C-5 intersect_bounce_stage2 mismatch k=%d\n", k);
+                        return 1;
+                    }
+                    const Vec q{rand_range(-light_hx, light_hx), light_y, light_z + rand_range(-light_hz, light_hz)};
+                    const Vec sd = q - orig;
+                    const float dist = sqrtf(dot(sd, sd));
+                    if (dist > 4.f * eps) {
+                        const float va = visibility_to_area_light(orig, q, wballs);
+                        const float vr = visibility_to_light(orig, q, wballs, 2);
+                        if (va != vr) {
+                            std::fprintf(stderr, "W6C-5 visibility_to_area_light mismatch k=%d va=%.6g vr=%.6g\n", k, va, vr);
+                            return 1;
+                        }
+                    }
+                }
+                // Ceiling & above-lamp indirect NEE bypass + near-point-light d2 < 1e-6f guard parity.
+                for (int k = 0; k < 200; ++k) {
+                    const bool near_pt = (k < 20);
+                    const Vec p = near_pt
+                        ? point_light_position + Vec{rand_range(-4e-4f, 4e-4f), -rand_range(1e-4f, 4e-4f), rand_range(-4e-4f, 4e-4f)}
+                        : Vec{rand_range(-1.8f, 1.8f), rand_range(light_y + 0.02f, room_max_y - 0.01f), rand_range(-1.1f, 1.1f)};
+                    const Vec n = near_pt ? Vec{0, 1, 0} : Vec{0, -1, 0};
+                    const Vec wo = unit(near_pt ? Vec{0.1f, 0.9f, -0.2f} : Vec{rand_range(-0.5f, 0.5f), -rand_range(0.3f, 1.f), rand_range(-0.5f, 0.5f)});
+                    const ShadePoint sp{p, n, wo, n, p + n * eps};
+                    const Material m = varnish({0.67f, 0.65f, 0.594f}, 0.83f);
+                    const BrdfView view = prepare_brdf_view(m, n, wo);
+                    Rng ra{hash32(0x6c77u + static_cast<uint32_t>(k))}, rb = ra;
+                    float sa = 0.f, sb = 0.f;
+                    const Vec va = lighting_indirect_nee_sp(sp, m, view, wballs, 2, ra, -1.f, true, 2, &sa, true, nullptr);
+                    const Vec vb = near_pt
+                        ? lighting_indirect_nee_sp(sp, m, view, wballs, 2, rb, -1.f, true, 2, &sb, true, nullptr)
+                        : direct_sample_sp_pt<FeltPass::Full>(sp, point_light_position, {.36f, .326f, .304f}, m, view, wballs, 2, -1.f, nullptr, 0);
+                    if (!vec_bit_eq(va, vb) || !isfinite(va.x) || !isfinite(va.y) || !isfinite(va.z)) {
+                        std::fprintf(stderr, "W6C-5 ceiling/near-pt indirect NEE mismatch k=%d near=%d\n", k, near_pt ? 1 : 0);
+                        return 1;
+                    }
+                    if (near_pt) {
+                        // Also check direct_sample_sp_pt_ready_cold matches direct_sample_sp_pt bit-for-bit even when d2 < 1e-6!
+                        const Vec d_pt = point_light_position - sp.p;
+                        const float nd_pt = dot(sp.n, d_pt);
+                        if (nd_pt > 0.f) {
+                            const Vec vr1 = direct_sample_sp_pt_ready_cold<FeltPass::Full>(
+                                sp, point_light_position, d_pt, nd_pt, 1.f / sqrtf(dot(d_pt, d_pt)),
+                                {.36f, .326f, .304f}, m, view, wballs, 2, -1.f);
+                            const Vec vr2 = direct_sample_sp_pt<FeltPass::Full>(
+                                sp, point_light_position, {.36f, .326f, .304f}, m, view, wballs, 2, -1.f, nullptr, 0);
+                            if (!vec_bit_eq(vr1, vr2)) {
+                                std::fprintf(stderr, "W6C-5 direct_sample_sp_pt_ready_cold near-pt mismatch k=%d\n", k);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+#endif
+                std::puts("Wave-6C CPU hot-path exactness (4-lane TestScreen=true, clip_table_part, sample_direction_sp, precomputed felt, tail-call dispatch) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
