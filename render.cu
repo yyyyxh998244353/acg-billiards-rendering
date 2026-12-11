@@ -101,12 +101,13 @@ struct Sampling {
 
 RENDER_HD inline acg_scene_detail::FirstSample make_first_sample(
     bool random_light,int s,u32 light_key,bool sobol,const Sampling& sampling,int x,int y,
-    u32 stbn_seed_override=0u,bool use_seed_override=false) {
+    u32 stbn_seed_override=0u,bool use_seed_override=false,
+    std::uint16_t stbn_frame_override=0u,bool use_frame_override=false) {
     const u32 sample_id=random_light?~0u:static_cast<u32>(s);
     if(sampling.stbn && !random_light) {
         return {sample_id,use_seed_override?stbn_seed_override:sampling.stbn_seed,sobol,
                 sampling.stbn,static_cast<std::uint16_t>(x&0xffff),static_cast<std::uint16_t>(y&0xffff),
-                sampling.stbn_frame};
+                use_frame_override?stbn_frame_override:sampling.stbn_frame};
     }
     return {sample_id,light_key,sobol};
 }
@@ -796,6 +797,77 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
 }
 
 #ifndef __CUDACC__
+#if defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+static ACG_NOINLINE bool build_camera_slate4(
+    const int pxs[4],int y,int w,int h,float footprint,float half_px,bool check_slate,
+    acg_scene_detail::Rng rngs[4],const acg_scene_detail::FirstSample lights[4],
+    acg_scene_detail::Ray rays[4],float depths[4],acg_scene_detail::FeltSlateEval fes[4]) {
+    using namespace acg_scene_detail;
+#if !defined(ACG_NO_AA) && !defined(ACG_PINHOLE) && !defined(ACG_LENS_LUT)
+    float fxa[4], fya[4], ura[4], pha[4];
+    for(int k=0;k<4;++k) {
+        float jx, jy;
+        if(lights[k].stbn && lights[k].sample<16u) {
+            rngs[k].advance_pair();
+            const uint32_t s=lights[k].sample;
+            jx=float(((uint32_t(primary_prefix16_host.values[RasterX][s])<<24)+stbn_shift_u32(lights[k],int(RasterX)))>>8)*0x1p-24f;
+            jy=float(((uint32_t(primary_prefix16_host.values[RasterY][s])<<24)+stbn_shift_u32(lights[k],int(RasterY)))>>8)*0x1p-24f;
+        } else if(lights[k].sobol || (lights[k].stbn && lights[k].sample!=~0u)) {
+            rngs[k].advance_pair();
+            jx=primary_sobol(lights[k],RasterX);
+            jy=primary_sobol(lights[k],RasterY);
+        } else {
+            jx=rngs[k].next();
+            jy=rngs[k].next();
+        }
+        fxa[k]=float(pxs[k])+jx; fya[k]=float(y)+jy;
+        ura[k]=rngs[k].next(); pha[k]=rngs[k].next();
+    }
+    return camera_stage2_batch4_slate(
+        vld1q_f32(fxa),vld1q_f32(fya),vld1q_f32(ura),vld1q_f32(pha),
+        w,h,footprint,half_px,check_slate,rays,depths,fes);
+#else
+    for(int k=0;k<4;++k) rays[k]=camera(pxs[k],y,w,h,2,footprint,rngs[k],lights[k]);
+    if(!check_slate) return false;
+    float pxa[4], pya[4], pza[4], fpa[4];
+    for(int k=0;k<4;++k) {
+        depths[k]=primary_slate_cross_depth_lazy(rays[k],eps,far_t);
+        if(depths[k]<far_t) {
+            const Vec pt=rays[k].o+rays[k].d*depths[k];
+            pxa[k]=pt.x; pya[k]=pt.y; pza[k]=pt.z;
+            fpa[k]=half_px/(-rays[k].d.y);
+        } else return false;
+    }
+    eval_felt_slate4(vld1q_f32(pxa),vld1q_f32(pya),vld1q_f32(pza),vld1q_f32(fpa),fes);
+    return true;
+#endif
+}
+#endif
+
+inline bool rt_amortize_should_skip(
+    int x,int y,int rt_amortize_mode,int frame_parity,int amort_target4,float amort_hist_min,
+    const std::uint8_t* static_safe_row,const acg_svgf::HistoryPixel* prev_hist_row,
+    std::uint8_t dis_flg,bool is_ball_halo) {
+    if(!static_safe_row || dis_flg!=0u || is_ball_halo) return false;
+    if(rt_amortize_mode<=2) {
+        return (((x ^ y ^ frame_parity) & 1) == 0) &&
+               static_safe_row[x]==1u && prev_hist_row[x].history_len >= amort_hist_min;
+    }
+    if(rt_amortize_mode==3) {
+        return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0) &&
+               static_safe_row[x]==1u && prev_hist_row[x].history_len >= 12.f;
+    }
+    if(static_safe_row[x]!=1u) return false;
+    const acg_svgf::HistoryPixel& hp=prev_hist_row[x];
+    if(hp.history_len < 12.f) return false;
+    if(hp.history_len >= 16.f) {
+        const float rvar=hp.m2 - hp.m1 * hp.m1;
+        if(std::isfinite(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1 + 1.e-4f))
+            return (((x >> 2) + 2 * y) & 3) != amort_target4;
+    }
+    return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
+}
+
 template<int FixedStage,int FixedAnalytic,bool SvGFOut,bool RtAdapt>
 static ACG_NOINLINE std::uint64_t render_row_fast(
     int y,int w,int h,float footprint,int stage,int spp,
@@ -806,7 +878,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     const std::uint8_t* dis_row=nullptr,int dis_uncover_spp=0,int dis_wake_spp=0,
     int rt_ball_spp=0,const std::uint8_t* ball_halo_row=nullptr,
     int rt_static_ball_spp=0,std::uint16_t rt_static_ball_mask=0u,
-    int rt_amortize_mode=0) {
+    int rt_amortize_mode=0,int amort_target4=0,std::uint16_t* amort_qmc_row=nullptr) {
     using namespace acg_scene_detail;
     // Match build_svgf_static_gbuffer(): Felt -> 0, Lamp -> 31, other static Surface -> 1 + int(mat).
     constexpr std::int16_t svgf_mesh_felt = 0;
@@ -825,8 +897,12 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     const TemporalShadowAccess empty_temporal{};
     const float inv_spp=1.0f/spp;
     // Mode 1: 50% checkerboard skip from history_len >= 12; Mode 2: delayed 50% skip from history_len >= 20.
-    const float amort_hist_min=(rt_amortize_mode >= 2) ? 20.f : 12.f;
+    // Mode 3: warmup-free 50% 4x1 micro-tile skip (h>=12) + per-pixel rendered-count QMC.
+    // Mode 4: adaptive 2-tier 4x1 micro-tile skip (75% at h>=16 & rel_var<=0.15, else 50% at h>=12) + per-pixel QMC.
+    const float amort_hist_min=(rt_amortize_mode == 2) ? 20.f : 12.f;
     (void)amort_hist_min;
+    (void)amort_target4;
+    (void)amort_qmc_row;
     std::uint64_t samples_total=0;
     PenumbraHint ph{};
     for(int x0=0;x0<w;) {
@@ -853,49 +929,15 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     row[px]={display_byte(r), display_byte(g), display_byte(b)};
                 }
             };
-            auto build_camera4=[&](const int pxs[4],Rng rngs[4],const FirstSample lights[4],Ray rays[4]) {
-#if !defined(ACG_NO_AA) && !defined(ACG_PINHOLE) && !defined(ACG_LENS_LUT)
-                float fxa[4], fya[4], ura[4], pha[4];
-                for(int k=0;k<4;++k) {
-                    float jx, jy;
-                    if(lights[k].sobol || (lights[k].stbn && lights[k].sample!=~0u)) {
-                        rngs[k].advance_pair();
-                        jx=primary_sobol(lights[k],RasterX);
-                        jy=primary_sobol(lights[k],RasterY);
-                    } else {
-                        jx=rngs[k].next();
-                        jy=rngs[k].next();
-                    }
-                    fxa[k]=float(pxs[k])+jx; fya[k]=float(y)+jy;
-                    ura[k]=rngs[k].next(); pha[k]=rngs[k].next();
-                }
-                camera_stage2_batch4(vld1q_f32(fxa),vld1q_f32(fya),vld1q_f32(ura),vld1q_f32(pha),w,h,footprint,rays);
-#else
-                for(int k=0;k<4;++k) rays[k]=camera(pxs[k],y,w,h,2,footprint,rngs[k],lights[k]);
-#endif
-            };
             int b1_x[4];
             Rng b1_rng[4];
             FirstSample b1_light[4];
             int n1=0;
             auto flush_b1_full=[&]() {
                 Ray brays[4];
-                build_camera4(b1_x,b1_rng,b1_light,brays);
-                bool all_slate=ball_free;
-                float bdepths[4], bpx[4], bpy[4], bpz[4], bfp[4];
-                if(all_slate) {
-                    for(int k=0;k<4;++k) {
-                        bdepths[k]=primary_slate_cross_depth_lazy(brays[k],eps,far_t);
-                        if(bdepths[k]<far_t) {
-                            const Vec pt=brays[k].o+brays[k].d*bdepths[k];
-                            bpx[k]=pt.x; bpy[k]=pt.y; bpz[k]=pt.z;
-                            bfp[k]=half_px/(-brays[k].d.y);
-                        } else { all_slate=false; break; }
-                    }
-                }
-                if(all_slate) {
-                    FeltSlateEval fes[4];
-                    eval_felt_slate4(vld1q_f32(bpx),vld1q_f32(bpy),vld1q_f32(bpz),vld1q_f32(bfp),fes);
+                float bdepths[4];
+                FeltSlateEval fes[4];
+                if(build_camera_slate4(b1_x,y,w,h,footprint,half_px,ball_free,b1_rng,b1_light,brays,bdepths,fes)) {
                     for(int k=0;k<4;++k) {
                         const int px=b1_x[k];
                         const float cv=shadows?shadows[px]:-1.f;
@@ -923,23 +965,10 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             int n2=0;
             auto flush_b2_full=[&]() {
                 Ray brays[4];
-                build_camera4(b2_px4,b2_rng,b2_light,brays);
-                bool all_slate=ball_free;
-                float bdepths[4], bpx[4], bpy[4], bpz[4], bfp[4];
-                if(all_slate) {
-                    for(int k=0;k<4;++k) {
-                        bdepths[k]=primary_slate_cross_depth_lazy(brays[k],eps,far_t);
-                        if(bdepths[k]<far_t) {
-                            const Vec pt=brays[k].o+brays[k].d*bdepths[k];
-                            bpx[k]=pt.x; bpy[k]=pt.y; bpz[k]=pt.z;
-                            bfp[k]=half_px/(-brays[k].d.y);
-                        } else { all_slate=false; break; }
-                    }
-                }
+                float bdepths[4];
+                FeltSlateEval fes[4];
                 const float inv2=RtAdapt?(spp==2?inv_spp:0.5f):inv_spp;
-                if(all_slate) {
-                    FeltSlateEval fes[4];
-                    eval_felt_slate4(vld1q_f32(bpx),vld1q_f32(bpy),vld1q_f32(bpz),vld1q_f32(bfp),fes);
+                if(build_camera_slate4(b2_px4,y,w,h,footprint,half_px,ball_free,b2_rng,b2_light,brays,bdepths,fes)) {
                     for(int p=0;p<2;++p) {
                         const int px=b2_x[p];
                         const float cv=shadows?shadows[px]:-1.f;
@@ -976,12 +1005,19 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
                 const bool is_ball_halo=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
                 if constexpr(RtAdapt && SvGFOut) {
-                    if(static_safe_row && dis_flg==0u && !is_ball_halo &&
-                       (((x ^ y ^ frame_parity) & 1) == 0) &&
-                       static_safe_row[x]==1u && prev_hist_row[x].history_len >= amort_hist_min) {
+                    if(rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
+                                               static_safe_row,prev_hist_row,dis_flg,is_ball_halo)) {
                         float* const dst=lin_row + 3*static_cast<size_t>(x);
                         dst[0]=-1.f; dst[1]=0.f; dst[2]=0.f;
                         continue;
+                    }
+                }
+                bool use_qmc_ovr=false;
+                std::uint16_t px_qmc_f=sampling.stbn_frame;
+                if constexpr(RtAdapt && SvGFOut) {
+                    if(amort_qmc_row) {
+                        use_qmc_ovr=true;
+                        px_qmc_f=amort_qmc_row[x]++;
                     }
                 }
                 int px_spp=spp;
@@ -1015,7 +1051,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     const u32 ss=mix_bits(fst);
                     b1_x[n1]=x;
                     b1_rng[n1]={hash32((ss?ss:base_seed) ^ pk)};
-                    b1_light[n1]=make_first_sample(random_light,0,lk,sobol,sampling,x,y);
+                    b1_light[n1]=make_first_sample(random_light,0,lk,sobol,sampling,x,y,0u,false,px_qmc_f,use_qmc_ovr);
                     if(++n1==4) flush_b1_full();
                     continue;
                 }
@@ -1032,8 +1068,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     b2_px4[base]=x; b2_px4[base+1]=x;
                     b2_rng[base]={hash32((s0?s0:base_seed) ^ pk)};
                     b2_rng[base+1]={hash32((s1?s1:base_seed) ^ pk)};
-                    b2_light[base]=make_first_sample(random_light,0,lk,sobol,sampling,x,y);
-                    b2_light[base+1]=make_first_sample(random_light,1,lk,sobol,sampling,x,y);
+                    b2_light[base]=make_first_sample(random_light,0,lk,sobol,sampling,x,y,0u,false,px_qmc_f,use_qmc_ovr);
+                    b2_light[base+1]=make_first_sample(random_light,1,lk,sobol,sampling,x,y,0u,false,px_qmc_f,use_qmc_ovr);
                     if(++n2==2) flush_b2_full();
                     continue;
                 }
@@ -1068,27 +1104,14 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     Rng rngs[4];
                     FirstSample lights[4];
                     Ray rays[4];
+                    float depths[4];
+                    FeltSlateEval fes[4];
                     for(int k=0;k<4;++k) {
                         const u32 sseed=mix_bits(first + static_cast<u32>(s+k));
                         rngs[k]={hash32((sseed?sseed:base_seed) ^ path_key)};
-                        lights[k]=make_first_sample(random_light,s+k,light_key,px_sobol,sampling,x,y);
+                        lights[k]=make_first_sample(random_light,s+k,light_key,px_sobol,sampling,x,y,0u,false,px_qmc_f,use_qmc_ovr);
                     }
-                    build_camera4(px4,rngs,lights,rays);
-                    bool all_slate=ball_free;
-                    float depths[4], pxa[4], pya[4], pza[4], fpa[4];
-                    if(all_slate) {
-                        for(int k=0;k<4;++k) {
-                            depths[k]=primary_slate_cross_depth_lazy(rays[k],eps,far_t);
-                            if(depths[k]<far_t) {
-                                const Vec pt=rays[k].o+rays[k].d*depths[k];
-                                pxa[k]=pt.x; pya[k]=pt.y; pza[k]=pt.z;
-                                fpa[k]=half_px/(-rays[k].d.y);
-                            } else { all_slate=false; break; }
-                        }
-                    }
-                    if(all_slate) {
-                        FeltSlateEval fes[4];
-                        eval_felt_slate4(vld1q_f32(pxa),vld1q_f32(pya),vld1q_f32(pza),vld1q_f32(fpa),fes);
+                    if(build_camera_slate4(px4,y,w,h,footprint,half_px,ball_free,rngs,lights,rays,depths,fes)) {
                         for(int k=0;k<4;++k) {
                             const Vec v=trace_primary_felt_precomputed(
                                 rays[k],depths[k],fes[k],b0,0.f,rngs[k],use_analytic,cached,
@@ -1107,7 +1130,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 for(;s<px_spp;++s) {
                     const u32 sseed=mix_bits(first + static_cast<u32>(s));
                     Rng rng={hash32((sseed?sseed:base_seed) ^ path_key)};
-                    const FirstSample light=make_first_sample(random_light,s,light_key,px_sobol,sampling,x,y);
+                    const FirstSample light=make_first_sample(random_light,s,light_key,px_sobol,sampling,x,y,0u,false,px_qmc_f,use_qmc_ovr);
                     const Ray ray=camera(x,y,w,h,2,footprint,rng,light);
                     const Vec v=trace_felt_pass<FeltPass::Full,2>(
                         ray,b0,2,0.f,rng,use_analytic,cached,{},footprint,light,ph,
@@ -1151,14 +1174,21 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
             const bool is_ball_halo=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
             if constexpr(RtAdapt && SvGFOut) {
-                if(static_safe_row && dis_flg==0u && !is_ball_halo &&
-                   (((x ^ y ^ frame_parity) & 1) == 0) &&
-                   static_safe_row[x]==1u && prev_hist_row[x].history_len >= amort_hist_min) {
+                if(rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
+                                           static_safe_row,prev_hist_row,dis_flg,is_ball_halo)) {
                     float* const dst=lin_row + 3*static_cast<size_t>(x);
                     dst[0]=-1.f;
                     dst[1]=0.f;
                     dst[2]=0.f;
                     continue;
+                }
+            }
+            bool use_qmc_ovr=false;
+            std::uint16_t px_qmc_f=sampling.stbn_frame;
+            if constexpr(RtAdapt && SvGFOut) {
+                if(amort_qmc_row) {
+                    use_qmc_ovr=true;
+                    px_qmc_f=amort_qmc_row[x]++;
                 }
             }
             int px_spp=spp;
@@ -1203,7 +1233,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             for(int s=0;s<px_spp;++s) {
                 const u32 sseed=mix_bits(first + static_cast<u32>(s));
                 Rng rng={hash32((sseed?sseed:base_seed) ^ path_key)};
-                const FirstSample light=make_first_sample(random_light,s,light_key,px_sobol,sampling,x,y);
+                const FirstSample light=make_first_sample(random_light,s,light_key,px_sobol,sampling,x,y,0u,false,px_qmc_f,use_qmc_ovr);
                 const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
                 const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
                     ray,b0,stage,0.f,rng,use_analytic,cached,{},footprint,light,ph,
@@ -3490,7 +3520,7 @@ int main(int argc, char** argv) try {
         }
     }
     if(const char* rtam=std::getenv("ACG_RT_AMORTIZE")) {
-        rt_amortize=integer(rtam,0,2,"real-time amortized static sampling");
+        rt_amortize=integer(rtam,0,4,"real-time amortized static sampling");
 #ifdef __CUDACC__
         if(rt_amortize) throw std::runtime_error("ACG_RT_AMORTIZE is currently CPU-only");
 #endif
@@ -3896,6 +3926,10 @@ int main(int argc, char** argv) try {
         coarse.alloc(size_t(cx)*cy);
         felt_end.create();
     }
+#else
+    std::vector<std::uint16_t> amort_qmc_cnt;
+    if(rt_amortize>=3 && temporal_seed_rotate && sampling.stbn && !sampling.random_light && svgf_mode)
+        amort_qmc_cnt.assign(static_cast<size_t>(w)*static_cast<size_t>(h), 0u);
 #endif
     for(size_t frame=0;frame<(sequence_mode?frames.size():1);++frame) {
     const u32 frame_seed=temporal_seed_rotate
@@ -4688,10 +4722,14 @@ int main(int argc, char** argv) try {
                     rt_disocclude ? svgf_disocclude.data() : nullptr;
                 const std::uint8_t* const ball_halo_base =
                     active_ball_halo ? svgf_ball_halo.data() : nullptr;
-                // Mode 1: period-2 parity (0-byte exact legacy).
-                // Mode 2: paired-frame period-4 parity ((frame >> 1) & 1) samples consecutive pairs (4k, 4k+1),
-                // eliminating period-2 R2 beat aliasing (2*0.56984=1.1397 mod 1) while preserving QMC O(1/N) decay.
-                const int frame_parity = static_cast<int>((rt_amortize >= 2 ? (frame >> 1) : frame) & 1u);
+                // Mode 1: period-2 parity (h>=12; 0-byte exact legacy).
+                // Mode 2: paired-frame period-4 parity ((frame >> 1) & 1, h>=20; 0-byte exact legacy).
+                // Mode 3: warmup-free 50% 4x1 micro-tile checkerboard (h>=12) + per-pixel rendered-count QMC.
+                // Mode 4: adaptive 2-tier 50%/75% 4x1 micro-tile stagger (h>=16 & rel_var<=0.15 -> 75% bit-reversed
+                //         phase, else h>=12 -> 50% fallback) + per-pixel rendered-count QMC.
+                const int frame_parity = static_cast<int>((rt_amortize == 2 ? (frame >> 1) : frame) & 1u);
+                const int amort_target4 = static_cast<int>(((frame & 1u) << 1) | ((frame >> 1) & 1u));
+                std::uint16_t* const amort_qmc_base = amort_qmc_cnt.empty() ? nullptr : amort_qmc_cnt.data();
 #ifdef _OPENMP
                 // LPT row order launches heavy glass/ball/wake rows first; dynamic,1 eliminates tail stragglers.
                 #pragma omp parallel for schedule(dynamic, 1) reduction(+:rt_adapt_samples)
@@ -4715,7 +4753,8 @@ int main(int argc, char** argv) try {
                         dis_budget.uncover_spp, dis_budget.wake_spp,
                         rt_ball_spp,
                         ball_halo_base ? (ball_halo_base + offset) : nullptr,
-                        rt_static_ball_spp, rt_static_ball_mask, rt_amortize);
+                        rt_static_ball_spp, rt_static_ball_mask, rt_amortize,
+                        amort_target4, amort_qmc_base ? (amort_qmc_base + offset) : nullptr);
 #ifdef _OPENMP
                     if (lpt_order) {
                         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - row_t0).count();

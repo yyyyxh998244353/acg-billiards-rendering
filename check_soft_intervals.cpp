@@ -14648,6 +14648,248 @@ int main() {
                 }
                 std::puts("Wave-6 Hardening (6-way blind audit fixes: t1 contract, unocc_cushion uas=0, base spp floor, Path A stale flags) passed.");
             }
+            // Wave-7D: 0-byte hot-path helpers (NEON sincos/screen/emitter/rail_grain/floor/vis1_leaf/camera_slate4)
+            // and ACG_RT_AMORTIZE=3|4 4x1 micro-tile stagger + NaN-safety + per-pixel rendered-count QMC invariants.
+            {
+                // (1) 2-lane NEON eval_sincos_quadrant / fast_sincos_turn accuracy across all 4 quadrants.
+                for (int i = 0; i <= 1024; ++i) {
+                    const float turn = float(i) / 1024.f;
+                    const SinCos sc = fast_sincos_turn(turn);
+                    const double ang = double(turn) * 6.28318530717958647692;
+                    if (!(std::fabs(double(sc.s) - std::sin(ang)) < 2.e-6 &&
+                          std::fabs(double(sc.c) - std::cos(ang)) < 2.e-6)) {
+                        std::fprintf(stderr, "W7D-1 fast_sincos_turn error at turn=%.6f\n", turn);
+                        return 1;
+                    }
+                }
+                // (2) Compact 2-lane NEON emitter_hit, intersect_room_screen, visibility_room_screen.
+                {
+                    const Ray r_hit{{0.f, 0.f, light_z}, {0.f, 1.f, 0.f}};
+                    const float te = emitter_hit(r_hit, invdir(r_hit.d).y, eps, far_t);
+                    if (!(std::fabs(te - light_y) < 1.e-5f)) {
+                        std::fprintf(stderr, "W7D-2 emitter_hit missed direct vertical lamp ray: t=%.6f\n", te);
+                        return 1;
+                    }
+                    const Ray r_miss{{light_hx + 0.05f, 0.f, light_z}, {0.f, 1.f, 0.f}};
+                    if (emitter_hit(r_miss, invdir(r_miss.d).y, eps, 5.f) != 5.f) {
+                        std::fputs("W7D-2 emitter_hit false hit outside light_hx.\n", stderr);
+                        return 1;
+                    }
+                    const Ray r_par{{0.f, light_y, light_z}, {1.f, 0.f, 0.f}};
+                    if (emitter_hit(r_par, invdir(r_par.d).y, eps, 5.f) != 5.f) {
+                        std::fputs("W7D-2 emitter_hit failed parallel d.y==0 check.\n", stderr);
+                        return 1;
+                    }
+                    const Box sb = room_decomposition().screen.box;
+                    const Ray rs_hit{{0.5f * (sb.a.x + sb.b.x), 0.5f * (sb.a.y + sb.b.y), sb.b.z + 0.5f}, {0.f, 0.f, -1.f}};
+                    Hit hs{}; hs.t = far_t;
+                    intersect_room_screen<true>(sb, rs_hit, invdir(rs_hit.d), eps, hs);
+                    if (hs.mat != Grille || std::fabs(hs.t - 0.5f) > 1.e-5f || hs.normal.z != 1.f) {
+                        std::fprintf(stderr, "W7D-2 intersect_room_screen failed center hit: mat=%d t=%.6f\n", int(hs.mat), hs.t);
+                        return 1;
+                    }
+                    const float vis_s = visibility_room_screen(rs_hit, invdir(rs_hit.d), eps, 2.f);
+                    const float vis_par = visibility_room_screen({{0.8f, 0.2f, sb.b.z}, {1.f, 0.f, 0.f}}, invdir({1.f, 0.f, 0.f}), eps, 2.f);
+                    if (!(vis_s >= 0.f && vis_s < 1.f && vis_par == 1.f)) {
+                        std::fprintf(stderr, "W7D-2 visibility_room_screen mismatch: vis_s=%.6f vis_par=%.6f\n", vis_s, vis_par);
+                        return 1;
+                    }
+                }
+                // (3) rail_grain 4-lane NEON (flat-top {0,1,0} vs near-vertical tilted normal) and material_floor.
+                {
+                    Balls balls{};
+                    place_balls(balls, 0.f, nullptr);
+                    const Vec pts[] = {{0.35f, rail_top, rail_z}, {-0.72f, rail_top, -rail_z}, {rail_x, rail_top, 0.18f}};
+                    for (Vec pt : pts) {
+                        const Relief r_flat = rail_grain(pt, 0.002f, {0.f, 1.f, 0.f});
+                        const Relief r_tilt = rail_grain(pt, 0.002f, unit({0.f, 1.f, 1.e-6f}));
+                        if (!(std::isfinite(r_flat.height) && std::isfinite(r_flat.gradient.x) &&
+                              std::fabs(r_flat.height - r_tilt.height) < 1.e-4f &&
+                              std::fabs(r_flat.gradient.x - r_tilt.gradient.x) < 1.e-3f &&
+                              std::fabs(r_flat.gradient.z - r_tilt.gradient.z) < 1.e-3f)) {
+                            std::fputs("W7D-3 rail_grain flat-top fast path diverged from tilted normal limit.\n", stderr);
+                            return 1;
+                        }
+                    }
+                    Hit hf{}; hf.mat = Floor; hf.normal = {0.f, 1.f, 0.f}; hf.t = 2.f;
+                    const Material mf = material(hf, {0.42f, room_min_y, -0.33f}, balls, 0.f, 2, 0.003f, 0.003f);
+                    if (!(mf.diffuse.x > 0.f && mf.diffuse.y > 0.f && mf.diffuse.z > 0.f &&
+                          mf.rough > 0.f && std::isfinite(mf.rough))) {
+                        std::fputs("W7D-3 material_floor produced invalid albedo/roughness.\n", stderr);
+                        return 1;
+                    }
+                }
+                // (4) direct_sample_sp_pt_vis1_leaf bit-exact match vs direct_sample_sp_pt on Ceiling / upper Wall.
+#if !defined(ACG_NO_FAST_HOTPATH)
+                {
+                    Balls balls{};
+                    place_balls(balls, 0.f, nullptr);
+                    constexpr Vec pt_intensity = {.36f, .326f, .304f};
+                    const Vec ceil_pts[] = {{0.3f, room_max_y, -0.2f}, {-1.1f, 1.95f, room_min_z}};
+                    const Vec ceil_ns[]  = {{0.f, -1.f, 0.f}, {0.f, 0.f, 1.f}};
+                    for (int idx = 0; idx < 2; ++idx) {
+                        const Vec p_c = ceil_pts[idx], n_c = ceil_ns[idx];
+                        const Vec wo = unit(Vec{0.f, 0.5f, 0.4f} - p_c);
+                        const Vec org = p_c + n_c * eps;
+                        const Material m = {{0.45f, 0.43f, 0.40f}, grey(0.03f), 0.72f};
+                        const BrdfView view = prepare_brdf_view(m, n_c, wo);
+                        const ShadePoint sp{p_c, n_c, wo, n_c, org};
+                        const Vec v_leaf = direct_sample_sp_pt_vis1_leaf(sp, m, view);
+                        const Vec v_ref  = direct_sample_sp_pt<FeltPass::Full>(
+                            sp, point_light_position, pt_intensity, m, view, balls, 2, -1.f);
+                        if (!(v_leaf.x == v_ref.x && v_leaf.y == v_ref.y && v_leaf.z == v_ref.z)) {
+                            std::fprintf(stderr, "W7D-4 direct_sample_sp_pt_vis1_leaf diverged: (%.8g,%.8g,%.8g) vs (%.8g,%.8g,%.8g)\n",
+                                         v_leaf.x, v_leaf.y, v_leaf.z, v_ref.x, v_ref.y, v_ref.z);
+                            return 1;
+                        }
+                    }
+                }
+#endif
+                // (5) trace_primary_continue dry bounce loop + cold glass bounce entry across rr_mode 0/1/4.
+                {
+                    Balls balls{};
+                    place_balls(balls, 0.f, nullptr);
+                    const Ray test_rays[] = {
+                        {{0.f, camera_height, 0.f}, unit({0.f, -camera_cos, -camera_sin})},
+                        {{balls.c[glass_ball_slot].x, camera_height, balls.c[glass_ball_slot].z}, {0.f, -1.f, 0.f}},
+                        {{balls.c[amber_ball_slot].x, camera_height, balls.c[amber_ball_slot].z}, {0.f, -1.f, 0.f}},
+                        {{0.35f, camera_height, rail_z}, {0.f, -1.f, 0.f}},
+                    };
+                    for (uint8_t rrm : std::array<uint8_t, 3>{{0u, 1u, 4u}}) {
+                        const PathControl pc{0, 2, 2, 3, 1, 1, 2, 3, 1, 1, rrm, 1};
+                        for (int ri = 0; ri < 4; ++ri) {
+                            Rng rng{hash32(0x7d123456u ^ uint32_t(ri * 37 + rrm * 13))};
+                            const FirstSample fs{0u, 0x12345u, false, 1u, uint16_t(ri), 42u, 0u};
+                            const Vec c = trace_felt_pass<FeltPass::Full, 2>(
+                                test_rays[ri], balls, 2, 0.f, rng, false, -1.f, {}, 0.002f, fs, {}, {}, pc);
+                            if (!(std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z) &&
+                                  c.x >= 0.f && c.y >= 0.f && c.z >= 0.f)) {
+                                std::fprintf(stderr, "W7D-5 trace produced nonfinite/negative radiance on ray %d rrm=%u\n", ri, unsigned(rrm));
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                // (6) Fused 4-lane NEON camera_stage2_batch4_slate exact match vs camera_stage2_batch4 + primary_slate_cross_depth_lazy + eval_felt_slate4.
+#if defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL) && !defined(ACG_NO_AA) && !defined(ACG_PINHOLE) && !defined(ACG_LENS_LUT)
+                {
+                    constexpr int cw = 1280, ch = 720;
+                    const float pitch = camera_pixel_width(cw, ch);
+                    const float half_px = hi(0.5f * pitch, 0.f);
+                    // (a) Central Felt pixels: all 4 clear slate -> must return true and match bit-for-bit.
+                    const float32x4_t fxa = {640.25f, 641.75f, 642.10f, 643.90f};
+                    const float32x4_t fya = {360.30f, 360.70f, 360.15f, 360.85f};
+                    const float32x4_t ura = {0.12f, 0.45f, 0.78f, 0.91f};
+                    const float32x4_t pha = {0.10f, 0.35f, 0.62f, 0.88f};
+                    Ray r_fused[4], r_ref[4];
+                    float d_fused[4]{}, d_ref[4]{};
+                    FeltSlateEval fe_fused[4]{}, fe_ref[4]{};
+                    const bool ok = camera_stage2_batch4_slate(fxa, fya, ura, pha, cw, ch, pitch, half_px, true, r_fused, d_fused, fe_fused);
+                    camera_stage2_batch4(fxa, fya, ura, pha, cw, ch, pitch, r_ref);
+                    if (!ok) {
+                        std::fputs("W7D-6 camera_stage2_batch4_slate rejected central Felt pixels.\n", stderr);
+                        return 1;
+                    }
+                    float pxa[4], pya[4], pza[4], fpa[4];
+                    for (int k = 0; k < 4; ++k) {
+                        d_ref[k] = primary_slate_cross_depth_lazy(r_ref[k], eps, far_t);
+                        const Vec pt = r_ref[k].o + r_ref[k].d * d_ref[k];
+                        pxa[k] = pt.x; pya[k] = pt.y; pza[k] = pt.z;
+                        fpa[k] = half_px / (-r_ref[k].d.y);
+                    }
+                    eval_felt_slate4(vld1q_f32(pxa), vld1q_f32(pya), vld1q_f32(pza), vld1q_f32(fpa), fe_ref);
+                    for (int k = 0; k < 4; ++k) {
+                        if (!(r_fused[k].o.x == r_ref[k].o.x && r_fused[k].o.y == r_ref[k].o.y && r_fused[k].o.z == r_ref[k].o.z &&
+                              r_fused[k].d.x == r_ref[k].d.x && r_fused[k].d.y == r_ref[k].d.y && r_fused[k].d.z == r_ref[k].d.z &&
+                              d_fused[k] == d_ref[k] &&
+                              fe_fused[k].tone == fe_ref[k].tone && fe_fused[k].rough == fe_ref[k].rough &&
+                              fe_fused[k].gx == fe_ref[k].gx && fe_fused[k].gz == fe_ref[k].gz)) {
+                            std::fprintf(stderr, "W7D-6 camera_stage2_batch4_slate diverged at lane %d\n", k);
+                            return 1;
+                        }
+                    }
+                    // (b) Mixed batch (3 Felt + 1 border Floor) and check_slate=false must return false with exact rays.
+                    const float32x4_t fxa_mix = {640.25f, 641.75f, 642.10f, 10.50f};
+                    Ray r_mix[4], r_mix_ref[4];
+                    const bool ok_mix = camera_stage2_batch4_slate(fxa_mix, fya, ura, pha, cw, ch, pitch, half_px, true, r_mix, d_fused, fe_fused);
+                    camera_stage2_batch4(fxa_mix, fya, ura, pha, cw, ch, pitch, r_mix_ref);
+                    const bool ok_noslate = camera_stage2_batch4_slate(fxa, fya, ura, pha, cw, ch, pitch, half_px, false, r_fused, d_fused, fe_fused);
+                    if (ok_mix || ok_noslate) {
+                        std::fputs("W7D-6 camera_stage2_batch4_slate unexpectedly returned true on border/disabled batch.\n", stderr);
+                        return 1;
+                    }
+                    for (int k = 0; k < 4; ++k) {
+                        if (!(r_mix[k].o.x == r_mix_ref[k].o.x && r_mix[k].d.z == r_mix_ref[k].d.z &&
+                              r_fused[k].o.x == r_ref[k].o.x && r_fused[k].d.z == r_ref[k].d.z)) {
+                            std::fputs("W7D-6 camera_stage2_batch4_slate rays diverged on fallback path.\n", stderr);
+                            return 1;
+                        }
+                    }
+                }
+#endif
+                // (7) Wave-7D ACG_RT_AMORTIZE=3|4 4x1 micro-tile stagger, SVGF all_skip alignment, NaN-safety, and rendered-count QMC invariants.
+                {
+                    constexpr int aw = 191, ah = 107;
+                    std::vector<uint16_t> qmc3(size_t(aw) * ah, 0u);
+                    std::vector<uint16_t> qmc4(size_t(aw) * ah, 0u);
+                    for (int y = 0; y < ah; ++y) {
+                        for (int x = 0; x + 3 < aw; x += 4) {
+                            int ren3[4]{}, ren4[4]{};
+                            for (int f = 0; f < 4; ++f) {
+                                const int par = f & 1;
+                                const int tgt4 = ((f & 1) << 1) | ((f >> 1) & 1);
+                                const bool s3_0 = ((((x >> 2) ^ y ^ par) & 1) == 0);
+                                const bool s4_0 = ((((x >> 2) + 2 * y) & 3) != tgt4);
+                                for (int k = 0; k < 4; ++k) {
+                                    const int px = x + k;
+                                    const bool s3 = ((((px >> 2) ^ y ^ par) & 1) == 0);
+                                    const bool s4 = ((((px >> 2) + 2 * y) & 3) != tgt4);
+                                    if (s3 != s3_0 || s4 != s4_0) {
+                                        std::fputs("W7D-7 4x1 micro-tile broke SVGF 4-pixel all_skip alignment.\n", stderr);
+                                        return 1;
+                                    }
+                                    if (!s3) {
+                                        const uint16_t idx = qmc3[size_t(y) * aw + px]++;
+                                        if (idx != uint16_t(ren3[k])) {
+                                            std::fputs("W7D-7 amort=3 per-pixel QMC index skipped or repeated.\n", stderr);
+                                            return 1;
+                                        }
+                                        ++ren3[k];
+                                    }
+                                    if (!s4) {
+                                        const uint16_t idx = qmc4[size_t(y) * aw + px]++;
+                                        if (idx != uint16_t(ren4[k])) {
+                                            std::fputs("W7D-7 amort=4 per-pixel QMC index skipped or repeated.\n", stderr);
+                                            return 1;
+                                        }
+                                        ++ren4[k];
+                                    }
+                                }
+                            }
+                            for (int k = 0; k < 4; ++k) {
+                                if (ren3[k] != 2 || ren4[k] != 1) {
+                                    std::fprintf(stderr, "W7D-7 4-frame coverage mismatch: ren3=%d ren4=%d\n", ren3[k], ren4[k]);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                    // Verify NaN/Inf safety of Tier-2 relative-variance gate.
+                    const auto tier2_ok = [](float m1, float m2) {
+                        const float rvar = m2 - m1 * m1;
+                        return std::isfinite(rvar) && rvar <= 0.15f * (m1 * m1 + 1.e-4f);
+                    };
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const float inf = std::numeric_limits<float>::infinity();
+                    if (!tier2_ok(0.5f, 0.25f) || !tier2_ok(0.5f, 0.24999f) || tier2_ok(0.5f, 0.50f) ||
+                        tier2_ok(qnan, 0.25f) || tier2_ok(0.5f, qnan) || tier2_ok(inf, inf) ||
+                        tier2_ok(0.5f, inf) || tier2_ok(0.5f, -inf) || tier2_ok(1.e20f, 1.e20f)) {
+                        std::fputs("W7D-7 Tier-2 relative-variance gate failed finite/NaN/Inf contract.\n", stderr);
+                        return 1;
+                    }
+                }
+                std::puts("Wave-7D 0-byte hot-path helpers and ACG_RT_AMORTIZE=3|4 invariants passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
