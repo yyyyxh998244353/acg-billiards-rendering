@@ -2208,7 +2208,8 @@ struct GbufferCpuScratch {
     bool safe_valid = false;
     bool prev_has_pen = false;
     bool prev_penumbra_clip = false;
-    bool prev_static_penumbra = false;
+    int prev_static_penumbra = 0;
+    bool prev_do_wake = false;
     int prev_w = 0, prev_h = 0, prev_gx = 0, prev_gy = 0, prev_cpx = 0;
     bool has_prev_blocker_mask = false;
     bool blocker_penumbra_clip = false;
@@ -2247,7 +2248,7 @@ void update_svgf_gbuffer_cpu(
     const acg_scene_detail::PenumbraCell* cur_penumbra, const std::uint8_t* prev_penumbra_unocc,
     int pen_gx, int pen_gy, int pen_cell_px, bool safe_has_prev,
     GbufferCpuScratch& scratch, bool penumbra_clip = false,
-    bool svgf_static_penumbra = false) {
+    int svgf_static_penumbra = 0) {
     using namespace acg_scene_detail;
     out_uncover_count = 0;
     out_wake_count = 0;
@@ -2324,6 +2325,7 @@ void update_svgf_gbuffer_cpu(
     };
     MovingBallWake moving[16]{};
     int n_moving = 0;
+    std::uint16_t wake_on_table_mask = 0u;
     const bool do_wake = (rt_disocclude >= 2 && has_prev_balls && stage == 2 && dis != nullptr);
     if (do_wake) {
         for (int slot = 0; slot < 16; ++slot) {
@@ -2331,6 +2333,9 @@ void update_svgf_gbuffer_cpu(
             const Vec cc = curr_balls.c[slot];
             const float dcx = cc.x - cp.x, dcz = cc.z - cp.z;
             if (dcx * dcx + dcz * dcz < 1.e-12f) continue;
+            if (std::fabs(cp.y - R) <= 1.e-3f && std::fabs(cc.y - R) <= 1.e-3f) {
+                wake_on_table_mask |= static_cast<std::uint16_t>(1u << slot);
+            }
             const float pax0 = (cp.x - R) + std::min(0.f, k_area * (cp.x - R - lx1));
             const float pax1 = (cp.x + R) + std::max(0.f, k_area * (cp.x + R - lx0));
             const float paz0 = (cp.z - R) + std::min(0.f, k_area * (cp.z - R - lz1));
@@ -2455,6 +2460,8 @@ void update_svgf_gbuffer_cpu(
     const bool safe_active = do_static_safe && safe_has_prev && (prev_mesh_id != nullptr);
     bool safe_can_inc = false;
     BallStampRect cur_dil_rects[16]{};
+    BallStampRect cur_dil_inner[16]{};
+    std::uint8_t cur_dil_full_clear[16]{};
     int cur_dil_cnt = 0;
     BallStampRect cur_scrub_rects[32]{};
     int cur_scrub_cnt = 0;
@@ -2662,6 +2669,7 @@ void update_svgf_gbuffer_cpu(
                                    scratch.prev_has_pen == has_pen &&
                                    scratch.prev_penumbra_clip == penumbra_clip &&
                                    scratch.prev_static_penumbra == svgf_static_penumbra &&
+                                   scratch.prev_do_wake == do_wake &&
                                    scratch.prev_w == w && scratch.prev_h == h &&
                                    (!has_pen || (scratch.prev_gx == pen_gx && scratch.prev_gy == pen_gy &&
                                                  scratch.prev_cpx == pen_cell_px));
@@ -2687,11 +2695,23 @@ void update_svgf_gbuffer_cpu(
                                 pc.blocker_mask == 0 && pc.contact_mask == 0 &&
                                 (prev_bits & 1u) != 0u) return 1u;
                             if (prev_blocker_valid &&
-                                pc.valid_rect != 0 && pc.static_clear != 0 && pc.clipped == 0 &&
-                                pc.blocker_mask != 0u &&
-                                pc.blocker_mask == scratch.prev_blocker_mask[ci] &&
-                                ((pc.blocker_mask & moving_ball_mask) == 0u)) {
-                                return 3u;
+                                pc.valid_rect != 0 && pc.static_clear != 0 &&
+                                ((svgf_static_penumbra >= 2 && penumbra_clip) || pc.clipped == 0) &&
+                                pc.blocker_mask != 0u) {
+                                if (svgf_static_penumbra >= 2 && do_wake) {
+                                    // Under do_wake, Phase 2e clears exact moving-ball shadow pixels to 0u for
+                                    // on-table moving balls, so cells whose remaining blockers are unchanged
+                                    // and stationary stay clamp-free (mode 3).
+                                    const std::uint16_t wake_mov = static_cast<std::uint16_t>(moving_ball_mask & wake_on_table_mask);
+                                    const std::uint16_t non_wake_mov = static_cast<std::uint16_t>(moving_ball_mask & ~wake_mov);
+                                    const std::uint16_t sm = static_cast<std::uint16_t>(~wake_mov);
+                                    const std::uint16_t cur_s = static_cast<std::uint16_t>(pc.blocker_mask & sm);
+                                    const std::uint16_t prv_s = static_cast<std::uint16_t>(scratch.prev_blocker_mask[ci] & sm);
+                                    if (cur_s != 0u && cur_s == prv_s && ((cur_s & non_wake_mov) == 0u)) return 3u;
+                                } else if (pc.blocker_mask == scratch.prev_blocker_mask[ci] &&
+                                           ((pc.blocker_mask & moving_ball_mask) == 0u)) {
+                                    return 3u;
+                                }
                             }
                             return 0u;
                         };
@@ -2740,7 +2760,15 @@ void update_svgf_gbuffer_cpu(
                             const int sy1 = std::min(h - 1, uy1 + dilate_px);
                             if (sx0 <= sx1 && sy0 <= sy1) {
                                 const BallStampRect dr{sx0, sx1, sy0, sy1};
-                                cur_dil_rects[cur_dil_cnt++] = dr;
+                                cur_dil_rects[cur_dil_cnt] = dr;
+                                cur_dil_full_clear[cur_dil_cnt] =
+                                    (ball_glass_flag[b] || (((wake_on_table_mask >> b) & 1u) == 0u)) ? 1u : 0u;
+                                constexpr int kOpaqueInnerDilate = 6;
+                                cur_dil_inner[cur_dil_cnt] = {
+                                    std::max(0, ux0 - kOpaqueInnerDilate), std::min(w - 1, ux1 + kOpaqueInnerDilate),
+                                    std::max(0, uy0 - kOpaqueInnerDilate), std::min(h - 1, uy1 + kOpaqueInnerDilate)
+                                };
+                                ++cur_dil_cnt;
                                 scratch.push_safe_dirty(dr);
                             }
                         } else {
@@ -2765,6 +2793,7 @@ void update_svgf_gbuffer_cpu(
                     if (svgf_static_penumbra && stage == 2 && ball_halo > 0 && ball_halo_mask) {
                         for (int s = 0; s < 16; ++s) {
                             if (opaque_stamped[s] && ball_halo_desc[s].valid) {
+                                if (svgf_static_penumbra >= 2 && ((moving_ball_mask >> s) & 1u) == 0u) continue;
                                 const BallStampRect& hr = ball_halo_desc[s].rc;
                                 cur_halo_scrub_rects[cur_halo_scrub_cnt++] = hr;
                                 scratch.push_safe_dirty(hr);
@@ -2995,7 +3024,25 @@ void update_svgf_gbuffer_cpu(
                         for (int k = 0; k < cur_dil_cnt; ++k) {
                             const BallStampRect& rc = cur_dil_rects[k];
                             if (y < rc.y0 || y > rc.y1 || rc.x0 > rc.x1) continue;
-                            std::memset(dst + rc.x0, 0, static_cast<size_t>(rc.x1 - rc.x0 + 1));
+                            if (svgf_static_penumbra >= 2 && do_wake && !cur_dil_full_clear[k]) {
+                                // Opaque moving ball with exact pixel-level Phase-2e shadow wake:
+                                // clear full static_safe inside inner 6px contact ring, downgrade unoccluded Felt
+                                // 1u->2u in outer 6..36px ring (keeps L0+L1 active against glossy-bounce fireflies
+                                // and disables amortization skip while preserving clamp-free EMA), and keep
+                                // CushionCloth/Timber/static-penumbra 2u intact so curved cushions keep tight L0
+                                // variance scaling and L1 skip without over-blur bias.
+                                const BallStampRect& irc = cur_dil_inner[k];
+                                const bool y_in = (y >= irc.y0 && y <= irc.y1);
+                                for (int x = rc.x0; x <= rc.x1; ++x) {
+                                    if (y_in && x >= irc.x0 && x <= irc.x1) {
+                                        dst[x] = 0u;
+                                    } else if (gbuf[row + static_cast<size_t>(x)].mesh_id == 0 && dst[x] == 1u) {
+                                        dst[x] = 2u;
+                                    }
+                                }
+                            } else {
+                                std::memset(dst + rc.x0, 0, static_cast<size_t>(rc.x1 - rc.x0 + 1));
+                            }
                         }
                     }
                     if (p2f & kP2SafeScrub) {
@@ -3113,6 +3160,7 @@ void update_svgf_gbuffer_cpu(
         scratch.prev_has_pen = has_pen;
         scratch.prev_penumbra_clip = penumbra_clip;
         scratch.prev_static_penumbra = svgf_static_penumbra;
+        scratch.prev_do_wake = do_wake;
         scratch.prev_w = w; scratch.prev_h = h;
         scratch.prev_gx = pen_gx; scratch.prev_gy = pen_gy; scratch.prev_cpx = pen_cell_px;
     }
@@ -3364,7 +3412,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF_STATIC_CAP requires ACG_SVGF=2");
     }
     if(const char* sp=std::getenv("ACG_SVGF_STATIC_PENUMBRA")) {
-        svgf_static_penumbra=integer(sp,0,1,"SVGF static penumbra clamp bypass");
+        svgf_static_penumbra=integer(sp,0,2,"SVGF static penumbra clamp bypass");
 #ifdef __CUDACC__
         if(svgf_static_penumbra) throw std::runtime_error("ACG_SVGF_STATIC_PENUMBRA is currently CPU-only");
 #endif
@@ -3389,7 +3437,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF_BALL_TEMPORAL requires ACG_SVGF=2");
     }
     if(const char* br=std::getenv("ACG_SVGF_BALL_REPROJ")) {
-        svgf_ball_reproj=integer(br,0,2,"SVGF moving ball/glass temporal reprojection");
+        svgf_ball_reproj=integer(br,0,3,"SVGF moving ball/glass temporal reprojection");
         if(svgf_ball_reproj && (svgf_mode!=2 || (!svgf_ball_temporal && !svgf_glass_temporal)))
             throw std::runtime_error("ACG_SVGF_BALL_REPROJ requires ACG_SVGF=2 and ACG_SVGF_BALL_TEMPORAL=1 or ACG_SVGF_GLASS_TEMPORAL=1");
     }
@@ -4334,7 +4382,7 @@ int main(int argc, char** argv) try {
             (use_penumbra_grid && svgf_have_prev_penumbra) ? svgf_prev_penumbra_unocc.data() : nullptr,
             sampling.penumbra.gx, sampling.penumbra.gy, sampling.penumbra.cell_px,
             frame > 0 && svgf_have_prev && svgf_have_prev_ball_rects && svgf_state.has_prev(),
-            svgf_gbuf_scratch, penumbra_clip, svgf_static_penumbra != 0);
+            svgf_gbuf_scratch, penumbra_clip, svgf_static_penumbra);
         if(rt_disocclude) {
             dis_budget=acg_svgf::compute_disocclude_budget(
                 rt_disocclude,spp,count,dis_uncover_cnt,dis_wake_cnt,rt_wake_spp);
@@ -4355,7 +4403,8 @@ int main(int argc, char** argv) try {
         int pre_ball_cap[16]{};
         acg_svgf::compute_ball_temporal_caps(
             pre_ball_cap,curr_c,prev_c,svgf_have_prev,footprint,
-            svgf_ball_reproj>=1?16:8,0.015f,2.5f*acg_scene_detail::radius);
+            svgf_ball_reproj>=1?16:8,0.015f,2.5f*acg_scene_detail::radius,
+            svgf_ball_reproj>=3?6.0f*acg_scene_detail::radius:0.f);
         for(int b=0;b<16;++b) {
             if(!acg_scene_detail::is_glass_ball(b) && pre_ball_cap[b]>=8)
                 rt_static_ball_mask|=static_cast<std::uint16_t>(1u<<b);
@@ -4771,7 +4820,7 @@ int main(int argc, char** argv) try {
                       << " dirty_px=" << gbuf_dirty.total_pixels;
             if(svgf_static_cap) {
                 std::cerr << " static_cap=1";
-                if(svgf_static_penumbra) std::cerr << " static_penumbra=1";
+                if(svgf_static_penumbra) std::cerr << " static_penumbra=" << svgf_static_penumbra;
                 if(svgf_static_alpha_min!=0.05f) std::cerr << " static_alpha_min=" << svgf_static_alpha_min;
             }
             if(svgf_adaptive_levels) std::cerr << " adaptive_levels=" << (svgf_levels>0?svgf_adaptive_levels:0);
@@ -4867,7 +4916,8 @@ int main(int argc, char** argv) try {
                 if(svgf_ball_temporal) {
                     acg_svgf::compute_ball_temporal_caps(
                         svgf_ball_cap,curr_c,prev_c,svgf_have_prev,footprint,
-                        svgf_ball_reproj>=1?16:8,0.015f,2.5f*acg_scene_detail::radius);
+                        svgf_ball_reproj>=1?16:8,0.015f,2.5f*acg_scene_detail::radius,
+                        svgf_ball_reproj>=3?6.0f*acg_scene_detail::radius:0.f);
                 }
             }
             const std::uint32_t kAdaptiveLvl1Mask =
@@ -4928,7 +4978,7 @@ int main(int argc, char** argv) try {
                       << " clamp_rate=" << sv_stats.clamp_rate;
             if(svgf_static_cap) {
                 cerr_line << " static_cap=1";
-                if(svgf_static_penumbra) cerr_line << " static_penumbra=1";
+                if(svgf_static_penumbra) cerr_line << " static_penumbra=" << svgf_static_penumbra;
                 if(svgf_static_alpha_min!=0.05f) cerr_line << " static_alpha_min=" << svgf_static_alpha_min;
             }
             if(svgf_adaptive_levels) cerr_line << " adaptive_levels=" << sv_stats.adaptive_levels;

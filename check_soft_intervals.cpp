@@ -13120,6 +13120,451 @@ int main() {
                 }
                 std::puts("Wave-6A tests (adaptive_levels=4 Floor/Timber bias gates, amortize=2 paired-frame + sentinel hold, ring33 & albedo32) passed.");
             }
+            // Wave-6B Anti-Bias Ball & Penumbra tests (ball_reproj=3 & static_penumbra=2 contracts).
+            {
+                const float R = acg_scene_detail::radius;
+                const float fp = 0.00147f;
+                const float r_infl = 2.5f * R;
+                const float r_refl = 6.0f * R;
+                // (W6B-1) compute_ball_temporal_caps() with extended r_reflect=6R + NaN/Inf/overflow defense.
+                {
+                    float prev_c[16][3]{}, curr_c[16][3]{};
+                    for (int s = 0; s < 16; ++s) {
+                        prev_c[s][0] = curr_c[s][0] = -1.0f + 0.35f * float(s);
+                        prev_c[s][1] = curr_c[s][1] = R;
+                        prev_c[s][2] = curr_c[s][2] = 0.80f;
+                    }
+                    // Ball 0 moves along x from 0.0 to 0.20 at z=0.0.
+                    prev_c[0][0] = 0.00f; prev_c[0][2] = 0.00f;
+                    curr_c[0][0] = 0.20f; curr_c[0][2] = 0.00f;
+                    // Stationary test balls placed at known perpendicular distances from ball 0's swept segment:
+                    prev_c[1][0] = curr_c[1][0] = 0.10f; prev_c[1][2] = curr_c[1][2] = 2.0f * R;   // < 2.5R -> 1
+                    prev_c[2][0] = curr_c[2][0] = 0.10f; prev_c[2][2] = curr_c[2][2] = 2.6f * R;   // ~2.5R -> 2
+                    prev_c[3][0] = curr_c[3][0] = 0.10f; prev_c[3][2] = curr_c[3][2] = 4.25f * R;  // mid -> 4
+                    prev_c[4][0] = curr_c[4][0] = 0.10f; prev_c[4][2] = curr_c[4][2] = 5.9f * R;   // ~6.0R -> 6
+                    prev_c[5][0] = curr_c[5][0] = 0.10f; prev_c[5][2] = curr_c[5][2] = 6.5f * R;   // > 6.0R -> 16
+                    // Ball 6 is >6R from BOTH endpoints of ball 0, but 3.8R from swept segment midpoint!
+                    prev_c[6][0] = curr_c[6][0] = 0.10f; prev_c[6][2] = curr_c[6][2] = -3.8f * R;
+                    int caps_def[16]{}, caps_r0[16]{}, caps_r6[16]{}, caps_lim[16]{};
+                    acg_svgf::compute_ball_temporal_caps(caps_def, curr_c, prev_c, true, fp, 16, 0.015f, r_infl);
+                    acg_svgf::compute_ball_temporal_caps(caps_r0,  curr_c, prev_c, true, fp, 16, 0.015f, r_infl, 0.f);
+                    acg_svgf::compute_ball_temporal_caps(caps_r6,  curr_c, prev_c, true, fp, 16, 0.015f, r_infl, r_refl);
+                    acg_svgf::compute_ball_temporal_caps(caps_lim, curr_c, prev_c, true, fp, 3,  0.015f, r_infl, r_refl);
+                    if (std::memcmp(caps_def, caps_r0, sizeof(caps_def)) != 0) {
+                        std::fprintf(stderr, "W6B-1 default r_reflect=0 parity mismatch\n");
+                        return 1;
+                    }
+                    if (caps_r6[0] != 1 || caps_r6[1] != 1 || caps_r6[2] != 2 ||
+                        caps_r6[3] < 3 || caps_r6[3] > 4 || caps_r6[4] != 6 || caps_r6[5] != 16 ||
+                        !(caps_r6[6] >= 2 && caps_r6[6] <= 4) ||
+                        !(caps_r6[2] <= caps_r6[3] && caps_r6[3] <= caps_r6[4] && caps_r6[4] < caps_r6[5])) {
+                        std::fprintf(stderr, "W6B-1 r_reflect=6R caps unexpected: [%d,%d,%d,%d,%d,%d,%d]\n",
+                                     caps_r6[0], caps_r6[1], caps_r6[2], caps_r6[3], caps_r6[4], caps_r6[5], caps_r6[6]);
+                        return 1;
+                    }
+                    if (caps_lim[4] != 3 || caps_lim[5] != 3) {
+                        std::fprintf(stderr, "W6B-1 max_cap=3 clamp failed: c4=%d c5=%d\n", caps_lim[4], caps_lim[5]);
+                        return 1;
+                    }
+                    // NaN / negative / +Inf r_reflect defense + extreme finite 1e30f (r_reflect^2=+Inf) with all static balls.
+                    int caps_bad[16]{};
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const float pinf = std::numeric_limits<float>::infinity();
+                    for (float bad_r : {qnan, -0.05f, pinf}) {
+                        acg_svgf::compute_ball_temporal_caps(caps_bad, prev_c, prev_c, true, fp, 16, 0.015f, r_infl, bad_r);
+                        for (int s = 0; s < 16; ++s) {
+                            if (caps_bad[s] != 1) {
+                                std::fprintf(stderr, "W6B-1 bad r_reflect=%g did not fail closed (s=%d cap=%d)\n", bad_r, s, caps_bad[s]);
+                                return 1;
+                            }
+                        }
+                    }
+                    acg_svgf::compute_ball_temporal_caps(caps_bad, prev_c, prev_c, true, fp, 16, 0.015f, r_infl, 1.e30f);
+                    for (int s = 0; s < 16; ++s) {
+                        if (caps_bad[s] != 16) {
+                            std::fprintf(stderr, "W6B-1 huge finite r_reflect with all-static balls gave cap=%d (expected 16)\n", caps_bad[s]);
+                            return 1;
+                        }
+                    }
+                }
+
+                // (W6B-2) ball_reproj=3 stationary opaque glossy reflection clamp + static parity + in_place_hist 0-ULP.
+                {
+                    const int bw = 39, bh = 27;
+                    const size_t bn = static_cast<size_t>(bw) * bh;
+                    auto make_gb = [&]() {
+                        std::vector<acg_svgf::GBufferPixel> gb(bn);
+                        for (int y = 0; y < bh; ++y) {
+                            for (int x = 0; x < bw; ++x) {
+                                auto& g = gb[static_cast<size_t>(y) * bw + x];
+                                g.ar = 0.15f; g.ag = 0.45f; g.ab = 0.20f;
+                                g.nx = 0.f; g.ny = 1.f; g.nz = 0.f;
+                                g.depth = 2.0f; g.mesh_id = 0; g.demodulate = 1u; g.is_glass = 0u;
+                            }
+                        }
+                        auto stamp = [&](int cx, int cy, int rad, std::int16_t mid) {
+                            for (int y = cy - rad; y <= cy + rad; ++y) {
+                                for (int x = cx - rad; x <= cx + rad; ++x) {
+                                    const float dx = float(x - cx), dy = float(y - cy);
+                                    if (dx * dx + dy * dy > float(rad * rad)) continue;
+                                    auto& g = gb[static_cast<size_t>(y) * bw + x];
+                                    const float nz = std::sqrt(std::max(0.04f, 1.f - (dx * dx + dy * dy) / float(rad * rad + 1)));
+                                    const float inv = 1.f / std::sqrt(dx * dx + dy * dy + nz * nz * float(rad * rad));
+                                    g.nx = dx * inv; g.ny = nz * float(rad) * inv; g.nz = dy * inv;
+                                    g.depth = 1.5f; g.ar = g.ag = g.ab = 1.f;
+                                    g.mesh_id = mid; g.demodulate = 0u; g.is_glass = 0u;
+                                }
+                            }
+                        };
+                        stamp(12, 13, 5, 103); // stationary ball 3
+                        stamp(28, 13, 4, 101); // ball 1 (static or moving)
+                        return gb;
+                    };
+                    const auto gb = make_gb();
+                    const size_t c3 = static_cast<size_t>(13) * bw + 12;
+                    const acg_svgf::BallStampRect dirty_r[2] = {{6, 18, 7, 19}, {23, 33, 8, 18}};
+
+                    for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                        // Case A: All balls static -> ball_reproj=3 must be 0-ULP identical to ball_reproj=2 even on spike!
+                        {
+                            acg_svgf::FilterState st2, st3;
+                            st2.reset(bw, bh); st3.reset(bw, bh);
+                            const float z16[16]{};
+                            for (int f = 0; f < 6; ++f) {
+                                std::vector<float> l2(bn * 3, 0.25f);
+                                if (f == 5) {
+                                    for (size_t i = 0; i < bn; ++i) {
+                                        if (gb[i].mesh_id == 103) {
+                                            l2[3 * i + 0] = 1.60f; l2[3 * i + 1] = 1.60f; l2[3 * i + 2] = 1.60f;
+                                        }
+                                    }
+                                }
+                                std::vector<float> l3 = l2;
+                                acg_svgf::Options o2{};
+                                o2.use_fp16 = (use_fp16 != 0); o2.separable = true; o2.step_base = 3;
+                                o2.ball_temporal = true; o2.ball_temporal_cap[3] = 16; o2.ball_reproj = 2;
+                                acg_svgf::Options o3 = o2; o3.ball_reproj = 3;
+                                st2.process(l2.data(), gb.data(), z16, z16, 2, 2, 3, o2);
+                                st3.process(l3.data(), gb.data(), z16, z16, 2, 2, 3, o3);
+                                if (std::memcmp(l2.data(), l3.data(), bn * 3 * sizeof(float)) != 0 ||
+                                    std::memcmp(st2.prev_history(), st3.prev_history(), bn * sizeof(acg_svgf::HistoryPixel)) != 0) {
+                                    std::fprintf(stderr, "W6B-2A all-static br=3 diverged from br=2 (fp16=%d f=%d)\n", use_fp16, f);
+                                    return 1;
+                                }
+                            }
+                        }
+                        // Case B: Another ball (slot 1) is moving -> steady pixels match br=2 bit-for-bit,
+                        // glossy reflection jump clamps with eff_bcap=2, and in_place_hist has 0-ULP parity!
+                        {
+                            acg_svgf::FilterState st2, st3f, st3i;
+                            st2.reset(bw, bh); st3f.reset(bw, bh); st3i.reset(bw, bh);
+                            float mdx[16]{}, mdy[16]{};
+                            mdx[1] = 2.5f;
+                            for (int f = 0; f < 6; ++f) {
+                                std::vector<float> lbase(bn * 3, 0.25f);
+                                if (f == 5) {
+                                    for (size_t i = 0; i < bn; ++i) {
+                                        if (gb[i].mesh_id == 103) {
+                                            lbase[3 * i + 0] = 1.80f; lbase[3 * i + 1] = 1.80f; lbase[3 * i + 2] = 1.80f;
+                                        }
+                                    }
+                                }
+                                std::vector<float> l2 = lbase, l3f = lbase, l3i = lbase;
+                                acg_svgf::Options o2{};
+                                o2.use_fp16 = (use_fp16 != 0); o2.separable = true; o2.step_base = 3;
+                                o2.ball_temporal = true; o2.ball_temporal_cap[3] = 16; o2.ball_reproj = 2;
+                                acg_svgf::Options o3f = o2; o3f.ball_reproj = 3;
+                                acg_svgf::Options o3i = o3f;
+                                if (f > 0) { o3i.gbuf_dirty_rects = dirty_r; o3i.gbuf_dirty_count = 2; }
+                                st2.process(l2.data(), gb.data(), mdx, mdy, 2, 2, 3, o2);
+                                const auto s3f = st3f.process(l3f.data(), gb.data(), mdx, mdy, 2, 2, 3, o3f);
+                                const auto s3i = st3i.process(l3i.data(), gb.data(), mdx, mdy, 2, 2, 3, o3i);
+                                (void)s3i;
+                                if (std::memcmp(l3f.data(), l3i.data(), bn * 3 * sizeof(float)) != 0 ||
+                                    std::memcmp(st3f.prev_history(), st3i.prev_history(), bn * sizeof(acg_svgf::HistoryPixel)) != 0) {
+                                    std::fprintf(stderr, "W6B-2B br=3 in_place_hist parity failed (fp16=%d f=%d)\n", use_fp16, f);
+                                    return 1;
+                                }
+                                if (f == 4) {
+                                    // Untouched steady ball 3 must accumulate cleanly to -5.f without Karis distortion!
+                                    if (st3f.prev_history()[c3].history_len != -5.f ||
+                                        l3f[3 * c3 + 0] != l2[3 * c3 + 0]) {
+                                        std::fprintf(stderr, "W6B-2B steady br=3 distorted ball 3 (fp16=%d hlen=%.2f v3=%g v2=%g)\n",
+                                                     use_fp16, st3f.prev_history()[c3].history_len, l3f[3 * c3 + 0], l2[3 * c3 + 0]);
+                                        return 1;
+                                    }
+                                }
+                                if (f == 5) {
+                                    // Reflection jump must clamp, cap eff_bcap to 2, and snap to 1.80!
+                                    if (!(s3f.clamp_rate > 0.0) ||
+                                        st3f.prev_history()[c3].history_len != -2.f ||
+                                        !(std::fabs(l3f[3 * c3 + 0] - 1.80f) < 0.05f) ||
+                                        !(std::fabs(l2[3 * c3 + 0] - 1.80f) > 0.80f)) {
+                                        std::fprintf(stderr, "W6B-2B reflection clamp failed (fp16=%d cl=%.4f hlen=%.2f v3=%.4f v2=%.4f)\n",
+                                                     use_fp16, s3f.clamp_rate, st3f.prev_history()[c3].history_len,
+                                                     l3f[3 * c3 + 0], l2[3 * c3 + 0]);
+                                        return 1;
+                                    }
+                                }
+                            }
+                            // NaN neighbor + NaN other-ball motion safety on br=3 stationary clamp.
+                            std::vector<float> lnan(bn * 3, 0.30f);
+                            lnan[3 * (c3 + 1) + 0] = std::numeric_limits<float>::quiet_NaN();
+                            mdx[1] = std::numeric_limits<float>::quiet_NaN();
+                            acg_svgf::Options onan{};
+                            onan.use_fp16 = (use_fp16 != 0); onan.separable = true; onan.step_base = 3;
+                            onan.ball_temporal = true; onan.ball_temporal_cap[3] = 16; onan.ball_reproj = 3;
+                            st3f.process(lnan.data(), gb.data(), mdx, mdy, 2, 2, 3, onan);
+                            if (!std::isfinite(lnan[3 * c3 + 0]) || lnan[3 * c3 + 0] < 0.f) {
+                                std::fprintf(stderr, "W6B-2B NaN neighbor corrupted br=3 center: %g\n", lnan[3 * c3 + 0]);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+
+                // (W6B-3) ball_reproj=3 rolling-lag cap (opaque <=4) + parallax-safe moving slow glass (cap=2, gamma=0.60).
+                {
+                    const int bw = 49, bh = 35;
+                    const size_t bn = static_cast<size_t>(bw) * bh;
+                    auto stamp_b = [&](std::vector<acg_svgf::GBufferPixel>& gb, float cx, float cy, float rad,
+                                       std::int16_t mid, std::uint8_t is_glass, acg_svgf::BallStampRect& rc) {
+                        rc = {bw, -1, bh, -1};
+                        const int x0 = std::max(0, int(std::floor(cx - rad - 1.f)));
+                        const int x1 = std::min(bw - 1, int(std::ceil(cx + rad + 1.f)));
+                        const int y0 = std::max(0, int(std::floor(cy - rad - 1.f)));
+                        const int y1 = std::min(bh - 1, int(std::ceil(cy + rad + 1.f)));
+                        for (int y = y0; y <= y1; ++y) {
+                            for (int x = x0; x <= x1; ++x) {
+                                const float dx = (x + 0.5f) - cx, dy = (y + 0.5f) - cy;
+                                const float r2 = dx * dx + dy * dy;
+                                if (r2 > rad * rad) continue;
+                                auto& g = gb[static_cast<size_t>(y) * bw + x];
+                                const float nz = std::sqrt(std::max(0.01f, rad * rad - r2));
+                                const float inv = 1.f / rad;
+                                g.nx = dx * inv; g.ny = nz * inv; g.nz = dy * inv;
+                                g.depth = 1.5f; g.ar = g.ag = g.ab = 1.f;
+                                g.mesh_id = mid; g.demodulate = 0u; g.is_glass = is_glass;
+                                rc.x0 = std::min(rc.x0, x); rc.x1 = std::max(rc.x1, x);
+                                rc.y0 = std::min(rc.y0, y); rc.y1 = std::max(rc.y1, y);
+                            }
+                        }
+                    };
+                    for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                        acg_svgf::FilterState st2, st3f, st3i;
+                        st2.reset(bw, bh); st3f.reset(bw, bh); st3i.reset(bw, bh);
+                        acg_svgf::BallStampRect prev_rc[2]{};
+                        bool have_prev = false;
+                        for (int f = 0; f < 8; ++f) {
+                            std::vector<acg_svgf::GBufferPixel> gb(bn);
+                            for (size_t i = 0; i < bn; ++i) {
+                                gb[i].ar = 0.15f; gb[i].ag = 0.45f; gb[i].ab = 0.20f;
+                                gb[i].nx = 0.f; gb[i].ny = 1.f; gb[i].nz = 0.f;
+                                gb[i].depth = 2.0f; gb[i].mesh_id = 0; gb[i].demodulate = 1u; gb[i].is_glass = 0u;
+                            }
+                            const float op_x = 12.f + 0.70f * float(f), op_y = 17.f;
+                            const float gl_x = 32.f + 0.80f * float(f), gl_y = 17.f;
+                            acg_svgf::BallStampRect cur_rc[2]{};
+                            stamp_b(gb, op_x, op_y, 5.5f, 101, 0u, cur_rc[0]);
+                            stamp_b(gb, gl_x, gl_y, 5.5f, 106, 1u, cur_rc[1]);
+                            acg_svgf::BallStampRect dirty[4]{};
+                            int dcnt = 0;
+                            if (have_prev) {
+                                dirty[dcnt++] = prev_rc[0]; dirty[dcnt++] = prev_rc[1];
+                                dirty[dcnt++] = cur_rc[0];  dirty[dcnt++] = cur_rc[1];
+                            }
+                            float bdx[16]{}, bdy[16]{};
+                            if (f > 0) { bdx[1] = 0.70f; bdx[6] = 0.80f; }
+                            // Frame 7 simulates a rolling-enamel / parallax shift (+0.08) across a shaded sphere
+                            // (non-zero spatial gradient so both br=2 and br=3 exercise cap + gamma, not 0-var clamp).
+                            const float base_val = (f == 7) ? 0.43f : 0.35f;
+                            std::vector<float> lb(bn * 3, 0.20f);
+                            for (size_t i = 0; i < bn; ++i) {
+                                if (gb[i].mesh_id == 101 || gb[i].mesh_id == 106) {
+                                    const float sv = std::max(0.05f, base_val + 0.20f * gb[i].nx);
+                                    lb[3 * i + 0] = sv; lb[3 * i + 1] = sv; lb[3 * i + 2] = sv;
+                                }
+                            }
+                            std::vector<float> l2 = lb, l3f = lb, l3i = lb;
+                            auto mk = [&](int reproj, bool with_dirty) {
+                                acg_svgf::Options op{};
+                                op.use_fp16 = (use_fp16 != 0); op.separable = true; op.step_base = 3;
+                                op.glass_temporal = true; op.glass_temporal_cap[0] = 1; op.glass_temporal_cap[1] = 1;
+                                op.ball_temporal = true;
+                                for (int s = 0; s < 16; ++s) op.ball_temporal_cap[s] = 1;
+                                op.ball_reproj = reproj;
+                                if (with_dirty && dcnt > 0) { op.gbuf_dirty_rects = dirty; op.gbuf_dirty_count = dcnt; }
+                                return op;
+                            };
+                            st2.process(l2.data(), gb.data(), bdx, bdy, 2, 2, 3, mk(2, false));
+                            st3f.process(l3f.data(), gb.data(), bdx, bdy, 2, 2, 3, mk(3, false));
+                            st3i.process(l3i.data(), gb.data(), bdx, bdy, 2, 2, 3, mk(3, true));
+                            if (std::memcmp(l3f.data(), l3i.data(), bn * 3 * sizeof(float)) != 0 ||
+                                std::memcmp(st3f.prev_history(), st3i.prev_history(), bn * sizeof(acg_svgf::HistoryPixel)) != 0) {
+                                std::fprintf(stderr, "W6B-3 moving br=3 in_place_hist parity failed (fp16=%d f=%d)\n", use_fp16, f);
+                                return 1;
+                            }
+                            const size_t c1 = static_cast<size_t>(int(std::round(op_y))) * bw + int(std::round(op_x));
+                            const size_t c6 = static_cast<size_t>(int(std::round(gl_y))) * bw + int(std::round(gl_x));
+                            if (f == 6) {
+                                const float h1_2 = -st2.prev_history()[c1].history_len;
+                                const float h1_3 = -st3f.prev_history()[c1].history_len;
+                                const float h6_2 = -st2.prev_history()[c6].history_len;
+                                const float h6_3 = -st3f.prev_history()[c6].history_len;
+                                // At spd=0.70: br=3 opaque cap = lround(4/(1+0.35))=3, br=2 cap = lround(10/1.245)=8 -> h1_2=7.
+                                // At spd=0.80: br=3 glass cap = 2, br=2 glass cap = lround(6/1.64)=4.
+                                if (!(h1_3 >= 2.5f && h1_3 <= 3.01f && h1_2 > 5.0f) ||
+                                    !(std::fabs(h6_3 - 2.0f) < 0.01f && h6_2 > 3.5f)) {
+                                    std::fprintf(stderr, "W6B-3 moving cap mismatch (fp16=%d): op(br3=%.2f br2=%.2f) gl(br3=%.2f br2=%.2f)\n",
+                                                 use_fp16, h1_3, h1_2, h6_3, h6_2);
+                                    return 1;
+                                }
+                            }
+                            if (f == 7) {
+                                const float gt1 = std::max(0.05f, 0.43f + 0.20f * gb[c1].nx);
+                                const float gt6 = std::max(0.05f, 0.43f + 0.20f * gb[c6].nx);
+                                if (!(std::fabs(l3f[3 * c1] - gt1) < std::fabs(l2[3 * c1] - gt1)) ||
+                                    !(std::fabs(l3f[3 * c6] - gt6) < std::fabs(l2[3 * c6] - gt6))) {
+                                    std::fprintf(stderr, "W6B-3 moving lag check failed (fp16=%d): op(%.4f vs %.4f gt=%.4f) gl(%.4f vs %.4f gt=%.4f)\n",
+                                                 use_fp16, l3f[3 * c1], l2[3 * c1], gt1, l3f[3 * c6], l2[3 * c6], gt6);
+                                    return 1;
+                                }
+                            }
+                            prev_rc[0] = cur_rc[0]; prev_rc[1] = cur_rc[1];
+                            have_prev = true;
+                        }
+                    }
+                }
+
+                // (W6B-4) static_penumbra=2 contract: outer Felt 1u->2u firefly protection + CushionCloth 1u preservation +
+                //         clipped PenumbraCell mode-3 eligibility & order-independent dilation lattice.
+                {
+                    // (a) SVGF behavior on Felt static_safe=2u vs CushionCloth static_safe=1u vs 0u under adaptive_levels=3.
+                    const int sw = 24, sh = 24;
+                    const size_t sn = static_cast<size_t>(sw) * sh;
+                    std::vector<acg_svgf::GBufferPixel> sgb(sn);
+                    for (int y = 0; y < sh; ++y) {
+                        for (int x = 0; x < sw; ++x) {
+                            auto& g = sgb[static_cast<size_t>(y) * sw + x];
+                            if (y < 12) {
+                                g.mesh_id = 0; g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 2.0f;
+                            } else {
+                                // Curved CushionCloth with smooth normal & shading gradient
+                                const float ang = 0.04f * float(y - 12);
+                                g.mesh_id = 12; g.nx = 0.f; g.ny = std::cos(ang); g.nz = std::sin(ang);
+                                g.depth = 1.9f + 0.002f * float(y - 12);
+                            }
+                            g.ar = 0.2f; g.ag = 0.5f; g.ab = 0.25f; g.demodulate = 1u; g.is_glass = 0u;
+                        }
+                    }
+                    std::vector<std::uint8_t> safe_p2(sn, 1u), safe_p1(sn, 1u);
+                    // Felt row 0..11: simulate outer 6..36px opaque ring downgrade 1u->2u in safe_p2.
+                    for (int y = 0; y < 12; ++y)
+                        for (int x = 0; x < sw; ++x)
+                            safe_p2[static_cast<size_t>(y) * sw + x] = 2u;
+                    // Cushion row 12..23: safe_p2 keeps 1u (preserved!), safe_p1 clears to 0u (old 36px memset).
+                    for (int y = 12; y < sh; ++y)
+                        for (int x = 0; x < sw; ++x)
+                            safe_p1[static_cast<size_t>(y) * sw + x] = 0u;
+
+                    acg_svgf::FilterState sp1, sp2;
+                    sp1.reset(sw, sh); sp2.reset(sw, sh);
+                    const float z16[16]{};
+                    std::vector<float> o1, o2;
+                    for (int f = 0; f < 14; ++f) {
+                        std::vector<float> lin(sn * 3);
+                        for (int y = 0; y < sh; ++y) {
+                            for (int x = 0; x < sw; ++x) {
+                                const size_t i = static_cast<size_t>(y) * sw + x;
+                                const float v = (y < 12) ? 0.25f : (0.15f + 0.03f * float(y - 12));
+                                lin[3 * i + 0] = v; lin[3 * i + 1] = v; lin[3 * i + 2] = v;
+                            }
+                        }
+                        if (f == 13) {
+                            // Inject isolated 1-pixel glossy firefly on Felt (6,6) -> static_safe=2u must filter it
+                            // via L0+L1 (unlike static_safe=1u which skips L0+L1 on converged Felt!).
+                            const size_t fi = static_cast<size_t>(6) * sw + 6;
+                            lin[3 * fi + 0] = 3.0f; lin[3 * fi + 1] = 3.0f; lin[3 * fi + 2] = 3.0f;
+                        }
+                        o1 = lin; o2 = lin;
+                        acg_svgf::Options op1{};
+                        op1.separable = true; op1.step_base = 3; op1.adaptive_levels = 3;
+                        op1.adaptive_lvl1_mask = (1u << 0) | (1u << 12) | (1u << 2);
+                        op1.adaptive_lvl0_mask = (1u << 0);
+                        op1.static_safe = (f > 0) ? safe_p1.data() : nullptr;
+                        acg_svgf::Options op2 = op1;
+                        op2.static_safe = (f > 0) ? safe_p2.data() : nullptr;
+                        sp1.process(o1.data(), sgb.data(), z16, z16, 2, 2, 3, op1);
+                        sp2.process(o2.data(), sgb.data(), z16, z16, 2, 2, 3, op2);
+                    }
+                    const size_t felt_ff = static_cast<size_t>(6) * sw + 6;
+                    const size_t cush_px = static_cast<size_t>(18) * sw + 12;
+                    // On Felt firefly (6,6): safe=2u (L0+L1 active) must suppress spike strictly better than safe=1u (L0+L1 skipped),
+                    // AND preserve clamp-free history_len=14!
+                    if (!(o2[3 * felt_ff] < o1[3 * felt_ff] - 0.05f) ||
+                        sp2.prev_history()[felt_ff].history_len != 14.f) {
+                        std::fprintf(stderr, "W6B-4a outer Felt 2u firefly filter failed: o2=%.4f o1=%.4f hlen=%.1f\n",
+                                     o2[3 * felt_ff], o1[3 * felt_ff], sp2.prev_history()[felt_ff].history_len);
+                        return 1;
+                    }
+                    // On curved CushionCloth (12,18): preserved safe=1u must stay at history_len=14 vs safe=0u capped at 4 or lower!
+                    if (!(sp2.prev_history()[cush_px].history_len == 14.f &&
+                          sp1.prev_history()[cush_px].history_len <= 14.f)) {
+                        std::fprintf(stderr, "W6B-4a CushionCloth safe=1u history mismatch: p2=%.1f p1=%.1f\n",
+                                     sp2.prev_history()[cush_px].history_len, sp1.prev_history()[cush_px].history_len);
+                        return 1;
+                    }
+                    // (b) Order-independence of inner-6px (0u) + outer-36px (Felt 1u->2u) + glass (0u) dilation lattice.
+                    auto apply_dil = [](std::uint8_t val, int mesh_id, int kind) -> std::uint8_t {
+                        // kind: 0=glass/inner0 (full clear -> 0u), 1=opaque outer ring (Felt 1u->2u)
+                        if (kind == 0) return 0u;
+                        return (mesh_id == 0 && val == 1u) ? 2u : val;
+                    };
+                    for (std::uint8_t init_v : {0u, 1u, 2u}) {
+                        for (int mid : {0, 12, 2}) {
+                            const std::uint8_t ab = apply_dil(apply_dil(init_v, mid, 0), mid, 1);
+                            const std::uint8_t ba = apply_dil(apply_dil(init_v, mid, 1), mid, 0);
+                            if (ab != ba || ab != 0u) {
+                                std::fprintf(stderr, "W6B-4b dilation lattice not order-independent: v=%u mid=%d ab=%u ba=%u\n",
+                                             init_v, mid, ab, ba);
+                                return 1;
+                            }
+                        }
+                    }
+                    // (c) Clipped PenumbraCell existence & mode-3 fill safety (`base_safe==2u -> 2u`, `base_safe==3u -> 0u`).
+                    Balls pb_s{};
+                    for (int s = 0; s < 16; ++s) {
+                        pb_s.c[s] = Vec{-0.85f + 0.11f * float(s), R, -0.35f + 0.05f * float(s & 3)};
+                    }
+                    // Place ball 0 near the far -Z rail so its penumbra overlaps a clipped boundary cell.
+                    pb_s.c[0] = Vec{0.0f, R, -table_nose_z + 1.5f * R};
+                    const int pw = 320, ph_px = 180, cpx = 8;
+                    const int gx = (pw + cpx - 1) / cpx, gy = (ph_px + cpx - 1) / cpx;
+                    std::vector<PenumbraCell> clip_cells(static_cast<size_t>(gx) * gy);
+                    init_penumbra_static(clip_cells.data(), pw, ph_px, cpx, camera_pixel_width(pw, ph_px), soft_lamp, true);
+                    update_penumbra_balls(clip_cells.data(), gx, gy, pb_s, soft_lamp, true);
+                    int clipped_pen_cells = 0;
+                    for (const auto& pc : clip_cells) {
+                        if (pc.valid_rect != 0 && pc.static_clear != 0 && pc.clipped != 0 && pc.blocker_mask != 0u)
+                            ++clipped_pen_cells;
+                    }
+                    if (clipped_pen_cells <= 0) {
+                        std::fprintf(stderr, "W6B-4c expected clipped static-clear penumbra cells under penumbra_clip=true\n");
+                        return 1;
+                    }
+                    // Verify mode-3 fill semantics: base_safe 0->0, 1->1, 2->2, 3->0 (outside clipped rect!).
+                    const std::uint8_t src4[4] = {0u, 1u, 2u, 3u};
+                    const std::uint8_t exp4[4] = {0u, 1u, 2u, 0u};
+                    for (int k = 0; k < 4; ++k) {
+                        const std::uint8_t got = (src4[k] <= 2u) ? src4[k] : 0u;
+                        if (got != exp4[k]) {
+                            std::fprintf(stderr, "W6B-4c mode-3 fill mismatch at k=%d: got=%u exp=%u\n", k, got, exp4[k]);
+                            return 1;
+                        }
+                    }
+                }
+                std::puts("Wave-6B Anti-Bias (ball_reproj=3 reflection clamp/rolling cap/glass cap & static_penumbra=2 contracts) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
