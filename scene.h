@@ -5525,11 +5525,11 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
         }
 #if defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
         if constexpr(Pass==FeltPass::Full && area_samples==2) {
-            if(!eligible && (certified_unoccluded || timber_unocc)) {
+            if(!eligible && (certified_unoccluded || timber_status==1)) {
                 float qx[2], qz[2];
                 for(int i=0;i<2;++i) {
                     float jx,v;
-                    if(r2) {
+                    if(r2 || use_bounce_r2) {
                         rng.advance_pair();
                         jx=stratum.x;
                         v=stratum.z;
@@ -5560,7 +5560,7 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
                         v=rng.next();
                     }
 #ifdef ACG_STRATIFY_LIGHT_2D
-                    if(!r2 && !strat_pair) v=((i^flip)+v)*.5f;
+                    if(!r2 && !use_bounce_r2 && !strat_pair) v=((i^flip)+v)*.5f;
 #endif
                     const float u=ACG_UNLIKELY(strat_pair)?lo((i+jx)/area_samples,1.f-0x1p-24f):(i+jx)/area_samples;
                     qx[i]=(2*u-1)*light_hx;
