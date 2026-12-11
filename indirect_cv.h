@@ -465,6 +465,8 @@ ACG_HD inline RoomAnalyticCv indirect_cv_room_prepare(const IndirectCvTable& tbl
     constexpr float ext_z = rail_z + rail_half_width;
     constexpr float fx0 = -table_nose_x, fx1 = table_nose_x;
     constexpr float fz0 = -table_nose_z, fz1 = table_nose_z;
+    static_assert(table_nose_x <= ext_x && table_nose_z <= ext_z,
+                  "Felt rectangle must be contained within outer rail rectangle for analytical room CV");
 
     const bool use_lamp = (p.y > light_y + 0.05f);
     float lx0 = 1.f, lx1 = -1.f, lz0 = 1.f, lz1 = -1.f;

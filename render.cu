@@ -793,12 +793,23 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
     const float inv = 1.0f / spp;
     if (linear_out) {
         if (direct_out) {
-            direct_out[0] = dr * inv;
-            direct_out[1] = dg * inv;
-            direct_out[2] = db * inv;
-            linear_out[0] = fmaxf(0.f, (r - dr) * inv);
-            linear_out[1] = fmaxf(0.f, (g - dg) * inv);
-            linear_out[2] = fmaxf(0.f, (b - db) * inv);
+            float dd0 = dr * inv, dd1 = dg * inv, dd2 = db * inv;
+            float in0 = (r - dr) * inv, in1 = (g - dg) * inv, in2 = (b - db) * inv;
+            if (ACG_UNLIKELY(sampling.path_control.indirect_cv != 0)) {
+                if (in0 < 0.f) { dd0 = fmaxf(0.f, r * inv); in0 = 0.f; }
+                if (in1 < 0.f) { dd1 = fmaxf(0.f, g * inv); in1 = 0.f; }
+                if (in2 < 0.f) { dd2 = fmaxf(0.f, b * inv); in2 = 0.f; }
+            } else {
+                in0 = fmaxf(0.f, in0);
+                in1 = fmaxf(0.f, in1);
+                in2 = fmaxf(0.f, in2);
+            }
+            direct_out[0] = dd0;
+            direct_out[1] = dd1;
+            direct_out[2] = dd2;
+            linear_out[0] = in0;
+            linear_out[1] = in1;
+            linear_out[2] = in2;
         } else {
             float or0 = r * inv, og0 = g * inv, ob0 = b * inv;
             if (ACG_UNLIKELY(sampling.path_control.indirect_cv != 0)) {
@@ -878,7 +889,7 @@ inline bool rt_amortize_should_skip(
     }
     if(static_safe_row[x]!=1u) return false;
     const acg_svgf::HistoryPixel& hp=prev_hist_row[x];
-    if(hp.history_len < 12.f) return false;
+    if(!(hp.history_len >= 12.f)) return false;
     if(hp.history_len >= 16.f) {
         const float rvar=hp.m2 - hp.m1 * hp.m1;
         if(std::isfinite(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1 + 1.e-4f))
@@ -947,10 +958,19 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     if constexpr(SplitDirect) {
                         if(gb_row && gb_row[px].mesh_id==0) {
                             float* const ddst=dir_row + 3*static_cast<size_t>(px);
-                            ddst[0]=dr; ddst[1]=dg; ddst[2]=db;
-                            dst[0]=std::max(0.f, r - dr);
-                            dst[1]=std::max(0.f, g - dg);
-                            dst[2]=std::max(0.f, b - db);
+                            float dd0=dr, dd1=dg, dd2=db;
+                            float in0=r - dr, in1=g - dg, in2=b - db;
+                            if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                                if(in0<0.f) { dd0=std::max(0.f, r); in0=0.f; }
+                                if(in1<0.f) { dd1=std::max(0.f, g); in1=0.f; }
+                                if(in2<0.f) { dd2=std::max(0.f, b); in2=0.f; }
+                            } else {
+                                in0=std::max(0.f, in0);
+                                in1=std::max(0.f, in1);
+                                in2=std::max(0.f, in2);
+                            }
+                            ddst[0]=dd0; ddst[1]=dd1; ddst[2]=dd2;
+                            dst[0]=in0; dst[1]=in1; dst[2]=in2;
                         } else {
                             if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
                                 if(r<0.f) r=0.f;
@@ -1140,7 +1160,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         px_sobol=!random_light;
                         px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
                     } else if(rt_ball_spp>0 && ((mid>=100 && !is_glass_px) || is_ball_halo)) {
-                        if(rt_ball_spp_table && mid>=100 && mid<116) {
+                        if(rt_ball_spp_table && mid>=100 && mid<116 && rt_ball_spp_table[mid-100]>0u) {
                             const int tbl=static_cast<int>(rt_ball_spp_table[mid-100]);
                             if(tbl>px_spp) px_spp=tbl;
                         } else if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
@@ -1293,7 +1313,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     px_sobol=!random_light;
                     px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
                 } else if(rt_ball_spp>0 && ((mid>=100 && !gb.is_glass) || is_ball_halo)) {
-                    if(rt_ball_spp_table && mid>=100 && mid<116) {
+                    if(rt_ball_spp_table && mid>=100 && mid<116 && rt_ball_spp_table[mid-100]>0u) {
                         const int tbl=static_cast<int>(rt_ball_spp_table[mid-100]);
                         if(tbl>px_spp) px_spp=tbl;
                     } else if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
@@ -1331,10 +1351,19 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 if constexpr(SplitDirect) {
                     if(gb_row && gb_row[x].mesh_id==0) {
                         float* const ddst=dir_row + 3*static_cast<size_t>(x);
-                        ddst[0]=dr*inv; ddst[1]=dg*inv; ddst[2]=db*inv;
-                        dst[0]=std::max(0.f, (r - dr)*inv);
-                        dst[1]=std::max(0.f, (g - dg)*inv);
-                        dst[2]=std::max(0.f, (b - db)*inv);
+                        float dd0=dr*inv, dd1=dg*inv, dd2=db*inv;
+                        float in0=(r - dr)*inv, in1=(g - dg)*inv, in2=(b - db)*inv;
+                        if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                            if(in0<0.f) { dd0=std::max(0.f, r*inv); in0=0.f; }
+                            if(in1<0.f) { dd1=std::max(0.f, g*inv); in1=0.f; }
+                            if(in2<0.f) { dd2=std::max(0.f, b*inv); in2=0.f; }
+                        } else {
+                            in0=std::max(0.f, in0);
+                            in1=std::max(0.f, in1);
+                            in2=std::max(0.f, in2);
+                        }
+                        ddst[0]=dd0; ddst[1]=dd1; ddst[2]=dd2;
+                        dst[0]=in0; dst[1]=in1; dst[2]=in2;
                     } else {
                         float or0=r*inv, og0=g*inv, ob0=b*inv;
                         if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
@@ -2825,7 +2854,8 @@ void update_svgf_gbuffer_cpu(
                         const bool pv = (pr.x0 <= pr.x1 && pr.y0 <= pr.y1);
                         const bool cv = (cr.x0 <= cr.x1 && cr.y0 <= cr.y1);
                         if (!pv && !cv) continue;
-                        if (std::fabs(ball_dx[b]) + std::fabs(ball_dy[b]) > 0.05f) {
+                        if (!(std::isfinite(ball_dx[b]) && std::isfinite(ball_dy[b])) ||
+                            std::fabs(ball_dx[b]) + std::fabs(ball_dy[b]) > 0.05f) {
                             const int ux0 = (pv && cv) ? std::min(pr.x0, cr.x0) : (pv ? pr.x0 : cr.x0);
                             const int ux1 = (pv && cv) ? std::max(pr.x1, cr.x1) : (pv ? pr.x1 : cr.x1);
                             const int uy0 = (pv && cv) ? std::min(pr.y0, cr.y0) : (pv ? pr.y0 : cr.y0);
@@ -3622,8 +3652,8 @@ int main(int argc, char** argv) try {
 #else
         if(!svgf_mode)
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
-        if(rt_amortize || rt_ball_adapt || svgf_ball_reproj > 3 || svgf_adaptive_levels > 4 || svgf_direct_split)
-            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_RT_BALL_ADAPT, ACG_SVGF_BALL_REPROJ=4, ACG_SVGF_ADAPTIVE_LEVELS=5, ACG_SVGF_DIRECT_SPLIT)");
+        if(rt_amortize || rt_ball_adapt || svgf_ball_reproj > 3 || svgf_adaptive_levels > 4 || svgf_direct_split || svgf_static_penumbra > 2)
+            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_RT_BALL_ADAPT, ACG_SVGF_BALL_REPROJ=4, ACG_SVGF_ADAPTIVE_LEVELS=5, ACG_SVGF_DIRECT_SPLIT, ACG_SVGF_STATIC_PENUMBRA>2)");
         if(rt_disocclude && svgf_mode!=2)
             throw std::runtime_error("ACG_RT_DISOCCLUDE on CUDA requires ACG_SVGF=2 and ACG_CUDA_SVGF=1");
         if(svgf_separable_set && svgf_separable==0)
@@ -4598,12 +4628,15 @@ int main(int argc, char** argv) try {
             }
         }
         if(rt_ball_adapt>0) {
+            const std::uint16_t rt_glass_mask=(stage==2)
+                ? static_cast<std::uint16_t>((1u<<acg_scene_detail::glass_ball_slot)|(1u<<acg_scene_detail::amber_ball_slot))
+                : 0u;
             acg_svgf::compute_rt_ball_spp_table(
                 rt_ball_spp_table_buf,svgf_ball_dx,svgf_ball_dy,
                 svgf_ball_temporal?pre_ball_cap:nullptr,
                 svgf_have_prev,rt_ball_adapt,spp,
                 rt_ball_spp,rt_static_ball_spp,rt_glass_spp,
-                svgf_ball_temporal!=0,svgf_ball_reproj);
+                svgf_ball_temporal!=0,svgf_ball_reproj,rt_glass_mask);
             rt_ball_spp_table_ptr=rt_ball_spp_table_buf;
         }
     }
@@ -5198,7 +5231,8 @@ int main(int argc, char** argv) try {
                 svgf_adaptive_levels, kAdaptiveLvl1Mask, kAdaptiveLvl0Mask,
                 svgf_ball_reproj,
                 svgf_direct_split ? svgf_direct.data() : nullptr,
-                svgf_direct_split
+                svgf_direct_split,
+                rt_disocclude>=2
             };
             if(svgf_ball_temporal) {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));

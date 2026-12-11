@@ -6706,8 +6706,8 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
                                                      penumbra_mode,control,&next_area_scale,bounce_fs);
             }
             if(!continue_path) break;
-            int d1_cid=-1;
 #if !defined(__CUDA_ARCH__)
+            int d1_cid=-1;
             RoomAnalyticCv room_cv{};
             if(ACG_UNLIKELY(ACG_INDIRECT_CV_D1_ENABLE && depth>=1 && depth<=ACG_INDIRECT_CV_MAX_DEPTH &&
                             stage==2 && control.indirect_cv!=0 &&
@@ -6783,10 +6783,10 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
             const float c=dot(n,wi);
 #if !defined(__CUDA_ARCH__)
             if(ACG_UNLIKELY(have_bounce_cv)) {
-                if(c<=0.f) break;
+                if(!(c>0.f)) break;
                 const BrdfEval ev=brdf_eval_sp<true>(m,sp,wi,c,view);
                 prev_pdf=ev.pdf;
-                if(prev_pdf<=0.f) break;
+                if(!(prev_pdf>0.f)) break;
                 const Vec cv_w=indirect_cv_weight(m,hit.mat);
                 Vec H_val{};
                 if(room_cv.active) {
@@ -7034,10 +7034,10 @@ ACG_HD ACG_NOINLINE inline Vec trace_primary_continue(
     const float c=dot(sp.n,wi);
 #if !defined(__CUDA_ARCH__)
     if(ACG_UNLIKELY(Pass==FeltPass::Full && control.indirect_cv!=0 && (flags>>16)!=0u)) {
-        if(c<=0.f) return out;
+        if(!(c>0.f)) return out;
         const BrdfEval ev=brdf_eval_sp<true>(m,sp,wi,c,view);
         const float prev_pdf=ev.pdf;
-        if(prev_pdf<=0.f) return out;
+        if(!(prev_pdf>0.f)) return out;
         const IndirectCvTable* const cv_tbl=indirect_cv_table_slot();
         if(cv_tbl && cv_tbl->valid) {
             const int cid=static_cast<int>((flags>>16)-1u);
@@ -7643,9 +7643,9 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             const float c=dot(n,wi);
 #if !defined(__CUDA_ARCH__)
             if(ACG_UNLIKELY(have_cv)) {
-                if(c<=0.f) break;
+                if(!(c>0.f)) break;
                 Vec f=brdf(m,n,wo,wi,c,view,prev_pdf);
-                if(prev_pdf<=0.f) break;
+                if(!(prev_pdf>0.f)) break;
                 const Vec cv_w=indirect_cv_weight(m,hit.mat);
                 Vec H_val{};
                 if(room_cv.active) {

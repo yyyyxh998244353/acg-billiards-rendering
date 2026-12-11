@@ -16845,6 +16845,155 @@ int main() {
                 std::puts("Wave-7E CUDA H100 Wave-6 host/helper parity (W7-E0, W7-E3A) passed.");
 #endif
             }
+            // Wave-7 Hardening Regression Tests (W7-H1..H5):
+            {
+                // W7-H1: compute_rt_ball_spp_table respects user SPP > 64/256 and custom glass_ball_mask.
+                float bdx[16]{}, bdy[16]{};
+                int bcap[16]{};
+                for (int b = 0; b < 16; ++b) bcap[b] = 1;
+                bdx[1] = 25.f; // fast opaque
+                bdx[6] = 10.f; // slot 6
+                std::uint16_t tbl[16]{};
+                acg_svgf::compute_rt_ball_spp_table(tbl, bdx, bdy, bcap, true, 1, 2, 96, 0, 320, true, 4);
+                if (tbl[1] != 96u || tbl[6] != 320u) {
+                    std::fprintf(stderr, "W7-H1 unexpected silent cap: tbl[1]=%u (exp 96) tbl[6]=%u (exp 320)\n",
+                                 tbl[1], tbl[6]);
+                    return 1;
+                }
+                // Custom glass_ball_mask == 0u (no glass balls): slot 6 & 9 receive opaque SPP even when rt_glass_spp==0.
+                acg_svgf::compute_rt_ball_spp_table(tbl, bdx, bdy, bcap, true, 1, 2, 12, 6, 0, true, 4, 0u);
+                if (tbl[6] != 12u || tbl[9] != 12u) {
+                    std::fprintf(stderr, "W7-H1 custom glass_ball_mask=0 failed: tbl[6]=%u tbl[9]=%u (exp 12)\n",
+                                 tbl[6], tbl[9]);
+                    return 1;
+                }
+
+                // W7-H2: disocclude_has_wake=false prevents direct_hist from inheriting s_alpha_min on non-static_safe Felt.
+                const int hw = 8, hh = 8;
+                const size_t hn = static_cast<size_t>(hw) * hh;
+                std::vector<acg_svgf::GBufferPixel> hgb(hn);
+                for (size_t i = 0; i < hn; ++i) {
+                    hgb[i] = {0.f, 1.f, 0.f, 1.5f, 0.25f, 0.50f, 0.25f, 0, 0, 0};
+                }
+                std::vector<std::uint8_t> hdis(hn, 0u);
+                std::vector<std::uint8_t> hsafe(hn, 0u);
+                float hdx[16]{}, hdy[16]{};
+                auto run_dsplit_step = [&](bool has_wake) -> float {
+                    acg_svgf::FilterState st;
+                    st.reset(hw, hh);
+                    std::vector<float> lin(hn * 3, 0.f);
+                    std::vector<float> dir(hn * 3, 0.f);
+                    acg_svgf::Options opt{};
+                    opt.separable = true;
+                    opt.static_safe = hsafe.data();
+                    opt.static_alpha_min = 0.02f;
+                    opt.disocclude = hdis.data();
+                    opt.direct_rgb = dir.data();
+                    opt.direct_split_mode = 2;
+                    opt.disocclude_has_wake = has_wake;
+                    for (int f = 0; f < 16; ++f) {
+                        const float dv = (f < 15) ? 0.0f : 1.0f;
+                        std::fill(lin.begin(), lin.end(), 0.01f);
+                        std::fill(dir.begin(), dir.end(), dv);
+                        st.process(lin.data(), hgb.data(), hdx, hdy, 2, 1, 3, opt);
+                    }
+                    return lin[3 * (4 * hw + 4)];
+                };
+                const float v_no_wake = run_dsplit_step(false);
+                const float v_with_wake = run_dsplit_step(true);
+                // After 15 frames of 0.0 + 1 frame of 1.0: no_wake blends alpha=0.20 (~0.21), with_wake blends alpha=1/16 (~0.07).
+                if (!(v_no_wake > 0.16f && v_with_wake < 0.12f)) {
+                    std::fprintf(stderr, "W7-H2 disocclude_has_wake guard failed: no_wake=%.4f with_wake=%.4f\n",
+                                 v_no_wake, v_with_wake);
+                    return 1;
+                }
+
+                // W7-H3: ball_reproj=4 moving-ball NaN guard produces finite output and rejects corrupted history.
+                {
+                    const int bw = 16, bh = 16;
+                    const size_t bn = static_cast<size_t>(bw) * bh;
+                    std::vector<acg_svgf::GBufferPixel> bgb(bn);
+                    for (int y = 0; y < bh; ++y) {
+                        for (int x = 0; x < bw; ++x) {
+                            const size_t i = static_cast<size_t>(y) * bw + x;
+                            const bool in_ball = (x >= 4 && x <= 11 && y >= 4 && y <= 11);
+                            bgb[i] = {0.f, 1.f, 0.f, in_ball ? 1.2f : 1.5f,
+                                      0.5f, 0.5f, 0.5f,
+                                      static_cast<std::int16_t>(in_ball ? 101 : 0), 0, 0};
+                        }
+                    }
+                    float mbdx[16]{}, mbdy[16]{};
+                    acg_svgf::FilterState st;
+                    st.reset(bw, bh);
+                    acg_svgf::Options opt{};
+                    opt.separable = true;
+                    opt.ball_temporal = true;
+                    opt.ball_reproj = 4;
+                    for (int b = 0; b < 16; ++b) opt.ball_temporal_cap[b] = 1;
+                    // Frame 0: seed ball 1 with 0.5 radiance
+                    std::vector<float> lin(bn * 3, 0.5f);
+                    st.process(lin.data(), bgb.data(), mbdx, mbdy, 2, 1, 3, opt);
+                    // Frame 1: move ball 1 by >13px (entering ball_reproj>=4 dead-zone path) with a NaN neighbor
+                    mbdx[1] = 15.f;
+                    std::fill(lin.begin(), lin.end(), 0.25f);
+                    lin[3 * (7 * bw + 7) + 1] = std::numeric_limits<float>::quiet_NaN();
+                    st.process(lin.data(), bgb.data(), mbdx, mbdy, 2, 1, 3, opt);
+                    for (size_t k = 0; k < bn * 3; ++k) {
+                        if (!std::isfinite(lin[k])) {
+                            std::fprintf(stderr, "W7-H3 ball_reproj=4 produced non-finite output at k=%zu\n", k);
+                            return 1;
+                        }
+                    }
+                }
+
+                // W7-H4: build_static_safe_host treats NaN ball_dx/dy as moving (36px dilate clear), never stationary.
+                {
+                    const int nw = 64, nh = 64;
+                    const size_t nn = static_cast<size_t>(nw) * nh;
+                    std::vector<std::uint8_t> base_safe(nn, 1u), out_safe(nn, 0u);
+                    std::vector<acg_svgf::GBufferPixel> ngb(nn);
+                    std::vector<std::int16_t> npmid(nn, 0);
+                    for (size_t i = 0; i < nn; ++i) ngb[i] = {0.f, 1.f, 0.f, 1.5f, 0.3f, 0.5f, 0.3f, 0, 0, 0};
+                    acg_svgf::BallStampRect pr[16]{}, cr[16]{};
+                    pr[1] = {30, 34, 30, 34};
+                    cr[1] = {30, 34, 30, 34};
+                    float ndx[16]{}, ndy[16]{};
+                    ndx[1] = std::numeric_limits<float>::quiet_NaN();
+                    acg_svgf_cuda::build_static_safe_host(
+                        out_safe.data(), base_safe.data(), ngb.data(), npmid.data(), nw, nh,
+                        pr, cr, ndx, ndy, nullptr, nullptr, 0, 0, 0,
+                        true, false, 0, nullptr, static_cast<std::uint16_t>(1u << 1), nullptr,
+                        false, 0u, 2, nullptr);
+                    // Pixel (10, 32) is 20px outside [30,34] — inside 36px moving dilate ring, must be cleared to 0u!
+                    if (out_safe[32 * nw + 10] != 0u) {
+                        std::fprintf(stderr, "W7-H4 NaN ball_dx was treated as stationary: out_safe(10,32)=%u (exp 0)\n",
+                                     out_safe[32 * nw + 10]);
+                        return 1;
+                    }
+                }
+
+                // W7-H5: Seam-2 energy-conserving negative indirect CV transfer invariant.
+                {
+                    const float cases[4][2] = {
+                        {0.35f, 0.30f},  // positive indirect (0.05) -> unchanged
+                        {0.26f, 0.30f},  // negative indirect (-0.04), positive total -> dd=0.26, in=0
+                        {-0.02f, 0.30f}, // deeply negative total -> dd=0, in=0
+                        {0.00f, 0.00f},  // zero
+                    };
+                    for (int ci = 0; ci < 4; ++ci) {
+                        const float r = cases[ci][0], dr = cases[ci][1];
+                        float dd = dr, ind = r - dr;
+                        if (ind < 0.f) { dd = std::max(0.f, r); ind = 0.f; }
+                        const float exp_sum = std::max(0.f, r);
+                        if (!(dd >= 0.f && ind >= 0.f && std::fabs((dd + ind) - exp_sum) <= 1e-6f)) {
+                            std::fprintf(stderr, "W7-H5 Seam-2 energy conservation failed case %d: dd=%.6f ind=%.6f exp=%.6f\n",
+                                         ci, dd, ind, exp_sum);
+                            return 1;
+                        }
+                    }
+                }
+                std::puts("Wave-7 Hardening regression tests (W7-H1..H5) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");

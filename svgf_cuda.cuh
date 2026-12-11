@@ -794,7 +794,9 @@ inline void build_static_safe_host(
             const bool pv = (pr.x0 <= pr.x1 && pr.y0 <= pr.y1);
             const bool cv = (cr.x0 <= cr.x1 && cr.y0 <= cr.y1);
             if (!pv && !cv) continue;
-            if (!(fabsf(ball_dx[b]) + fabsf(ball_dy[b]) > 0.05f)) continue;
+            const bool mv = !(gpu_isfinite(ball_dx[b]) && gpu_isfinite(ball_dy[b])) ||
+                            (fabsf(ball_dx[b]) + fabsf(ball_dy[b]) > 0.05f);
+            if (!mv) continue;
             const int ux0 = (pv && cv) ? (pr.x0 < cr.x0 ? pr.x0 : cr.x0) : (pv ? pr.x0 : cr.x0);
             const int ux1 = (pv && cv) ? (pr.x1 > cr.x1 ? pr.x1 : cr.x1) : (pv ? pr.x1 : cr.x1);
             const int uy0 = (pv && cv) ? (pr.y0 < cr.y0 ? pr.y0 : cr.y0) : (pv ? pr.y0 : cr.y0);
@@ -857,7 +859,9 @@ inline void build_static_safe_host(
             const bool pv = (pr.x0 <= pr.x1 && pr.y0 <= pr.y1);
             const bool cv = (cr.x0 <= cr.x1 && cr.y0 <= cr.y1);
             if (!pv && !cv) continue;
-            if (fabsf(ball_dx[b]) + fabsf(ball_dy[b]) > 0.05f) continue;
+            const bool mv = !(gpu_isfinite(ball_dx[b]) && gpu_isfinite(ball_dy[b])) ||
+                            (fabsf(ball_dx[b]) + fabsf(ball_dy[b]) > 0.05f);
+            if (mv) continue;
             if (pv) scrub_rect(pr);
             if (cv) scrub_rect(cr);
         }

@@ -355,6 +355,7 @@ struct Options {
     int ball_reproj = 0;     // 0=legacy stationary-only, 1=+motion-compensated opaque ball reprojection, 2=+slow glass ball reprojection, 3=+anti-bias neighbor-motion cap, glossy reflection clamp, rolling-lag cap & parallax-safe glass, 4=+medium-fast opaque (<=20px) dead-zone confidence rejection, reduced slow-glass lag & read-only moving-glass 3x3 micro-filter
     const float* direct_rgb = nullptr; // optional Felt depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on mesh_id==0
     int direct_split_mode = 0;         // 0=off, 1=L0-filtered indirect GI on Felt (keeps L1 skip), 2=full L0+L1 indirect GI on Felt
+    bool disocclude_has_wake = true;   // false when opts.disocclude carries geometry-only flags (e.g. ACG_RT_DISOCCLUDE=1) without shadow-wake bits
 };
 
 // Compute per-glass-ball temporal accumulation caps for slots 6 (clear) and 9 (amber).
@@ -502,10 +503,11 @@ inline void compute_rt_ball_spp_table(
     std::uint16_t out_spp[16], const float ball_dx[16], const float ball_dy[16],
     const int ball_cap[16], bool has_prev, int mode, int base_spp,
     int rt_ball_spp, int rt_static_ball_spp, int rt_glass_spp,
-    bool ball_temporal, int ball_reproj) {
+    bool ball_temporal, int ball_reproj,
+    std::uint16_t glass_ball_mask = static_cast<std::uint16_t>((1u << 6) | (1u << 9))) {
     const int b_base = std::max(1, base_spp);
-    const int max_opq = (rt_ball_spp > 0) ? std::min(64, std::max(rt_ball_spp, 32)) : 0;
-    const int max_gl = (rt_glass_spp > 0) ? std::min(256, std::max(rt_glass_spp, 32)) : 0;
+    const int max_opq = (rt_ball_spp > 0) ? std::min(65535, std::max(rt_ball_spp, 64)) : 0;
+    const int max_gl = (rt_glass_spp > 0) ? std::min(65535, std::max(rt_glass_spp, 256)) : 0;
     int sta_s = rt_ball_spp;
     if (rt_ball_spp > 0 && ball_temporal) {
         const int raw_sta = (rt_static_ball_spp > 0) ? rt_static_ball_spp : std::max(b_base, rt_ball_spp / 2);
@@ -513,7 +515,7 @@ inline void compute_rt_ball_spp_table(
         sta_s = std::max(lo_s, std::min(raw_sta, rt_ball_spp));
     }
     for (int b = 0; b < 16; ++b) {
-        const bool is_g = (b == 6 || b == 9);
+        const bool is_g = (((glass_ball_mask >> b) & 1u) != 0u);
         if (is_g) {
             if (rt_glass_spp <= 0) {
                 out_spp[b] = 0u;
@@ -530,7 +532,7 @@ inline void compute_rt_ball_spp_table(
                     s_val = std::min(max_gl, (rt_glass_spp * 3 + 1) / 2);
                 }
             }
-            out_spp[b] = static_cast<std::uint16_t>(std::max(0, std::min(s_val, 256)));
+            out_spp[b] = static_cast<std::uint16_t>(std::max(0, std::min(s_val, max_gl)));
         } else {
             if (rt_ball_spp <= 0) {
                 out_spp[b] = 0u;
@@ -553,7 +555,7 @@ inline void compute_rt_ball_spp_table(
                     else if (spd > 0.015f && spd <= 10.f && ball_temporal && ball_reproj >= 1) s_val = sta_s;
                 }
             }
-            out_spp[b] = static_cast<std::uint16_t>(std::max(0, std::min(s_val, 64)));
+            out_spp[b] = static_cast<std::uint16_t>(std::max(0, std::min(s_val, max_opq)));
         }
     }
 }
@@ -1087,6 +1089,7 @@ private:
         stats.step_base = (opts.step_base == 3) ? 3 : 2;
         const std::uint8_t* const static_safe = opts.static_safe;
         const std::uint8_t* const disocclude = opts.disocclude;
+        const bool dsplit_wake_ok = (disocclude != nullptr && opts.disocclude_has_wake);
         const float* const direct_rgb = opts.direct_rgb;
         const int direct_split_mode = direct_rgb
             ? ((opts.direct_split_mode >= 2) ? 2 : 1)
@@ -2086,20 +2089,22 @@ private:
                     const float dev_m = std::max(std::fabs(raw_htr - mr),
                                                  std::max(std::fabs(raw_htg - mg), std::fabs(raw_htb - mb)));
                     const float d_comb = 0.5f * (dev_c + dev_m);
-                    if (is_glass_ball_px) {
+                    const bool d_ok = std::isfinite(raw_htr) && std::isfinite(raw_htg) && std::isfinite(raw_htb) &&
+                                      std::isfinite(mr) && std::isfinite(mg) && std::isfinite(mb) &&
+                                      std::isfinite(ctr) && std::isfinite(ctg) && std::isfinite(ctb) &&
+                                      std::isfinite(d_comb);
+                    if (!d_ok) {
+                        alpha = 1.f;
+                    } else if (is_glass_ball_px) {
                         alpha = std::max(alpha, 0.65f);
-                        if (std::isfinite(d_comb)) {
-                            const float ex = std::max(0.f, d_comb - 0.03f);
-                            const float conf = fast_exp_neg((ex * ex) / (2.f * 0.05f * 0.05f));
-                            alpha = 1.f - (1.f - alpha) * conf;
-                        }
+                        const float ex = std::max(0.f, d_comb - 0.03f);
+                        const float conf = fast_exp_neg((ex * ex) / (2.f * 0.05f * 0.05f));
+                        alpha = 1.f - (1.f - alpha) * conf;
                     } else {
                         alpha = std::max(alpha, 0.55f);
-                        if (std::isfinite(d_comb)) {
-                            const float ex = std::max(0.f, d_comb - 0.025f);
-                            const float conf = fast_exp_neg((ex * ex) / (2.f * 0.04f * 0.04f));
-                            alpha = 1.f - (1.f - alpha) * conf;
-                        }
+                        const float ex = std::max(0.f, d_comb - 0.025f);
+                        const float conf = fast_exp_neg((ex * ex) / (2.f * 0.04f * 0.04f));
+                        alpha = 1.f - (1.f - alpha) * conf;
                     }
                     new_n = 1.f / std::max(0.05f, alpha);
                 }
@@ -2581,8 +2586,8 @@ private:
                                                 const float32x4_t dgv = vbslq_f32(vcltq_f32(vabsq_f32(drgb.val[1]), inf_v), vmaxnmq_f32(zero_v, drgb.val[1]), zero_v);
                                                 const float32x4_t dbv = vbslq_f32(vcltq_f32(vabsq_f32(drgb.val[2]), inf_v), vmaxnmq_f32(zero_v, drgb.val[2]), zero_v);
                                                 const float32x4x4_t pd = vld4q_f32(&dhist_all[i].r);
-                                                const float dcap = disocclude ? s_hist_cap : 8.f;
-                                                const float da_flr = disocclude ? s_alpha_min : 0.20f;
+                                                const float dcap = dsplit_wake_ok ? s_hist_cap : 8.f;
+                                                const float da_flr = dsplit_wake_ok ? s_alpha_min : 0.20f;
                                                 const float32x4_t dnew_len = vminnmq_f32(vaddq_f32(pd.val[3], one_v), vdupq_n_f32(dcap));
                                                 const float32x4_t da = vmaxnmq_f32(vdupq_n_f32(da_flr), vdivq_f32(one_v, dnew_len));
                                                 const float32x4_t dinv_a = vsubq_f32(one_v, da);
@@ -3163,7 +3168,7 @@ private:
                                     const bool d_reset = !valid_hist || ((dflg & (kDisWakeMask | kDisGeoUncover)) != 0u);
                                     if (d_reset || !(dh.len > 0.f)) {
                                         dh = {dr, dg, db, 1.f};
-                                    } else if ((static_safe && static_safe[i] != 0u) || disocclude != nullptr) {
+                                    } else if ((static_safe && static_safe[i] != 0u) || dsplit_wake_ok) {
                                         const float dlen = std::min(dh.len + 1.f, s_hist_cap);
                                         const float da = std::max(s_alpha_min, 1.f / dlen);
                                         dh.r = (1.f - da) * dh.r + da * dr;
