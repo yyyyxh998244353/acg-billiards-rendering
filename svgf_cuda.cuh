@@ -415,14 +415,14 @@ ACG_HD inline void gpu_rt_adaptive_budget(
         px_sobol = !random_light;
         px_pc = PathControl{3, 0, 0, base_pc.glass_split, base_pc.area_stratify, 0,
                             base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify,
-                            base_pc.bounce_stbn};
+                            base_pc.bounce_stbn, base_pc.rr_mode};
     } else if (rt_ball_spp > 0 && ((mid >= 100 && !gb.is_glass) || is_ball_halo)) {
         if (rt_ball_spp > px_spp) px_spp = rt_ball_spp;
         px_sobol = !random_light;
         const int rr = (base_pc.rr_start > 1) ? static_cast<int>(base_pc.rr_start) : 1;
         px_pc = PathControl{rr, 0, 0, base_pc.glass_split, base_pc.area_stratify, 0,
                             base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify,
-                            base_pc.bounce_stbn};
+                            base_pc.bounce_stbn, base_pc.rr_mode};
     }
     out_spp = px_spp;
     out_sobol = px_sobol;

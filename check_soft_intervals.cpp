@@ -10478,6 +10478,399 @@ int main() {
                         }
                     }
                 }
+                // (W5-B) Unbiased Depth-0/1 Ball & Sqrt Russian Roulette (ACG_RR_MODE=1,2,3)
+                //        + Motion-Compensated Ball/Glass Reprojection (ACG_SVGF_BALL_REPROJ=1,2).
+                {
+                    // (B0) PathControl compactness & gpu_rt_adaptive_budget rr_mode preservation.
+                    static_assert(sizeof(acg_scene_detail::PathControl) <= 8, "PathControl must stay <= 8 bytes");
+                    for (int rrm = 0; rrm <= 3; ++rrm) {
+                        const acg_scene_detail::PathControl bpc{0, 1, 2, 2, 1, 0, 2, 2, 1, 0, rrm};
+                        int spp_o = 0;
+                        bool sob_o = false;
+                        acg_scene_detail::PathControl pc_o{};
+                        acg_svgf::GBufferPixel gb_op{};
+                        gb_op.mesh_id = 104; gb_op.is_glass = 0u;
+                        acg_svgf_cuda::gpu_rt_adaptive_budget(gb_op, false, false, 2, 2, 8, 8, false, false, bpc, spp_o, sob_o, pc_o);
+                        if (pc_o.rr_mode != static_cast<uint8_t>(rrm) || pc_o.rr_start != 1) {
+                            std::fprintf(stderr, "W5-B gpu_rt_adaptive_budget opaque ball rr_mode=%d failed\n", rrm);
+                            return 1;
+                        }
+                        acg_svgf::GBufferPixel gb_gl{};
+                        gb_gl.mesh_id = 106; gb_gl.is_glass = 1u;
+                        acg_svgf_cuda::gpu_rt_adaptive_budget(gb_gl, false, false, 2, 2, 8, 8, false, false, bpc, spp_o, sob_o, pc_o);
+                        if (pc_o.rr_mode != static_cast<uint8_t>(rrm) || pc_o.rr_start != 3) {
+                            std::fprintf(stderr, "W5-B gpu_rt_adaptive_budget glass ball rr_mode=%d failed\n", rrm);
+                            return 1;
+                        }
+                    }
+
+                    // (B1) 16,384-sample MC unbiasedness (<= 4.5 sigma) for ACG_RR_MODE=1,2,3 across
+                    //      opaque ball, glass ball (glass_split=0 and 2), felt, and timber under rr_start=0 and 1.
+                    {
+                        constexpr int N_rr = 16384;
+                        Balls b_rr{};
+                        place_balls(b_rr, 0.f, nullptr);
+                        const float fp_rr = camera_pixel_width(1280, 720);
+                        // Choose probes hitting: (0) dark leather opaque ball 7, (1) glass ball 6,
+                        // (2) dark diffuse felt center, (3) timber top rail.
+                        const struct { Ray ray; const char* name; bool is_glass; } rr_probes[] = {
+                            {camera_guide({b_rr.c[7].x, 0.f, camera_screen_z(b_rr.c[7])}, 2), "BallOpaque7", false},
+                            {camera_guide({b_rr.c[6].x + 0.004f, 0.f, camera_screen_z(b_rr.c[6])}, 2), "BallGlass6", true},
+                            {camera_guide({0.0f, 0.f, camera_screen_z({0.0f, 0.f, 0.0f})}, 2), "FeltCenter", false},
+                            {camera_guide({-0.35f, 0.f, camera_screen_z({-0.35f, rail_top, -0.75f})}, 2), "TimberTop", false},
+                        };
+                        const struct { int rr_start; int rr_mode; int gs; int smode; const char* tag; } rr_cfgs[] = {
+                            {0, 1, 0, 0, "rs0_m1_R2"},
+                            {0, 2, 0, 1, "rs0_m2_STBN"},
+                            {0, 3, 0, 1, "rs0_m3_STBN"},
+                            {1, 1, 0, 2, "rs1_m1_Sobol"},
+                            {1, 2, 0, 3, "rs1_m2_Rand"},
+                            {1, 3, 0, 1, "rs1_m3_STBN"},
+#ifndef ACG_NO_REFRACTION
+                            {0, 1, 2, 2, "rs0_m1_gs2"},
+                            {1, 3, 2, 2, "rs1_m3_gs2"},
+#endif
+                        };
+                        for (int pi = 0; pi < 4; ++pi) {
+                            const int n_cfgs = rr_probes[pi].is_glass ? int(sizeof(rr_cfgs) / sizeof(rr_cfgs[0])) : 6;
+                            for (int ci = 0; ci < n_cfgs; ++ci) {
+                                const auto& cf = rr_cfgs[ci];
+                                const PathControl pc_ref{3, 0, 0, cf.gs, 0, 0, 0, 0, 0, 0, 0};
+                                const PathControl pc_tst{cf.rr_start, 0, 0, cf.gs, 0, 0, 0, 0, 0, 0, cf.rr_mode};
+                                double s0[3]{}, q0[3]{}, s1[3]{}, q1[3]{};
+                                for (int k = 0; k < N_rr; ++k) {
+                                    Rng r0{hash32(0x41a2b3c5u ^ uint32_t(k * 19 + pi * 1009 + ci * 131))};
+                                    Rng r1{hash32(0x7e6d5c4bu ^ uint32_t(k * 23 + pi * 1013 + ci * 137))};
+                                    FirstSample fs{};
+                                    if (cf.smode == 0) fs = {uint32_t(k & 7), hash32(0x13579bdfu ^ uint32_t(k >> 3)), false, 0};
+                                    else if (cf.smode == 1) fs = {uint32_t(k & 3), 0x2468ace1u, false, 1, uint16_t(80 + (k & 31)), uint16_t(40 + ((k >> 5) & 31)), uint16_t(k >> 2)};
+                                    else if (cf.smode == 2) fs = {uint32_t(k & 7), hash32(0x55aa55aau ^ uint32_t(k >> 3)), true, 0};
+                                    else fs = {~0u, 0u, false, 0};
+                                    const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(rr_probes[pi].ray, b_rr, 2, 0.f, r0, false, -1.f, {}, fp_rr, fs, {AnalyticMode::Off}, {}, pc_ref);
+                                    const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(rr_probes[pi].ray, b_rr, 2, 0.f, r1, false, -1.f, {}, fp_rr, fs, {AnalyticMode::Off}, {}, pc_tst);
+                                    if (!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                                        c1.x < 0.f || c1.y < 0.f || c1.z < 0.f) {
+                                        std::fprintf(stderr, "W5-B RR non-finite/negative on %s %s\n", rr_probes[pi].name, cf.tag);
+                                        return 1;
+                                    }
+                                    const float a0[3] = {c0.x, c0.y, c0.z}, a1[3] = {c1.x, c1.y, c1.z};
+                                    for (int ch = 0; ch < 3; ++ch) {
+                                        s0[ch] += a0[ch]; q0[ch] += double(a0[ch]) * a0[ch];
+                                        s1[ch] += a1[ch]; q1[ch] += double(a1[ch]) * a1[ch];
+                                    }
+                                }
+                                for (int ch = 0; ch < 3; ++ch) {
+                                    const double m0 = s0[ch] / N_rr, m1 = s1[ch] / N_rr;
+                                    const double v0 = std::max(0.0, q0[ch] / N_rr - m0 * m0);
+                                    const double v1 = std::max(0.0, q1[ch] / N_rr - m1 * m1);
+                                    const double se = std::sqrt((v0 + v1) / N_rr) + 1.e-6;
+                                    if (std::fabs(m1 - m0) > 4.5 * se) {
+                                        std::fprintf(stderr,
+                                            "W5-B RR unbiasedness failed on %s %s ch=%d: ref=%.6f tst=%.6f (diff=%.6f > 4.5se=%.6f)\n",
+                                            rr_probes[pi].name, cf.tag, ch, m0, m1, std::fabs(m1 - m0), 4.5 * se);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Variance reduction sanity check on opaque ball 3 (metallic steel) at rr_start=1:
+                        // rr_mode=1 (skip depth-1 RR on primary_ball) must strictly cut variance vs rr_mode=0!
+                        {
+                            const Ray r_b3 = camera_guide({b_rr.c[3].x, 0.f, camera_screen_z(b_rr.c[3])}, 2);
+                            const PathControl pc_leg{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                            const PathControl pc_m1{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+                            double s0 = 0.0, q0 = 0.0, s1 = 0.0, q1 = 0.0;
+                            constexpr int N_var = 8192;
+                            for (int k = 0; k < N_var; ++k) {
+                                Rng r0{hash32(0x91827364u ^ uint32_t(k * 31))};
+                                Rng r1{hash32(0x19283746u ^ uint32_t(k * 37))};
+                                const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(r_b3, b_rr, 2, 0.f, r0, false, -1.f, {}, fp_rr, {~0u, 0u}, {AnalyticMode::Off}, {}, pc_leg);
+                                const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(r_b3, b_rr, 2, 0.f, r1, false, -1.f, {}, fp_rr, {~0u, 0u}, {AnalyticMode::Off}, {}, pc_m1);
+                                const double l0 = 0.2126 * c0.x + 0.7152 * c0.y + 0.0722 * c0.z;
+                                const double l1 = 0.2126 * c1.x + 0.7152 * c1.y + 0.0722 * c1.z;
+                                s0 += l0; q0 += l0 * l0;
+                                s1 += l1; q1 += l1 * l1;
+                            }
+                            const double v0 = std::max(0.0, q0 / N_var - (s0 / N_var) * (s0 / N_var));
+                            const double v1 = std::max(0.0, q1 / N_var - (s1 / N_var) * (s1 / N_var));
+                            if (!(v1 < v0)) {
+                                std::fprintf(stderr, "W5-B RR variance check failed on Ball3: v_m1=%.6f >= v_m0=%.6f\n", v1, v0);
+                                return 1;
+                            }
+                        }
+                    }
+
+                    // (B2) ACG_SVGF_BALL_REPROJ=1,2: stationary cap=16, moving opaque & glass reprojection,
+                    //      anti-ghosting clamp, HDR specular non-smearing, fast-ball cutoff, non-ball isolation,
+                    //      NaN/Inf motion defense, and exact 0-ULP in_place_hist parity (FP16 & FP32).
+                    {
+                        const int bw = 48, bh = 36;
+                        const size_t bn = static_cast<size_t>(bw) * bh;
+                        auto stamp_synth_ball = [&](std::vector<acg_svgf::GBufferPixel>& gb,
+                                                    float cx, float cy, float rad,
+                                                    std::int16_t mid, std::uint8_t is_glass,
+                                                    acg_svgf::BallStampRect& out_rc) {
+                            const int x0 = std::max(0, int(std::floor(cx - rad - 1.f)));
+                            const int x1 = std::min(bw - 1, int(std::ceil(cx + rad + 1.f)));
+                            const int y0 = std::max(0, int(std::floor(cy - rad - 1.f)));
+                            const int y1 = std::min(bh - 1, int(std::ceil(cy + rad + 1.f)));
+                            out_rc = {x0, x1, y0, y1};
+                            for (int y = y0; y <= y1; ++y) {
+                                for (int x = x0; x <= x1; ++x) {
+                                    const float dx = (float(x) + 0.5f - cx) / rad;
+                                    const float dy = (float(y) + 0.5f - cy) / rad;
+                                    const float r2 = dx * dx + dy * dy;
+                                    if (r2 >= 0.96f) continue;
+                                    const float ny = std::sqrt(std::max(0.04f, 1.f - r2));
+                                    gb[static_cast<size_t>(y) * bw + x] = {
+                                        dx, ny, dy, 2.0f - 0.03f * ny,
+                                        1.f, 1.f, 1.f, mid, 0u, is_glass
+                                    };
+                                }
+                            }
+                        };
+                        auto make_felt_gb = [&]() {
+                            std::vector<acg_svgf::GBufferPixel> gb(bn);
+                            for (size_t i = 0; i < bn; ++i)
+                                gb[i] = {0.f, 1.f, 0.f, 2.5f, 0.25f, 0.50f, 0.30f, 0, 1u, 0u};
+                            return gb;
+                        };
+
+                        // (B2a) Stationary opaque ball reaches cap=16 under ball_reproj=1.
+                        {
+                            auto gb = make_felt_gb();
+                            acg_svgf::BallStampRect rc{};
+                            stamp_synth_ball(gb, 24.f, 18.f, 6.f, 104, 0u, rc);
+                            acg_svgf::FilterState st;
+                            st.reset(bw, bh);
+                            const float z16_b[16]{};
+                            for (int f = 0; f < 20; ++f) {
+                                std::vector<float> lin(bn * 3, 0.30f);
+                                acg_svgf::Options op{};
+                                op.separable = true; op.step_base = 3;
+                                op.ball_temporal = true;
+                                for (int s = 0; s < 16; ++s) op.ball_temporal_cap[s] = 16;
+                                op.ball_reproj = 1;
+                                st.process(lin.data(), gb.data(), z16_b, z16_b, 2, 2, 3, op);
+                            }
+                            const size_t ci = static_cast<size_t>(18) * bw + 24;
+                            const float hlen = st.prev_history()[ci].history_len;
+                            if (hlen != -16.f) {
+                                std::fprintf(stderr, "W5-B stationary ball cap=16 failed: got %.2f\n", hlen);
+                                return 1;
+                            }
+                        }
+
+                        // (B2b) Moving opaque ball (mid=104) + moving slow glass (mid=106) + fast glass (mid=109):
+                        //       verify variance drop, anti-ghosting clamp, HDR specular non-smearing,
+                        //       fast cutoff, non-ball isolation, NaN/Inf defense, and in_place_hist 0-ULP parity!
+                        for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                            acg_svgf::FilterState st_rep0, st_rep1, st_rep2_full, st_rep2_inc;
+                            st_rep0.reset(bw, bh);
+                            st_rep1.reset(bw, bh);
+                            st_rep2_full.reset(bw, bh);
+                            st_rep2_inc.reset(bw, bh);
+                            acg_svgf::BallStampRect prev_rc[3]{};
+                            bool have_prev_rc = false;
+                            double se0_op = 0.0, se2_op = 0.0, se0_gl = 0.0, se2_gl = 0.0;
+                            int cnt_op = 0, cnt_gl = 0;
+                            for (int f = 0; f < 10; ++f) {
+                                // Ball 4 (opaque) moves slowly (1.25, -0.55) px/f for f=0..7, jumps color on f=8, moves fast (-14 px) on f=9.
+                                // Ball 6 (clear glass) moves slowly (0.80, 0.25) px/f.
+                                // Ball 9 (amber glass) moves fast (14.0, 0.0) px/f -> must NOT accumulate!
+                                const float op_x = (f < 9) ? (10.f + 1.25f * float(f)) : (10.f + 1.25f * 8.f - 14.f);
+                                const float op_y = (f < 9) ? (22.f - 0.55f * float(f)) : (22.f - 0.55f * 8.f);
+                                const float gl6_x = 30.f + 0.80f * float(f);
+                                const float gl6_y = 12.f + 0.25f * float(f);
+                                const float gl9_x = (f & 1) ? 38.f : 24.f; // 14 px jump every frame!
+                                const float gl9_y = 28.f;
+                                float bdx[16]{}, bdy[16]{};
+                                if (f > 0) {
+                                    bdx[4] = (f < 9) ? 1.25f : -14.f;
+                                    bdy[4] = (f < 9) ? -0.55f : 0.f;
+                                    bdx[6] = 0.80f; bdy[6] = 0.25f;
+                                    bdx[9] = (f & 1) ? 14.f : -14.f; bdy[9] = 0.f;
+                                }
+                                auto gb = make_felt_gb();
+                                acg_svgf::BallStampRect cur_rc[3]{};
+                                stamp_synth_ball(gb, op_x, op_y, 5.5f, 104, 0u, cur_rc[0]);
+                                stamp_synth_ball(gb, gl6_x, gl6_y, 5.0f, 106, 1u, cur_rc[1]);
+                                stamp_synth_ball(gb, gl9_x, gl9_y, 4.5f, 109, 1u, cur_rc[2]);
+                                // Mark a glass halo pixel on felt adjacent to glass ball 6
+                                const int hx = std::min(bw - 1, cur_rc[1].x1 + 1);
+                                const int hy = int(gl6_y);
+                                if (gb[static_cast<size_t>(hy) * bw + hx].mesh_id == 0)
+                                    gb[static_cast<size_t>(hy) * bw + hx].is_glass = 1u;
+
+                                const float gt_op = (f == 8) ? 1.80f : 0.35f;
+                                const float gt_gl6 = 0.50f;
+                                std::vector<float> lin_base(bn * 3, 0.20f);
+                                for (size_t i = 0; i < bn; ++i) {
+                                    const uint32_t h = hash32(uint32_t(i * 17u + f * 997u + 12345u));
+                                    const float noise = (float(h & 0xFFFFu) / 32767.5f - 1.f) * 0.14f;
+                                    if (gb[i].mesh_id == 104) {
+                                        // On f=7, inject a 1-px HDR specular peak at center of Ball 4 to verify Karis non-smearing!
+                                        const int px_i = int(i % bw), py_i = int(i / bw);
+                                        const bool is_spec = (f == 6 && px_i == int(std::round(op_x)) && py_i == int(std::round(op_y)));
+                                        const float v = is_spec ? 60.f : std::max(0.02f, gt_op + ((f == 8) ? 0.f : noise));
+                                        lin_base[3 * i + 0] = v; lin_base[3 * i + 1] = v; lin_base[3 * i + 2] = v;
+                                    } else if (gb[i].mesh_id == 106) {
+                                        const float v = std::max(0.02f, gt_gl6 + noise);
+                                        lin_base[3 * i + 0] = v; lin_base[3 * i + 1] = v; lin_base[3 * i + 2] = v;
+                                    } else if (gb[i].mesh_id == 109) {
+                                        const float v = (f & 1) ? 0.85f : 0.15f;
+                                        lin_base[3 * i + 0] = v; lin_base[3 * i + 1] = v; lin_base[3 * i + 2] = v;
+                                    }
+                                }
+
+                                acg_svgf::BallStampRect dirty[6]{};
+                                int dcnt = 0;
+                                if (have_prev_rc) {
+                                    for (int k = 0; k < 3; ++k) dirty[dcnt++] = prev_rc[k];
+                                    for (int k = 0; k < 3; ++k) dirty[dcnt++] = cur_rc[k];
+                                }
+
+                                auto make_opts = [&](int reproj, bool with_dirty) {
+                                    acg_svgf::Options op{};
+                                    op.use_fp16 = (use_fp16 != 0);
+                                    op.separable = true;
+                                    op.step_base = 3;
+                                    op.glass_temporal = true;
+                                    op.glass_temporal_cap[0] = 1; op.glass_temporal_cap[1] = 1;
+                                    op.ball_temporal = true;
+                                    for (int s = 0; s < 16; ++s) op.ball_temporal_cap[s] = 1;
+                                    op.ball_reproj = reproj;
+                                    if (with_dirty && dcnt > 0) {
+                                        op.gbuf_dirty_rects = dirty;
+                                        op.gbuf_dirty_count = dcnt;
+                                    }
+                                    return op;
+                                };
+                                std::vector<float> l0 = lin_base, l1 = lin_base, l2f = lin_base, l2i = lin_base;
+                                st_rep0.process(l0.data(), gb.data(), bdx, bdy, 2, 2, 3, make_opts(0, false));
+                                st_rep1.process(l1.data(), gb.data(), bdx, bdy, 2, 2, 3, make_opts(1, false));
+                                const auto st2f = st_rep2_full.process(l2f.data(), gb.data(), bdx, bdy, 2, 2, 3, make_opts(2, false));
+                                const auto st2i = st_rep2_inc.process(l2i.data(), gb.data(), bdx, bdy, 2, 2, 3, make_opts(2, true));
+
+                                // Exact 0-ULP parity between in_place_hist=true (dirty rects) and full refresh!
+                                if (std::memcmp(l2f.data(), l2i.data(), bn * 3 * sizeof(float)) != 0) {
+                                    std::fprintf(stderr, "W5-B in_place_hist parity failed (output) fp16=%d f=%d\n", use_fp16, f);
+                                    return 1;
+                                }
+                                if (std::memcmp(st_rep2_full.prev_history(), st_rep2_inc.prev_history(),
+                                                bn * sizeof(acg_svgf::HistoryPixel)) != 0) {
+                                    std::fprintf(stderr, "W5-B in_place_hist parity failed (history) fp16=%d f=%d\n", use_fp16, f);
+                                    return 1;
+                                }
+                                (void)st2i;
+
+                                // Check slow glass isolation under ball_reproj=1 vs accumulation under ball_reproj=2 (f=5).
+                                const size_t c6 = static_cast<size_t>(int(std::round(gl6_y))) * bw + int(std::round(gl6_x));
+                                const size_t c9 = static_cast<size_t>(int(std::round(gl9_y))) * bw + int(std::round(gl9_x));
+                                const size_t c4 = static_cast<size_t>(int(std::round(op_y))) * bw + int(std::round(op_x));
+                                if (f == 5) {
+                                    if (st_rep1.prev_history()[c6].history_len != -1.f) {
+                                        std::fprintf(stderr, "W5-B ball_reproj=1 must not reproject moving glass\n");
+                                        return 1;
+                                    }
+                                    if (!(st_rep2_full.prev_history()[c6].history_len < -1.5f)) {
+                                        std::fprintf(stderr, "W5-B ball_reproj=2 failed to accumulate slow glass: %.2f\n",
+                                                     st_rep2_full.prev_history()[c6].history_len);
+                                        return 1;
+                                    }
+                                    if (st_rep2_full.prev_history()[c9].history_len != -1.f) {
+                                        std::fprintf(stderr, "W5-B fast glass (14 px) must reset to -1: %.2f\n",
+                                                     st_rep2_full.prev_history()[c9].history_len);
+                                        return 1;
+                                    }
+                                    if (!(st_rep2_full.prev_history()[c4].history_len < -2.f)) {
+                                        std::fprintf(stderr, "W5-B moving opaque ball failed to accumulate: %.2f\n",
+                                                     st_rep2_full.prev_history()[c4].history_len);
+                                        return 1;
+                                    }
+                                }
+                                // Collect RMSE on noisy steady frames f=3..5
+                                if (f >= 3 && f <= 5) {
+                                    for (size_t i = 0; i < bn; ++i) {
+                                        if (gb[i].mesh_id == 104) {
+                                            se0_op += double(l0[3 * i] - gt_op) * (l0[3 * i] - gt_op);
+                                            se2_op += double(l2f[3 * i] - gt_op) * (l2f[3 * i] - gt_op);
+                                            ++cnt_op;
+                                        } else if (gb[i].mesh_id == 106) {
+                                            se0_gl += double(l0[3 * i] - gt_gl6) * (l0[3 * i] - gt_gl6);
+                                            se2_gl += double(l2f[3 * i] - gt_gl6) * (l2f[3 * i] - gt_gl6);
+                                            ++cnt_gl;
+                                        }
+                                    }
+                                }
+                                // Check Karis HDR specular non-smearing on f=7 (after f=6 injected 60.0 peak at center)
+                                if (f == 7) {
+                                    const size_t nb = static_cast<size_t>(int(std::round(op_y))) * bw + int(std::round(op_x)) + 1;
+                                    if (gb[nb].mesh_id == 104 && !(l2f[3 * nb] < 1.5f)) {
+                                        std::fprintf(stderr, "W5-B Karis HDR non-smearing failed: neighbor=%.3f\n", l2f[3 * nb]);
+                                        return 1;
+                                    }
+                                }
+                                // Check anti-ghosting clamp on f=8 (abrupt radiance jump 0.35 -> 1.80)
+                                if (f == 8) {
+                                    if (!(st2f.clamp_rate > 0.0) || std::fabs(l2f[3 * c4] - 1.80f) > 0.05f) {
+                                        std::fprintf(stderr, "W5-B anti-ghosting failed on f=8: val=%.4f clamp_rate=%.4f\n",
+                                                     l2f[3 * c4], st2f.clamp_rate);
+                                        return 1;
+                                    }
+                                }
+                                // Check fast opaque ball cutoff (15 px > 13 px) on f=9
+                                if (f == 9) {
+                                    if (st_rep2_full.prev_history()[c4].history_len != -1.f) {
+                                        std::fprintf(stderr, "W5-B fast opaque ball (15 px) must reset to -1: %.2f\n",
+                                                     st_rep2_full.prev_history()[c4].history_len);
+                                        return 1;
+                                    }
+                                    // Uncovered felt at Ball 4's f=8 center must NOT read Ball 4's negative history!
+                                    const size_t unc = static_cast<size_t>(int(std::round(22.f - 0.55f * 8.f))) * bw + int(std::round(10.f + 1.25f * 8.f));
+                                    if (gb[unc].mesh_id == 0 && st_rep2_full.prev_history()[unc].history_len != 1.f) {
+                                        std::fprintf(stderr, "W5-B uncovered felt leaked ball history: %.2f\n",
+                                                     st_rep2_full.prev_history()[unc].history_len);
+                                        return 1;
+                                    }
+                                }
+                                std::memcpy(prev_rc, cur_rc, sizeof(cur_rc));
+                                have_prev_rc = true;
+                            }
+                            if (!(se2_op < 0.70 * se0_op) || !(se2_gl < 0.80 * se0_gl)) {
+                                std::fprintf(stderr, "W5-B moving reproj RMSE drop insufficient (fp16=%d): op %.5f vs %.5f, gl %.5f vs %.5f\n",
+                                             use_fp16, std::sqrt(se2_op / cnt_op), std::sqrt(se0_op / cnt_op),
+                                             std::sqrt(se2_gl / cnt_gl), std::sqrt(se0_gl / cnt_gl));
+                                return 1;
+                            }
+                            // NaN / +Inf motion vector defense on moving balls
+                            {
+                                auto gb = make_felt_gb();
+                                acg_svgf::BallStampRect rc{};
+                                stamp_synth_ball(gb, 24.f, 18.f, 5.5f, 104, 0u, rc);
+                                float bad_dx[16]{}, bad_dy[16]{};
+                                bad_dx[4] = std::numeric_limits<float>::quiet_NaN();
+                                bad_dy[4] = std::numeric_limits<float>::infinity();
+                                std::vector<float> lin(bn * 3, 0.40f);
+                                acg_svgf::Options op{};
+                                op.use_fp16 = (use_fp16 != 0); op.separable = true; op.step_base = 3;
+                                op.ball_temporal = true; op.ball_reproj = 2;
+                                st_rep2_full.process(lin.data(), gb.data(), bad_dx, bad_dy, 2, 2, 3, op);
+                                for (size_t k = 0; k < bn * 3; ++k) {
+                                    if (!std::isfinite(lin[k])) {
+                                        std::fprintf(stderr, "W5-B NaN/Inf motion produced non-finite output\n");
+                                        return 1;
+                                    }
+                                }
+                                if (st_rep2_full.prev_history()[static_cast<size_t>(18) * bw + 24].history_len != -1.f) {
+                                    std::fprintf(stderr, "W5-B NaN/Inf motion must fallback to -1.f\n");
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
     }
     // --- Wave-5 Track W5-A: adaptive_levels=3 (variance-gated flat-top Timber L1 skip),
@@ -11213,6 +11606,7 @@ int main() {
         }
     }
     std::puts("Wave-5D Screen-aware Timber top area NEE (100k oracle, ACG_UNOCC_TIMBER=3) and Bounce-1 STBN (ACG_BOUNCE_STBN=1) passed.");
+    std::puts("Wave-5B unbiased ball/sqrt Russian roulette (rr_mode=1..3) and Karis moving ball/glass reprojection (ball_reproj=1..2) passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");

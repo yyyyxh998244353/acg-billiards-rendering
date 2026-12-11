@@ -804,7 +804,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     int rt_glass_spp=0,const std::uint8_t* static_safe_row=nullptr,
     const acg_svgf::HistoryPixel* prev_hist_row=nullptr,int frame_parity=0,
     const std::uint8_t* dis_row=nullptr,int dis_uncover_spp=0,int dis_wake_spp=0,
-    int rt_ball_spp=0,const std::uint8_t* ball_halo_row=nullptr) {
+    int rt_ball_spp=0,const std::uint8_t* ball_halo_row=nullptr,
+    int rt_static_ball_spp=0,std::uint16_t rt_static_ball_mask=0u) {
     using namespace acg_scene_detail;
     // Match build_svgf_static_gbuffer(): Felt -> 0, Lamp -> 31, other static Surface -> 1 + int(mat).
     constexpr std::int16_t svgf_mesh_felt = 0;
@@ -1039,11 +1040,15 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
                         if(rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
                         px_sobol=!random_light;
-                        px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn};
+                        px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode};
                     } else if(rt_ball_spp>0 && ((mid>=100 && !is_glass_px) || is_ball_halo)) {
-                        if(rt_ball_spp>px_spp) px_spp=rt_ball_spp;
+                        if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
+                            px_spp=rt_static_ball_spp;
+                        } else if(rt_ball_spp>px_spp) {
+                            px_spp=rt_ball_spp;
+                        }
                         px_sobol=!random_light;
-                        px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn};
+                        px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode};
                     }
                     samples_total+=static_cast<std::uint64_t>(px_spp);
                 }
@@ -1173,11 +1178,15 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
                     if(rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
                     px_sobol=!random_light;
-                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn};
+                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode};
                 } else if(rt_ball_spp>0 && ((mid>=100 && !gb.is_glass) || is_ball_halo)) {
-                    if(rt_ball_spp>px_spp) px_spp=rt_ball_spp;
+                    if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
+                        px_spp=rt_static_ball_spp;
+                    } else if(rt_ball_spp>px_spp) {
+                        px_spp=rt_ball_spp;
+                    }
                     px_sobol=!random_light;
-                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn};
+                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode};
                 }
                 samples_total+=static_cast<std::uint64_t>(px_spp);
             }
@@ -3298,6 +3307,7 @@ int main(int argc, char** argv) try {
     float svgf_static_alpha_min=0.05f;
     int svgf_glass_temporal=0;
     int svgf_ball_temporal=0;
+    int svgf_ball_reproj=0;
     int svgf_adaptive_levels=0;
     int svgf_spec_demod=0;
     int rt_adaptive=0;
@@ -3308,6 +3318,7 @@ int main(int argc, char** argv) try {
     int rt_glass_halo=0;
     int rt_ball_spp=0;
     int rt_ball_halo=0;
+    int rt_static_ball_spp=0;
     if(const char* sv=std::getenv("ACG_SVGF"))
         svgf_mode=integer(sv,0,2,"SVGF denoising mode");
     if(const char* sl=std::getenv("ACG_SVGF_LEVELS")) {
@@ -3363,6 +3374,11 @@ int main(int argc, char** argv) try {
         svgf_ball_temporal=integer(bt,0,1,"SVGF opaque ball temporal accumulation");
         if(svgf_ball_temporal && svgf_mode!=2)
             throw std::runtime_error("ACG_SVGF_BALL_TEMPORAL requires ACG_SVGF=2");
+    }
+    if(const char* br=std::getenv("ACG_SVGF_BALL_REPROJ")) {
+        svgf_ball_reproj=integer(br,0,2,"SVGF moving ball/glass temporal reprojection");
+        if(svgf_ball_reproj && (svgf_mode!=2 || (!svgf_ball_temporal && !svgf_glass_temporal)))
+            throw std::runtime_error("ACG_SVGF_BALL_REPROJ requires ACG_SVGF=2 and ACG_SVGF_BALL_TEMPORAL=1 or ACG_SVGF_GLASS_TEMPORAL=1");
     }
     if(const char* al=std::getenv("ACG_SVGF_ADAPTIVE_LEVELS")) {
         svgf_adaptive_levels=integer(al,0,3,"SVGF adaptive a-trous level bypass");
@@ -3439,6 +3455,14 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_RT_BALL_HALO requires ACG_RT_BALL_SPP > 0");
         rt_ball_halo=parsed;
     }
+    if(const char* rtsbs=std::getenv("ACG_RT_STATIC_BALL_SPP")) {
+        rt_static_ball_spp=integer(rtsbs,0,16,"real-time stationary opaque ball spp");
+#ifdef __CUDACC__
+        if(rt_static_ball_spp) throw std::runtime_error("ACG_RT_STATIC_BALL_SPP is currently CPU-only");
+#endif
+        if(rt_static_ball_spp && (!rt_adaptive || rt_ball_spp<=0 || !svgf_ball_temporal))
+            throw std::runtime_error("ACG_RT_STATIC_BALL_SPP requires ACG_RT_ADAPTIVE=1|2, ACG_RT_BALL_SPP > 0, and ACG_SVGF_BALL_TEMPORAL=1");
+    }
     if(svgf_mode) {
         if(stage!=2 || poses!=1 || filter_preview || sampling.far_rail_filter || std::getenv("ACG_FELT_CACHE"))
             throw std::runtime_error("ACG_SVGF requires single-pose stage 2 without preview/rail filters or felt cache");
@@ -3452,8 +3476,8 @@ int main(int argc, char** argv) try {
 #else
         if(!svgf_mode)
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
-        if(rt_amortize || rt_disocclude)
-            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_RT_DISOCCLUDE)");
+        if(rt_amortize || rt_disocclude || svgf_ball_reproj)
+            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_RT_DISOCCLUDE, ACG_SVGF_BALL_REPROJ)");
         if(svgf_adaptive_levels>2)
             throw std::runtime_error("ACG_CUDA_SVGF currently supports ACG_SVGF_ADAPTIVE_LEVELS=0..2");
         if(svgf_separable_set && svgf_separable==0)
@@ -3471,6 +3495,8 @@ int main(int argc, char** argv) try {
 #endif
     if(const char* rr=std::getenv("ACG_RR_START"))
         sampling.path_control.rr_start=static_cast<std::int8_t>(integer(rr,0,3,"Russian roulette start depth"));
+    if(const char* rrm=std::getenv("ACG_RR_MODE"))
+        sampling.path_control.rr_mode=static_cast<std::uint8_t>(integer(rrm,0,3,"Russian roulette mode") & 3);
     if(const char* inee=std::getenv("ACG_INDIRECT_NEE")) {
         sampling.path_control.indirect_nee=static_cast<std::int8_t>(integer(inee,0,2,"indirect NEE mode"));
         if(sampling.path_control.indirect_nee && stage!=2)
@@ -4254,6 +4280,26 @@ int main(int argc, char** argv) try {
         }
         gbuffer_ms=elapsed_ms(gb_start);
     }
+    std::uint16_t rt_static_ball_mask=0u;
+    if(svgf_mode && rt_static_ball_spp>0 && svgf_ball_temporal && svgf_have_prev) {
+        float curr_c[16][3], prev_c[16][3];
+        for(int b=0;b<16;++b) {
+            curr_c[b][0]=prepared[0].c[b].x;
+            curr_c[b][1]=prepared[0].c[b].y;
+            curr_c[b][2]=prepared[0].c[b].z;
+            prev_c[b][0]=svgf_prev_balls.c[b].x;
+            prev_c[b][1]=svgf_prev_balls.c[b].y;
+            prev_c[b][2]=svgf_prev_balls.c[b].z;
+        }
+        int pre_ball_cap[16]{};
+        acg_svgf::compute_ball_temporal_caps(
+            pre_ball_cap,curr_c,prev_c,svgf_have_prev,footprint,
+            svgf_ball_reproj>=1?16:8,0.015f,2.5f*acg_scene_detail::radius);
+        for(int b=0;b<16;++b) {
+            if(!acg_scene_detail::is_glass_ball(b) && pre_ball_cap[b]>=8)
+                rt_static_ball_mask|=static_cast<std::uint16_t>(1u<<b);
+        }
+    }
     const auto render_start = Clock::now();
 #ifdef ACG_COUNT_TRAVERSAL
     acg_scene_detail::ball_counters={};
@@ -4489,7 +4535,8 @@ int main(int argc, char** argv) try {
                         dis_base ? (dis_base + offset) : nullptr,
                         dis_budget.uncover_spp, dis_budget.wake_spp,
                         rt_ball_spp,
-                        ball_halo_base ? (ball_halo_base + offset) : nullptr);
+                        ball_halo_base ? (ball_halo_base + offset) : nullptr,
+                        rt_static_ball_spp, rt_static_ball_mask);
 #ifdef _OPENMP
                     if (lpt_order) {
                         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - row_t0).count();
@@ -4749,7 +4796,7 @@ int main(int argc, char** argv) try {
                 if(svgf_ball_temporal) {
                     acg_svgf::compute_ball_temporal_caps(
                         svgf_ball_cap,curr_c,prev_c,svgf_have_prev,footprint,
-                        8,0.015f,2.5f*acg_scene_detail::radius);
+                        svgf_ball_reproj>=1?16:8,0.015f,2.5f*acg_scene_detail::radius);
                 }
             }
             const std::uint32_t kAdaptiveLvl1Mask =
@@ -4766,7 +4813,8 @@ int main(int argc, char** argv) try {
                 svgf_have_gbuf_dirty?svgf_gbuf_dirty_rects:nullptr,
                 svgf_have_gbuf_dirty?svgf_gbuf_dirty_count:0,
                 svgf_ball_temporal!=0, {},
-                svgf_adaptive_levels, kAdaptiveLvl1Mask, kAdaptiveLvl0Mask
+                svgf_adaptive_levels, kAdaptiveLvl1Mask, kAdaptiveLvl0Mask,
+                svgf_ball_reproj
             };
             if(svgf_ball_temporal) {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));
@@ -4820,6 +4868,7 @@ int main(int argc, char** argv) try {
                 }
                 cerr_line << " ball_temp=" << stat_balls;
             }
+            if(svgf_ball_reproj) cerr_line << " ball_reproj=" << svgf_ball_reproj;
 #ifndef __CUDACC__
             if(use_rt_adaptive && count>0) {
                 cerr_line << " rt_adaptive=" << rt_adaptive
@@ -4827,6 +4876,7 @@ int main(int argc, char** argv) try {
                           << " rt_glass_spp=" << rt_glass_spp
                           << " rt_glass_halo=" << active_glass_halo;
                 if(rt_ball_spp) cerr_line << " rt_ball_spp=" << rt_ball_spp;
+                if(rt_static_ball_spp) cerr_line << " rt_static_ball_spp=" << rt_static_ball_spp;
                 if(active_ball_halo) cerr_line << " rt_ball_halo=" << active_ball_halo;
                 if(rt_amortize) cerr_line << " rt_amortize=1";
                 if(rt_disocclude) {

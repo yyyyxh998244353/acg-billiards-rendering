@@ -339,6 +339,7 @@ struct Options {
     int adaptive_levels = 0; // 0=off, 1=skip lvl>=1 on converged Felt/Cushion, 2=+skip lvl>=0 on converged Felt, 3=+variance-gated lvl>=1 skip on converged static_safe==1 flat-top Timber
     std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12); // mesh_id mask (0=Felt, 12=CushionCloth; mode 3 adds 2=Timber top)
     std::uint32_t adaptive_lvl0_mask = (1u << 0);              // mesh_id mask (0=Felt)
+    int ball_reproj = 0;     // 0=legacy stationary-only, 1=+motion-compensated opaque ball reprojection, 2=+slow glass ball reprojection
 };
 
 // Compute per-glass-ball temporal accumulation caps for slots 6 (clear) and 9 (amber).
@@ -931,6 +932,7 @@ private:
         const bool ball_temporal = opts.ball_temporal;
         int ball_cap[16];
         for (int b = 0; b < 16; ++b) ball_cap[b] = std::max(1, opts.ball_temporal_cap[b]);
+        const int ball_reproj = (opts.ball_reproj >= 2) ? 2 : ((opts.ball_reproj == 1) ? 1 : 0);
         const int adaptive_levels = (levels > 0)
             ? ((opts.adaptive_levels >= 3) ? 3
                : ((opts.adaptive_levels == 2) ? 2 : ((opts.adaptive_levels == 1) ? 1 : 0)))
@@ -1736,6 +1738,136 @@ private:
                 return {{rv, gv, bv, lv}};
             };
 #endif
+            auto reproject_moving_ball = [&](int x, int y, size_t i, std::int16_t mid, float gz,
+                                             float cr, float cg, float cb,
+                                             float dx, float dy, float spd,
+                                             bool is_glass_ball_px,
+                                             HistoryPixel& out,
+                                             std::uint64_t& acc_cnt, std::uint64_t& cl_cnt) -> bool {
+                const float max_spd = is_glass_ball_px ? 6.f : 13.f;
+                if (!(spd > 0.015f && spd <= max_spd)) return false;
+                const AtrousGeom& cur_g = geoms_all[i];
+                const float z_tol = std::max(0.025f, 3.0f * gz);
+                const float px = float(x) - dx;
+                const float py = float(y) - dy;
+                const int x0 = int(std::floor(px));
+                const int y0 = int(std::floor(py));
+                const float fx = px - float(x0);
+                const float fy = py - float(y0);
+                const float ws[4] = {(1.f - fx) * (1.f - fy), fx * (1.f - fy),
+                                     (1.f - fx) * fy, fx * fy};
+                const int ox[4] = {0, 1, 0, 1}, oy[4] = {0, 0, 1, 1};
+                // Karis/Reinhard-compressed space T(c) = c / (1 + luma(c)) prevents HDR specular
+                // highlights on glossy/metallic/glass balls from smearing across bilinear taps.
+                float htr = 0.f, htg = 0.f, htb = 0.f, hn = 0.f, wsum = 0.f;
+                for (int k = 0; k < 4; ++k) {
+                    const int sx = x0 + ox[k], sy = y0 + oy[k];
+                    if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
+                    const size_t si = static_cast<size_t>(sy) * w + static_cast<size_t>(sx);
+                    // Check prev_mids[si] == mid (>= 100) FIRST so in_place_hist guarantees snapshot in next_hist_.
+                    if (prev_mids[si] != mid) continue;
+                    const AtrousGeom& pgeom = prev_geoms[si];
+                    if (!(std::fabs(pgeom.depth - cur_g.depth) <= z_tol)) continue;
+                    const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
+                    if (!(ndot >= 0.88f)) continue;
+                    const HistoryPixel& hp = read_prev_hist(si);
+                    if (!(hp.history_len < 0.f)) continue;
+                    if (!std::isfinite(hp.r) || !std::isfinite(hp.g) || !std::isfinite(hp.b) || !std::isfinite(hp.history_len)) continue;
+                    const float tr_scale = 1.f / (1.f + std::max(0.f, luma(hp.r, hp.g, hp.b)));
+                    const float wk = ws[k];
+                    htr += wk * (hp.r * tr_scale);
+                    htg += wk * (hp.g * tr_scale);
+                    htb += wk * (hp.b * tr_scale);
+                    hn += wk * std::max(1.f, -hp.history_len);
+                    wsum += wk;
+                }
+                if (!(wsum > 0.01f)) return false;
+                const float inv_w = 1.f / wsum;
+                htr *= inv_w; htg *= inv_w; htb *= inv_w; hn *= inv_w;
+
+                // Anti-ghosting guard: 3x3 same-ball neighborhood variance clamp in Karis space.
+                float sr = 0.f, sg = 0.f, sb = 0.f;
+                float s2r = 0.f, s2g = 0.f, s2b = 0.f;
+                float min_tr = 1e9f, min_tg = 1e9f, min_tb = 1e9f;
+                float max_tr = 0.f, max_tg = 0.f, max_tb = 0.f;
+                float max_tlum = 0.f;
+                int cnt = 0;
+                const int y0_n = y > 0 ? y - 1 : 0;
+                const int y1_n = y + 1 < h ? y + 1 : h - 1;
+                const int x0_n = x > 0 ? x - 1 : 0;
+                const int x1_n = x + 1 < w ? x + 1 : w - 1;
+                for (int ny = y0_n; ny <= y1_n; ++ny) {
+                    const size_t n_row = static_cast<size_t>(ny) * w;
+                    for (int nx = x0_n; nx <= x1_n; ++nx) {
+                        const size_t ni = n_row + static_cast<size_t>(nx);
+                        if (mids_all[ni] != mid) continue;
+                        const AtrousColor v = eval_irrad_pixel(ni, nx);
+                        const float vl = std::max(0.f, v.lum);
+                        const float ts = 1.f / (1.f + vl);
+                        const float tr = v.r * ts, tg = v.g * ts, tb = v.b * ts;
+                        const float tlum = vl * ts;
+                        sr += tr; sg += tg; sb += tb;
+                        s2r += tr * tr; s2g += tg * tg; s2b += tb * tb;
+                        if (tr < min_tr) min_tr = tr;
+                        if (tr > max_tr) max_tr = tr;
+                        if (tg < min_tg) min_tg = tg;
+                        if (tg > max_tg) max_tg = tg;
+                        if (tb < min_tb) min_tb = tb;
+                        if (tb > max_tb) max_tb = tb;
+                        if (tlum > max_tlum) max_tlum = tlum;
+                        ++cnt;
+                    }
+                }
+                if (cnt < 3) return false;
+                const float inv_c = 1.f / float(cnt);
+                const float mr = sr * inv_c, mg = sg * inv_c, mb = sb * inv_c;
+                const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr * mr));
+                const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg * mg));
+                const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb * mb));
+                const float gamma = is_glass_ball_px
+                    ? std::clamp(1.25f / (1.f + 0.35f * spd), 0.50f, 1.25f)
+                    : std::clamp(1.50f / (1.f + 0.18f * spd), 0.60f, 1.50f);
+                const float lo_r = std::max(min_tr, mr - gamma * vr);
+                const float hi_r = std::min(max_tr, mr + gamma * vr);
+                const float lo_g = std::max(min_tg, mg - gamma * vg);
+                const float hi_g = std::min(max_tg, mg + gamma * vg);
+                const float lo_b = std::max(min_tb, mb - gamma * vb);
+                const float hi_b = std::min(max_tb, mb + gamma * vb);
+                const float htr_cl = std::clamp(htr, lo_r, hi_r);
+                const float htg_cl = std::clamp(htg, lo_g, hi_g);
+                const float htb_cl = std::clamp(htb, lo_b, hi_b);
+                bool was_clamped = (htr_cl != htr || htg_cl != htg || htb_cl != htb);
+                htr = htr_cl; htg = htg_cl; htb = htb_cl;
+                // Keep clamped Karis triplet strictly inside the 3x3 Karis-luma simplex before inversion.
+                const float klum = luma(htr, htg, htb);
+                const float klum_cap = std::min(0.995f, max_tlum);
+                if (klum > klum_cap && klum > 0.f) {
+                    const float sc = klum_cap / klum;
+                    htr *= sc; htg *= sc; htb *= sc;
+                    was_clamped = true;
+                }
+                if (was_clamped) ++cl_cnt;
+                // Invert Karis compression back to linear HDR before temporal blend.
+                const float inv_k = 1.f / std::max(5e-3f, 1.f - luma(htr, htg, htb));
+                const float hr = htr * inv_k;
+                const float hg = htg * inv_k;
+                const float hb = htb * inv_k;
+                int eff_cap = is_glass_ball_px
+                    ? std::clamp(int(std::lround(6.f / (1.f + 0.8f * spd))), 2, 6)
+                    : std::clamp(int(std::lround(10.f / (1.f + 0.35f * spd))), 2, 12);
+                if (was_clamped) eff_cap = std::min(eff_cap, 2);
+                const float new_n = std::min(hn + 1.f, static_cast<float>(eff_cap));
+                const float alpha = 1.f / new_n;
+                out.r = (1.f - alpha) * hr + alpha * cr;
+                out.g = (1.f - alpha) * hg + alpha * cg;
+                out.b = (1.f - alpha) * hb + alpha * cb;
+                const float olum = luma(out.r, out.g, out.b);
+                out.m1 = olum;
+                out.m2 = olum * olum;
+                out.history_len = -new_n;
+                ++acc_cnt;
+                return true;
+            };
             std::uint64_t l_acc = 0, l_cl = 0, l_sh = 0;
 #if defined(_OPENMP) && !defined(__CUDACC__)
             #pragma omp for schedule(dynamic, 4) nowait
@@ -2364,7 +2496,18 @@ private:
                         else if (ball_temporal && mid >= 100 && mid < 116)
                             gcap = std::min(ball_cap[mid - 100], glass_halo_cap);
                         bool glass_ok = false;
-                        if (has_prev_ && gcap > 1 && mid >= 0 && prev_mids[i] == mid) {
+                        bool try_glass_stationary = true;
+                        if (ball_reproj >= 2 && has_prev_ && (mid == 106 || mid == 109)) {
+                            const int gslot = mid - 100;
+                            const float dx = ball_dx ? ball_dx[gslot] : 0.f;
+                            const float dy = ball_dy ? ball_dy[gslot] : 0.f;
+                            const float spd = (std::isfinite(dx) && std::isfinite(dy)) ? std::hypotf(dx, dy) : 1e9f;
+                            if (spd > 0.015f) {
+                                try_glass_stationary = false;
+                                glass_ok = reproject_moving_ball(x, y, i, mid, gz, cr, cg, cb, dx, dy, spd, true, out, l_acc, l_cl);
+                            }
+                        }
+                        if (try_glass_stationary && has_prev_ && gcap > 1 && mid >= 0 && prev_mids[i] == mid) {
                             const HistoryPixel& hp = read_prev_hist(i);
                             // Negative history_len tags glass-originated history so non-glass pixels never read it
                             // and glass/halo pixels never read non-glass SVGF history (zero extra buffers).
@@ -2400,7 +2543,17 @@ private:
                         const int slot = mid - 100;
                         const int bcap = (slot >= 0 && slot < 16) ? ball_cap[slot] : 1;
                         bool ball_ok = false;
-                        if (has_prev_ && bcap > 1 && prev_mids[i] == mid) {
+                        bool try_ball_stationary = true;
+                        if (ball_reproj >= 1 && has_prev_ && slot >= 0 && slot < 16) {
+                            const float dx = ball_dx ? ball_dx[slot] : 0.f;
+                            const float dy = ball_dy ? ball_dy[slot] : 0.f;
+                            const float spd = (std::isfinite(dx) && std::isfinite(dy)) ? std::hypotf(dx, dy) : 1e9f;
+                            if (spd > 0.015f) {
+                                try_ball_stationary = false;
+                                ball_ok = reproject_moving_ball(x, y, i, mid, gz, cr, cg, cb, dx, dy, spd, false, out, l_acc, l_cl);
+                            }
+                        }
+                        if (try_ball_stationary && has_prev_ && bcap > 1 && prev_mids[i] == mid) {
                             const HistoryPixel& hp = read_prev_hist(i);
                             // Negative history_len tags ball-bypass history so non-ball SVGF never reads it
                             // and opaque balls never read spatially filtered SVGF history.

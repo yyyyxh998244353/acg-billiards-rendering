@@ -4534,15 +4534,17 @@ struct PathControl {
     uint8_t unocc_timber:2;      // 0=Tier-1 vis=1 only, 1=eval_unocc_area_sp on flat Timber tops, 2=2x2 on Timber_Top (p.z<-table_nose_z) + 2x1 on other 3 rails, 3=+4x screen-aware NEE on ScreenOnly Timber tops.
     uint8_t analytic_stratify:1; // 0=baseline, 1=2 strictly unbiased stratified/antithetic z-slices on analytic penumbra.
     uint8_t bounce_stbn:1;       // 0=baseline, 1=unbiased bounce-1 STBN + temporal QMC on NEE/RR/direction.
-    uint8_t _pad:4;
-    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0,int uas=0,int utim=0,int anstr=0,int bstbn=0)
+    uint8_t rr_mode:2;           // 0=legacy linear RR, 1=skip depth 0&1 RR for primary_ball, 2=+skip depth-1 RR for all paths, 3=+sqrt depth-0/1 RR for non-ball paths.
+    uint8_t _pad:2;
+    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0,int uas=0,int utim=0,int anstr=0,int bstbn=0,int rrm=0)
         : rr_start(static_cast<int8_t>(rr)), indirect_nee(static_cast<int8_t>(inee)),
           primary_nee(static_cast<int8_t>(pnee)), glass_split(static_cast<int8_t>(gs)),
           area_stratify(static_cast<int8_t>(astr)), flux_nee(static_cast<int8_t>(fnee)),
           unocc_area_spp(static_cast<int8_t>(uas)),
           unocc_timber(static_cast<uint8_t>(utim & 3)),
           analytic_stratify(static_cast<uint8_t>(anstr & 1)),
-          bounce_stbn(static_cast<uint8_t>(bstbn & 1)), _pad(0) {}
+          bounce_stbn(static_cast<uint8_t>(bstbn & 1)),
+          rr_mode(static_cast<uint8_t>(rrm & 3)), _pad(0) {}
 };
 static_assert(sizeof(PathControl)<=8,"PathControl must fit in a single 64-bit register");
 
@@ -5761,11 +5763,13 @@ ACG_HD ACG_NOINLINE inline Vec trace_glass_reflection_branch(
                                      control.area_stratify,control.flux_nee);
             if(!continue_path) break;
             if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
-                const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
-                const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
-                const float q=clamp(peak(beta)*refl*eta_scale,.08f,.95f);
-                if(rng.next()>=q) break;
-                beta=beta*(1.f/q);
+                if(!(depth==1 && control.rr_mode>=1)) {
+                    const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+                    const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+                    const float q=clamp(peak(beta)*refl*eta_scale,.08f,.95f);
+                    if(rng.next()>=q) break;
+                    beta=beta*(1.f/q);
+                }
             }
             wi=sample_direction(n,wo,m.rough,view.specular_probability,rng,FirstSample{});
             const float c=dot(n,wi);
@@ -5866,7 +5870,7 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
     Ray ray,Vec out,Vec beta,Vec prev,float prev_pdf,float prev_area_scale,float eta_scale,
     int medium,int max_hits,bool delta,bool primary_felt,const FirstSample& first,
     const Balls &balls,int requested_stage,float t,Rng &rng,bool analytic,float half_pixel,
-    AnalyticMode penumbra_mode,const PathControl& control) {
+    AnalyticMode penumbra_mode,const PathControl& control,bool primary_ball=false) {
     const int stage=FixedStage<0?requested_stage:FixedStage;
 #if !defined(__CUDACC__) && !defined(__CUDA__)
     const PenumbraHint& secondary_penumbra=k_secondary_penumbra[static_cast<int>(penumbra_mode)&3];
@@ -6011,18 +6015,24 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
             }
             if(!continue_path) break;
             if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
-                const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
-                const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
-                const float q=clamp(peak(beta)*refl*eta_scale,.08f,.95f);
-                float u_rr;
-                if(ACG_UNLIKELY(use_bounce_stbn)) {
-                    rng.advance();
-                    u_rr=bounce_stbn_sample(first,StbnIndRR);
-                } else {
-                    u_rr=rng.next();
+                const bool skip_rr=(depth==1) && (control.rr_mode==2 || (control.rr_mode>=1 && primary_ball));
+                if(!skip_rr) {
+                    const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+                    const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+                    const float raw_q=peak(beta)*refl*eta_scale;
+                    const float q=ACG_UNLIKELY(control.rr_mode==3 && depth<=1)
+                        ? clamp(sqrtf(hi(raw_q,0.f)),.35f,.95f)
+                        : clamp(raw_q,.08f,.95f);
+                    float u_rr;
+                    if(ACG_UNLIKELY(use_bounce_stbn)) {
+                        rng.advance();
+                        u_rr=bounce_stbn_sample(first,StbnIndRR);
+                    } else {
+                        u_rr=rng.next();
+                    }
+                    if(u_rr>=q) break;
+                    beta=beta*(1.f/q);
                 }
-                if(u_rr>=q) break;
-                beta=beta*(1.f/q);
             }
             float dir_c, dir_u, dir_v;
             if(ACG_UNLIKELY(use_bounce_stbn)) {
@@ -6060,6 +6070,7 @@ ACG_HD ACG_NOINLINE inline Vec trace_primary_continue(
     const bool analytic=((flags>>2)&1u)!=0u;
     const AnalyticMode penumbra_mode=static_cast<AnalyticMode>((flags>>3)&3u);
     const bool primary_felt=((flags>>5)&1u)!=0u;
+    const bool primary_ball=((flags>>6)&1u)!=0u;
     const Vec wi=sample_direction(sp.n,sp.wo,m.rough,view.specular_probability,rng,first);
     const float c=dot(sp.n,wi);
     if(c<=0 || dot(wi,sp.geometric)<=0) return out;
@@ -6071,7 +6082,7 @@ ACG_HD ACG_NOINLINE inline Vec trace_primary_continue(
     return trace_bounce_loop<FixedStage,false>(
         {sp.origin,wi},out,beta,sp.p,prev_pdf,next_area_scale,1.f,
         -1,ACG_MAX_HITS,false,primary_felt,first,
-        balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control);
+        balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control,primary_ball);
 }
 
 template<int FixedStage=-1>
@@ -6146,7 +6157,7 @@ ACG_HD ACG_NOINLINE inline Vec trace_primary_glass(Ray ray,Vec p,Vec geometric,b
     return trace_bounce_loop<FixedStage,true>(
         {next_origin,wi},init_out,beta,{},0.f,float(area_samples),eta_scale,
         medium,max_hits,true,false,first,
-        balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control);
+        balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control,true);
 }
 #endif
 
@@ -6266,11 +6277,14 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                         control.unocc_timber);
     }
     if(!continue_path) return out;
+    const bool primary_ball=(Pass==FeltPass::Full) && (hit.mat==Ball);
     float beta_scale=1.f;
-    if(control.rr_start<=0) {
+    if(control.rr_start<=0 && !(control.rr_mode>=1 && primary_ball)) {
         const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
         const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
-        const float q=clamp(refl,.08f,.95f);
+        const float q=ACG_UNLIKELY(control.rr_mode==3)
+            ? clamp(sqrtf(hi(refl,0.f)),.35f,.95f)
+            : clamp(refl,.08f,.95f);
         float u_rr;
         if(ACG_UNLIKELY(first.stbn && first.sample!=~0u)) {
             rng.advance();
@@ -6287,7 +6301,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     constexpr bool primary_felt=false;
 #endif
     const uint32_t cont_flags=static_cast<uint32_t>(stage&3) |
-        (analytic?4u:0u) | (static_cast<uint32_t>(penumbra.mode)<<3) | (primary_felt?32u:0u);
+        (analytic?4u:0u) | (static_cast<uint32_t>(penumbra.mode)<<3) | (primary_felt?32u:0u) | (primary_ball?64u:0u);
     return trace_primary_continue<Pass,FixedStage>(sp,m,view,out,beta_scale,next_area_scale,first,
                                                    balls,rng,control,t,hi(.5f*pixel_width,.0015f),cont_flags);
 #else
@@ -6296,6 +6310,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     float prev_area_scale=float(area_samples);
     bool delta=true;
     int medium=-1;
+    bool primary_ball=false;
     const PenumbraHint secondary_penumbra{penumbra.mode};
     const TemporalShadowAccess empty_temporal{};
 #if defined(ACG_FELT_GLASS_HITS) && !defined(ACG_NO_REFRACTION)
@@ -6325,6 +6340,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         const float normal_cosine=dot(wo,hit.normal);
         const bool front=normal_cosine>0;
         const Vec geometric=front?hit.normal:-hit.normal;
+        if(depth==0) primary_ball=(Pass==FeltPass::Full) && (hit.mat==Ball);
 #if defined(ACG_FELT_GLASS_HITS) && !defined(ACG_NO_REFRACTION)
         if constexpr(Pass==FeltPass::Full) {
             if(depth==0) primary_felt=hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps;
@@ -6479,21 +6495,28 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             // Pre-sample directional-reflectance Russian roulette when early RR is active (rr_start < 3):
             // terminates low-throughput paths BEFORE calling sample_direction() + brdf(), strictly unbiased.
             if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
-                const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
-                const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
-                const float q=clamp(peak(beta)*refl*eta_scale,.08f,.95f);
-                float u_rr;
-                if(ACG_UNLIKELY(depth==0 && first.stbn && first.sample!=~0u)) {
-                    rng.advance();
-                    u_rr=primary_stbn_sample(first,StbnRR);
-                } else if(ACG_UNLIKELY(use_bounce_stbn)) {
-                    rng.advance();
-                    u_rr=bounce_stbn_sample(first,StbnIndRR);
-                } else {
-                    u_rr=rng.next();
+                const bool skip_rr=((depth==0) && (control.rr_mode>=1 && primary_ball)) ||
+                                   ((depth==1) && (control.rr_mode==2 || (control.rr_mode>=1 && primary_ball)));
+                if(!skip_rr) {
+                    const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+                    const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+                    const float raw_q=peak(beta)*refl*eta_scale;
+                    const float q=ACG_UNLIKELY(control.rr_mode==3 && depth<=1)
+                        ? clamp(sqrtf(hi(raw_q,0.f)),.35f,.95f)
+                        : clamp(raw_q,.08f,.95f);
+                    float u_rr;
+                    if(ACG_UNLIKELY(depth==0 && first.stbn && first.sample!=~0u)) {
+                        rng.advance();
+                        u_rr=primary_stbn_sample(first,StbnRR);
+                    } else if(ACG_UNLIKELY(use_bounce_stbn)) {
+                        rng.advance();
+                        u_rr=bounce_stbn_sample(first,StbnIndRR);
+                    } else {
+                        u_rr=rng.next();
+                    }
+                    if(u_rr>=q) break;
+                    beta=beta*(1.f/q);
                 }
-                if(u_rr>=q) break;
-                beta=beta*(1.f/q);
             }
             if(ACG_UNLIKELY(use_bounce_stbn)) {
                 rng.advance_triple();
@@ -6565,7 +6588,9 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
     if(control.rr_start<=0) {
         const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
         const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
-        const float q=clamp(refl,.08f,.95f);
+        const float q=ACG_UNLIKELY(control.rr_mode==3)
+            ? clamp(sqrtf(hi(refl,0.f)),.35f,.95f)
+            : clamp(refl,.08f,.95f);
         float u_rr;
         if(ACG_UNLIKELY(first.stbn && first.sample!=~0u)) {
             rng.advance();
