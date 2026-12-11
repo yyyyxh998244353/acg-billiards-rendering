@@ -458,3 +458,78 @@ Wave 4 由 5 路隔离工作树 `implementer` 并行实现并依次合入（`a89
 | W4-D/B `render.cu` LUT 与融合 G-buffer 盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R39 7 KB 精确 LUT、8-wide NEON 色调映射、`fill_safe_span` 与 `GbufferCpuScratch` 生命周期 | 核实 `fill_safe_span` `mode==1` 回绕与 Phase-2 顺序正确；采纳在 `!do_static_safe` 时显式置 `safe_valid = false` 防止跨模式脏缓存 |
 | W4-E CUDA `svgf_cuda.cuh`/`launch_map.h` 盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R42 GPU 驻留 SVGF 追平、`gpu_rt_adaptive_budget` 与 `render.cu` CUDA 接缝 | 所提历史写入/标志位与 `rt_disocclude` 风险经对照完整源码逐项证伪（Pass 2 写 `next_hist`、Pass 1 每帧覆写 `flags`、`__CUDACC__` 已显式拒绝 `rt_disocclude`） |
 | 外部跨组件契约盲审（未达成） | `gpt-6.2-sol` (`pal-gpt`) | Wave 4 跨组件契约与边界复核 | Sub2API 通道全部 4 次尝试均于 6m0s 超时未返回，本轮审计结论以上述 6 路独立完成审计与实测验证为准 |
+
+---
+
+## 11. Wave 5 98-FPS 静止 / 81-FPS 运动突破、无偏深层降噪与全量 CUDA 尾迹齐平（Rounds 43–47 + 6 路盲审加固）
+
+Wave 5 针对 Wave 4 8-seed `Bias²/Var` 剖析、16 子区域误差热力图与 15 核 `sample` CPU 热点暴露的五大瓶颈（13.9% OpenMP 尾行等待与 2-spp 未进 NEON 批处理、平面木边 79.7% 过模糊偏差、静止半影 55.2% 暗化偏差与尾迹 0 额外 SPP、屏风下方木边 1-spp 亮斑与弹跳白噪声、depth-1 RR 方差级联与运动球缺失重投影、CUDA 侧缺失 GPU 驻留阴影尾迹），由 **5 路 `Workspace: "share"` `implementer` 并行研发并依次合入（`27865a8`..`7ced4e5`）**，随后经 **6 路独立只读盲审**（1 本地 `task-reviewer` `pro` + 5 路 `agy-experts` Claude Opus/Sonnet；Gemini-4 Carbon/Neon 本轮因长思考超时未返回，改由同级独立 Claude 视角补齐全部 6 个切片，均如实记入凭据表）完成全部证实与预防性发现加固（`139add2`）。在关闭新增开关时继续保持 **40/40 图像 0 字节逐位一致**；在严格同口径 Section 9.2 基准下，**720p 15 核纯 CPU 静止开球球架冲上 `10.19 ms`（98.1 FPS，`ren=7.98 ms`、`svgf=1.77 ms`），2-spp 静止档达 `11.10 ms`（90.1 FPS）；运动开球 1-spp 极速档达 `12.32 ms`（81.2 FPS）且以 `Full=0.00606` 反超 Wave 4 2-spp 均衡档；64.6 FPS 档将总 NF-RMSE 压至 `0.00549`（同帧率下远超 Wave 4 电影档 `0.00582`）；56.7 FPS 电影档压至 `0.00522`（F27 `0.00510`，较原基线 −83.5% 总 MSE）；150 帧稳态 `static_alpha_min=0.01` 降至 `0.00323`（`BallROI=0.00682`，较 Wave 4 再降 −38.0% RMSE / −61.6% MSE）**。
+
+### 11.1 Rounds 43–47 与加固里程碑摘要
+
+| 轮次 / 提交 | 核心改动 | 关键收益与验证结论 |
+|---|---|---|
+| R43 (`27865a8`, W5-C) | LPT 自适应行调度（`schedule(dynamic,1)` + 5 行滑动峰值与球/尾迹权重）、缓冲 `cerr_line`、统一 1/2/4-spp NEON `render_row_fast` 与去球掩码依赖的 `camera_stage2_batch4`、0 溢栈 4-lane/2-lane NEON `eval_unocc_area_sp` & `direct_sample_sp_area_vis1_pair2`、`timber_top_lamp_unoccluded` 快速放行、NEON `rail_grain`/`clip_table_part` 与 112 字节 `PrimaryPrefix16` Sobol 查找表 | **100% 0-byte 精确加速**：`render_rows` 尾栅栏等待 −55%，独占 ABBA 较 Wave 4 HEAD 提速 −7.3%~−8.4%（`R42_60_al2` 最低下探 `12.46 ms / 80.3 FPS`），40/40 + 9/9 0-byte 逐位一致 |
+| R44 (`b96fd29`, W5-A) | 新增 `ACG_SVGF_ADAPTIVE_LEVELS=3`（方差门控平面 `Timber` `mid==2 && ny>0.99 && ovar<=0.02*(olum²+1e-4)` 跳过 L1，保护 `Floor`/`Timber_Side` 零退化）、`ACG_SVGF_STATIC_PENUMBRA=0\|1`（静态半影单元格标记 `static_safe=2u`，跳过 3×3 夹紧并禁止分摊跳帧）、`ACG_RT_WAKE_SPP=0..16`（阴影尾迹可配置 SPP 覆盖与平滑阶梯预算） | **偏差与尾迹双杀**：`Timber_Top_Unocc` −8.2% RMSE、`Felt_Penumbra_Static` 0 额外射线 −11.6% RMSE / −21.8% MSE、`Felt_Wake` 配合 `w4/w6` 降 −6.6%~−19.3% RMSE（`Ghost` −4.5%~−14.5%） |
+| R45 (`d910d0e`, `993f8e4`, W5-D) | 屏风感知木边 4× 无偏面光分层 `ACG_UNOCC_TIMBER=3`（`timber_top_lamp_status` 三态 + 精确 `visibility_screen_only` 保留格栅透射 `{0, 0.35, 1}`，10 万射线 0-ULP 校验）与无偏一次弹跳时空蓝噪声 `ACG_BOUNCE_STBN=0\|1`（扩展 `StbnChannels=16` 为 7 个一次弹跳独立通道，16,384 样本无偏校验） | **定向消除东北角亮斑与间接噪点**：`Timber_Top_ScreenBlk` 暴降 **−28.0% RMSE / −48.2% MSE**（`0.00749 → 0.00539`），静态不透明球与台呢间接入射方差同步收敛 |
+| R46 (`b6727c3`, W5-B) | 严格无偏深层俄罗斯轮盘 `ACG_RR_MODE=0..3`（保持 `sizeof(PathControl)==8`：`1` 跳过主球 d0/1 RR、`2` 全局跳过 d1 RR、`3` d0/1 平方根 RR）、Karis/Reinhard 压缩空间运动球双线性重投影与 3×3 同球方差夹紧 `ACG_SVGF_BALL_REPROJ=0..2`、静止不透明球预算重分配 `ACG_RT_STATIC_BALL_SPP=0..16` | **画质与速度兼得**：`ACG_RT_STATIC_BALL_SPP=4` 单独省 **`−0.92 ms`（−6.3%）** 同时静态球仍由 `0.02171 → 0.01650`（**−24.0% RMSE**）；`ACG_SVGF_BALL_REPROJ=2` 0 ms 成本再降 `BallROI` −3.3%、`Glass` −3.0%、`Flicker` −5.2%；`ACG_RR_MODE=2/3` 消除 d1 12.5× 萤火虫级联，总 RMSE 再降 −3.1%~−6.5% |
+| R47 (`7ced4e5`, W5-E) | CUDA 侧全面追平 Wave 5：`svgf_cuda.cuh` 新增 GPU 驻留阴影尾迹分类核函数 `gpu_disocclude_classify_kernel`（128 线程共享内存规约 + 8 字节计数回传）、惰性缓冲管理、GPU 端 `ACG_RT_DISOCCLUDE=1\|2` + `ACG_RT_WAKE_SPP` + 方差门控 `ACG_SVGF_ADAPTIVE_LEVELS=3`；同步更新 `run.slurm` 68/68 环境变量与非 EMU 单测构建 | CPU 40/40 0-byte 严格一致；ASan/UBSan（EMU + 非 EMU）、mock-NVCC `sm_90` **0 错误**、`run.slurm` 68/68 零遗漏、`i1` Linux x86-64 GCC 14 全通过 |
+| Audit Fix (`139add2`) | 落定 6 路盲审全部证实与预防性发现：`svgf.h` 修复 `reproject_moving_ball` 均匀 3×3 块 `std::clamp` UB 及 NaN/负值防护，收紧 `compute_disocclude_budget` 预算抬升条件并改为 O(1) 闭式降档；`svgf_cuda.cuh` 对齐 `gpu_rt_adaptive_budget` 独立 `if` 优先级与 `gpu_svgf_temporal_pixel` `static_safe==0u` 的 `allow_adapt` 语义，`gpu_atomic_add_u32` 优先守卫 `__CUDA_ARCH__` 并加 `static_assert(kTileBlockThreads==128)`；`scene.h` 将 `kBallClearPad` 改为编译期解析推导；`primary_sampling.h` 将 `bounce_dir_r2` 替换为代数独立的 `sqrt(23), sqrt(73)` 二维 Kronecker 步长（4D 最小间距 +27%）；`render.cu` 保护去遮挡静止球 SPP、强化 mode-3 遮挡掩码相等校验、强制 `ACG_BOUNCE_STBN=1` 要求 `ACG_STBN=1`、CUDA 日志补齐 `rt_wake_spp`；`check_soft_intervals.cpp` 补增 6 项专项回归（含 10 万点 `timber_top_lamp_status` fuzz） | 40/40 0-byte、5 模式本机 ASan/UBSan + `191×107` 全开关 6 帧端到端冒烟、负例 CLI、mock-NVCC `sm_90`（0 错误）、`run.slurm` 68/68 与 `i1` GCC 14 全通过 |
+
+### 11.2 Wave 5 1024-spp A/B 去噪底帕累托、Leave-One-Out 与 150 帧稳态（720p，稳态帧 22–27，同口径 Section 9.2，Apple M5 Pro 15 核，`HEAD=139add2`）
+
+所有 `R47_*` 档位均在 Section 10.2 `R42_60_al2` 全量参数之上叠加 Wave 5 开关（`R47_60_BAL` = `+ al=3 sp=1 ut=3 bstbn=1 ball_reproj=2 rr_mode=1 rt_static_ball_spp=4`；`R47_60_W4` = `BAL + wake_spp=4 rr_mode=2`；`R47_60_W4_RR3` = `BAL + wake_spp=4 rr_mode=3`；`R47_HQ_g16_b12` = `BAL + g16 b12 sb4 w6 rr_mode=3 u4`）；耗时为同会话冷却交错 3 轮中位数 `ACG_TIMING_ONLY=1`（同时复测 Wave 4 `HEAD=89e744f` 作为同会话直接参照）。
+
+| 配置 | 稳态耗时 / **FPS** | `ren` / `svgf` / `gbuf` (ms) | **Full RMSE** | **BallROI** | **Glass(+2px)** | **Ghost** | **Flicker** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `def_k5_L4_2spp`（原基线） | 110.78 ms / **9.0 FPS** | 83.25 / 27.08 / 0.17 | `0.01255` | `0.03851` | `0.17028` | `0.01401` | `0.01005` |
+| `W4_R42_60_al2`（Wave 4 `89e744f`） | 13.06 ms / **76.6 FPS** | 10.63 / 1.96 / 0.23 | `0.00610` | `0.01673` | `0.04340` | `0.00896` | `0.00477` |
+| `W5_R42_60_al2`（Wave 5 `139add2` 同配置 0-byte） | 13.29 ms / **75.2 FPS** (min `12.49`) | 10.66 / 2.14 / 0.25 | `0.00610` | `0.01673` | `0.04340` | `0.00896` | `0.00477` |
+| **`R47_FAST_g8_s1`（81-FPS 极速档，1 spp）** | **12.32 ms / 81.2 FPS** | **9.78 / 2.06 / 0.24** | **`0.00606`** | **`0.01582`** | **`0.04217`** | **`0.00891`** | **`0.00449`** |
+| **`R47_60_BAL`（79-FPS 均衡档，2 spp）** | **12.74 ms / 78.5 FPS** | **10.31 / 2.04 / 0.25** | **`0.00588`** | **`0.01564`** | **`0.04217`** | **`0.00892`** | **`0.00444`** |
+| **`R47_60_W4`（推荐 73-FPS 综合甜点档）** | **13.76 ms / 72.7 FPS** | **11.27 / 2.01 / 0.25** | **`0.00569`** | **`0.01528`** | **`0.04217`** | **`0.00851`** | **`0.00434`** |
+| **`R47_60_W4_RR3`（65-FPS 精修档，`rr_mode=3`）** | **15.49 ms / 64.6 FPS** | **13.01 / 2.01 / 0.25** | **`0.00549`** | **`0.01500`** | **`0.04217`** | **`0.00799`** | **`0.00418`** |
+| **`R47_HQ_g16_b12`（57-FPS 电影档，`g16 b12 w6 u4`）** | **17.63 ms / 56.7 FPS** | **15.16 / 2.05 / 0.25** | **`0.00522`** | **`0.01341`** | **`0.03247`** | **`0.00766`** | **`0.00375`** |
+| LOO：`R47_60_W4 − adaptive_levels=3` | 13.84 ms / 72.2 FPS | 11.33 / 2.03 / 0.24 | `0.00574` (+0.9%) | `0.01528` | `0.04217` | `0.00851` | `0.00432` |
+| LOO：`R47_60_W4 − static_penumbra` | 14.05 ms / 71.2 FPS | 11.47 / 2.06 / 0.25 | `0.00570` (+0.2%) | `0.01534` | `0.04217` | `0.00851` | `0.00436` |
+| LOO：`R47_60_W4 − unocc_timber=3` | 13.89 ms / 72.0 FPS | 11.31 / 2.11 / 0.25 | `0.00572` (+0.5%) | `0.01528` | `0.04217` | `0.00851` | `0.00434` |
+| LOO：`R47_60_W4 − bounce_stbn` | 13.83 ms / 72.3 FPS | 11.31 / 2.05 / 0.25 | `0.00570` (+0.2%) | `0.01534` | `0.04212` | `0.00842` | `0.00433` |
+| LOO：`R47_60_W4 − ball_reproj` | 13.78 ms / 72.6 FPS | 11.26 / 2.06 / 0.24 | `0.00575` (+1.1%) | `0.01580` (+3.4%) | `0.04346` (+3.1%) | `0.00858` | `0.00458` (+5.5%) |
+| LOO：`R47_60_W4 − rr_mode` | 12.83 ms / 78.0 FPS | 10.31 / 2.04 / 0.25 | `0.00587` (+3.2%) | `0.01556` (+1.8%) | `0.04217` | `0.00858` | `0.00439` |
+| LOO：`R47_60_W4 − wake_spp=4` | 13.53 ms / 73.9 FPS | 10.95 / 2.07 / 0.25 | `0.00573` (+0.7%) | `0.01561` (+2.2%) | `0.04217` | `0.00882` (+3.6%) | `0.00442` |
+| LOO：`R47_60_W4 − static_ball_spp=4` | 14.68 ms / 68.1 FPS | 12.03 / 2.17 / 0.25 | `0.00568` (−0.2%) | `0.01519` | `0.04217` | `0.00851` | `0.00434` |
+
+- **静止开球球架（`frame_000000`，28 帧稳态 `f12..27`）**：`R47_FAST_f0` 达 **`10.19 ms`（98.1 FPS，`ren=7.98 ms`、`svgf=1.77 ms`、`gbuf=0.20 ms`）**，`R47_60_BAL_f0` 达 **`11.10 ms`（90.1 FPS）**，`R47_60_W4_f0` 达 **`11.66 ms`（85.8 FPS）**。
+- **150 帧长稳态收敛（`frame_000027` 重复 150 帧，`R47_60_W4`，第 149 帧 1024-spp A/B）**：`static_alpha_min=0.05` 得 **`Full=0.00396`**（较 Wave 4 `0.00457` **−13.3%**）、**`BallROI=0.00779`**（−32.0%）、`Ghost=0.00602`（−26.6%）；设为 **`0.01`** 后 0 ms 成本再压至 **`Full=0.00323`**（较 Wave 4 `0.00389` **−17.0% RMSE / −31.1% MSE**）、**`BallROI=0.00682`**（−38.0% RMSE / −61.6% MSE）、`Ghost=0.00490`（−35.4%）。
+- **逐子区域 Frame 27 1024-spp 去噪底 MSE 剖析（指导 Wave 6 靶点）**：
+
+| 细分子区域 | 面积占比 | `W5_R42_60_al2` NF-RMSE (MSE%) | **`R47_60_W4` NF-RMSE (MSE%)** | **`R47_HQ_g16_b12` NF-RMSE (MSE%)** | Wave 5 降幅（`W4` / `HQ`） |
+|---|---:|---:|---:|---:|---:|
+| **`Felt_Unocc_Static`** | 53.3% | `0.00473` (34.1%) | **`0.00450` (35.4%)** | **`0.00416` (35.6%)** | **−4.9% / −12.1%** |
+| **`Timber_Top_Unocc`** | 17.8% | `0.00535` (14.5%) | **`0.00491` (14.1%)** | **`0.00463` (14.7%)** | **−8.2% / −13.5%** |
+| **`Floor`** | 10.7% | `0.00496` (7.5%) | **`0.00475` (7.9%)** | **`0.00452` (8.4%)** | **−4.2% / −8.9%** |
+| **`Felt_Wake`** | 1.5% | `0.01340` (7.5%) | **`0.01251` (7.5%)** | **`0.01082` (6.6%)** | **−6.6% / −19.3%** |
+| **`BallOpaque_Moving`** | 0.4% | `0.02438` (6.5%) | **`0.02359` (7.0%)** | **`0.01976` (5.8%)** | **−3.2% / −18.9%** |
+| **`Cushion_Static`** | 5.7% | `0.00583` (5.5%) | **`0.00577` (6.2%)** | **`0.00547` (6.5%)** | **−1.0% / −6.2%** |
+| **`Felt_Penumbra_Static`** | 2.6% | `0.00968` (6.8%) | **`0.00856` (6.2%)** | **`0.00831` (6.8%)** | **−11.6% / −14.2%** |
+| **`BallGlass_Moving`** | 0.1% | `0.03613` (3.6%) | `0.03726` (4.4%) | **`0.02905` (3.1%)** | +3.1% / **−19.6%** |
+| **`Felt_Fallback_Static`** | 1.1% | `0.00888` (2.6%) | **`0.00837` (2.6%)** | **`0.00796` (2.8%)** | **−5.7% / −10.4%** |
+| **`BallOpaque_Static`** | 0.3% | `0.02171` (3.9%) | **`0.01650` (2.6%)** | **`0.01629` (3.0%)** | **−24.0% / −25.0%** |
+| **`Cushion_NearMoving`** | 1.0% | `0.00862` (2.1%) | **`0.00737` (1.8%)** | **`0.00725` (2.0%)** | **−14.5% / −15.9%** |
+| **`Other (Pocket/Screen/Lamp)`** | 1.5% | `0.00686` (2.0%) | **`0.00609` (1.8%)** | **`0.00587` (1.9%)** | **−11.2% / −14.4%** |
+| **`Timber_Side/NonTop`** | 3.2% | `0.00453` (1.9%) | **`0.00399` (1.7%)** | **`0.00388` (1.9%)** | **−11.9% / −14.3%** |
+| **`Timber_Top_ScreenBlk`** | 0.9% | `0.00749` (1.4%) | **`0.00539` (0.9%)** | **`0.00506` (0.9%)** | **−28.0% / −32.4%** |
+| **All（全帧 F27）** | 100.0% | `0.00592` | **`0.00552`** | **`0.00510`** | **−6.8% / −13.9% RMSE (−25.8% MSE)** |
+
+- **可视化热力图验真**（仓库外 `~/study/docs/acg-group-report/rt-pareto-720p-f27-r47.png`）：四联图（`def_k5_L4_2spp` | `W5_R42_60_al2` | `R47_60_W4` | `1024-spp Ref`）与 8× 误差热力图直观证实：（1）东北角悬空屏风下方 `Timber_Top_ScreenBlk` 矩形亮斑被 `ACG_UNOCC_TIMBER=3` 彻底抹平（−48.2% MSE）；（2）整个顶部木边与静止半影球簇明显暗化；（3）右半场运动球 V 形阴影尾迹与静止球高光噪点大幅消退，同时清晰标出 Wave 6 高 ROI 靶点：`Felt_Unocc_Static`（35.4% MSE，需 `Bias²/Var` 定位分摊/去噪底与 1-spp 间接方差）、`Timber_Top_Unocc`（14.1%）+ `Floor`/`Cushion_Static`（14.1%）、`Felt_Wake`（7.5%）与运动球（11.4%）以及冲刺 100+ FPS 实时引擎的热路径再瘦身。
+
+### 11.3 Rounds 43–47 六路独立盲审 Consultation Receipt Table
+
+| 顾问 / 代理 | 模型与池 | 职责范围 | 独立发现与采纳裁决 |
+|---|---|---|---|
+| 本地独立代码与 CI 审计 | `task-reviewer` (`pro`, 本地只读) | `13daae1..7ced4e5` 全量 diff、13 组宏编译矩阵、3 模式 ASan/UBSan、`191×107`/`7×5`/`1×1` 端到端冒烟、mock-NVCC `sm_90`、`run.slurm` 68/68 | **0 P0 / 2 P1 / 3 P2**；全部采纳修复：`gpu_rt_adaptive_budget` 改为独立 `if`、`gpu_svgf_temporal_pixel` `allow_adapt` 对齐 `ss != 2u`、CUDA 日志补齐 `rt_wake_spp`、`rt_static_ball_spp` 保护去遮挡像素、`ACG_BOUNCE_STBN=1` 校验 `ACG_STBN=1` |
+| Track-C NEON 与 LPT 调度盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R43 `PrimaryPrefix16`、统一 1/2/4-spp NEON `render_row_fast`、LPT 行调度、NEON `eval_unocc_area_sp` / `pair2` / `clip_table_part` / `wood_band`（原 `gemini-4-carbon-high` 4m 超时后独立重派） | **0 P0**；数学证真 Gray-code 前缀表、低 24 位断言、`clip_table_part` 严格等价与 LPT 无数据竞争；其余 P1 候选项（4-lane 求和顺序、`vdiv`/`vsqrt`、默认 `nee_scale`）对照源码全部证伪 |
+| `svgf.h` 运动球重投影与预算盲审 | `claude-sonnet-5-5-high` (`agy-experts`) | R44/R46 `reproject_moving_ball`、`in_place_hist`、`compute_disocclude_budget` 与 `adaptive_levels=3` | **捕获 P0-1**：均匀 3×3 块下 `reproject_moving_ball` 的 `std::clamp` 存在 `lo > hi` C++17 UB 且缺 NaN 防护；**捕获 P1-4** `compute_disocclude_budget` 在 `override=1`/`wake_only=0` 时误抬 8% 预算；全部采纳修复并补增回归单测 |
+| `scene.h` 与 `primary_sampling.h` 盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R45/R46 `timber_top_lamp_status`、`visibility_screen_only`、`bounce_stbn` 与 `ACG_RR_MODE=1..3` | **捕获 P0-2** 硬编码 `kBallClearPad=0.032f` 在自定义灯宽下存在边界风险（已改为编译期解析推导并跑 10 万点 fuzz 0 反例）；**捕获 P1-5** `bounce_dir_r2` 与 `bounce_light_r2` 步长 90° 相关（已换为代数独立 `sqrt(23), sqrt(73)` 步长）；其余 P0-3/P0-4/P1-2/P1-3/P1-4 对照源码证伪 |
+| `svgf_cuda.cuh` 与 `launch_map.h` 盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R47 GPU 驻留尾迹分类、块规约、`gpu_rt_adaptive_budget` 与 `gpu_svgf_temporal_pixel` | 独立复核并确认 `gpu_rt_adaptive_budget` `else if` 分歧与 `allow_adapt` 语义分歧；采纳 `gpu_atomic_add_u32` 优先 `__CUDA_ARCH__` 与 `static_assert(kTileBlockThreads==128)`；`gpu_eval_area_shadow_rect` 凹函数角点判定与 `kDisGeoUncover` `static_safe` 对齐经源码与 `W5-E3` 核实 |
+| `render.cu` CLI/G-buffer/CUDA 生命周期盲审 | `claude-sonnet-5-5-high` (`agy-experts`) | Wave 5 全部 CLI 组合、`GbufferCpuScratch` 静态半影状态机与 CUDA 事件生命周期（原 `gemini-4-neon-high` 3m 超时后独立重派） | 独立复核 `rt_static_ball_spp` 覆写去遮挡像素与 `ACG_BOUNCE_STBN` 缺 `ACG_STBN` 校验并采纳；采纳强化 mode-3 `blocker_mask == prev_blocker_mask`；`fill_safe_span` mode 3 与帧 0 CUDA 事件对照 `build_svgf_static_base_safe` 及 `classify_disocclude` 源码证伪 |
