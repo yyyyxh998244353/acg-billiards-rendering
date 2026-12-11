@@ -1984,7 +1984,11 @@ ACG_HD inline int timber_top_lamp_status(Vec p,Vec org,const Balls& balls,int st
             if(scr_clear &&
                balls.box.a.x<=balls.box.b.x && balls.box.a.y<=balls.box.b.y && balls.box.a.z<=balls.box.b.z &&
                balls.box.b.y<=2.f*radius+.001f && fabsf(org.x)<=1.7f && fabsf(org.z)<=1.0f) {
-                constexpr float kBallClearPad=.032f;
+                constexpr float kMaxBallShiftY = (2.f*radius+.001f+8.f*eps)-rail_top;
+                constexpr float kMaxT1 = kMaxBallShiftY>0.f ? (kMaxBallShiftY/(light_y-rail_top-1.e-4f)) : 0.f;
+                constexpr float kAbsLightZ = light_z<0.f ? -light_z : light_z;
+                constexpr float kMaxSpan = hi(1.7f+light_hx, 1.0f+kAbsLightZ+light_hz);
+                constexpr float kBallClearPad = hi(.032f, kMaxT1*kMaxSpan+16.f*eps+.002f);
                 if(org.x>balls.box.b.x+kBallClearPad || org.x<balls.box.a.x-kBallClearPad ||
                    org.z>balls.box.b.z+kBallClearPad || org.z<balls.box.a.z-kBallClearPad)
                     return 1;

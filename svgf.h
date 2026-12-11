@@ -180,12 +180,11 @@ inline DisoccludeBudget compute_disocclude_budget(int disocclude_mode, int base_
     if (disocclude_mode <= 0 || total_pixels == 0) return {};
     const std::uint64_t default_cap = static_cast<std::uint64_t>(0.03 * static_cast<double>(total_pixels));
     int uspp = std::max(base_spp, 4);
+    const int default_wspp = (disocclude_mode >= 2) ? std::max(base_spp, 2) : 0;
     const bool has_wake_override = (disocclude_mode >= 2 && wake_spp_override > 0);
-    int wspp = (disocclude_mode >= 2)
-        ? std::max(base_spp, has_wake_override ? wake_spp_override : 2)
-        : 0;
+    int wspp = has_wake_override ? std::max(base_spp, wake_spp_override) : default_wspp;
     std::uint64_t cap = default_cap;
-    if (has_wake_override) {
+    if (has_wake_override && wspp > 2 && wake_only_count > 0) {
         const double extra_w = (wspp > 1) ? static_cast<double>(wspp - 1) : 0.0;
         const double cap_frac = std::min(0.25, std::max(0.08, 0.03 + 0.02 * extra_w));
         cap = std::max(default_cap, static_cast<std::uint64_t>(cap_frac * static_cast<double>(total_pixels)));
@@ -196,8 +195,17 @@ inline DisoccludeBudget compute_disocclude_budget(int disocclude_mode, int base_
         return du * static_cast<std::uint64_t>(uncover_count) +
                dw * static_cast<std::uint64_t>(wake_only_count);
     };
-    if (has_wake_override) {
-        while (wspp > base_spp && worst_extra(uspp, wspp) > cap) --wspp;
+    if (has_wake_override && wake_only_count > 0 && wspp > base_spp && worst_extra(uspp, wspp) > cap) {
+        const std::uint64_t u_cost =
+            ((uspp > 1) ? static_cast<std::uint64_t>(uspp - 1) : 0ull) * static_cast<std::uint64_t>(uncover_count);
+        if (u_cost >= cap) {
+            wspp = base_spp;
+        } else {
+            const std::uint64_t max_dw = (cap - u_cost) / static_cast<std::uint64_t>(wake_only_count);
+            const int target_w = (max_dw >= static_cast<std::uint64_t>(wspp))
+                ? wspp : static_cast<int>(max_dw + 1ull);
+            wspp = std::max(base_spp, std::min(wspp, target_w));
+        }
     }
     if (worst_extra(uspp, wspp) > cap) uspp = std::max(base_spp, 3);
     if (worst_extra(uspp, wspp) > cap) wspp = 0;
@@ -1745,7 +1753,7 @@ private:
                                              HistoryPixel& out,
                                              std::uint64_t& acc_cnt, std::uint64_t& cl_cnt) -> bool {
                 const float max_spd = is_glass_ball_px ? 6.f : 13.f;
-                if (!(spd > 0.015f && spd <= max_spd)) return false;
+                if (!std::isfinite(dx) || !std::isfinite(dy) || !(spd > 0.015f && spd <= max_spd)) return false;
                 const AtrousGeom& cur_g = geoms_all[i];
                 const float z_tol = std::max(0.025f, 3.0f * gz);
                 const float px = float(x) - dx;
@@ -1802,9 +1810,10 @@ private:
                         const size_t ni = n_row + static_cast<size_t>(nx);
                         if (mids_all[ni] != mid) continue;
                         const AtrousColor v = eval_irrad_pixel(ni, nx);
+                        if (!std::isfinite(v.r) || !std::isfinite(v.g) || !std::isfinite(v.b) || !std::isfinite(v.lum)) continue;
                         const float vl = std::max(0.f, v.lum);
                         const float ts = 1.f / (1.f + vl);
-                        const float tr = v.r * ts, tg = v.g * ts, tb = v.b * ts;
+                        const float tr = std::max(0.f, v.r) * ts, tg = std::max(0.f, v.g) * ts, tb = std::max(0.f, v.b) * ts;
                         const float tlum = vl * ts;
                         sr += tr; sg += tg; sb += tb;
                         s2r += tr * tr; s2g += tg * tg; s2b += tb * tb;
@@ -1827,15 +1836,15 @@ private:
                 const float gamma = is_glass_ball_px
                     ? std::clamp(1.25f / (1.f + 0.35f * spd), 0.50f, 1.25f)
                     : std::clamp(1.50f / (1.f + 0.18f * spd), 0.60f, 1.50f);
-                const float lo_r = std::max(min_tr, mr - gamma * vr);
-                const float hi_r = std::min(max_tr, mr + gamma * vr);
-                const float lo_g = std::max(min_tg, mg - gamma * vg);
-                const float hi_g = std::min(max_tg, mg + gamma * vg);
-                const float lo_b = std::max(min_tb, mb - gamma * vb);
-                const float hi_b = std::min(max_tb, mb + gamma * vb);
-                const float htr_cl = std::clamp(htr, lo_r, hi_r);
-                const float htg_cl = std::clamp(htg, lo_g, hi_g);
-                const float htb_cl = std::clamp(htb, lo_b, hi_b);
+                const float lo_r = std::max(0.f, std::max(min_tr, mr - gamma * vr));
+                const float hi_r = std::max(lo_r, std::min(max_tr, mr + gamma * vr));
+                const float lo_g = std::max(0.f, std::max(min_tg, mg - gamma * vg));
+                const float hi_g = std::max(lo_g, std::min(max_tg, mg + gamma * vg));
+                const float lo_b = std::max(0.f, std::max(min_tb, mb - gamma * vb));
+                const float hi_b = std::max(lo_b, std::min(max_tb, mb + gamma * vb));
+                const float htr_cl = std::min(std::max(htr, lo_r), hi_r);
+                const float htg_cl = std::min(std::max(htg, lo_g), hi_g);
+                const float htb_cl = std::min(std::max(htb, lo_b), hi_b);
                 bool was_clamped = (htr_cl != htr || htg_cl != htg || htb_cl != htb);
                 htr = htr_cl; htg = htg_cl; htb = htb_cl;
                 // Keep clamped Karis triplet strictly inside the 3x3 Karis-luma simplex before inversion.

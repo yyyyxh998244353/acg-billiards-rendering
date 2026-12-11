@@ -148,10 +148,10 @@ ACG_HD inline Vec bounce_light_r2(FirstSample first) {
 }
 
 ACG_HD inline Vec bounce_dir_r2(FirstSample first) {
-    // 90-degree rotated R2 lattice (1/g^2, -1/g mod 1): optimal 2D spacing across samples,
-    // strictly orthogonal to bounce_light_r2 sample steps.
-    const uint32_t u=stbn_shift_u32(first,StbnIndDirU)+0x91e10da5u*first.sample;
-    const uint32_t v=stbn_shift_u32(first,StbnIndDirV)+0x3ec05657u*first.sample;
+    // Algebraically independent 2D Kronecker lattice (fract(sqrt(23)), fract(sqrt(73))):
+    // optimal 2D spacing across samples 0..15 and maximally decorrelated in 4D from bounce_light_r2.
+    const uint32_t u=stbn_shift_u32(first,StbnIndDirU)+0xcbbb9d5fu*first.sample;
+    const uint32_t v=stbn_shift_u32(first,StbnIndDirV)+0x8b43d457u*first.sample;
     return {float(u>>8)*0x1p-24f,0.f,float(v>>8)*0x1p-24f};
 }
 struct PrimaryDirections { uint32_t values[PrimaryDimensions][32]; };

@@ -12261,6 +12261,203 @@ int main() {
 #endif
             }
 #endif
+            // Wave-5 Hardening regression tests (Auditors 1-6 adjudication).
+            {
+                const float z0[16]{};
+                auto lerp_f = [](float a, float b, float u) { return a + (b - a) * u; };
+                // 1. reproject_moving_ball uniform-patch rounding + NaN neighbor safety (no std::clamp UB).
+                const int rw = 16, rh = 16;
+                const size_t rn = static_cast<size_t>(rw) * rh;
+                std::vector<acg_svgf::GBufferPixel> gb0(rn), gb1(rn);
+                std::vector<float> lin0(rn * 3, 0.2f), lin1(rn * 3, 0.2f);
+                for (int y = 0; y < rh; ++y) {
+                    for (int x = 0; x < rw; ++x) {
+                        const size_t i = static_cast<size_t>(y) * rw + x;
+                        auto init_bg = [&](acg_svgf::GBufferPixel& g) {
+                            g.ar = 0.2f; g.ag = 0.5f; g.ab = 0.3f;
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 1.5f;
+                            g.mesh_id = 0; g.demodulate = 1; g.is_glass = 0;
+                        };
+                        init_bg(gb0[i]);
+                        init_bg(gb1[i]);
+                        if (x >= 3 && x <= 8 && y >= 3 && y <= 8) {
+                            gb0[i].mesh_id = 101; gb0[i].demodulate = 0; gb0[i].depth = 1.2f;
+                            gb0[i].nx = 0.f; gb0[i].ny = 1.f; gb0[i].nz = 0.f;
+                            lin0[3 * i + 0] = 0.33333334f;
+                            lin0[3 * i + 1] = 0.33333334f;
+                            lin0[3 * i + 2] = 0.33333334f;
+                        }
+                        if (x >= 5 && x <= 10 && y >= 4 && y <= 9) {
+                            gb1[i].mesh_id = 101; gb1[i].demodulate = 0; gb1[i].depth = 1.2f;
+                            gb1[i].nx = 0.f; gb1[i].ny = 1.f; gb1[i].nz = 0.f;
+                            // Uniform constant patch where sr * inv_c can round 1 ULP outside [min, max].
+                            lin1[3 * i + 0] = 0.33333334f;
+                            lin1[3 * i + 1] = 0.33333334f;
+                            lin1[3 * i + 2] = 0.33333334f;
+                        }
+                    }
+                }
+                // Inject one NaN neighbor on ball 101 in frame 1 to verify finite filtering.
+                const size_t nan_px = static_cast<size_t>(6) * rw + 6;
+                lin1[3 * nan_px + 0] = std::numeric_limits<float>::quiet_NaN();
+                float bdx[16]{}, bdy[16]{};
+                bdx[1] = 2.0f; bdy[1] = 1.0f;
+                acg_svgf::FilterState st_rp;
+                st_rp.reset(rw, rh);
+                acg_svgf::Options op_rp{};
+                op_rp.ball_temporal = true;
+                op_rp.ball_temporal_cap[1] = 16;
+                op_rp.ball_reproj = 2;
+                st_rp.process(lin0.data(), gb0.data(), z0, z0, 2, 2, 3, op_rp);
+                st_rp.process(lin1.data(), gb1.data(), bdx, bdy, 2, 2, 3, op_rp);
+                for (int y = 4; y <= 9; ++y) {
+                    for (int x = 5; x <= 10; ++x) {
+                        const size_t i = static_cast<size_t>(y) * rw + x;
+                        if (i == nan_px) continue;
+                        for (int c = 0; c < 3; ++c) {
+                            if (!std::isfinite(lin1[3 * i + c]) || lin1[3 * i + c] < 0.f) {
+                                std::fprintf(stderr, "W5-H1 non-finite ball reproj output at (%d,%d) c=%d v=%g\n",
+                                             x, y, c, lin1[3 * i + c]);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                // 2. compute_disocclude_budget edge cases (override==1, wake_only==0, large override).
+                const auto b_def = acg_svgf::compute_disocclude_budget(2, 1, 100000, 1200, 0, 0);
+                const auto b_ov1 = acg_svgf::compute_disocclude_budget(2, 1, 100000, 1200, 0, 1);
+                if (b_ov1.uncover_spp != b_def.uncover_spp) {
+                    std::fprintf(stderr, "W5-H2 override=1 loosened cap: def_u=%d ov1_u=%d\n",
+                                 b_def.uncover_spp, b_ov1.uncover_spp);
+                    return 1;
+                }
+                const auto b_w0 = acg_svgf::compute_disocclude_budget(2, 2, 100000, 200, 0, 6);
+                if (b_w0.uncover_spp != 4 || b_w0.wake_spp != 6) {
+                    std::fprintf(stderr, "W5-H2 wake_only=0 altered budget: u=%d w=%d\n",
+                                 b_w0.uncover_spp, b_w0.wake_spp);
+                    return 1;
+                }
+                const auto b_big = acg_svgf::compute_disocclude_budget(2, 2, 100000, 200, 10000, 16);
+                if (b_big.wake_spp < 2 || b_big.wake_spp > 16 ||
+                    static_cast<std::uint64_t>(b_big.uncover_spp - 1) * 200ull +
+                    static_cast<std::uint64_t>(b_big.wake_spp - 1) * 10000ull > 25000ull) {
+                    std::fprintf(stderr, "W5-H2 closed-form step-down invalid: u=%d w=%d\n",
+                                 b_big.uncover_spp, b_big.wake_spp);
+                    return 1;
+                }
+                // 3. timber_top_lamp_status 100,000-point fast==slow fuzz near kBallClearPad boundary.
+                Rng frng{0x51a7c9e3u};
+                Balls tb{};
+                for (int k = 0; k < 100000; ++k) {
+                    const float ox = lerp_f(-1.72f, 1.72f, frng.next());
+                    const float oz = lerp_f(-1.02f, 1.02f, frng.next());
+                    const float oy = rail_top + lerp_f(1.e-6f, 1.2e-4f, frng.next());
+                    const Vec org{ox, oy, oz};
+                    const Vec pp{ox, rail_top, oz};
+                    if ((k & 15) == 0) {
+                        const float bx = lerp_f(-1.15f, 1.15f, frng.next());
+                        const float bz = lerp_f(-0.55f, 0.55f, frng.next());
+                        for (int s = 0; s < 16; ++s) {
+                            tb.c[s] = Vec{bx + lerp_f(-0.08f, 0.08f, frng.next()), radius,
+                                          bz + lerp_f(-0.08f, 0.08f, frng.next())};
+                        }
+                        tb.box = {{1e9f, 1e9f, 1e9f}, {-1e9f, -1e9f, -1e9f}};
+                        for (int s = 0; s < 16; ++s) {
+                            const float ri = ball_surface_radius(s, 2);
+                            tb.box.a = {lo(tb.box.a.x, tb.c[s].x - ri), lo(tb.box.a.y, tb.c[s].y - ri), lo(tb.box.a.z, tb.c[s].z - ri)};
+                            tb.box.b = {hi(tb.box.b.x, tb.c[s].x + ri), hi(tb.box.b.y, tb.c[s].y + ri), hi(tb.box.b.z, tb.c[s].z + ri)};
+                        }
+                    }
+                    const int sf = timber_top_lamp_status(pp, org, tb, 2);
+                    const int ss = timber_top_lamp_status_slow(pp, org, tb, 2);
+                    if (sf != ss) {
+                        std::fprintf(stderr, "W5-H3 timber_top_lamp_status fast/slow mismatch k=%d org=(%.5f,%.6f,%.5f) fast=%d slow=%d\n",
+                                     k, ox, oy, oz, sf, ss);
+                        return 1;
+                    }
+                }
+                // 4. bounce_dir_r2 vs bounce_light_r2 16,384-sample uniformity & decorrelation check.
+                double su = 0.0, sv = 0.0, cov_ux = 0.0, cov_vz = 0.0;
+                constexpr int kBpx = 1024, kBs = 16;
+                for (int px = 0; px < kBpx; ++px) {
+                    for (int s = 0; s < kBs; ++s) {
+                        FirstSample fs{};
+                        fs.stbn = 1; fs.sample = static_cast<unsigned>(s);
+                        fs.px = static_cast<uint16_t>(px & 31); fs.py = static_cast<uint16_t>((px >> 5) & 31);
+                        fs.frame = static_cast<uint16_t>(px & 7); fs.key = 0x12345678u;
+                        const Vec lr = bounce_light_r2(fs);
+                        const Vec dr = bounce_dir_r2(fs);
+                        if (!(dr.x >= 0.f && dr.x < 1.f && dr.z >= 0.f && dr.z < 1.f)) {
+                            std::fprintf(stderr, "W5-H4 bounce_dir_r2 out of range (%g,%g)\n", dr.x, dr.z);
+                            return 1;
+                        }
+                        su += dr.x; sv += dr.z;
+                        cov_ux += (dr.x - 0.5) * (lr.x - 0.5);
+                        cov_vz += (dr.z - 0.5) * (lr.z - 0.5);
+                    }
+                }
+                const double inv_n = 1.0 / double(kBpx * kBs);
+                const double mu = su * inv_n, mv = sv * inv_n;
+                const double corr_ux = (cov_ux * inv_n) * 12.0;
+                const double corr_vz = (cov_vz * inv_n) * 12.0;
+                if (std::fabs(mu - 0.5) > 0.015 || std::fabs(mv - 0.5) > 0.015 ||
+                    std::fabs(corr_ux) > 0.05 || std::fabs(corr_vz) > 0.05) {
+                    std::fprintf(stderr, "W5-H4 bounce_dir_r2 stats fail mu=%.5f mv=%.5f corr=(%.4f,%.4f)\n",
+                                 mu, mv, corr_ux, corr_vz);
+                    return 1;
+                }
+#ifdef ACG_CUDA_EMU
+                // 5. gpu_rt_adaptive_budget uncover+wake overlap parity (wake_spp > uncover_spp).
+                {
+                    acg_svgf::GBufferPixel gbf{};
+                    gbf.mesh_id = 0; gbf.is_glass = 0; gbf.demodulate = 1;
+                    int out_spp = 0; bool out_sobol = false; PathControl out_pc{};
+                    acg_svgf_cuda::gpu_rt_adaptive_budget(
+                        gbf, false, false, 2, 2, 8, 8, false, true, PathControl{},
+                        out_spp, out_sobol, out_pc,
+                        static_cast<std::uint8_t>(acg_svgf::kDisGeoUncover | acg_svgf::kDisWakeArea),
+                        4, 6);
+                    if (out_spp != 6) {
+                        std::fprintf(stderr, "W5-H5 gpu_rt_adaptive_budget overlap mismatch: got %d expected 6\n", out_spp);
+                        return 1;
+                    }
+                }
+                // 6. gpu_svgf_temporal_pixel converged static_safe==0u Felt allow_adapt parity.
+                {
+                    acg_svgf::AtrousColor ir[1] = {{0.2f, 0.3f, 0.2f, 0.27f}};
+                    acg_svgf::AtrousGeom gm[1] = {{0.f, 1.f, 0.f, 1.5f}};
+                    std::int16_t mid_a[1] = {0}, pmid_a[1] = {0};
+                    float gz_a[1] = {0.01f};
+                    acg_svgf::HistoryPixel ph_a[1] = {{0.2f, 0.3f, 0.2f, 0.27f, 0.073f, 15.f}};
+                    acg_svgf::HistoryPixel nh_a[1]{};
+                    acg_svgf_cuda::GpuWorkingColor<false> pcol[1]{};
+                    float pvar[1]{};
+                    std::uint8_t flg0[1] = {1u}, ss0[1] = {0u};
+                    acg_svgf_cuda::gpu_svgf_temporal_pixel<false>(
+                        0, 0, 1, 1, 2, true, z0, z0,
+                        ir, gm, mid_a, flg0, gz_a,
+                        gm, pmid_a, ph_a, nh_a, pcol, pvar,
+                        ss0, 0.05f, 0, nullptr, 0, nullptr,
+                        3, acg_svgf_cuda::gpu_adaptive_lvl1_mask(3), acg_svgf_cuda::kGpuAdaptiveLvl0MaskBase, nullptr);
+                    if ((flg0[0] & 0x90u) != 0x90u) {
+                        std::fprintf(stderr, "W5-H6 gpu allow_adapt static_safe=0 Felt failed: flg=0x%02x\n", flg0[0]);
+                        return 1;
+                    }
+                    std::uint8_t flg2[1] = {1u}, ss2[1] = {2u};
+                    acg_svgf_cuda::gpu_svgf_temporal_pixel<false>(
+                        0, 0, 1, 1, 2, true, z0, z0,
+                        ir, gm, mid_a, flg2, gz_a,
+                        gm, pmid_a, ph_a, nh_a, pcol, pvar,
+                        ss2, 0.05f, 0, nullptr, 0, nullptr,
+                        3, acg_svgf_cuda::gpu_adaptive_lvl1_mask(3), acg_svgf_cuda::kGpuAdaptiveLvl0MaskBase, nullptr);
+                    if ((flg2[0] & 0x90u) != 0u) {
+                        std::fprintf(stderr, "W5-H6 gpu allow_adapt static_safe=2 Felt failed: flg=0x%02x\n", flg2[0]);
+                        return 1;
+                    }
+                }
+#endif
+                std::puts("Wave-5 Hardening regressions (reproj UB/NaN, budget, timber pad fuzz, bounce_dir R2, GPU overlap & allow_adapt) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");

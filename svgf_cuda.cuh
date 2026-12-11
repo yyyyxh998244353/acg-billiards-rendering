@@ -790,7 +790,7 @@ ACG_HD inline void gpu_rt_adaptive_budget(
     if (dis_flg && !gb.is_glass) {
         if ((dis_flg & acg_svgf::kDisGeoUncover) && dis_uncover_spp > px_spp)
             px_spp = dis_uncover_spp;
-        else if ((dis_flg & acg_svgf::kDisWakeMask) && dis_wake_spp > px_spp)
+        if ((dis_flg & acg_svgf::kDisWakeMask) && dis_wake_spp > px_spp)
             px_spp = dis_wake_spp;
     }
     if (gb.is_glass && rt_glass_spp > 0) {
@@ -1221,9 +1221,10 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     }
     if (adaptive_levels > 0 && mid >= 0 && mid < 32 && !is_glass) {
         const std::uint32_t eff_lvl1_mask = gpu_adaptive_lvl1_mask(adaptive_levels, adaptive_lvl1_mask);
-        const bool allow_adapt = (!static_safe || static_safe[i] == 1u);
+        const std::uint8_t ss = static_safe ? static_safe[i] : static_cast<std::uint8_t>(0u);
+        const bool allow_adapt = (!static_safe || ss != 2u);
         const bool timber_ok = !(adaptive_levels >= 3 && mid == (1 + static_cast<int>(acg_scene_detail::Timber))) ||
-            (allow_adapt && geom[i].ny > 0.99f && ovar <= 0.02f * fmaf(olum, olum, 1.e-4f));
+            ((!static_safe || ss == 1u) && geom[i].ny > 0.99f && ovar <= 0.02f * fmaf(olum, olum, 1.e-4f));
         std::uint8_t af = 0u;
         if (allow_adapt && timber_ok && (((eff_lvl1_mask >> mid) & 1u) != 0u) && out.history_len >= 8.f) af |= 0x10u;
         if (allow_adapt && adaptive_levels >= 2 && (((adaptive_lvl0_mask >> mid) & 1u) != 0u) &&
@@ -1832,10 +1833,12 @@ ACG_HD inline void kernel_body_remod(int bx, int by, int tid, const CudaSvgfPara
 // ---- Thin __global__ CUDA kernels (128 threads/block = 4 warps of 8x4 tiles) ----
 
 __device__ inline unsigned int gpu_atomic_add_u32(unsigned int* ptr, unsigned int val) {
+#if defined(__CUDA_ARCH__)
 #if defined(__NVCC__)
     return atomicAdd(ptr, val);
-#elif defined(__CUDA_ARCH__)
+#else
     return __atomic_fetch_add(ptr, val, __ATOMIC_RELAXED);
+#endif
 #else
     const unsigned int prev = *ptr;
     *ptr = prev + val;
@@ -1846,6 +1849,7 @@ __device__ inline unsigned int gpu_atomic_add_u32(unsigned int* ptr, unsigned in
 template<int = 0>
 __global__ ACG_LAUNCH_BOUNDS(128, 4)
 void gpu_disocclude_classify_kernel(const ACG_GRID_CONSTANT CudaDisoccludeParams p) {
+    static_assert(acg_launch::kTileBlockThreads == 128, "gpu_disocclude_classify_kernel assumes 128-thread power-of-2 block");
     __shared__ unsigned int s_uncover[acg_launch::kTileBlockThreads];
     __shared__ unsigned int s_wake[acg_launch::kTileBlockThreads];
     const int tid = static_cast<int>(threadIdx.x);

@@ -1043,7 +1043,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode};
                     } else if(rt_ball_spp>0 && ((mid>=100 && !is_glass_px) || is_ball_halo)) {
                         if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
-                            px_spp=rt_static_ball_spp;
+                            px_spp=dis_flg?std::max(px_spp,rt_static_ball_spp):rt_static_ball_spp;
                         } else if(rt_ball_spp>px_spp) {
                             px_spp=rt_ball_spp;
                         }
@@ -1181,7 +1181,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode};
                 } else if(rt_ball_spp>0 && ((mid>=100 && !gb.is_glass) || is_ball_halo)) {
                     if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
-                        px_spp=rt_static_ball_spp;
+                        px_spp=dis_flg?std::max(px_spp,rt_static_ball_spp):rt_static_ball_spp;
                     } else if(rt_ball_spp>px_spp) {
                         px_spp=rt_ball_spp;
                     }
@@ -2685,7 +2685,8 @@ void update_svgf_gbuffer_cpu(
                             if (prev_blocker_valid &&
                                 pc.valid_rect != 0 && pc.static_clear != 0 && pc.clipped == 0 &&
                                 pc.blocker_mask != 0u &&
-                                (((pc.blocker_mask | scratch.prev_blocker_mask[ci]) & moving_ball_mask) == 0u)) {
+                                pc.blocker_mask == scratch.prev_blocker_mask[ci] &&
+                                ((pc.blocker_mask & moving_ball_mask) == 0u)) {
                                 return 3u;
                             }
                             return 0u;
@@ -3433,9 +3434,6 @@ int main(int argc, char** argv) try {
         if(rt_wake_spp>0 && rt_disocclude!=2)
             throw std::runtime_error("ACG_RT_WAKE_SPP requires ACG_RT_DISOCCLUDE=2");
     }
-#ifdef __CUDACC__
-    (void)rt_wake_spp;
-#endif
     if(const char* rtgs=std::getenv("ACG_RT_GLASS_SPP")) {
         if(!rt_adaptive) throw std::runtime_error("ACG_RT_GLASS_SPP requires ACG_RT_ADAPTIVE=1|2");
         rt_glass_spp=integer(rtgs,0,256,"real-time glass spp");
@@ -3565,6 +3563,8 @@ int main(int argc, char** argv) try {
         const int v=integer(bst,0,1,"bounce-1 spatiotemporal blue-noise QMC");
         if(v && stage!=2)
             throw std::runtime_error("ACG_BOUNCE_STBN requires stage 2");
+        if(v && !sampling.stbn)
+            throw std::runtime_error("ACG_BOUNCE_STBN requires ACG_STBN=1");
         sampling.path_control.bounce_stbn=static_cast<std::uint8_t>(v);
     }
     sampling.stbn_seed=mix_bits(sample_seed);
@@ -4790,6 +4790,7 @@ int main(int argc, char** argv) try {
                           << " dis_uncover=" << dis_uncover_cnt
                           << " dis_wake=" << dis_wake_cnt
                           << " dis_ms=" << dis_gpu_ms;
+                if(rt_wake_spp) std::cerr << " rt_wake_spp=" << dis_budget.wake_spp;
             }
             std::cerr << '\n';
         } else
