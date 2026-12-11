@@ -81,6 +81,7 @@ struct alignas(16) CudaFrameParams {
     std::uint8_t* temporal_vis = nullptr;
     const acg_svgf::GBufferPixel* gbuf = nullptr;
     const std::uint8_t* ball_halo = nullptr;
+    const std::uint8_t* disocclude = nullptr;
     std::size_t count = 0;
 
     // Frame dimensions & dispatch metadata
@@ -110,6 +111,8 @@ struct alignas(16) CudaFrameParams {
     int rt_adaptive = 0;
     int rt_glass_spp = 0;
     int rt_ball_spp = 0;
+    int dis_uncover_spp = 0;
+    int dis_wake_spp = 0;
     std::uint32_t stbn_seed = 0x63d83595u;
     std::uint16_t stbn_frame = 0;
     std::uint8_t stbn = 0;
