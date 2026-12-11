@@ -22,30 +22,45 @@ enum StbnChannel {
     StbnDirectionV=DirectionV,
     StbnRR=PrimaryDimensions,
     StbnPtRR=PrimaryDimensions+1,
-    StbnChannels=PrimaryDimensions+2
+    StbnPrimaryChannels=PrimaryDimensions+2,
+    StbnIndLightSel=StbnPrimaryChannels,
+    StbnIndEmitterX=StbnPrimaryChannels+1,
+    StbnIndEmitterZ=StbnPrimaryChannels+2,
+    StbnIndRR=StbnPrimaryChannels+3,
+    StbnIndDirU=StbnPrimaryChannels+4,
+    StbnIndDirV=StbnPrimaryChannels+5,
+    StbnIndLobe=StbnPrimaryChannels+6,
+    StbnChannels=StbnPrimaryChannels+7
 };
 
 struct StbnParams {
-    // Q-linearly independent irrational temporal steps in [0.31, 0.76], all odd mod 2^32,
-    // disjoint from R2 (1/g, 1/g^2) used by first_light_r2 sample progression and 1/phi used by StbnRR.
+    // Q-linearly independent irrational temporal steps (all odd mod 2^32),
+    // disjoint from R2 (1/g, 1/g^2) used by first_light_r2/bounce_light_r2 sample progression.
     uint32_t frame_step[StbnChannels];
     uint8_t vac_ox[StbnChannels],vac_oy[StbnChannels];
 };
 
 static constexpr StbnParams stbn_params_host={
     {
-        0x5be0c215u, // RasterX:    fract(sqrt(19))
-        0x629a2023u, // RasterY:    fract(sqrt(29))
-        0x9b05688du, // EmitterX:   fract(sqrt(13))
-        0x9158a41du, // EmitterZ:   fract(sqrt(31))
-        0x9e3779b9u, // Lobe:       1/phi (golden ratio)
-        0x6a09e667u, // DirectionU: fract(sqrt(2))
-        0xbb67ae85u, // DirectionV: fract(sqrt(3))
-        0xa54ff53bu, // StbnRR:     fract(sqrt(7))
-        0x510e527fu, // StbnPtRR:   fract(sqrt(11))
+        0x5be0c215u, // RasterX:     fract(sqrt(19))
+        0x629a2023u, // RasterY:     fract(sqrt(29))
+        0x9b05688du, // EmitterX:    fract(sqrt(13))
+        0x9158a41du, // EmitterZ:    fract(sqrt(31))
+        0x9e3779b9u, // Lobe:        1/phi (golden ratio)
+        0x6a09e667u, // DirectionU:  fract(sqrt(2))
+        0xbb67ae85u, // DirectionV:  fract(sqrt(3))
+        0xa54ff53bu, // StbnRR:      fract(sqrt(7))
+        0x510e527fu, // StbnPtRR:    fract(sqrt(11))
+        0xd34f03cfu, // IndLightSel: fract(sqrt(521))
+        0x9d3b47a9u, // IndEmitterX: fract(sqrt(877))
+        0x6faa746fu, // IndEmitterZ: fract(sqrt(647))
+        0xd94ebeb3u, // IndRR:       fract(sqrt(97))
+        0x77c9c211u, // IndDirU:     fract(sqrt(379))
+        0x71638d8bu, // IndDirV:     fract(sqrt(809))
+        0xd06dcbcdu, // IndLobe:     fract(sqrt(719))
     },
-    {0,1,11,20,0,9,11,30,3},
-    {0,18,20,1,17,2,3,4,24},
+    {0,1,11,20,0,9,11,30,3,28,1,24,1,10,22,25},
+    {0,18,20,1,17,2,3,4,24,13,29,21,12,28,20,6},
 };
 
 struct StbnLut32 { uint8_t v[1024]; };
@@ -105,7 +120,12 @@ ACG_HD ACG_ALWAYS_INLINE uint32_t stbn_shift_u32(FirstSample first,int ch) {
     const uint32_t ty=(by+p.vac_oy[ch])&31u;
     const uint32_t v=lut[(ty<<5)|tx];
     const uint32_t frame_off=p.frame_step[ch]*uint32_t(first.frame);
-    const uint32_t seed_off=first.key*p.frame_step[(ch+4)%StbnChannels];
+    // Preserve exact bit-for-bit seed_off mapping for primary channels 0..8 while
+    // decorrelating bounce-1 channels 9..15 across seeds via bounce-only steps.
+    const int seed_ch=(ch<StbnPrimaryChannels)
+        ? ((ch+4)%StbnPrimaryChannels)
+        : (StbnPrimaryChannels+((ch-StbnPrimaryChannels+3)%(StbnChannels-StbnPrimaryChannels)));
+    const uint32_t seed_off=first.key*p.frame_step[seed_ch];
     return ((v<<24)+0x00800000u)+frame_off+seed_off;
 }
 
@@ -113,6 +133,26 @@ ACG_HD ACG_ALWAYS_INLINE float primary_stbn_sample(FirstSample first,int ch) {
     const uint32_t step=(ch==StbnRR)?0x9e3779b9u:0xc13fa9a9u;
     const uint32_t word=stbn_shift_u32(first,ch)+step*first.sample;
     return float(word>>8)*0x1p-24f;
+}
+
+ACG_HD inline float bounce_stbn_sample(FirstSample first,int ch) {
+    const uint32_t step=(ch==StbnIndRR)?0x9e3779b9u:((ch==StbnIndLightSel)?0x8cb92ba7u:0x9b05688du);
+    const uint32_t word=stbn_shift_u32(first,ch)+step*first.sample;
+    return float(word>>8)*0x1p-24f;
+}
+
+ACG_HD inline Vec bounce_light_r2(FirstSample first) {
+    const uint32_t u=stbn_shift_u32(first,StbnIndEmitterX)+0xc13fa9a9u*first.sample;
+    const uint32_t v=stbn_shift_u32(first,StbnIndEmitterZ)+0x91e10da5u*first.sample;
+    return {float(u>>8)*0x1p-24f,0.f,float(v>>8)*0x1p-24f};
+}
+
+ACG_HD inline Vec bounce_dir_r2(FirstSample first) {
+    // 90-degree rotated R2 lattice (1/g^2, -1/g mod 1): optimal 2D spacing across samples,
+    // strictly orthogonal to bounce_light_r2 sample steps.
+    const uint32_t u=stbn_shift_u32(first,StbnIndDirU)+0x91e10da5u*first.sample;
+    const uint32_t v=stbn_shift_u32(first,StbnIndDirV)+0x3ec05657u*first.sample;
+    return {float(u>>8)*0x1p-24f,0.f,float(v>>8)*0x1p-24f};
 }
 struct PrimaryDirections { uint32_t values[PrimaryDimensions][32]; };
 

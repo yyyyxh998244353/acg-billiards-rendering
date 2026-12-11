@@ -1039,11 +1039,11 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
                         if(rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
                         px_sobol=!random_light;
-                        px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify};
+                        px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn};
                     } else if(rt_ball_spp>0 && ((mid>=100 && !is_glass_px) || is_ball_halo)) {
                         if(rt_ball_spp>px_spp) px_spp=rt_ball_spp;
                         px_sobol=!random_light;
-                        px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify};
+                        px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn};
                     }
                     samples_total+=static_cast<std::uint64_t>(px_spp);
                 }
@@ -1173,11 +1173,11 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
                     if(rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
                     px_sobol=!random_light;
-                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify};
+                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn};
                 } else if(rt_ball_spp>0 && ((mid>=100 && !gb.is_glass) || is_ball_halo)) {
                     if(rt_ball_spp>px_spp) px_spp=rt_ball_spp;
                     px_sobol=!random_light;
-                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify};
+                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn};
                 }
                 samples_total+=static_cast<std::uint64_t>(px_spp);
             }
@@ -3509,7 +3509,7 @@ int main(int argc, char** argv) try {
         sampling.path_control.unocc_area_spp=static_cast<std::int8_t>(v);
     }
     if(const char* utim=std::getenv("ACG_UNOCC_TIMBER")) {
-        const int v=integer(utim,0,2,"unoccluded Timber rail-top area-light mode");
+        const int v=integer(utim,0,3,"unoccluded Timber rail-top area-light mode");
         if(v && stage!=2)
             throw std::runtime_error("ACG_UNOCC_TIMBER requires stage 2");
         sampling.path_control.unocc_timber=static_cast<std::uint8_t>(v);
@@ -3524,6 +3524,12 @@ int main(int argc, char** argv) try {
         sampling.stbn=static_cast<std::uint8_t>(integer(st,0,1,"spatiotemporal blue-noise dithering"));
         if(sampling.stbn && (sampling.random_light || std::getenv("ACG_FELT_CACHE")))
             throw std::runtime_error("ACG_STBN cannot be combined with ACG_RANDOM_LIGHT or ACG_FELT_CACHE");
+    }
+    if(const char* bst=std::getenv("ACG_BOUNCE_STBN")) {
+        const int v=integer(bst,0,1,"bounce-1 spatiotemporal blue-noise QMC");
+        if(v && stage!=2)
+            throw std::runtime_error("ACG_BOUNCE_STBN requires stage 2");
+        sampling.path_control.bounce_stbn=static_cast<std::uint8_t>(v);
     }
     sampling.stbn_seed=mix_bits(sample_seed);
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");

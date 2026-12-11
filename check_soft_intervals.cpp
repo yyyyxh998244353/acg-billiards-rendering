@@ -10827,6 +10827,392 @@ int main() {
         }
     }
     std::puts("Wave-5 Track W5-A (adaptive_levels=3 Timber_Top L1 skip, static_safe=2u penumbra, wake_spp budget) passed.");
+
+    // --- Wave-5 Track W5-D: Screen-Aware Timber Top Area NEE (ACG_UNOCC_TIMBER=3) + Bounce-1 STBN (ACG_BOUNCE_STBN=1) ---
+    {
+        static_assert(sizeof(PathControl) <= 8, "PathControl with bounce_stbn must fit in 8 bytes");
+        static_assert(std::is_trivially_copyable<PathControl>::value, "PathControl must stay trivially copyable");
+        static_assert(StbnRasterX == 0 && StbnRasterY == 1 && StbnEmitterX == 2 && StbnEmitterZ == 3 &&
+                      StbnLobe == 4 && StbnDirectionU == 5 && StbnDirectionV == 6 && StbnRR == 7 &&
+                      StbnPtRR == 8 && StbnPrimaryChannels == 9,
+                      "Existing StbnChannel indices 0..8 must remain bit-identical");
+
+        // (1) PathControl, StbnChannel 0..8 exact preservation, bounce-1 channel bounds, and GPU RT-adaptive propagation.
+        {
+            const PathControl def_pc{};
+            const PathControl w5_pc{1, 2, 2, 2, 1, 1, 2, 3, 1, 1};
+            if (def_pc.unocc_timber != 0 || def_pc.bounce_stbn != 0 ||
+                w5_pc.unocc_timber != 3 || w5_pc.analytic_stratify != 1 || w5_pc.bounce_stbn != 1) {
+                std::fputs("W5-D PathControl field layout/constructor check failed\n", stderr);
+                return 1;
+            }
+            // Verify stbn_shift_u32 for ch=0..8 uses exact (ch+4)%9 seed_off mapping (0-byte parity invariant).
+            const FirstSample fs_chk{3u, 0x73a5c19du, false, 1, 137, 251, 19};
+            for (int ch = 0; ch < StbnPrimaryChannels; ++ch) {
+                const uint32_t bx = (ch & 1) ? uint32_t(fs_chk.py) : uint32_t(fs_chk.px);
+                const uint32_t by = (ch & 1) ? uint32_t(fs_chk.px) : uint32_t(fs_chk.py);
+                const uint32_t tx = (bx + stbn_params_host.vac_ox[ch]) & 31u;
+                const uint32_t ty = (by + stbn_params_host.vac_oy[ch]) & 31u;
+                const uint32_t v = stbn_32x32_host.v[(ty << 5) | tx];
+                const uint32_t expected = ((v << 24) + 0x00800000u) +
+                    stbn_params_host.frame_step[ch] * uint32_t(fs_chk.frame) +
+                    fs_chk.key * stbn_params_host.frame_step[(ch + 4) % 9];
+                if (stbn_shift_u32(fs_chk, ch) != expected) {
+                    std::fprintf(stderr, "W5-D primary STBN shift changed on ch=%d\n", ch);
+                    return 1;
+                }
+            }
+            for (uint32_t s = 0; s < 16; ++s) {
+                const FirstSample fs_b{s, 0x51a7c3d9u, false, 1, uint16_t(10 + s * 7), uint16_t(20 + s * 11), uint16_t(s * 3)};
+                const float u_sel = bounce_stbn_sample(fs_b, StbnIndLightSel);
+                const float u_rr  = bounce_stbn_sample(fs_b, StbnIndRR);
+                const float u_lob = bounce_stbn_sample(fs_b, StbnIndLobe);
+                const Vec uv_l = bounce_light_r2(fs_b);
+                const Vec uv_d = bounce_dir_r2(fs_b);
+                auto in01 = [](float x) { return std::isfinite(x) && x >= 0.f && x < 1.f; };
+                if (!in01(u_sel) || !in01(u_rr) || !in01(u_lob) ||
+                    !in01(uv_l.x) || !in01(uv_l.z) || !in01(uv_d.x) || !in01(uv_d.z)) {
+                    std::fprintf(stderr, "W5-D bounce STBN out of [0,1) on s=%u\n", s);
+                    return 1;
+                }
+            }
+#ifdef ACG_CUDA_EMU
+            {
+                acg_svgf::GBufferPixel gb_ball{};
+                gb_ball.mesh_id = 104;
+                gb_ball.is_glass = 0u;
+                int spp_o = 0; bool sob_o = false; PathControl pc_o{};
+                acg_svgf_cuda::gpu_rt_adaptive_budget(gb_ball, false, false, 2, 2, 8, 8, false, false, w5_pc, spp_o, sob_o, pc_o);
+                if (pc_o.unocc_timber != 3 || pc_o.bounce_stbn != 1) {
+                    std::fputs("W5-D gpu_rt_adaptive_budget failed to propagate unocc_timber=3/bounce_stbn=1 on opaque ball\n", stderr);
+                    return 1;
+                }
+                gb_ball.mesh_id = 106;
+                gb_ball.is_glass = 1u;
+                acg_svgf_cuda::gpu_rt_adaptive_budget(gb_ball, false, false, 2, 2, 8, 8, false, false, w5_pc, spp_o, sob_o, pc_o);
+                if (pc_o.unocc_timber != 3 || pc_o.bounce_stbn != 1) {
+                    std::fputs("W5-D gpu_rt_adaptive_budget failed to propagate unocc_timber=3/bounce_stbn=1 on glass ball\n", stderr);
+                    return 1;
+                }
+            }
+#endif
+        }
+
+        // (2) 100,000-ray randomized differential oracle proving visibility_screen_only == visibility_to_area_light
+        //     == visibility_to_light == brute-force Screen/scene visibility on EVERY ScreenOnly Timber point!
+        {
+            auto brute_vis_lamp_w5d = [](Vec org, Vec q, const Balls& balls, int stage) -> float {
+                const Vec delta = q - org;
+                const float dist = sqrtf(dot(delta, delta));
+                const Ray r{org, delta * (1.f / dist)};
+                const Vec inv = invdir(r.d);
+                const float limit = dist - 3.f * eps;
+                for (int i = 0; i < 16; ++i) {
+                    float tb = 0.f;
+                    if (sphere_t(r, balls.c[i], ball_surface_radius(i, stage), eps, limit, tb))
+                        return 0.f;
+                }
+                const StaticScene& s = room();
+                float through = 1.f;
+                for (int i = 0; i < s.size; ++i) {
+                    const Prim& pr = s.p[i];
+                    if (pr.shape == Screen && stage == 0) continue;
+                    Hit h{};
+                    h.t = limit;
+                    primitive<false>(pr, r, inv, eps, h);
+                    if (h.t < limit) {
+                        if (pr.mat != Grille) return 0.f;
+                        through *= 1.f - coverage(r.o + r.d * h.t);
+                        if (through == 0.f) return 0.f;
+                    }
+                }
+                return through;
+            };
+
+            Balls b_rack{}, b_cush{}, b_jump{};
+            place_balls(b_rack, 0.f, nullptr);
+            float pos_cush[32] = {
+                -1.270f + radius, -0.635f + radius,
+                -0.65f,           -0.635f + radius,
+                 0.00f,           -0.635f + radius,
+                 0.68f,           -0.635f + radius,
+                 1.270f - radius, -0.635f + radius,
+                -1.270f + radius,  0.635f - radius,
+                -0.55f,            0.635f - radius,
+                 0.00f,            0.635f - radius,
+                 0.55f,            0.635f - radius,
+                 1.270f - radius,  0.635f - radius,
+                -1.270f + radius, -0.25f,
+                -1.270f + radius,  0.25f,
+                 1.270f - radius, -0.25f,
+                 1.270f - radius,  0.25f,
+                 0.82f,           -0.635f + radius,
+                -0.12f,           -0.635f + radius,
+            };
+            place_balls(b_cush, 0.f, pos_cush);
+            b_jump = b_rack;
+            // Jumping ball directly between NE Timber_Top and Screen/Lamp MUST force status == 0 (NOT 2)!
+            b_jump.c[0] = {0.79f, 0.20f, -0.73f};
+            sync_ball_bounds(b_jump);
+
+            const Vec p_scr{0.79f, rail_top, -0.75f};
+            const Vec org_scr = p_scr + Vec{0.f, eps, 0.f};
+            if constexpr (room_has_screen && timber_top_cert_valid && room_decomp_valid && timber_lamp_inside_room) {
+                if (timber_top_lamp_status(p_scr, org_scr, b_rack, 2) != 2) {
+                    std::fputs("W5-D expected status==2 (ScreenOnly) on Timber_Top_ScreenBlk\n", stderr);
+                    return 1;
+                }
+                if (timber_top_lamp_status(p_scr, org_scr, b_rack, 0) != 1) {
+                    std::fputs("W5-D expected status==1 in stage 0 (Screen inactive)\n", stderr);
+                    return 1;
+                }
+                if (timber_top_lamp_status(p_scr, org_scr, b_jump, 2) != 0) {
+                    std::fputs("W5-D jumping ball under Screen MUST return status==0, not 2\n", stderr);
+                    return 1;
+                }
+                Balls b_nan = b_rack;
+                b_nan.c[2].y = std::numeric_limits<float>::quiet_NaN();
+                b_nan.box.b.y = std::numeric_limits<float>::quiet_NaN();
+                if (timber_top_lamp_status(p_scr, org_scr, b_nan, 2) != 0) {
+                    std::fputs("W5-D NaN ball bounds MUST return status==0, not 2\n", stderr);
+                    return 1;
+                }
+
+                // 100,000 randomized shadow rays from ScreenOnly timber points!
+                Rng srng{0x91e10da5u};
+                const Balls* bset[2] = {&b_rack, &b_cush};
+                uint64_t tested_rays = 0, vis0_cnt = 0, vis_mid_cnt = 0, vis1_cnt = 0;
+                constexpr uint64_t kTargetRays = 100000;
+                for (uint64_t iter = 0; tested_rays < kTargetRays && iter < 500000; ++iter) {
+                    const Balls& b = *bset[iter & 1u];
+                    const float tx = 0.40f + 0.85f * srng.next();
+                    const float tz = -0.84f + 0.21f * srng.next();
+                    const Ray cam_r = camera_guide({tx, 0.f, camera_screen_z({tx, rail_top, tz})}, 2);
+                    Hit hit{};
+                    if (!intersect_primary(cam_r, b, 2, eps, far_t, hit)) continue;
+                    if (hit.mat != Timber || hit.normal.y <= 0.999f) continue;
+                    const Vec p = cam_r.o + cam_r.d * hit.t;
+                    if (fabsf(p.y - rail_top) >= 1.e-4f) continue;
+                    const Vec org = p + Vec{0.f, eps, 0.f};
+                    if (timber_top_lamp_status(p, org, b, 2) != 2) continue;
+                    // Cast 4 lamp shadow rays per ScreenOnly point (100,000 total rays).
+                    for (int k = 0; k < 4 && tested_rays < kTargetRays; ++k) {
+                        const Vec q{(2.f * srng.next() - 1.f) * light_hx, light_y,
+                                    light_z + (2.f * srng.next() - 1.f) * light_hz};
+                        const Vec delta = q - org;
+                        const float dist = sqrtf(dot(delta, delta));
+                        const Ray sray{org, delta * (1.f / dist)};
+                        const float v_scr = visibility_screen_only(sray, dist, 2);
+                        const float v_lt  = visibility_to_light(org, q, b, 2);
+                        const float v_raw = (k == 0) ? brute_vis_lamp_w5d(org, q, b, 2) : v_lt;
+#if !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                        const float v_area = visibility_to_area_light(org, q, b);
+#else
+                        const float v_area = v_lt;
+#endif
+                        if (v_scr != v_area || v_scr != v_lt || v_scr != v_raw) {
+                            std::fprintf(stderr,
+                                "W5-D visibility_screen_only mismatch ray=%llu p=(%.5f,%.5f,%.5f) q=(%.5f,%.5f,%.5f): scr=%.6f area=%.6f lt=%.6f raw=%.6f\n",
+                                static_cast<unsigned long long>(tested_rays), p.x, p.y, p.z, q.x, q.y, q.z,
+                                v_scr, v_area, v_lt, v_raw);
+                            return 1;
+                        }
+                        if (v_scr == 0.f) ++vis0_cnt;
+                        else if (v_scr < 1.f) ++vis_mid_cnt;
+                        else ++vis1_cnt;
+                        ++tested_rays;
+                    }
+                }
+                if (tested_rays != kTargetRays || vis0_cnt < 5000 || vis1_cnt < 20000
+#ifndef ACG_OPAQUE_MASK
+                    || vis_mid_cnt < 500
+#endif
+                ) {
+                    std::fprintf(stderr,
+                        "W5-D 100k ScreenOnly coverage insufficient: rays=%llu vis0=%llu visMid=%llu vis1=%llu\n",
+                        static_cast<unsigned long long>(tested_rays), static_cast<unsigned long long>(vis0_cnt),
+                        static_cast<unsigned long long>(vis_mid_cnt), static_cast<unsigned long long>(vis1_cnt));
+                    return 1;
+                }
+            }
+        }
+
+        // (3) ACG_UNOCC_TIMBER=3 exact *out_nee_scale MIS contract + 16,384-sample MC unbiasedness (<= 4.5 sigma)
+        //     + variance reduction on Timber_Top_ScreenBlk (p = {0.79, rail_top, -0.75} and {0.80, rail_top, -0.805}).
+        {
+            Balls b_tim{};
+            place_balls(b_tim, 0.f, nullptr);
+            const float fp_tim = camera_pixel_width(1280, 720);
+            const Vec scr_probes[2] = {
+                {0.79f, rail_top, -0.75f},
+                {0.80f, rail_top, -0.805f},
+            };
+            const FirstSample fs_m{0u, 0x55aa33ccu, false, 1, 860, 140, 7};
+            for (int pi = 0; pi < 2; ++pi) {
+                const Ray r = camera_guide({scr_probes[pi].x, 0.f, camera_screen_z(scr_probes[pi])}, 2);
+                Hit h{};
+                if (!intersect_primary(r, b_tim, 2, eps, far_t, h) || h.mat != Timber || h.normal.y <= 0.999f) {
+                    std::fprintf(stderr, "W5-D ScreenBlk probe %d failed to hit flat Timber top\n", pi);
+                    return 1;
+                }
+                const Vec p = r.o + r.d * h.t, wo = -r.d, geom = {0, 1, 0};
+                const Material m = material(h, p, b_tim, 0.f, 2, fp_tim, 0.f);
+                const Vec n = surface_relief_enabled ? relief_normal(geom, wo, m.gradient, true) : geom;
+                const BrdfView vw = prepare_brdf_view(m, n, wo);
+                const ShadePoint sp{p, n, wo, geom, p + geom * eps};
+                if constexpr (room_has_screen && timber_lamp_inside_room) {
+                    float sc_pnee = -1.f, sc_sp = -1.f;
+                    Rng r_p{0x13579bdfu}, r_s{0x2468ace0u};
+                    (void)lighting_primary_nee_sp(sp, m, vw, b_tim, 2, r_p, h, true, -1.f, true, fs_m,
+                                                  {AnalyticMode::Hybrid}, {}, &sc_pnee, 2, 1, 1, 2, 3);
+                    (void)lighting_sp<FeltPass::Full>(sp, m, vw, b_tim, 2, r_s, h, true, -1.f, true, fs_m,
+                                                      {AnalyticMode::Hybrid}, {}, 0, &sc_sp, 1, 0, 2, 3);
+                    if (sc_pnee != 4.f || sc_sp != 4.f) {
+                        std::fprintf(stderr, "W5-D out_nee_scale mismatch on ScreenBlk probe %d: pnee=%.1f sp=%.1f\n",
+                                     pi, sc_pnee, sc_sp);
+                        return 1;
+                    }
+                    // Variance monotonicity: utim=3 (4x Screen-aware stratified) < utim=2 (1x shadow ray MC) on ScreenBlk!
+                    if (pi == 0) {
+                        double var_u[2]{};
+                        for (int idx = 0; idx < 2; ++idx) {
+                            const int ut = (idx == 0) ? 2 : 3;
+                            double sm = 0.0, sq = 0.0;
+                            for (int i = 0; i < 4096; ++i) {
+                                Rng rng{hash32(0x4b7d9e13u ^ uint32_t(i * 37 + ut * 11))};
+                                const FirstSample fs{0u, hash32(0x61c88647u ^ uint32_t(i)), false, 0};
+                                const Vec c = lighting_primary_nee_sp(sp, m, vw, b_tim, 2, rng, h, true, -1.f, true, fs,
+                                                                      {AnalyticMode::Hybrid}, {}, nullptr, 2, 1, 1, 2, ut);
+                                const double y = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+                                sm += y; sq += y * y;
+                            }
+                            const double mu = sm / 4096.0;
+                            var_u[idx] = std::max(0.0, sq / 4096.0 - mu * mu);
+                        }
+                        if (!(var_u[1] < var_u[0])) {
+                            std::fprintf(stderr, "W5-D ScreenBlk variance did not drop: var(ut2)=%.6e var(ut3)=%.6e\n",
+                                         var_u[0], var_u[1]);
+                            return 1;
+                        }
+                    }
+                }
+
+                // 16,384-sample full-path MC unbiasedness (<= 4.5 sigma, including BSDF->Lamp MIS through Grille!).
+                constexpr int N_w5d = 16384;
+                const struct { int pnee; int smode; const char* tag; } cfgs[4] = {
+                    {2, 1, "pnee2_utim3_STBN"},
+                    {2, 0, "pnee2_utim3_R2"},
+                    {2, 2, "pnee2_utim3_Sobol"},
+                    {0, 1, "pnee0_utim3_STBN"},
+                };
+                const int ncfg = (pi == 0) ? 4 : 2;
+                for (int ci = 0; ci < ncfg; ++ci) {
+                    const PathControl pc_ref{3, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                    const PathControl pc_tst{cfgs[ci].pnee ? 1 : 3, cfgs[ci].pnee ? 1 : 0, cfgs[ci].pnee, 0, 1, 0, 2, 3, 1, 0};
+                    double s0[3]{}, q0[3]{}, s1[3]{}, q1[3]{};
+                    for (int i = 0; i < N_w5d; ++i) {
+                        Rng r0{hash32(0x1f3d5b79u ^ uint32_t(i * 23 + pi * 997 + ci * 89))};
+                        Rng r1{hash32(0x8e6c4a21u ^ uint32_t(i * 29 + pi * 1009 + ci * 97))};
+                        FirstSample fs{};
+                        if (cfgs[ci].smode == 0) fs = {uint32_t(i & 7), hash32(0x31313131u ^ uint32_t(i >> 3)), false, 0};
+                        else if (cfgs[ci].smode == 1) fs = {uint32_t(i & 3), 0x51a7c3d9u, false, 1, uint16_t(840 + (i & 31)), uint16_t(120 + ((i >> 5) & 31)), uint16_t(i >> 2)};
+                        else fs = {uint32_t(i & 7), hash32(0x61616161u ^ uint32_t(i >> 3)), true, 0};
+                        const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(r, b_tim, 2, 0.f, r0, false, -1.f, {}, fp_tim, fs, {AnalyticMode::Off}, {}, pc_ref);
+                        const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(r, b_tim, 2, 0.f, r1, true,  -1.f, {}, fp_tim, fs, {AnalyticMode::Hybrid}, {}, pc_tst);
+                        if (!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                            c1.x < 0.f || c1.y < 0.f || c1.z < 0.f) {
+                            std::fprintf(stderr, "W5-D utim=3 non-finite/negative probe=%d %s\n", pi, cfgs[ci].tag);
+                            return 1;
+                        }
+                        const float a0[3] = {c0.x, c0.y, c0.z}, a1[3] = {c1.x, c1.y, c1.z};
+                        for (int ch = 0; ch < 3; ++ch) {
+                            s0[ch] += a0[ch]; q0[ch] += double(a0[ch]) * a0[ch];
+                            s1[ch] += a1[ch]; q1[ch] += double(a1[ch]) * a1[ch];
+                        }
+                    }
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double m0 = s0[ch] / N_w5d, m1 = s1[ch] / N_w5d;
+                        const double v0 = std::max(0.0, q0[ch] / N_w5d - m0 * m0);
+                        const double v1 = std::max(0.0, q1[ch] / N_w5d - m1 * m1);
+                        const double se = std::sqrt((v0 + v1) / N_w5d) + 1.e-6;
+                        if (std::fabs(m1 - m0) > 4.5 * se) {
+                            std::fprintf(stderr,
+                                "W5-D utim=3 unbiasedness failed probe=%d %s ch=%d: base=%.6f tst=%.6f (diff=%.6f > 4.5se=%.6f)\n",
+                                pi, cfgs[ci].tag, ch, m0, m1, std::fabs(m1 - m0), 4.5 * se);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // (4) ACG_BOUNCE_STBN=1 16,384-sample MC unbiasedness (<= 4.5 sigma) across Felt, Timber, Cushion, Floor, and Opaque Ball!
+        {
+            constexpr int N_bst = 16384;
+            Balls b_mc{};
+            place_balls(b_mc, 0.f, nullptr);
+            const float fp_mc = camera_pixel_width(1280, 720);
+            struct SurfProbe { Ray r; Surface expect_mat; const char* name; };
+            const SurfProbe probes[5] = {
+                {camera_guide({-0.25f, 0.f, camera_screen_z({-0.25f, 0.f, 0.15f})}, 2), Felt, "Felt"},
+                {camera_guide({-0.35f, 0.f, camera_screen_z({-0.35f, rail_top, -0.75f})}, 2), Timber, "Timber"},
+                {camera_guide({-0.40f, 0.f, camera_screen_z({-0.40f, 0.025f, -table_nose_z - 0.015f})}, 2), CushionCloth, "Cushion"},
+                {camera_guide({-1.85f, 0.f, camera_screen_z({-1.85f, room_min_y, 0.20f})}, 2), Floor, "Floor"},
+                {camera_guide({b_mc.c[0].x, 0.f, camera_screen_z(b_mc.c[0])}, 2), Ball, "BallOpaque"},
+            };
+            const struct { PathControl pc; bool sobol; const char* tag; } bst_cfgs[3] = {
+                {PathControl{1, 1, 2, 2, 0, 0, 2, 3, 1, 1}, false, "R42_inee1_rr1_bstbn1"},
+                {PathControl{0, 2, 2, 2, 1, 1, 2, 3, 1, 1}, false, "flux_inee2_rr0_bstbn1"},
+                {PathControl{1, 0, 0, 2, 1, 0, 2, 3, 1, 1}, true,  "ball_inee0_rr1_sobol_bstbn1"},
+            };
+            for (int pi = 0; pi < 5; ++pi) {
+                Hit hchk{};
+                if (!intersect_primary(probes[pi].r, b_mc, 2, eps, far_t, hchk) || hchk.mat != probes[pi].expect_mat) {
+                    std::fprintf(stderr, "W5-D bounce_stbn probe %s hit unexpected mat=%d (expected %d)\n",
+                                 probes[pi].name, int(hchk.mat), int(probes[pi].expect_mat));
+                    return 1;
+                }
+                for (int ci = 0; ci < 3; ++ci) {
+                    const PathControl pc_ref{3, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                    double s0[3]{}, q0[3]{}, s1[3]{}, q1[3]{};
+                    for (int i = 0; i < N_bst; ++i) {
+                        Rng r0{hash32(0x3a5c7e91u ^ uint32_t(i * 19 + pi * 1013 + ci * 103))};
+                        Rng r1{hash32(0x7d5b391fu ^ uint32_t(i * 31 + pi * 1021 + ci * 107))};
+                        const FirstSample fs{uint32_t(i & 7), 0x42c9e7a1u, bst_cfgs[ci].sobol, 1,
+                                             uint16_t(100 + (i & 31) + pi * 17),
+                                             uint16_t(80 + ((i >> 5) & 31) + ci * 13),
+                                             uint16_t(i >> 3)};
+                        const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(probes[pi].r, b_mc, 2, 0.f, r0, false, -1.f, {}, fp_mc, fs, {AnalyticMode::Off}, {}, pc_ref);
+                        const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(probes[pi].r, b_mc, 2, 0.f, r1, true,  -1.f, {}, fp_mc, fs, {AnalyticMode::Hybrid}, {}, bst_cfgs[ci].pc);
+                        if (!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                            c1.x < 0.f || c1.y < 0.f || c1.z < 0.f) {
+                            std::fprintf(stderr, "W5-D bounce_stbn non-finite/negative on %s %s\n",
+                                         probes[pi].name, bst_cfgs[ci].tag);
+                            return 1;
+                        }
+                        const float a0[3] = {c0.x, c0.y, c0.z}, a1[3] = {c1.x, c1.y, c1.z};
+                        for (int ch = 0; ch < 3; ++ch) {
+                            s0[ch] += a0[ch]; q0[ch] += double(a0[ch]) * a0[ch];
+                            s1[ch] += a1[ch]; q1[ch] += double(a1[ch]) * a1[ch];
+                        }
+                    }
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double m0 = s0[ch] / N_bst, m1 = s1[ch] / N_bst;
+                        const double v0 = std::max(0.0, q0[ch] / N_bst - m0 * m0);
+                        const double v1 = std::max(0.0, q1[ch] / N_bst - m1 * m1);
+                        const double se = std::sqrt((v0 + v1) / N_bst) + 1.e-6;
+                        if (std::fabs(m1 - m0) > 4.5 * se) {
+                            std::fprintf(stderr,
+                                "W5-D bounce_stbn unbiasedness failed on %s %s ch=%d: base=%.6f tst=%.6f (diff=%.6f > 4.5se=%.6f)\n",
+                                probes[pi].name, bst_cfgs[ci].tag, ch, m0, m1, std::fabs(m1 - m0), 4.5 * se);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::puts("Wave-5D Screen-aware Timber top area NEE (100k oracle, ACG_UNOCC_TIMBER=3) and Bounce-1 STBN (ACG_BOUNCE_STBN=1) passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
     std::puts("Unoccluded area-light stratification (2x1/2x2) and adaptive SVGF level bypass passed.");
