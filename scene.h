@@ -1280,6 +1280,25 @@ ACG_HD inline bool clip_table_part(Span& s,ACG_RAY_REF ray,const Prim& part,floa
         const Vec anchor=along_x?Vec{0,rail_top,part.side*rail_z}:Vec{part.side*rail_x,rail_top,0};
         const Vec ro=ray.o-anchor;
         const float miter_end=(along_x?rail_x:rail_z)+margin;
+#if defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+        if(s.a<=s.b) {
+            const float sd=float(part.side);
+            const float ao=along_x?ro.x:ro.z, ad=along_x?ray.d.x:ray.d.z;
+            const float oo=along_x?(sd*ro.z):(sd*ro.x), od=along_x?(sd*ray.d.z):(sd*ray.d.x);
+            const float32x4_t den={ad-od,-ad-od,od+ray.d.y,-od+ray.d.y};
+            const float32x4_t off={miter_end,miter_end,rail_half_width-.009f+margin,rail_half_width-.0017f+margin};
+            const float32x4_t dot_o={ao-oo,-ao-oo,oo+ro.y,-oo+ro.y};
+            const float32x4_t num=vsubq_f32(off,dot_o);
+            const float32x4_t eps12=vdupq_n_f32(1.e-12f);
+            const float32x4_t zero=vdupq_n_f32(0.f);
+            const uint32x4_t par=vcltq_f32(vabsq_f32(den),eps12);
+            const uint32x4_t par_ok=vandq_u32(par,vcgeq_f32(num,zero));
+            if(vmaxvq_u32(vandq_u32(par,vcltq_f32(num,zero)))!=0u) return false;
+            const float32x4_t end=vbslq_f32(vcltzq_f32(den),vdupq_n_f32(s.a),vdupq_n_f32(s.b));
+            const uint32x4_t no_tighten=vorrq_u32(par_ok,vandq_u32(vmvnq_u32(par),vcgtq_f32(num,vmulq_f32(end,den))));
+            if(vminvq_u32(no_tighten)!=0u) return true;
+        }
+#endif
         return clip_plane<NeedNormal>(s,ro,ray.d,along-out,miter_end) &&
                clip_plane<NeedNormal>(s,ro,ray.d,-along-out,miter_end) &&
                clip_plane<NeedNormal>(s,ro,ray.d,out+up,rail_half_width-.009f+margin) &&
@@ -1878,7 +1897,43 @@ ACG_HD inline bool timber_beam_may_overlap_box(Vec org,float h,float inv_h,Box b
 // a flat Timber rail top (y == rail_top). Compile-time certify_timber_top() + analyze_room()
 // prove every non-Screen interior table primitive satisfies box.b.y <= hi(rail_top, pocket_top),
 // so only the floating Screen (stage != 0) and balls extending above org.y can occlude the lamp.
-ACG_HD ACG_NOINLINE inline bool timber_top_lamp_unoccluded(Vec p,Vec org,const Balls& balls,int stage) {
+struct TimberScreenAvoid { float x_lo, x_hi, z_lo, z_hi; bool valid; };
+constexpr TimberScreenAvoid make_timber_screen_avoid() {
+    if constexpr(!timber_top_cert_valid || !room_decomp_valid || !timber_lamp_inside_room || !room_has_screen)
+        return {0.f, 0.f, 0.f, 0.f, false};
+    constexpr float org_y = rail_top + eps;
+    constexpr float h = light_y - org_y;
+    constexpr float inv_h = 1.f / h;
+    constexpr float pad = 8.f * eps;
+    constexpr Box sb = host_room_decomp.screen.box;
+    if(!(sb.a.x<=sb.b.x && sb.a.y<=sb.b.y && sb.a.z<=sb.b.z))
+        return {0.f, 0.f, 0.f, 0.f, false};
+    constexpr float y0 = hi(0.f, (sb.a.y - pad) - org_y);
+    constexpr float y1 = lo(h, (sb.b.y + pad) - org_y);
+    if(y0 > y1) return {1.f, -1.f, 1.f, -1.f, true};
+    constexpr float t0 = lo(y0 * inv_h, 1.f), t1 = lo(y1 * inv_h, 1.f);
+    if(t1 >= 0.95f) return {0.f, 0.f, 0.f, 0.f, false};
+    constexpr float lx0 = -light_hx, lx1 = light_hx;
+    constexpr float lz0 = light_z - light_hz, lz1 = light_z + light_hz;
+    constexpr float margin = 2.e-3f;
+    constexpr float x_lo = lo((sb.a.x - pad - t0 * lx1) / (1.f - t0),
+                              (sb.a.x - pad - t1 * lx1) / (1.f - t1)) - margin;
+    constexpr float x_hi = hi((sb.b.x + pad - t0 * lx0) / (1.f - t0),
+                              (sb.b.x + pad - t1 * lx0) / (1.f - t1)) + margin;
+    constexpr float z_lo = lo((sb.a.z - pad - t0 * lz1) / (1.f - t0),
+                              (sb.a.z - pad - t1 * lz1) / (1.f - t1)) - margin;
+    constexpr float z_hi = hi((sb.b.z + pad - t0 * lz0) / (1.f - t0),
+                              (sb.b.z + pad - t1 * lz0) / (1.f - t1)) + margin;
+    return {x_lo, x_hi, z_lo, z_hi, true};
+}
+static constexpr TimberScreenAvoid k_timber_screen_avoid = make_timber_screen_avoid();
+static constexpr bool  k_timber_screen_valid = k_timber_screen_avoid.valid;
+static constexpr float k_timber_screen_x_lo  = k_timber_screen_avoid.x_lo;
+static constexpr float k_timber_screen_x_hi  = k_timber_screen_avoid.x_hi;
+static constexpr float k_timber_screen_z_lo  = k_timber_screen_avoid.z_lo;
+static constexpr float k_timber_screen_z_hi  = k_timber_screen_avoid.z_hi;
+
+ACG_HD ACG_NOINLINE inline bool timber_top_lamp_unoccluded_slow(Vec p,Vec org,const Balls& balls,int stage) {
     if constexpr(!timber_top_cert_valid || !room_decomp_valid || !timber_lamp_inside_room)
         return false;
     constexpr float static_max_y=hi(rail_top,pocket_top);
@@ -1908,6 +1963,30 @@ ACG_HD ACG_NOINLINE inline bool timber_top_lamp_unoccluded(Vec p,Vec org,const B
         }
     }
     return true;
+}
+
+ACG_HD inline bool timber_top_lamp_unoccluded(Vec p,Vec org,const Balls& balls,int stage) {
+    if constexpr(!timber_top_cert_valid || !room_decomp_valid || !timber_lamp_inside_room)
+        return false;
+    constexpr float kOrgY=rail_top+eps;
+    constexpr float static_max_y=hi(rail_top,pocket_top);
+    if constexpr(kOrgY>static_max_y && (light_y-kOrgY)>4.f*eps) {
+        if(org.y>static_max_y && fabsf(org.y-kOrgY)<=1.e-4f && p.y<light_y && inside_room_point_inset(org,.001f)) {
+            const bool scr_clear=(!room_has_screen) || (stage==0) ||
+                (k_timber_screen_valid &&
+                 (org.x<k_timber_screen_x_lo || org.x>k_timber_screen_x_hi ||
+                  org.z<k_timber_screen_z_lo || org.z>k_timber_screen_z_hi));
+            if(scr_clear &&
+               balls.box.a.x<=balls.box.b.x && balls.box.a.y<=balls.box.b.y && balls.box.a.z<=balls.box.b.z &&
+               balls.box.b.y<=2.f*radius+.001f && fabsf(org.x)<=1.7f && fabsf(org.z)<=1.0f) {
+                constexpr float kBallClearPad=.032f;
+                if(org.x>balls.box.b.x+kBallClearPad || org.x<balls.box.a.x-kBallClearPad ||
+                   org.z>balls.box.b.z+kBallClearPad || org.z<balls.box.a.z-kBallClearPad)
+                    return true;
+            }
+        }
+    }
+    return timber_top_lamp_unoccluded_slow(p,org,balls,stage);
 }
 
 // For a downward ray (r.o.y > 0, inv.y < 0) after all above-table geometry (shell, screen, emitter)
@@ -3107,26 +3186,41 @@ ACG_HD inline float wood_lattice(int along,int across) {
     return float(hash32(key)>>8)*0x1p-23f-1;
 }
 
+template<bool NeedGrad=true>
 ACG_HD inline Relief wood_band(float along,float across) {
-    const int i=int(floorf(along)),j=int(floorf(across));
-    const float u=along-i,v=across-j;
-#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
-    const uint32_t k0=uint32_t(i)*0x9e3779b9u, k1=uint32_t(i+1)*0x9e3779b9u;
-    const uint32_t l0=uint32_t(j)*0x85ebca6bu, l1=uint32_t(j+1)*0x85ebca6bu;
-    const uint32x4_t keys={k0^l0,k1^l0,k0^l1,k1^l1};
+#if defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    const float32x2_t aa={along,across};
+    const int32x2_t ij=vcvt_s32_f32(vrndm_f32(aa));
+    const float32x2_t uv=vsub_f32(aa,vcvt_f32_s32(ij));
+    const uint32x2_t mul_c={0x9e3779b9u,0x85ebca6bu};
+    const uint32x2_t kl0=vmul_u32(vreinterpret_u32_s32(ij),mul_c);
+    const uint32x2_t kl1=vadd_u32(kl0,mul_c);
+    const uint32x2_t k01=vzip1_u32(kl0,kl1);
+    const uint32x4_t kv=vcombine_u32(k01,k01);
+    const uint32x4_t lv=vcombine_u32(vdup_lane_u32(kl0,1),vdup_lane_u32(kl1,1));
+    const uint32x4_t keys=veorq_u32(kv,lv);
     const float32x4_t vals=vsubq_f32(
-        vmulq_n_f32(vcvtq_f32_u32(vshrq_n_u32(hash32x4(keys),8)),0x1p-23f),
+        vcvtq_n_f32_u32(vshrq_n_u32(hash32x4(keys),8),23),
         vdupq_n_f32(1.f));
     const float a=vgetq_lane_f32(vals,0),b=vgetq_lane_f32(vals,1);
     const float c=vgetq_lane_f32(vals,2),d=vgetq_lane_f32(vals,3);
-#else
-    const float a=wood_lattice(i,j),b=wood_lattice(i+1,j);
-    const float c=wood_lattice(i,j+1),d=wood_lattice(i+1,j+1);
-#endif
+    const float u=vget_lane_f32(uv,0),v=vget_lane_f32(uv,1);
     const float x=u*u*(3-2*u),z=v*v*(3-2*v);
     const float lower=a+(b-a)*x,upper=c+(d-c)*x;
+    if constexpr(!NeedGrad) return {lower+(upper-lower)*z,{}};
     return {lower+(upper-lower)*z,
             {6*u*(1-u)*((b-a)*(1-z)+(d-c)*z),0,6*v*(1-v)*(upper-lower)}};
+#else
+    const int i=int(floorf(along)),j=int(floorf(across));
+    const float u=along-i,v=across-j;
+    const float a=wood_lattice(i,j),b=wood_lattice(i+1,j);
+    const float c=wood_lattice(i,j+1),d=wood_lattice(i+1,j+1);
+    const float x=u*u*(3-2*u),z=v*v*(3-2*v);
+    const float lower=a+(b-a)*x,upper=c+(d-c)*x;
+    if constexpr(!NeedGrad) return {lower+(upper-lower)*z,{}};
+    return {lower+(upper-lower)*z,
+            {6*u*(1-u)*((b-a)*(1-z)+(d-c)*z),0,6*v*(1-v)*(upper-lower)}};
+#endif
 }
 
 ACG_HD inline Relief rail_grain(Vec p,float footprint,Vec normal) {
@@ -3143,7 +3237,7 @@ ACG_HD inline Relief rail_grain(Vec p,float footprint,Vec normal) {
     const float figure_filter=texture_band(6*along_extent+47*cross_extent);
     const float growth_filter=texture_band(16*along_extent+232*cross_extent);
     const float pore_filter=texture_band(73*along_extent+660*cross_extent);
-    const Relief figure=figure_filter>0?wood_band(6*p.x,47*cross):Relief{};
+    const Relief figure=figure_filter>0?wood_band<false>(6*p.x,47*cross):Relief{};
     const Relief growth=growth_filter>0?wood_band(16*p.x,232*cross):Relief{};
     const Relief pores=pore_filter>0?wood_band(73*p.x,660*cross):Relief{};
     const float across_slope=.00022f*232*growth_filter*growth.gradient.z+
@@ -3553,9 +3647,14 @@ ACG_HD inline Material material(const Hit& h,Vec p,const Balls &balls,float t,in
             return {base*(tone*binding),grey(.022f),.78f+.10f*weave.height,weave.gradient};
         }
         case Wall: {
-            float z=fabsf(h.normal.x)>.5f?p.z:p.x;
-            bool molding=fabsf(p.y-.12f)<.022f || (p.y<.12f && fract(z/.46f)<.048f);
-            Vec c=p.y>.142f?Vec{.32f,.364f,.351f}:(molding?Vec{.081f,.105f,.094f}:Vec{.124f,.151f,.137f});
+            Vec c;
+            if(p.y>.142f) {
+                c={.32f,.364f,.351f};
+            } else {
+                const float z=fabsf(h.normal.x)>.5f?p.z:p.x;
+                const bool molding=fabsf(p.y-.12f)<.022f || (p.y<.12f && fract(z/.46f)<.048f);
+                c=molding?Vec{.081f,.105f,.094f}:Vec{.124f,.151f,.137f};
+            }
             const Relief paint=relief_wave_bounded(p,{485,450,310},footprint,.00010f);
             return varnish(c*(.99f+.05f*paint.height),.74f+.075f*paint.height,paint.gradient);
         }
@@ -4817,6 +4916,126 @@ ACG_HD ACG_NOINLINE inline Vec lighting_indirect_nee_sp(
 // Supports n_area==2 (2x1 symmetry-adaptive antithetic pairing) and n_area==4 (2x2 + 4x1 + 1x4
 // antithetic multi-jittered quadrants).
 // Updates *out_nee_scale = float(n_area) so BSDF->Lamp MIS weights sum identically to 1.
+#if defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+// 2-lane IEEE-exact NEON evaluator for two vis==1 area-light samples on FeltPass::Full.
+// Returns individual per-sample contributions (c0, c1) so callers preserve exact FP addition order.
+ACG_ALWAYS_INLINE bool direct_sample_sp_area_vis1_pair2(
+    const ShadePoint& sp,float32x2_t qx,float32x2_t qz,
+    const Material& m,const BrdfView& view,bool compete,float nee_scale,
+    Vec& out0,Vec& out1) {
+    const float dy=light_y-sp.p.y;
+    if(!(dy>0.f && view.cosine>0.f && view.specular_probability!=0.f)) return false;
+    const float32x2_t one=vdup_n_f32(1.f);
+    const float32x2_t zero=vdup_n_f32(0.f);
+    const float32x2_t dx=vsub_f32(qx,vdup_n_f32(sp.p.x));
+    const float32x2_t dz=vsub_f32(qz,vdup_n_f32(sp.p.z));
+    const float32x2_t nd=vfma_n_f32(vfma_n_f32(vdup_n_f32(dy*sp.n.y),dx,sp.n.x),dz,sp.n.z);
+    const float32x2_t gd=vfma_n_f32(vfma_n_f32(vdup_n_f32(dy*sp.geometric.y),dx,sp.geometric.x),dz,sp.geometric.z);
+    const float32x2_t d2=vfma_f32(vfma_f32(vdup_n_f32(dy*dy),dx,dx),dz,dz);
+    const float32x2_t inv_dist=vdiv_f32(one,vsqrt_f32(d2));
+    const float32x2_t c=vmul_f32(nd,inv_dist);
+    const float32x2_t wix=vmul_f32(dx,inv_dist);
+    const float32x2_t wiy=vmul_n_f32(inv_dist,dy);
+    const float32x2_t wiz=vmul_f32(dz,inv_dist);
+    const float32x2_t hx=vadd_f32(wix,vdup_n_f32(sp.wo.x));
+    const float32x2_t hy=vadd_f32(wiy,vdup_n_f32(sp.wo.y));
+    const float32x2_t hz=vadd_f32(wiz,vdup_n_f32(sp.wo.z));
+    const float32x2_t h2=vfma_f32(vfma_f32(vmul_f32(hy,hy),hx,hx),hz,hz);
+    const uint32x2_t ok=vand_u32(
+        vand_u32(vcgt_f32(nd,zero),vcge_f32(gd,zero)),
+        vand_u32(vcgt_f32(c,zero),vcgt_f32(h2,vdup_n_f32(1.e-6f))));
+    if(vget_lane_u32(ok,0)==0u || vget_lane_u32(ok,1)==0u) return false;
+    const float32x2_t one_m_a2=vdup_n_f32(view.one_minus_a2);
+    const float32x2_t smith_arg=vfma_f32(vdup_n_f32(view.alpha_squared),vmul_f32(c,one_m_a2),c);
+    const float32x4_t sr4=vsqrtq_f32(vcombine_f32(smith_arg,h2));
+    const float32x2_t denom_b=vadd_f32(c,vget_low_f32(sr4));
+    const float32x2_t h_len=vget_high_f32(sr4);
+    const float32x2_t nh_raw=vmaxnm_f32(
+        vfma_n_f32(vfma_n_f32(vmul_n_f32(hy,sp.n.y),hx,sp.n.x),hz,sp.n.z),zero);
+    const float32x2_t nh2=vmul_f32(nh_raw,nh_raw);
+    const float32x2_t nh_sq=vbsl_f32(vclt_f32(nh2,h2),nh2,h2);
+    const float32x2_t t=vfms_f32(h2,nh_sq,one_m_a2);
+    const float32x2_t inv_prod=vdiv_f32(one,vmul_f32(denom_b,vmul_f32(t,t)));
+    const float32x2_t scale=vmul_f32(inv_prod,vmul_n_f32(vmul_f32(h2,h2),view.d_view_factor));
+    const float32x2_t base_pdf=vmul_n_f32(c,view.diffuse_pdf_factor);
+    const float32x2_t pdf=vfma_n_f32(base_pdf,vmul_f32(denom_b,scale),view.specular_probability);
+    const float32x2_t om=vminnm_f32(vmaxnm_f32(vfma_n_f32(one,h_len,-0.5f),zero),one);
+    const float32x2_t om2=vmul_f32(om,om);
+    const float32x2_t om5=vmul_f32(om,vmul_f32(om2,om2));
+    const float32x2_t inv_d2=vmul_f32(inv_dist,inv_dist);
+    const float32x2_t inv_lp=vmul_n_f32(vmul_f32(wiy,inv_d2),light_area/nee_scale);
+    float32x2_t weight=one;
+    if(compete) {
+        const float32x2_t u=vmul_f32(inv_lp,pdf);
+        weight=vdiv_f32(one,vfma_f32(one,u,u));
+    }
+    const float32x2_t gain=vmul_f32(inv_lp,vmul_f32(c,weight));
+    const float32x2_t two_scale=vadd_f32(scale,scale);
+    constexpr Vec intensity=emission();
+    float32x2_t cr, cg, cb;
+    if(m.f0.x==m.f0.y && m.f0.y==m.f0.z) {
+        const float32x2_t f0v=vdup_n_f32(m.f0.x);
+        const float32x2_t fv=vadd_f32(f0v,vmul_f32(vsub_f32(one,f0v),om5));
+        const float32x2_t omf=vsub_f32(one,fv);
+        const float32x2_t spec=vmul_f32(fv,two_scale);
+        cr=vmul_f32(vmul_n_f32(vadd_f32(vmul_n_f32(omf,view.diffuse_over_pi.x),spec),intensity.x),gain);
+        cg=vmul_f32(vmul_n_f32(vadd_f32(vmul_n_f32(omf,view.diffuse_over_pi.y),spec),intensity.y),gain);
+        cb=vmul_f32(vmul_n_f32(vadd_f32(vmul_n_f32(omf,view.diffuse_over_pi.z),spec),intensity.z),gain);
+    } else {
+        auto eval_ch=[&](float f0c,float diffc,float ic) -> float32x2_t {
+            const float32x2_t f0v=vdup_n_f32(f0c);
+            const float32x2_t fv=vadd_f32(f0v,vmul_f32(vsub_f32(one,f0v),om5));
+            const float32x2_t bc=vadd_f32(vmul_n_f32(vsub_f32(one,fv),diffc),vmul_f32(fv,two_scale));
+            return vmul_f32(vmul_n_f32(bc,ic),gain);
+        };
+        cr=eval_ch(m.f0.x,view.diffuse_over_pi.x,intensity.x);
+        cg=eval_ch(m.f0.y,view.diffuse_over_pi.y,intensity.y);
+        cb=eval_ch(m.f0.z,view.diffuse_over_pi.z,intensity.z);
+    }
+    out0={vget_lane_f32(cr,0),vget_lane_f32(cg,0),vget_lane_f32(cb,0)};
+    out1={vget_lane_f32(cr,1),vget_lane_f32(cg,1),vget_lane_f32(cb,1)};
+    return true;
+}
+#endif
+
+template<FeltPass Pass=FeltPass::Full>
+ACG_HD inline Vec eval_unocc_area_one(
+    const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls& balls,int stage,
+    bool compete,float nee_scale,uint32_t ui,uint32_t vi) {
+#if !defined(ACG_NO_FAST_HOTPATH)
+    (void)balls; (void)stage;
+#endif
+    const float uu=float(ui)*0x1p-24f;
+    const float vv=float(vi)*0x1p-24f;
+    const Vec q={(2.f*uu-1.f)*light_hx,light_y,light_z+(2.f*vv-1.f)*light_hz};
+#if !defined(ACG_NO_FAST_HOTPATH)
+    return direct_sample_sp_area_vis1<Pass>(sp,q,m,view,compete,nee_scale);
+#else
+    return direct_sample_typed<Pass,true>(sp.p,sp.n,sp.wo,sp.origin,q,emission(),m,view,balls,stage,
+                                          1.f,compete,sp.geometric,nullptr,1,nee_scale);
+#endif
+}
+
+template<FeltPass Pass=FeltPass::Full>
+ACG_HD ACG_NOINLINE inline Vec eval_unocc_area_sp_fallback2(
+    const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls& balls,int stage,
+    bool compete,float nee_scale,uint32_t u0,uint32_t v0,uint32_t u1,uint32_t v1) {
+    return eval_unocc_area_one<Pass>(sp,m,view,balls,stage,compete,nee_scale,u0,v0)+
+           eval_unocc_area_one<Pass>(sp,m,view,balls,stage,compete,nee_scale,u1,v1);
+}
+
+template<FeltPass Pass=FeltPass::Full>
+ACG_HD ACG_NOINLINE inline Vec eval_unocc_area_sp_fallback4(
+    const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls& balls,int stage,
+    bool compete,float nee_scale,
+    uint32_t u0,uint32_t v0,uint32_t u1,uint32_t v1,
+    uint32_t u2,uint32_t v2,uint32_t u3,uint32_t v3) {
+    return (eval_unocc_area_one<Pass>(sp,m,view,balls,stage,compete,nee_scale,u0,v0)+
+            eval_unocc_area_one<Pass>(sp,m,view,balls,stage,compete,nee_scale,u1,v1))+
+           (eval_unocc_area_one<Pass>(sp,m,view,balls,stage,compete,nee_scale,u2,v2)+
+            eval_unocc_area_one<Pass>(sp,m,view,balls,stage,compete,nee_scale,u3,v3));
+}
+
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD ACG_NOINLINE inline Vec eval_unocc_area_sp(
     const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls& balls,int stage,
@@ -4845,17 +5064,6 @@ ACG_HD ACG_NOINLINE inline Vec eval_unocc_area_sp(
         u24=static_cast<uint32_t>(rng.next()*0x1p24f)&0xffffffu;
         v24=static_cast<uint32_t>(rng.next()*0x1p24f)&0xffffffu;
     }
-    auto eval_one=[&](uint32_t ui,uint32_t vi) -> Vec {
-        const float uu=float(ui)*0x1p-24f;
-        const float vv=float(vi)*0x1p-24f;
-        const Vec q={(2.f*uu-1.f)*light_hx,light_y,light_z+(2.f*vv-1.f)*light_hz};
-#if !defined(ACG_NO_FAST_HOTPATH)
-        return direct_sample_sp_area_vis1<Pass>(sp,q,m,view,compete,nee_scale);
-#else
-        return direct_sample_typed<Pass,true>(sp.p,sp.n,sp.wo,sp.origin,q,emission(),m,view,balls,stage,
-                                              1.f,compete,sp.geometric,nullptr,1,nee_scale);
-#endif
-    };
     if(n_area==2) {
         const uint32_t j23=u24>>1;
         const float h_scale=.30f*(light_y-sp.p.y);
@@ -4865,7 +5073,19 @@ ACG_HD ACG_NOINLINE inline Vec eval_unocc_area_sp(
         const uint32_t u1=(1u<<23)|(anti_x?(0x7fffffu-j23):j23);
         const uint32_t v0=v24;
         const uint32_t v1=anti_z?(0xffffffu-v24):(v24^0x800000u);
-        return eval_one(u0,v0)+eval_one(u1,v1);
+#if defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+        if constexpr(Pass==FeltPass::Full) {
+            const uint32x2_t uu_i={u0,u1}, vv_i={v0,v1};
+            const float32x2_t uu=vcvt_n_f32_u32(uu_i,24);
+            const float32x2_t vv=vcvt_n_f32_u32(vv_i,24);
+            const float32x2_t qx=vmul_n_f32(vfma_f32(vdup_n_f32(-1.f),uu,vdup_n_f32(2.f)),light_hx);
+            const float32x2_t qz=vfma_n_f32(vdup_n_f32(light_z),vfma_f32(vdup_n_f32(-1.f),vv,vdup_n_f32(2.f)),light_hz);
+            Vec c0, c1;
+            if(direct_sample_sp_area_vis1_pair2(sp,qx,qz,m,view,compete,nee_scale,c0,c1))
+                return c0+c1;
+        }
+#endif
+        return eval_unocc_area_sp_fallback2<Pass>(sp,m,view,balls,stage,compete,nee_scale,u0,v0,u1,v1);
     }
     // n_area == 4: 2x2 quadrants + 4x1 X + 1x4 Z antithetic multi-jittered stratification.
     const uint32_t fx0=(u24>>23)&1u, fx1=(u24>>22)&1u, jx_a=u24&0x3fffffu, jx_b=0x3fffffu-jx_a;
@@ -4878,8 +5098,90 @@ ACG_HD ACG_NOINLINE inline Vec eval_unocc_area_sp(
     const uint32_t vz_b1=((fz0^1u)<<22)|(fz0?jz_a:jz_b);
     const uint32_t vz_t0=(1u<<23)|(fz1<<22)|(fz1?jz_b:jz_a);
     const uint32_t vz_t1=(1u<<23)|((fz1^1u)<<22)|(fz1?jz_a:jz_b);
-    return (eval_one(ux_l0,vz_b0)+eval_one(ux_r0,vz_b1))+
-           (eval_one(ux_l1,vz_t0)+eval_one(ux_r1,vz_t1));
+#if defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    if constexpr(Pass==FeltPass::Full) {
+        const float dy=light_y-sp.p.y;
+        if(dy>0.f && view.cosine>0.f && view.specular_probability!=0.f) {
+            const float32x4_t one=vdupq_n_f32(1.f);
+            const float32x4_t zero=vdupq_n_f32(0.f);
+            const uint32x4_t uu_i={ux_l0,ux_r0,ux_l1,ux_r1};
+            const uint32x4_t vv_i={vz_b0,vz_b1,vz_t0,vz_t1};
+            const float32x4_t uu=vcvtq_n_f32_u32(uu_i,24);
+            const float32x4_t vv=vcvtq_n_f32_u32(vv_i,24);
+            const float32x4_t qx=vmulq_n_f32(vfmaq_f32(vdupq_n_f32(-1.f),uu,vdupq_n_f32(2.f)),light_hx);
+            const float32x4_t qz=vfmaq_n_f32(vdupq_n_f32(light_z),vfmaq_f32(vdupq_n_f32(-1.f),vv,vdupq_n_f32(2.f)),light_hz);
+            const float32x4_t dx=vsubq_f32(qx,vdupq_n_f32(sp.p.x));
+            const float32x4_t dz=vsubq_f32(qz,vdupq_n_f32(sp.p.z));
+            const float32x4_t nd=vfmaq_n_f32(vfmaq_n_f32(vdupq_n_f32(dy*sp.n.y),dx,sp.n.x),dz,sp.n.z);
+            const float32x4_t gd=vfmaq_n_f32(vfmaq_n_f32(vdupq_n_f32(dy*sp.geometric.y),dx,sp.geometric.x),dz,sp.geometric.z);
+            const float32x4_t d2=vfmaq_f32(vfmaq_f32(vdupq_n_f32(dy*dy),dx,dx),dz,dz);
+            const float32x4_t inv_dist=vdivq_f32(one,vsqrtq_f32(d2));
+            const float32x4_t c=vmulq_f32(nd,inv_dist);
+            const float32x4_t wix=vmulq_f32(dx,inv_dist);
+            const float32x4_t wiy=vmulq_n_f32(inv_dist,dy);
+            const float32x4_t wiz=vmulq_f32(dz,inv_dist);
+            const float32x4_t hx=vaddq_f32(wix,vdupq_n_f32(sp.wo.x));
+            const float32x4_t hy=vaddq_f32(wiy,vdupq_n_f32(sp.wo.y));
+            const float32x4_t hz=vaddq_f32(wiz,vdupq_n_f32(sp.wo.z));
+            const float32x4_t h2=vfmaq_f32(vfmaq_f32(vmulq_f32(hy,hy),hx,hx),hz,hz);
+            const uint32x4_t ok=vandq_u32(
+                vandq_u32(vcgtq_f32(nd,zero),vcgeq_f32(gd,zero)),
+                vandq_u32(vcgtq_f32(c,zero),vcgtq_f32(h2,vdupq_n_f32(1.e-6f))));
+            if(vminvq_u32(ok)!=0u) {
+                const float32x4_t one_m_a2=vdupq_n_f32(view.one_minus_a2);
+                const float32x4_t smith_arg=vfmaq_f32(vdupq_n_f32(view.alpha_squared),vmulq_f32(c,one_m_a2),c);
+                const float32x4_t denom_b=vaddq_f32(c,vsqrtq_f32(smith_arg));
+                const float32x4_t h_len=vsqrtq_f32(h2);
+                const float32x4_t nh_raw=vmaxnmq_f32(
+                    vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(hy,sp.n.y),hx,sp.n.x),hz,sp.n.z),zero);
+                const float32x4_t nh2=vmulq_f32(nh_raw,nh_raw);
+                const float32x4_t nh_sq=vbslq_f32(vcltq_f32(nh2,h2),nh2,h2);
+                const float32x4_t t=vfmsq_f32(h2,nh_sq,one_m_a2);
+                const float32x4_t inv_prod=vdivq_f32(one,vmulq_f32(denom_b,vmulq_f32(t,t)));
+                const float32x4_t scale=vmulq_f32(inv_prod,vmulq_n_f32(vmulq_f32(h2,h2),view.d_view_factor));
+                const float32x4_t base_pdf=vmulq_n_f32(c,view.diffuse_pdf_factor);
+                const float32x4_t pdf=vfmaq_n_f32(base_pdf,vmulq_f32(denom_b,scale),view.specular_probability);
+                const float32x4_t om=vminnmq_f32(vmaxnmq_f32(vfmaq_n_f32(one,h_len,-0.5f),zero),one);
+                const float32x4_t om2=vmulq_f32(om,om);
+                const float32x4_t om5=vmulq_f32(om,vmulq_f32(om2,om2));
+                const float32x4_t inv_d2=vmulq_f32(inv_dist,inv_dist);
+                const float32x4_t inv_lp=vmulq_n_f32(vmulq_f32(wiy,inv_d2),light_area/nee_scale);
+                float32x4_t weight=one;
+                if(compete) {
+                    const float32x4_t u=vmulq_f32(inv_lp,pdf);
+                    weight=vdivq_f32(one,vfmaq_f32(one,u,u));
+                }
+                const float32x4_t gain=vmulq_f32(inv_lp,vmulq_f32(c,weight));
+                const float32x4_t two_scale=vaddq_f32(scale,scale);
+                constexpr Vec intensity=emission();
+                if(m.f0.x==m.f0.y && m.f0.y==m.f0.z) {
+                    const float32x4_t f0v=vdupq_n_f32(m.f0.x);
+                    const float32x4_t fv=vaddq_f32(f0v,vmulq_f32(vsubq_f32(one,f0v),om5));
+                    const float32x4_t omf=vsubq_f32(one,fv);
+                    const float32x4_t spec=vmulq_f32(fv,two_scale);
+                    const float32x4_t cr=vmulq_f32(vmulq_n_f32(vaddq_f32(vmulq_n_f32(omf,view.diffuse_over_pi.x),spec),intensity.x),gain);
+                    const float32x4_t cg=vmulq_f32(vmulq_n_f32(vaddq_f32(vmulq_n_f32(omf,view.diffuse_over_pi.y),spec),intensity.y),gain);
+                    const float32x4_t cb=vmulq_f32(vmulq_n_f32(vaddq_f32(vmulq_n_f32(omf,view.diffuse_over_pi.z),spec),intensity.z),gain);
+                    return {(vgetq_lane_f32(cr,0)+vgetq_lane_f32(cr,1))+(vgetq_lane_f32(cr,2)+vgetq_lane_f32(cr,3)),
+                            (vgetq_lane_f32(cg,0)+vgetq_lane_f32(cg,1))+(vgetq_lane_f32(cg,2)+vgetq_lane_f32(cg,3)),
+                            (vgetq_lane_f32(cb,0)+vgetq_lane_f32(cb,1))+(vgetq_lane_f32(cb,2)+vgetq_lane_f32(cb,3))};
+                }
+                auto eval_ch4=[&](float f0c,float diffc,float ic) -> float {
+                    const float32x4_t f0v=vdupq_n_f32(f0c);
+                    const float32x4_t fv=vaddq_f32(f0v,vmulq_f32(vsubq_f32(one,f0v),om5));
+                    const float32x4_t bc=vaddq_f32(vmulq_n_f32(vsubq_f32(one,fv),diffc),vmulq_f32(fv,two_scale));
+                    const float32x4_t ct=vmulq_f32(vmulq_n_f32(bc,ic),gain);
+                    return (vgetq_lane_f32(ct,0)+vgetq_lane_f32(ct,1))+(vgetq_lane_f32(ct,2)+vgetq_lane_f32(ct,3));
+                };
+                return {eval_ch4(m.f0.x,view.diffuse_over_pi.x,intensity.x),
+                        eval_ch4(m.f0.y,view.diffuse_over_pi.y,intensity.y),
+                        eval_ch4(m.f0.z,view.diffuse_over_pi.z,intensity.z)};
+            }
+        }
+    }
+#endif
+    return eval_unocc_area_sp_fallback4<Pass>(sp,m,view,balls,stage,compete,nee_scale,
+                                              ux_l0,vz_b0,ux_r0,vz_b1,ux_l1,vz_t0,ux_r1,vz_t1);
 }
 
 ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
@@ -5162,6 +5464,57 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
             anti_x=fabsf(p.x+h_scale*n.x)>.58f*light_hx;
             anti_z=fabsf((p.z-light_z)+h_scale*n.z)>.53f*light_hz;
         }
+#if defined(__ARM_NEON) && !defined(__CUDA_ARCH__) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+        if constexpr(Pass==FeltPass::Full && area_samples==2) {
+            if(!eligible && (certified_unoccluded || timber_unocc)) {
+                float qx[2], qz[2];
+                for(int i=0;i<2;++i) {
+                    float jx,v;
+                    if(r2) {
+                        rng.advance_pair();
+                        jx=stratum.x;
+                        v=stratum.z;
+                        if(i!=0) {
+                            if(ACG_UNLIKELY(strat_pair)) {
+                                constexpr float kMaxU=1.f-0x1p-24f;
+                                if(anti_x) jx=kMaxU-jx;
+                                v=anti_z?(kMaxU-v):(v>=.5f?v-.5f:v+.5f);
+                            } else {
+                                v+=.5f;
+                                if(v>=1.f) v-=1.f;
+                            }
+                        }
+                    } else if(ACG_UNLIKELY(strat_pair)) {
+                        if(i==0) {
+                            pair_jx=rng.next();
+                            pair_v=rng.next();
+                            jx=pair_jx;
+                            v=pair_v;
+                        } else {
+                            rng.advance_pair();
+                            constexpr float kMaxU=1.f-0x1p-24f;
+                            jx=anti_x?(kMaxU-pair_jx):pair_jx;
+                            v=anti_z?(kMaxU-pair_v):(pair_v>=.5f?pair_v-.5f:pair_v+.5f);
+                        }
+                    } else {
+                        jx=rng.next();
+                        v=rng.next();
+                    }
+#ifdef ACG_STRATIFY_LIGHT_2D
+                    if(!r2 && !strat_pair) v=((i^flip)+v)*.5f;
+#endif
+                    const float u=ACG_UNLIKELY(strat_pair)?lo((i+jx)/area_samples,1.f-0x1p-24f):(i+jx)/area_samples;
+                    qx[i]=(2*u-1)*light_hx;
+                    qz[i]=light_z+(2*v-1)*light_hz;
+                }
+                Vec c0, c1;
+                if(direct_sample_sp_area_vis1_pair2(sp,vld1_f32(qx),vld1_f32(qz),m,view,compete,float(area_samples),c0,c1))
+                    return (out+c0)+c1;
+                out=out+direct_sample_sp_area_vis1<Pass>(sp,{qx[0],light_y,qz[0]},m,view,compete);
+                return out+direct_sample_sp_area_vis1<Pass>(sp,{qx[1],light_y,qz[1]},m,view,compete);
+            }
+        }
+#endif
         for(int i=0;i<area_samples;++i) {
             float jx,v;
             if(r2) {
@@ -5550,15 +5903,27 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
             const float footprint=half_pixel/hi(.20f,fabsf(normal_cosine));
             const float ball_footprint=hit.mat==Ball?lo(.30f,footprint/radius):0.f;
             Material m;
+            Vec n;
 #if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
-            if(stage!=0 && hit.mat==Felt && hit.normal.x==0.f && hit.normal.y==1.f && hit.normal.z==0.f &&
-               fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f) {
+            if(stage!=0 && hit.mat==Ceiling && 965.f*footprint>=pi) {
+                m=varnish(Vec{.67f,.65f,.594f}*.99f,.83f);
+                n=geometric;
+            } else if(stage!=0 && hit.mat==Wall && p.y>.142f && 1245.f*footprint>=pi) {
+                m=varnish(Vec{.32f,.364f,.351f}*.99f,.74f);
+                n=geometric;
+            } else if(stage!=0 && hit.mat==Felt && hit.normal.x==0.f && hit.normal.y==1.f && hit.normal.z==0.f &&
+                      fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f) {
                 const FeltSlateEval fe=eval_felt_slate(p,footprint);
                 m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
-            } else
-#endif
+                n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
+            } else {
                 m=material(hit,p,balls,t,stage,footprint,ball_footprint);
-            const Vec n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
+                n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
+            }
+#else
+            m=material(hit,p,balls,t,stage,footprint,ball_footprint);
+            n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
+#endif
             const bool continue_path=stage!=0 && depth+1<max_hits;
             next_origin=p+geometric*eps;
             const BrdfView view=prepare_brdf_view(m,n,wo);

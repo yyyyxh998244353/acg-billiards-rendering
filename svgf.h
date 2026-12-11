@@ -1133,7 +1133,7 @@ private:
                 bool l_need_fb = false;
                 XSpan spans[2 * kMaxDirtyRects];
 #if defined(_OPENMP) && !defined(__CUDACC__)
-                #pragma omp for schedule(dynamic, 8) nowait
+                #pragma omp for schedule(dynamic, 2) nowait
 #endif
                 for (int ri = 0; ri < nu_rows; ++ri) {
                     const int y = dirty_u_rows_[static_cast<size_t>(ri)];
@@ -1318,7 +1318,7 @@ private:
                 }
                 const AtrousGeom* const geoms_cur = geom_.data();
 #if defined(_OPENMP) && !defined(__CUDACC__)
-                #pragma omp for schedule(dynamic, 8)
+                #pragma omp for schedule(dynamic, 2)
 #endif
                 for (int ri = 0; ri < ndil_rows; ++ri) {
                     const int y = dirty_dil_rows_[static_cast<size_t>(ri)];
@@ -1720,7 +1720,7 @@ private:
 #endif
             std::uint64_t l_acc = 0, l_cl = 0, l_sh = 0;
 #if defined(_OPENMP) && !defined(__CUDACC__)
-            #pragma omp for schedule(dynamic, 8) nowait
+            #pragma omp for schedule(dynamic, 4) nowait
 #endif
             for (int y = 0; y < h; ++y) {
                 const bool inner_y = (y > 0 && y + 1 < h);
@@ -2571,7 +2571,7 @@ private:
             if (short_hist > 0) {
                 const HistoryPixel* const acc_all = hist_out_all;
 #if defined(_OPENMP) && !defined(__CUDACC__)
-                #pragma omp for schedule(dynamic, 16)
+                #pragma omp for schedule(dynamic, 2)
 #endif
                 for (int y = 0; y < h; ++y) {
                     const int x_start = row_p3_min_[static_cast<size_t>(y)];

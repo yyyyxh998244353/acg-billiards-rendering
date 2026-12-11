@@ -109,7 +109,7 @@ ACG_HD ACG_ALWAYS_INLINE uint32_t stbn_shift_u32(FirstSample first,int ch) {
     return ((v<<24)+0x00800000u)+frame_off+seed_off;
 }
 
-ACG_HD inline float primary_stbn_sample(FirstSample first,int ch) {
+ACG_HD ACG_ALWAYS_INLINE float primary_stbn_sample(FirstSample first,int ch) {
     const uint32_t step=(ch==StbnRR)?0x9e3779b9u:0xc13fa9a9u;
     const uint32_t word=stbn_shift_u32(first,ch)+step*first.sample;
     return float(word>>8)*0x1p-24f;
@@ -141,6 +141,33 @@ static constexpr PrimaryDirections primary_host=make_primary_directions();
 static __device__ __constant__ PrimaryDirections primary_device=make_primary_directions();
 #endif
 
+// Compact 112-byte high-byte prefix table for samples 0..15 (first 4 Sobol direction
+// numbers have zero bits below bit 24), eliminating bit-by-bit ctz loops for 1..16 spp.
+struct PrimaryPrefix16 { uint8_t values[PrimaryDimensions][16]; };
+constexpr PrimaryPrefix16 make_primary_prefix16() {
+    PrimaryPrefix16 p{};
+    for(int dim=0;dim<PrimaryDimensions;++dim) {
+        for(unsigned sample=1;sample<16u;++sample) {
+            unsigned bit=0;
+            for(unsigned n=sample;(n&1u)==0;n>>=1) ++bit;
+            p.values[dim][sample]=static_cast<uint8_t>(
+                p.values[dim][sample-1] ^ static_cast<uint8_t>(primary_host.values[dim][bit]>>24));
+        }
+    }
+    return p;
+}
+constexpr bool verify_primary_prefix16() {
+    for(int dim=0;dim<PrimaryDimensions;++dim)
+        for(int bit=0;bit<4;++bit)
+            if((primary_host.values[dim][bit]&0x00ffffffu)!=0u) return false;
+    return true;
+}
+static_assert(verify_primary_prefix16(),"First 4 Sobol direction numbers must reside in the high byte");
+static constexpr PrimaryPrefix16 primary_prefix16_host=make_primary_prefix16();
+#if defined(__CUDACC__) || defined(__CUDA__)
+static __device__ __constant__ PrimaryPrefix16 primary_prefix16_device=make_primary_prefix16();
+#endif
+
 #ifdef ACG_SOBOL_PREFIX
 constexpr unsigned primary_prefix_bits=8;
 constexpr unsigned primary_prefix_size=1u<<primary_prefix_bits;
@@ -168,13 +195,17 @@ static __device__ __constant__ PrimaryPrefix primary_prefix_device=make_primary_
 ACG_HD inline float primary_sobol(FirstSample first,PrimaryDimension dimension) {
 #if defined(__CUDA_ARCH__)
     const uint32_t* directions=primary_device.values[dimension];
+    const uint8_t* prefix16=primary_prefix16_device.values[dimension];
 #else
     const uint32_t* directions=primary_host.values[dimension];
+    const uint8_t* prefix16=primary_prefix16_host.values[dimension];
 #endif
-    if(ACG_UNLIKELY(first.stbn)) {
+    if(first.stbn) {
         const uint32_t shift=stbn_shift_u32(first,int(dimension));
-        if(first.sample==0u) return float(shift>>8)*0x1p-24f;
-        if(first.sample==1u) return float((shift+0x80000000u)>>8)*0x1p-24f;
+        if(first.sample<16u) {
+            const uint32_t sobol=uint32_t(prefix16[first.sample])<<24;
+            return float((sobol+shift)>>8)*0x1p-24f;
+        }
         uint32_t sobol=0u;
         uint32_t index=first.sample^(first.sample>>1);
         while(index) {
@@ -210,6 +241,11 @@ ACG_HD inline float primary_sobol(FirstSample first,PrimaryDimension dimension) 
     if(first.sample&primary_prefix_size) low^=low_mask;
     word^=uint32_t(prefix[low])<<primary_prefix_shift;
     index&=~low_mask;
+#else
+    if(first.sample<16u) {
+        word^=uint32_t(prefix16[first.sample])<<24;
+        return float(word>>8)*0x1p-24f;
+    }
 #endif
     while(index) {
 #if defined(__CUDA_ARCH__)
