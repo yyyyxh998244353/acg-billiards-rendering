@@ -13565,6 +13565,443 @@ int main() {
                 }
                 std::puts("Wave-6B Anti-Bias (ball_reproj=3 reflection clamp/rolling cap/glass cap & static_penumbra=2 contracts) passed.");
             }
+    // --- Wave-6 Track W6-D: Certified Unoccluded CushionCloth Multi-Jittered Area NEE (ACG_UNOCC_CUSHION=1)
+    //     + Material-Aware Cauchy-Schwarz Selective Russian Roulette (ACG_RR_MODE=4|5) ---
+    {
+        static_assert(sizeof(PathControl) == 8, "W6-D PathControl must stay exactly 8 bytes");
+        static_assert(std::is_trivially_copyable<PathControl>::value, "W6-D PathControl must stay trivially copyable");
+        static_assert(cushion_lamp_cert_valid, "W6-D cushion_lamp_cert_valid must hold for default room");
+
+        // (1) PathControl 12-field layout/constructor round-trip & RR helper NaN/range invariants.
+        {
+            const PathControl def_pc{};
+            if (def_pc.rr_start != 3 || def_pc.rr_mode != 0 || def_pc.unocc_cushion != 0 ||
+                def_pc.flux_nee != 0 || def_pc.unocc_timber != 0 || def_pc.bounce_stbn != 0) {
+                std::fputs("W6-D default PathControl field mismatch\n", stderr);
+                return 1;
+            }
+            for (int rrm = 0; rrm <= 5; ++rrm) {
+                for (int uc = 0; uc <= 1; ++uc) {
+                    const PathControl pc{0, 2, 2, 3, 1, 1, 4, 3, 1, 1, rrm, uc};
+                    if (pc.rr_start != 0 || pc.indirect_nee != 2 || pc.primary_nee != 2 ||
+                        pc.glass_split != 3 || pc.area_stratify != 1 || pc.flux_nee != 1 ||
+                        pc.unocc_area_spp != 4 || pc.unocc_timber != 3 || pc.analytic_stratify != 1 ||
+                        pc.bounce_stbn != 1 || pc.rr_mode != rrm || pc.unocc_cushion != uc) {
+                        std::fprintf(stderr, "W6-D PathControl round-trip failed for rr_mode=%d uc=%d\n", rrm, uc);
+                        return 1;
+                    }
+                }
+            }
+            const float nan_v = std::numeric_limits<float>::quiet_NaN();
+            for (uint8_t rrm = 0; rrm <= 5; ++rrm) {
+                const float q0_f = rr_survival_d0(rrm, nan_v, Felt, true);
+                const float q0_t = rr_survival_d0(rrm, nan_v, Timber, false);
+                const float q0_fl = rr_survival_d0(rrm, nan_v, Floor, false);
+                const float q1 = rr_survival_bounce(rrm, 1, nan_v, false);
+                const float q2_b = rr_survival_bounce(rrm, 2, nan_v, true);
+                const float q2_n = rr_survival_bounce(rrm, 2, nan_v, false);
+                auto ok_q = [](float q) { return std::isfinite(q) && q >= .08f && q <= .95f; };
+                if (!ok_q(q0_f) || !ok_q(q0_t) || !ok_q(q0_fl) || !ok_q(q1) || !ok_q(q2_b) || !ok_q(q2_n)) {
+                    std::fprintf(stderr, "W6-D RR survival NaN/range check failed for rr_mode=%u\n", unsigned(rrm));
+                    return 1;
+                }
+            }
+            if (!rr_should_skip_d0(4, false, Felt, false) || rr_should_skip_d0(4, false, Felt, true) ||
+                !rr_should_skip_d0(5, false, Felt, false) || rr_should_skip_d0(5, false, Felt, true) ||
+                !rr_should_skip_d0(4, true, Ball, false) || !rr_should_skip_d0(5, true, Ball, false)) {
+                std::fputs("W6-D rr_should_skip_d0 selective predicate mismatch\n", stderr);
+                return 1;
+            }
+            if (!(rr_survival_d0(4, 0.24f, Felt, true) > rr_survival_d0(4, 0.24f, Timber, false) &&
+                  rr_survival_d0(4, 0.24f, Timber, false) > rr_survival_d0(4, 0.24f, Floor, false))) {
+                std::fputs("W6-D rr_mode=4 material ordering Felt > Timber > Floor failed\n", stderr);
+                return 1;
+            }
+            if (!(rr_survival_d0(5, 0.24f, Felt, true) >= 0.55f &&
+                  rr_survival_bounce(4, 2, 0.08f, true) >= 0.25f &&
+                  rr_survival_bounce(5, 2, 0.08f, true) >= 0.30f)) {
+                std::fputs("W6-D rr_mode=4/5 survival floor checks failed\n", stderr);
+                return 1;
+            }
+        }
+
+        // (2) 100,000-ray CushionCloth 0-ULP visibility oracle + adversarial guard checks.
+        {
+            auto brute_vis_lamp_w6d = [](Vec org, Vec q, const Balls& balls, int stage) -> float {
+                const Vec delta = q - org;
+                const float dist = sqrtf(dot(delta, delta));
+                const Ray r{org, delta * (1.f / dist)};
+                const Vec inv = invdir(r.d);
+                const float limit = dist - 3.f * eps;
+                for (int i = 0; i < 16; ++i) {
+                    float tb = 0.f;
+                    if (sphere_t(r, balls.c[i], ball_surface_radius(i, stage), eps, limit, tb))
+                        return 0.f;
+                }
+                const StaticScene& s = room();
+                float through = 1.f;
+                for (int i = 0; i < s.size; ++i) {
+                    const Prim& pr = s.p[i];
+                    if (pr.shape == Screen && stage == 0) continue;
+                    Hit h{};
+                    h.t = limit;
+                    primitive<false>(pr, r, inv, eps, h);
+                    if (h.t < limit) {
+                        if (pr.mat != Grille) return 0.f;
+                        through *= 1.f - coverage(r.o + r.d * h.t);
+                        if (through == 0.f) return 0.f;
+                    }
+                }
+                return through;
+            };
+
+            Balls b_rack{}, b_cush{}, b_scat{};
+            place_balls(b_rack, 0.f, nullptr);
+            float pos_cush[32] = {
+                -1.240f,  0.30f, -1.240f, -0.30f,  1.240f,  0.30f,  1.240f, -0.30f,
+                -0.900f,  0.605f,-0.300f,  0.605f, 0.300f,  0.605f, 0.900f,  0.605f,
+                -0.900f, -0.605f,-0.300f, -0.605f, 0.300f, -0.605f, 0.900f, -0.605f,
+                -0.600f,  0.606f, 0.600f, -0.606f,-1.241f,  0.00f,  1.241f,  0.00f,
+            };
+            place_balls(b_cush, 0.f, pos_cush);
+            place_balls(b_scat, 0.55f, nullptr);
+
+            // Adversarial negative checks on cushion_lamp_unoccluded
+            {
+                const Ray r_c = camera_guide({-0.45f, 0.f, camera_screen_z({-0.45f, 0.041f, -0.660f})}, 2);
+                Hit h_c{};
+                if (!intersect_primary(r_c, b_rack, 2, eps, far_t, h_c) || h_c.mat != CushionCloth) {
+                    std::fputs("W6-D failed to hit North CushionCloth probe\n", stderr);
+                    return 1;
+                }
+                const Vec p_c = r_c.o + r_c.d * h_c.t;
+                const Vec g_c = h_c.normal;
+                const Vec org_c = p_c + g_c * eps;
+                if (!cushion_lamp_unoccluded(p_c, org_c, g_c, h_c, b_rack, 2)) {
+                    std::fputs("W6-D expected unoccluded North CushionCloth probe to certify true\n", stderr);
+                    return 1;
+                }
+                // Backface must be rejected
+                if (cushion_lamp_unoccluded(p_c, p_c - g_c * eps, -g_c, h_c, b_rack, 2)) {
+                    std::fputs("W6-D backface CushionCloth must return false\n", stderr);
+                    return 1;
+                }
+                // Wrong mat / wrong shape must be rejected
+                Hit h_bad = h_c; h_bad.mat = Timber;
+                if (cushion_lamp_unoccluded(p_c, org_c, g_c, h_bad, b_rack, 2)) {
+                    std::fputs("W6-D Timber mat passed to cushion_lamp_unoccluded must return false\n", stderr);
+                    return 1;
+                }
+                h_bad = h_c; h_bad.id = Well;
+                if (cushion_lamp_unoccluded(p_c, org_c, g_c, h_bad, b_rack, 2)) {
+                    std::fputs("W6-D Well id passed to cushion_lamp_unoccluded must return false\n", stderr);
+                    return 1;
+                }
+                // Underside nose normal (geometric.y < 0) must be rejected
+                Hit h_under = h_c; h_under.normal = unit(Vec{0.f, -0.94f, 1.f});
+                if (cushion_lamp_unoccluded(p_c, p_c + h_under.normal * eps, h_under.normal, h_under, b_rack, 2)) {
+                    std::fputs("W6-D underside CushionCloth normal must return false\n", stderr);
+                    return 1;
+                }
+                // Jumping ball directly between cushion and lamp must be rejected
+                Balls b_jump = b_rack;
+                b_jump.c[0] = {-0.45f, 0.15f, -0.65f};
+                sync_ball_bounds(b_jump);
+                if (cushion_lamp_unoccluded(p_c, org_c, g_c, h_c, b_jump, 2)) {
+                    std::fputs("W6-D jumping ball over cushion must return false\n", stderr);
+                    return 1;
+                }
+                // NaN inputs & NaN ball bounds must be rejected
+                const float qnan = std::numeric_limits<float>::quiet_NaN();
+                if (cushion_lamp_unoccluded({qnan, p_c.y, p_c.z}, org_c, g_c, h_c, b_rack, 2) ||
+                    cushion_lamp_unoccluded(p_c, {org_c.x, qnan, org_c.z}, g_c, h_c, b_rack, 2) ||
+                    cushion_lamp_unoccluded(p_c, org_c, {qnan, g_c.y, g_c.z}, h_c, b_rack, 2)) {
+                    std::fputs("W6-D NaN point/normal must return false\n", stderr);
+                    return 1;
+                }
+                Balls b_nan = b_rack;
+                b_nan.c[1].y = qnan; b_nan.box.b.y = qnan;
+                if (cushion_lamp_unoccluded(p_c, org_c, g_c, h_c, b_nan, 2)) {
+                    std::fputs("W6-D NaN ball bounds must return false\n", stderr);
+                    return 1;
+                }
+            }
+
+            // 100,000+ ray randomized differential oracle across all 4 rails & 3 ball poses
+            const Balls* bset[3] = {&b_rack, &b_cush, &b_scat};
+            const int cw = 640, ch = 360;
+            const float cfp = camera_pixel_width(cw, ch);
+            Rng crng{0x6c8e9cf5u};
+            uint64_t total_cush = 0, cert_cush = 0, rack_cush = 0, rack_cert = 0, vis_rays = 0;
+            for (int pi = 0; pi < 3; ++pi) {
+                const Balls& b = *bset[pi];
+                for (int y = 0; y < ch; ++y) {
+                    for (int x = 0; x < cw; ++x) {
+                        const Ray r = camera(x, y, cw, ch, 2, cfp, crng);
+                        Hit hit{};
+                        if (!intersect_primary(r, b, 2, eps, far_t, hit)) continue;
+                        if (hit.mat != CushionCloth) continue;
+                        ++total_cush;
+                        if (pi == 0) ++rack_cush;
+                        const Vec p = r.o + r.d * hit.t;
+                        const Vec wo = -r.d;
+                        const bool front = dot(wo, hit.normal) > 0.f;
+                        const Vec geometric = front ? hit.normal : -hit.normal;
+                        const Vec org = p + geometric * eps;
+                        if (!cushion_lamp_unoccluded(p, org, geometric, hit, b, 2)) continue;
+                        ++cert_cush;
+                        if (pi == 0) ++rack_cert;
+                        // Test 4 exact lamp corners + 4 random lamp points per certified hit (>= 100,000 rays!)
+                        for (int k = 0; k < 8; ++k) {
+                            const float u = (k < 4) ? ((k & 1) ? (1.f - 1.e-6f) : 1.e-6f) : crng.next();
+                            const float v = (k < 4) ? ((k & 2) ? (1.f - 1.e-6f) : 1.e-6f) : crng.next();
+                            const Vec q{(2.f * u - 1.f) * light_hx, light_y, light_z + (2.f * v - 1.f) * light_hz};
+                            const float v_lt = visibility_to_light(org, q, b, 2);
+#if !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                            const float v_area = visibility_to_area_light(org, q, b);
+#else
+                            const float v_area = v_lt;
+#endif
+                            const float v_raw = (k == 0) ? brute_vis_lamp_w6d(org, q, b, 2) : 1.f;
+                            if (v_area != 1.f || v_lt != 1.f || v_raw != 1.f) {
+                                std::fprintf(stderr,
+                                    "W6-D cushion_lamp_unoccluded FALSE POSITIVE pose=%d p=(%.5f,%.5f,%.5f) g=(%.4f,%.4f,%.4f) id=%d q=(%.4f,%.4f,%.4f): area=%.4f lt=%.4f raw=%.4f\n",
+                                    pi, p.x, p.y, p.z, geometric.x, geometric.y, geometric.z, hit.id,
+                                    q.x, q.y, q.z, v_area, v_lt, v_raw);
+                                return 1;
+                            }
+                            ++vis_rays;
+                        }
+                    }
+                }
+            }
+            if (vis_rays < 100000 || rack_cush < 5000 || double(rack_cert) < 0.80 * double(rack_cush)) {
+                std::fprintf(stderr, "W6-D cushion oracle coverage/ray count insufficient: rays=%llu rack=%llu/%llu total=%llu/%llu\n",
+                             static_cast<unsigned long long>(vis_rays), static_cast<unsigned long long>(rack_cert),
+                             static_cast<unsigned long long>(rack_cush), static_cast<unsigned long long>(cert_cush),
+                             static_cast<unsigned long long>(total_cush));
+                return 1;
+            }
+        }
+
+        // (3) ACG_UNOCC_CUSHION=1 MIS *out_nee_scale contract + variance reduction + 16,384-sample unbiasedness (<= 4.5 sigma).
+        {
+            Balls b_mc{};
+            place_balls(b_mc, 0.f, nullptr);
+            const float fp_mc = camera_pixel_width(1280, 720);
+            const Vec cush_probes[3] = {
+                {-0.45f, 0.041f, -0.660f}, // North CushionX
+                { 0.45f, 0.041f,  0.660f}, // South CushionX
+                { 1.292f, 0.041f, 0.120f}, // East CushionZ
+            };
+            const FirstSample fs_m{0u, 0x77cc55aau, false, 1, 520, 120, 11};
+            for (int pi = 0; pi < 3; ++pi) {
+                const Ray r = camera_guide({cush_probes[pi].x, 0.f, camera_screen_z(cush_probes[pi])}, 2);
+                Hit h{};
+                if (!intersect_primary(r, b_mc, 2, eps, far_t, h) || h.mat != CushionCloth) {
+                    std::fprintf(stderr, "W6-D cushion probe %d failed to hit CushionCloth\n", pi);
+                    return 1;
+                }
+                const Vec p = r.o + r.d * h.t, wo = -r.d;
+                const bool front = dot(wo, h.normal) > 0.f;
+                const Vec geom = front ? h.normal : -h.normal;
+                const Material m = material(h, p, b_mc, 0.f, 2, fp_mc, 0.f);
+                const Vec n = surface_relief_enabled ? relief_normal(geom, wo, m.gradient, front) : geom;
+                const BrdfView vw = prepare_brdf_view(m, n, wo);
+                const ShadePoint sp{p, n, wo, geom, p + geom * eps};
+                if (!cushion_lamp_unoccluded(p, sp.origin, geom, h, b_mc, 2)) {
+                    std::fprintf(stderr, "W6-D cushion probe %d not certified unoccluded\n", pi);
+                    return 1;
+                }
+                for (int uas : {2, 4}) {
+                    float sc_pnee = -1.f, sc_sp = -1.f;
+                    Rng r_p{0x13572468u ^ uint32_t(uas)}, r_s{0x24681357u ^ uint32_t(uas)};
+                    (void)lighting_primary_nee_sp(sp, m, vw, b_mc, 2, r_p, h, true, -1.f, true, fs_m,
+                                                  {AnalyticMode::Hybrid}, {}, &sc_pnee, 2, 1, 1, uas, 3, 1, 1);
+                    (void)lighting_sp<FeltPass::Full>(sp, m, vw, b_mc, 2, r_s, h, true, -1.f, true, fs_m,
+                                                      {AnalyticMode::Hybrid}, {}, 0, &sc_sp, 1, 0, uas, 3, nullptr, 1);
+                    if (sc_pnee != float(uas) || sc_sp != float(uas)) {
+                        std::fprintf(stderr, "W6-D out_nee_scale mismatch probe=%d uas=%d: pnee=%.1f sp=%.1f\n",
+                                     pi, uas, sc_pnee, sc_sp);
+                        return 1;
+                    }
+                }
+                // Variance reduction check on probe 0 (uc=1 uas=2 vs uc=0)
+                if (pi == 0) {
+                    double var_uc[2]{};
+                    for (int uc = 0; uc <= 1; ++uc) {
+                        double sm = 0.0, sq = 0.0;
+                        for (int i = 0; i < 4096; ++i) {
+                            Rng rng{hash32(0x5a7c9e11u ^ uint32_t(i * 41 + uc * 13))};
+                            const FirstSample fs{0u, hash32(0x81c88647u ^ uint32_t(i)), false, 0};
+                            const Vec c = lighting_primary_nee_sp(sp, m, vw, b_mc, 2, rng, h, true, -1.f, true, fs,
+                                                                  {AnalyticMode::Hybrid}, {}, nullptr, 2, 1, 1, 2, 3, 1, uc);
+                            const double y = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+                            sm += y; sq += y * y;
+                        }
+                        const double mu = sm / 4096.0;
+                        var_uc[uc] = std::max(0.0, sq / 4096.0 - mu * mu);
+                    }
+                    if (!(var_uc[1] < var_uc[0])) {
+                        std::fprintf(stderr, "W6-D Cushion NEE variance did not drop: var(uc0)=%.6e var(uc1)=%.6e\n",
+                                     var_uc[0], var_uc[1]);
+                        return 1;
+                    }
+                }
+                // 16,384-sample full-path MC unbiasedness (<= 4.5 sigma, including BSDF<->Lamp MIS)
+                constexpr int N_uc = 16384;
+                const struct { int pnee; int uas; int smode; const char* tag; } uc_cfgs[4] = {
+                    {2, 2, 1, "pnee2_uas2_uc1_STBN"},
+                    {2, 4, 0, "pnee2_uas4_uc1_R2"},
+                    {2, 2, 2, "pnee2_uas2_uc1_Sobol"},
+                    {0, 2, 1, "pnee0_uas2_uc1_STBN"},
+                };
+                const int ncfg = (pi == 0) ? 4 : 2;
+                for (int ci = 0; ci < ncfg; ++ci) {
+                    const PathControl pc_ref{3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                    const PathControl pc_tst{uc_cfgs[ci].pnee ? 1 : 3, uc_cfgs[ci].pnee ? 1 : 0, uc_cfgs[ci].pnee,
+                                             0, 1, 0, uc_cfgs[ci].uas, 3, 1, 0, 0, 1};
+                    double s0[3]{}, q0[3]{}, s1[3]{}, q1[3]{};
+                    for (int i = 0; i < N_uc; ++i) {
+                        Rng r0{hash32(0x2a4c6e81u ^ uint32_t(i * 23 + pi * 997 + ci * 89))};
+                        Rng r1{hash32(0x9b7d5f31u ^ uint32_t(i * 29 + pi * 1009 + ci * 97))};
+                        FirstSample fs{};
+                        if (uc_cfgs[ci].smode == 0) fs = {uint32_t(i & 7), hash32(0x41414141u ^ uint32_t(i >> 3)), false, 0};
+                        else if (uc_cfgs[ci].smode == 1) fs = {uint32_t(i & 3), 0x62b8d4e9u, false, 1, uint16_t(300 + (i & 31)), uint16_t(100 + ((i >> 5) & 31)), uint16_t(i >> 2)};
+                        else fs = {uint32_t(i & 7), hash32(0x71717171u ^ uint32_t(i >> 3)), true, 0};
+                        const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(r, b_mc, 2, 0.f, r0, false, -1.f, {}, fp_mc, fs, {AnalyticMode::Off}, {}, pc_ref);
+                        const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(r, b_mc, 2, 0.f, r1, true,  -1.f, {}, fp_mc, fs, {AnalyticMode::Hybrid}, {}, pc_tst);
+                        if (!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                            c1.x < 0.f || c1.y < 0.f || c1.z < 0.f) {
+                            std::fprintf(stderr, "W6-D uc=1 non-finite/negative probe=%d %s\n", pi, uc_cfgs[ci].tag);
+                            return 1;
+                        }
+                        const float a0[3] = {c0.x, c0.y, c0.z}, a1[3] = {c1.x, c1.y, c1.z};
+                        for (int ch = 0; ch < 3; ++ch) {
+                            s0[ch] += a0[ch]; q0[ch] += double(a0[ch]) * a0[ch];
+                            s1[ch] += a1[ch]; q1[ch] += double(a1[ch]) * a1[ch];
+                        }
+                    }
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double m0 = s0[ch] / N_uc, m1 = s1[ch] / N_uc;
+                        const double v0 = std::max(0.0, q0[ch] / N_uc - m0 * m0);
+                        const double v1 = std::max(0.0, q1[ch] / N_uc - m1 * m1);
+                        const double se = std::sqrt((v0 + v1) / N_uc) + 1.e-6;
+                        if (std::fabs(m1 - m0) > 4.5 * se) {
+                            std::fprintf(stderr,
+                                "W6-D uc=1 unbiasedness failed probe=%d %s ch=%d: base=%.6f tst=%.6f (diff=%.6f > 4.5se=%.6f)\n",
+                                pi, uc_cfgs[ci].tag, ch, m0, m1, std::fabs(m1 - m0), 4.5 * se);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // (4) ACG_RR_MODE=4|5 16,384-sample MC unbiasedness (<= 4.5 sigma vs rr_start=3) across all materials
+        //     + 0-ULP parity between trace_primary_felt_precomputed and trace_felt_pass.
+        {
+            constexpr int N_rr = 16384;
+            Balls b_rr{};
+            place_balls(b_rr, 0.f, nullptr);
+            const float fp_rr = camera_pixel_width(1280, 720);
+            const PenumbraHint ph_unocc{AnalyticMode::Hybrid, 0u, 0u, true, false, 0xffffu, -1.f, 1.f, -0.5f, 0.5f};
+            const PenumbraHint ph_pen{AnalyticMode::Hybrid, 1u, 0u, true, false, 0xffffu, -1.f, 1.f, -0.5f, 0.5f};
+
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+            // Exact 0-ULP parity between trace_primary_felt_precomputed and trace_felt_pass for rr_mode=4|5
+            {
+                const Ray r_felt = camera_guide({-0.30f, 0.f, camera_screen_z({-0.30f, 0.f, 0.12f})}, 2);
+                const float d_felt = primary_slate_cross_depth_lazy(r_felt, eps, far_t);
+                if (!(d_felt < far_t)) {
+                    std::fputs("W6-D precomputed felt probe missed clear slate\n", stderr);
+                    return 1;
+                }
+                const Vec pf = r_felt.o + r_felt.d * d_felt;
+                const FeltSlateEval fe = eval_felt_slate(pf, (0.5f * fp_rr) / (-r_felt.d.y));
+                for (int rrm : {4, 5}) {
+                    for (int ph_i = 0; ph_i < 2; ++ph_i) {
+                        const PenumbraHint& ph = (ph_i == 0) ? ph_unocc : ph_pen;
+                        PenumbraHint ph_noball = ph; ph_noball.primary_ball_mask = 0u;
+                        const PathControl pc{0, 2, 2, 3, 1, 1, 2, 3, 1, 1, rrm, 1};
+                        for (uint32_t s = 0; s < 32; ++s) {
+                            Rng r_a{hash32(0x11223344u ^ (s * 97u + uint32_t(rrm * 13 + ph_i)))};
+                            Rng r_b = r_a;
+                            const FirstSample fs{s, 0x55aa77ccu, false, 1, uint16_t(420 + s), 360, 27};
+                            const Vec va = trace_felt_pass<FeltPass::Full, 2>(r_felt, b_rr, 2, 0.f, r_a, true, -1.f, {}, fp_rr, fs, ph_noball, {}, pc);
+                            const Vec vb = trace_primary_felt_precomputed(r_felt, d_felt, fe, b_rr, 0.f, r_b, true, -1.f, fp_rr, fs, ph_noball, {}, pc);
+                            if (va.x != vb.x || va.y != vb.y || va.z != vb.z || r_a.s != r_b.s) {
+                                std::fprintf(stderr, "W6-D trace_primary_felt_precomputed parity mismatch rr_mode=%d ph=%d s=%u\n",
+                                             rrm, ph_i, s);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+#endif
+
+            struct RrProbe { Ray r; Surface expect_mat; PenumbraHint ph; int gs; const char* name; };
+            const RrProbe rr_probes[7] = {
+                {camera_guide({-0.25f, 0.f, camera_screen_z({-0.25f, 0.f, 0.15f})}, 2), Felt, ph_unocc, 0, "Felt_Unocc"},
+                {camera_guide({-0.25f, 0.f, camera_screen_z({-0.25f, 0.f, 0.15f})}, 2), Felt, ph_pen,   0, "Felt_Penumbra"},
+                {camera_guide({-0.35f, 0.f, camera_screen_z({-0.35f, rail_top, -0.75f})}, 2), Timber, {AnalyticMode::Hybrid}, 0, "Timber"},
+                {camera_guide({-0.45f, 0.f, camera_screen_z({-0.45f, 0.041f, -0.660f})}, 2), CushionCloth, {AnalyticMode::Hybrid}, 0, "Cushion"},
+                {camera_guide({-1.85f, 0.f, camera_screen_z({-1.85f, room_min_y, 0.20f})}, 2), Floor, {AnalyticMode::Hybrid}, 0, "Floor"},
+                {camera_guide({b_rr.c[0].x, 0.f, camera_screen_z(b_rr.c[0])}, 2), Ball, {AnalyticMode::Hybrid}, 0, "BallOpaque"},
+#ifndef ACG_NO_REFRACTION
+                {camera_guide({b_rr.c[glass_ball_slot].x, 0.f, camera_screen_z(b_rr.c[glass_ball_slot])}, 2), Ball, {AnalyticMode::Hybrid}, 3, "BallGlass_gs3"},
+#else
+                {camera_guide({b_rr.c[glass_ball_slot].x, 0.f, camera_screen_z(b_rr.c[glass_ball_slot])}, 2), Ball, {AnalyticMode::Hybrid}, 0, "BallGlass_nr"},
+#endif
+            };
+            for (int pi = 0; pi < 7; ++pi) {
+                Hit hchk{};
+                if (!intersect_primary(rr_probes[pi].r, b_rr, 2, eps, far_t, hchk) || hchk.mat != rr_probes[pi].expect_mat) {
+                    std::fprintf(stderr, "W6-D RR probe %s hit unexpected mat=%d\n", rr_probes[pi].name, int(hchk.mat));
+                    return 1;
+                }
+                for (int rrm : {4, 5}) {
+                    const PathControl pc_ref{3, 0, 0, rr_probes[pi].gs, 0, 0, 0, 0, 0, 0, 0, 0};
+                    const PathControl pc_tst{0, 2, 2, rr_probes[pi].gs, 1, 1, 2, 3, 1, 1, rrm, 1};
+                    double s0[3]{}, q0[3]{}, s1[3]{}, q1[3]{};
+                    for (int i = 0; i < N_rr; ++i) {
+                        Rng r0{hash32(0x4d6e8f13u ^ uint32_t(i * 19 + pi * 1013 + rrm * 131))};
+                        Rng r1{hash32(0x8c5a3e71u ^ uint32_t(i * 31 + pi * 1021 + rrm * 137))};
+                        const FirstSample fs{uint32_t(i & 7), 0x31a5c7e9u, false, 1,
+                                             uint16_t(120 + (i & 31) + pi * 19),
+                                             uint16_t(90 + ((i >> 5) & 31) + rrm * 11),
+                                             uint16_t(i >> 3)};
+                        const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(rr_probes[pi].r, b_rr, 2, 0.f, r0, false, -1.f, {}, fp_rr, fs, {AnalyticMode::Off}, {}, pc_ref);
+                        const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(rr_probes[pi].r, b_rr, 2, 0.f, r1, true,  -1.f, {}, fp_rr, fs, rr_probes[pi].ph, {}, pc_tst);
+                        if (!std::isfinite(c1.x) || !std::isfinite(c1.y) || !std::isfinite(c1.z) ||
+                            c1.x < 0.f || c1.y < 0.f || c1.z < 0.f) {
+                            std::fprintf(stderr, "W6-D rr_mode=%d non-finite/negative on %s\n", rrm, rr_probes[pi].name);
+                            return 1;
+                        }
+                        const float a0[3] = {c0.x, c0.y, c0.z}, a1[3] = {c1.x, c1.y, c1.z};
+                        for (int ch = 0; ch < 3; ++ch) {
+                            s0[ch] += a0[ch]; q0[ch] += double(a0[ch]) * a0[ch];
+                            s1[ch] += a1[ch]; q1[ch] += double(a1[ch]) * a1[ch];
+                        }
+                    }
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double m0 = s0[ch] / N_rr, m1 = s1[ch] / N_rr;
+                        const double v0 = std::max(0.0, q0[ch] / N_rr - m0 * m0);
+                        const double v1 = std::max(0.0, q1[ch] / N_rr - m1 * m1);
+                        const double se = std::sqrt((v0 + v1) / N_rr) + 1.e-6;
+                        if (std::fabs(m1 - m0) > 4.5 * se) {
+                            std::fprintf(stderr,
+                                "W6-D rr_mode=%d unbiasedness failed on %s ch=%d: base=%.6f tst=%.6f (diff=%.6f > 4.5se=%.6f)\n",
+                                rrm, rr_probes[pi].name, ch, m0, m1, std::fabs(m1 - m0), 4.5 * se);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::puts("Wave-6D Certified unoccluded CushionCloth NEE (100k oracle, ACG_UNOCC_CUSHION=1) and Cauchy-Schwarz selective RR (ACG_RR_MODE=4|5) passed.");
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");

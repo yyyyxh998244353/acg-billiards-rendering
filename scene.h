@@ -2002,6 +2002,130 @@ ACG_HD inline bool timber_top_lamp_unoccluded(Vec p,Vec org,const Balls& balls,i
     return timber_top_lamp_status(p,org,balls,stage)==1;
 }
 
+// Compile-time certification for unoccluded overhead area-lamp visibility on CushionCloth faces.
+// Proves every non-Screen interior table primitive lies at or below rail_top == pocket_top,
+// BoredBlock (slate) lies at or below y == 0, all 4 Rails stay outside |x|<rail_inner_x / |z|<rail_inner_z,
+// all 6 Wells stay inside |x|<=pocket_bound (side) or outside |x|<pocket_x-pocket_bound (corner) and
+// |z|>=pocket_z-pocket_bound, and each CushionX/CushionZ quadrant holds at most one convex Cushion prim.
+constexpr float cush_rail_inner_x=rail_x-rail_half_width;
+constexpr float cush_rail_inner_z=rail_z-rail_half_width;
+constexpr float cush_x_x0=pocket_bound;
+constexpr float cush_x_x1=pocket_x-pocket_bound;
+constexpr float cush_z_z1=pocket_z-pocket_bound;
+
+constexpr bool certify_cushion_lamp() {
+    if(!room_decomp_valid || !timber_lamp_inside_room || pocket_top!=rail_top) return false;
+    if(!(cush_x_x0>0.f && cush_x_x0<cush_x_x1 && cush_x_x1<table_nose_x && table_nose_x<cush_rail_inner_x))
+        return false;
+    if(!(cush_z_z1>0.f && cush_z_z1<table_nose_z && table_nose_z<cush_rail_inner_z))
+        return false;
+    int cx_mask=0, cz_mask=0;
+    for(int i=0;i<host_room.size;++i) {
+        const Prim& p=host_room.p[i];
+        const Box b=p.box;
+        if(p.shape==Block && outside_room(b)) continue;
+        if(p.shape==Screen) continue;
+        if(b.b.y>rail_top) return false;
+        if(p.shape==BoredBlock) {
+            if(b.b.y>0.f) return false;
+        } else if(p.shape==RailX) {
+            if(!(b.b.z<=-cush_rail_inner_z || b.a.z>=cush_rail_inner_z)) return false;
+        } else if(p.shape==RailZ) {
+            if(!(b.b.x<=-cush_rail_inner_x || b.a.x>=cush_rail_inner_x)) return false;
+        } else if(p.shape==Well) {
+            const bool side_ok=(b.a.x>=-cush_x_x0 && b.b.x<=cush_x_x0) &&
+                               (b.b.z<=-cush_z_z1 || b.a.z>=cush_z_z1);
+            const bool corner_ok=(b.b.x<=-cush_x_x1 || b.a.x>=cush_x_x1) &&
+                                 (b.b.z<=-cush_z_z1 || b.a.z>=cush_z_z1);
+            if(!side_ok && !corner_ok) return false;
+        } else if(p.shape==CushionX) {
+            if(p.mat!=CushionCloth || b.b.y!=rail_top || !(b.a.y>=0.f)) return false;
+            const int sbit=(p.side==1)?2:(p.side==-1?0:-1);
+            if(sbit<0) return false;
+            if(p.side==1?!(b.a.z>=table_nose_z):!(b.b.z<=-table_nose_z)) return false;
+            int hbit=-1;
+            if(b.b.x<cush_x_x0 && b.a.x<=-cush_x_x1) hbit=0;
+            else if(b.a.x>-cush_x_x0 && b.b.x>=cush_x_x1) hbit=1;
+            else return false;
+            const int bit=1<<(sbit|hbit);
+            if(cx_mask&bit) return false;
+            cx_mask|=bit;
+        } else if(p.shape==CushionZ) {
+            if(p.mat!=CushionCloth || b.b.y!=rail_top || !(b.a.y>=0.f)) return false;
+            const int bit=(p.side==1)?2:(p.side==-1?1:0);
+            if(bit==0) return false;
+            if(p.side==1?!(b.a.x>=table_nose_x):!(b.b.x<=-table_nose_x)) return false;
+            if(cz_mask&bit) return false;
+            cz_mask|=bit;
+        } else {
+            return false;
+        }
+    }
+    return cx_mask==15 && cz_mask==3;
+}
+static constexpr bool cushion_lamp_cert_valid=certify_cushion_lamp();
+
+// Exact conservative NaN-safe oracle certifying vis == 1.f to every point on the overhead area lamp
+// from a front-facing CushionCloth hit point `p` with `org = p + geometric * eps`.
+ACG_HD inline bool cushion_lamp_unoccluded(Vec p,Vec org,Vec geometric,const Hit& hit,const Balls& balls,int stage) {
+    if constexpr(!cushion_lamp_cert_valid) return false;
+    if(hit.mat!=CushionCloth || (hit.id!=CushionX && hit.id!=CushionZ)) return false;
+    if(!(dot(hit.normal,geometric)>0.999f)) return false;
+    const float h=light_y-org.y;
+    if(!(p.y<light_y && org.y>0.001f && h>4.f*eps && inside_room_point_inset(org,.001f)))
+        return false;
+    constexpr float lx0=-light_hx, lx1=light_hx;
+    constexpr float lz0=light_z-light_hz, lz1=light_z+light_hz;
+    // Convexity self-occlusion guard: every lamp corner must lie strictly on the +geometric exterior side.
+    const float min_dot=(geometric.x>=0.f?lx0:lx1)*geometric.x
+                       +light_y*geometric.y
+                       +(geometric.z>=0.f?lz0:lz1)*geometric.z
+                       -dot(org,geometric);
+    if(!(min_dot>0.02f)) return false;
+    const float inv_h=1.f/h;
+    constexpr float pad=8.f*eps;
+    constexpr float static_max_y=hi(rail_top,pocket_top);
+    if(org.y<=static_max_y) {
+        const float y1=lo(h,(static_max_y+pad)-org.y);
+        const float t1=lo(hi(0.f,y1)*inv_h,1.f);
+        const float xlo=lo(org.x,(1.f-t1)*org.x+t1*lx0)-pad;
+        const float xhi=hi(org.x,(1.f-t1)*org.x+t1*lx1)+pad;
+        const float zlo=lo(org.z,(1.f-t1)*org.z+t1*lz0)-pad;
+        const float zhi=hi(org.z,(1.f-t1)*org.z+t1*lz1)+pad;
+        if(hit.id==CushionX) {
+            const bool x_ok=(xlo>-cush_x_x1 && xhi<cush_x_x1) &&
+                            ((xlo>cush_x_x0 && p.x>cush_x_x0) || (xhi<-cush_x_x0 && p.x<-cush_x_x0));
+            const bool z_ok=(zlo>0.f && zhi<cush_rail_inner_z && p.z>0.f) ||
+                            (zhi<0.f && zlo>-cush_rail_inner_z && p.z<0.f);
+            if(!(x_ok && z_ok)) return false;
+        } else {
+            const bool z_ok=(zlo>-cush_z_z1 && zhi<cush_z_z1);
+            const bool x_ok=(xlo>0.f && xhi<cush_rail_inner_x && p.x>0.f) ||
+                            (xhi<0.f && xlo>-cush_rail_inner_x && p.x<0.f);
+            if(!(x_ok && z_ok)) return false;
+        }
+    }
+    if constexpr(room_has_screen) {
+        if(stage!=0) {
+            const Box sb=room_decomposition().screen.box;
+            if(timber_beam_may_overlap_box(org,h,inv_h,sb,pad)) return false;
+        }
+    }
+    if(!(balls.box.b.y<=org.y-pad)) {
+        if(timber_beam_may_overlap_box(org,h,inv_h,balls.box,pad)) {
+            for(int i=0;i<16;++i) {
+                const float r_i=ball_surface_radius(i,stage);
+                const Vec c=balls.c[i];
+                if(!(c.y+r_i<=org.y-pad)) {
+                    const Box bb={{c.x-r_i,c.y-r_i,c.z-r_i},{c.x+r_i,c.y+r_i,c.z+r_i}};
+                    if(timber_beam_may_overlap_box(org,h,inv_h,bb,pad)) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // For a downward ray (r.o.y > 0, inv.y < 0) after all above-table geometry (shell, screen, emitter)
 // has been tested, certify via monotonic slab bounds that the segment from y=min(r.o.y, pocket_top)
 // to y=0 stays strictly inside (-table_clear_x, table_clear_x) x (-table_clear_z, table_clear_z).
@@ -4571,24 +4695,27 @@ struct PathControl {
     int8_t primary_nee=0;   // 0=full (2 area + 1 pt), 1=1-area+1-pt on depth==0, 2=1-area + RR fill light (p=0.25).
     int8_t glass_split=0;   // 0=stochastic Fresnel, 1=depth==0 split, 2=+depth==1 exit split, 3=+skip depth>=3 RR on delta glass bounces.
     int8_t area_stratify=0; // 0=baseline, 1=unbiased symmetry-adaptive antithetic 2x1 area-light pairing.
-    int8_t flux_nee=0;      // 0=fixed p_area/p_pt, 1=unbiased flux-proportional light selection on inee=2/pnee=2.
-    int8_t unocc_area_spp=0; // 0=baseline, 2=2x1 antithetic / 4=2x2 multi-jittered zero-shadow-ray area samples on certified unoccluded Felt.
+    int8_t unocc_area_spp=0;// 0=baseline, 2=2x1 antithetic / 4=2x2 multi-jittered zero-shadow-ray area samples on certified unoccluded Felt.
+    uint8_t rr_mode=0;      // 0=legacy linear RR, 1=skip depth 0&1 RR for primary_ball, 2=+skip depth-1 RR for all paths, 3=+sqrt depth-0/1 RR for non-ball paths, 4=balanced Cauchy-Schwarz selective RR, 5=HQ selective d0-Felt/penumbra RR.
+    uint8_t flux_nee:1;          // 0=fixed p_area/p_pt, 1=unbiased flux-proportional light selection on inee=2/pnee=2.
     uint8_t unocc_timber:2;      // 0=Tier-1 vis=1 only, 1=eval_unocc_area_sp on flat Timber tops, 2=2x2 on Timber_Top (p.z<-table_nose_z) + 2x1 on other 3 rails, 3=+4x screen-aware NEE on ScreenOnly Timber tops.
     uint8_t analytic_stratify:1; // 0=baseline, 1=2 strictly unbiased stratified/antithetic z-slices on analytic penumbra.
     uint8_t bounce_stbn:1;       // 0=baseline, 1=unbiased bounce-1 STBN + temporal QMC on NEE/RR/direction.
-    uint8_t rr_mode:2;           // 0=legacy linear RR, 1=skip depth 0&1 RR for primary_ball, 2=+skip depth-1 RR for all paths, 3=+sqrt depth-0/1 RR for non-ball paths.
+    uint8_t unocc_cushion:1;     // 0=baseline, 1=certified unoccluded CushionCloth zero-shadow-ray multi-jittered area NEE.
     uint8_t _pad:2;
-    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0,int uas=0,int utim=0,int anstr=0,int bstbn=0,int rrm=0)
+    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0,int uas=0,int utim=0,int anstr=0,int bstbn=0,int rrm=0,int ucush=0)
         : rr_start(static_cast<int8_t>(rr)), indirect_nee(static_cast<int8_t>(inee)),
           primary_nee(static_cast<int8_t>(pnee)), glass_split(static_cast<int8_t>(gs)),
-          area_stratify(static_cast<int8_t>(astr)), flux_nee(static_cast<int8_t>(fnee)),
+          area_stratify(static_cast<int8_t>(astr)),
           unocc_area_spp(static_cast<int8_t>(uas)),
+          rr_mode(static_cast<uint8_t>(rrm & 7)),
+          flux_nee(static_cast<uint8_t>(fnee & 1)),
           unocc_timber(static_cast<uint8_t>(utim & 3)),
           analytic_stratify(static_cast<uint8_t>(anstr & 1)),
           bounce_stbn(static_cast<uint8_t>(bstbn & 1)),
-          rr_mode(static_cast<uint8_t>(rrm & 3)), _pad(0) {}
+          unocc_cushion(static_cast<uint8_t>(ucush & 1)), _pad(0) {}
 };
-static_assert(sizeof(PathControl)<=8,"PathControl must fit in a single 64-bit register");
+static_assert(sizeof(PathControl)==8,"PathControl must stay exactly 8 bytes (single 64-bit register)");
 
 // Packed shading geometry passed by const& across trace -> lighting -> direct_sample
 // to avoid spilling 15+ Vec floats across the AArch64 8-FP-register ABI boundary.
@@ -5479,7 +5606,7 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
     Rng &rng,const Hit& hit,bool analytic,float cached,bool compete,
     FirstSample first,const PenumbraHint& penumbra,const TemporalShadowAccess& temporal,
     float* out_nee_scale,int primary_nee,int area_stratify=0,int flux_nee=0,int unocc_area_spp=0,
-    int unocc_timber=0,int analytic_stratify=0) {
+    int unocc_timber=0,int analytic_stratify=0,int unocc_cushion=0) {
     const Vec p=sp.p, n=sp.n, geometric=sp.geometric, origin=sp.origin;
     constexpr Vec I={.36f,.326f,.304f};
     if(out_nee_scale) *out_nee_scale=1.f;
@@ -5545,6 +5672,7 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
     if(p.y<light_y) {
         bool eligible=false;
         bool certified_unoccluded=false;
+        bool cushion_unocc=false;
         int timber_status=0;
         uint32_t blocker_mask=0xffffu;
         if(hit.mat==Felt && hit.normal.y==1 &&
@@ -5586,6 +5714,9 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
             timber_status=timber_top_lamp_status(p,origin,balls,stage);
         }
 #endif
+        else if(ACG_UNLIKELY(unocc_cushion>0) && cushion_lamp_cert_valid && hit.mat==CushionCloth && !tptr) {
+            cushion_unocc=cushion_lamp_unoccluded(p,origin,geometric,hit,balls,stage);
+        }
         if(certified_unoccluded && unocc_area_spp>=2)
             return out+eval_unocc_area_sp(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
         if(timber_status==1 && unocc_timber>0) {
@@ -5594,6 +5725,8 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_nee_sp(
         }
         if(ACG_UNLIKELY(timber_status==2 && unocc_timber>=3))
             return out+eval_unocc_area_sp<FeltPass::Full,true>(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,4);
+        if(ACG_UNLIKELY(cushion_unocc))
+            return out+eval_unocc_area_sp(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
         const bool r2=first.sample!=~0u;
         float u,v;
         if(r2) {
@@ -5669,7 +5802,8 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
                               Rng &rng,const Hit& hit,bool analytic,float cached,bool compete,
                               FirstSample first={},const PenumbraHint& penumbra={},const TemporalShadowAccess& temporal={},
                               int indirect_nee=0,float* out_nee_scale=nullptr,int area_stratify=0,int flux_nee=0,
-                              int unocc_area_spp=0,int unocc_timber=0,const FirstSample* bounce_first=nullptr) {
+                              int unocc_area_spp=0,int unocc_timber=0,const FirstSample* bounce_first=nullptr,
+                              int unocc_cushion=0) {
     // Stage 2 uses a large key over the table and a weak fill. Stage 0/1
     // retain the unmodified point-light diagnostic.
     const Vec p=sp.p, n=sp.n, wo=sp.wo, geometric=sp.geometric, origin=sp.origin;
@@ -5737,6 +5871,10 @@ ACG_HD inline Vec lighting_sp(const ShadePoint& sp,const Material& m,const BrdfV
                     hit.normal.y>0.999f && geometric.y>0.999f &&
                     fabsf(p.y-rail_top)<1.e-4f && !tptr) {
                 timber_status=timber_top_lamp_status(p,origin,balls,stage);
+            }
+            else if(ACG_UNLIKELY(unocc_cushion>0) && cushion_lamp_cert_valid && hit.mat==CushionCloth && !tptr) {
+                if(cushion_lamp_unoccluded(p,origin,geometric,hit,balls,stage))
+                    return out+eval_unocc_area_sp<Pass>(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
             }
             if(ACG_UNLIKELY(certified_unoccluded && unocc_area_spp>=4))
                 return out+eval_unocc_area_sp<Pass>(sp,m,view,balls,stage,rng,compete,first,out_nee_scale,unocc_area_spp);
@@ -5886,17 +6024,67 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,const Material& m,const BrdfView& 
                            FirstSample first={},const PenumbraHint& penumbra={},const TemporalShadowAccess& temporal={},
                            int indirect_nee=0,float* out_nee_scale=nullptr,int primary_nee=0,
                            int area_stratify=0,int flux_nee=0,int unocc_area_spp=0,int unocc_timber=0,
-                           int analytic_stratify=0) {
+                           int analytic_stratify=0,int unocc_cushion=0) {
     const ShadePoint sp{p,n,wo,geometric,origin};
     if constexpr (Pass==FeltPass::Full) {
         if(primary_nee>0 && stage==2)
             return lighting_primary_nee_sp(sp,m,view,balls,stage,rng,hit,analytic,cached,compete,
                                            first,penumbra,temporal,out_nee_scale,primary_nee,area_stratify,flux_nee,
-                                           unocc_area_spp,unocc_timber,analytic_stratify);
+                                           unocc_area_spp,unocc_timber,analytic_stratify,unocc_cushion);
     }
     return lighting_sp<Pass>(sp,m,view,balls,stage,rng,hit,analytic,cached,compete,
                              first,penumbra,temporal,indirect_nee,out_nee_scale,area_stratify,flux_nee,
-                             unocc_area_spp,unocc_timber);
+                             unocc_area_spp,unocc_timber,nullptr,unocc_cushion);
+}
+
+// Deterministic surface/cell classification used by rr_mode=5 to skip depth-0 RR on non-unoccluded Felt.
+ACG_HD ACG_ALWAYS_INLINE bool felt_is_unocc_d0(const Hit& hit,Vec p,Vec geometric,const PenumbraHint& penumbra) {
+    return hit.mat==Felt && hit.normal.y==1.f &&
+           geometric.x==0.f && geometric.y==1.f && geometric.z==0.f &&
+           fabsf(p.y)<=.25f*eps &&
+           penumbra.certified_cell &&
+           penumbra.blocker_mask==0u && penumbra.contact_mask==0u &&
+           p.x>=penumbra.rx0 && p.x<=penumbra.rx1 &&
+           p.z>=penumbra.rz0 && p.z<=penumbra.rz1;
+}
+
+// Strictly unbiased depth-0 pre-sample RR survival probability (0-ULP identical to legacy for rr_mode <= 3).
+ACG_HD ACG_ALWAYS_INLINE bool rr_should_skip_d0(uint8_t rr_mode,bool primary_ball,Surface mat,bool unocc_felt) {
+    if(rr_mode>=1 && primary_ball) return true;
+    if(ACG_UNLIKELY(rr_mode>=4 && mat==Felt && !unocc_felt)) return true;
+    return false;
+}
+
+ACG_HD ACG_ALWAYS_INLINE float rr_survival_d0(uint8_t rr_mode,float refl,Surface mat,bool unocc_felt) {
+    if(ACG_UNLIKELY(rr_mode>=3)) {
+        if(rr_mode==3) return clamp(sqrtf(hi(refl,0.f)),.35f,.95f);
+        const float sr=sqrtf(hi(refl,0.f));
+        if(rr_mode==4) {
+            if(mat==Felt || mat==CushionCloth) return clamp(sr,.45f,.95f);
+            if(mat==Timber) return clamp(.85f*sr,.30f,.95f);
+            return clamp(refl,.12f,.95f);
+        }
+        // rr_mode == 5: HQ selective d0-Felt/penumbra
+        if(mat==Felt && unocc_felt) return clamp(sr,.55f,.95f);
+        return clamp(sr,.35f,.95f);
+    }
+    return clamp(refl,.08f,.95f);
+}
+
+// Strictly unbiased depth-1/2 pre-sample RR survival probability (0-ULP identical to legacy for rr_mode <= 3).
+ACG_HD ACG_ALWAYS_INLINE float rr_survival_bounce(uint8_t rr_mode,int depth,float raw_q,bool primary_ball=false) {
+    if(ACG_UNLIKELY(rr_mode>=3)) {
+        if(rr_mode==3) return (depth<=1)?clamp(sqrtf(hi(raw_q,0.f)),.35f,.95f):clamp(raw_q,.08f,.95f);
+        const float sq=sqrtf(hi(raw_q,0.f));
+        if(rr_mode==4) {
+            if(depth<=1) return clamp(sq,.28f,.95f);
+            return primary_ball ? clamp(sq,.25f,.95f) : clamp(raw_q,.08f,.95f);
+        }
+        // rr_mode == 5
+        if(depth<=1) return clamp(sq,.40f,.95f);
+        return primary_ball ? clamp(sq,.30f,.95f) : clamp(.75f*sq,.18f,.95f);
+    }
+    return clamp(raw_q,.08f,.95f);
 }
 struct GlassInterface {
     float eta, incident_cosine, transmitted_cosine, reflectance;
@@ -6007,7 +6195,8 @@ ACG_HD ACG_NOINLINE inline Vec trace_glass_reflection_branch(
                 if(!(depth==1 && control.rr_mode>=1)) {
                     const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
                     const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
-                    const float q=clamp(peak(beta)*refl*eta_scale,.08f,.95f);
+                    const float raw_q=peak(beta)*refl*eta_scale;
+                    const float q=rr_survival_bounce(control.rr_mode,depth,raw_q,true);
                     if(rng.next()>=q) break;
                     beta=beta*(1.f/q);
                 }
@@ -6277,9 +6466,7 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
                     const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
                     const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
                     const float raw_q=peak(beta)*refl*eta_scale;
-                    const float q=ACG_UNLIKELY(control.rr_mode==3 && depth<=1)
-                        ? clamp(sqrtf(hi(raw_q,0.f)),.35f,.95f)
-                        : clamp(raw_q,.08f,.95f);
+                    const float q=rr_survival_bounce(control.rr_mode,depth,raw_q,primary_ball);
                     float u_rr;
                     if(use_bounce_stbn) {
                         rng.advance();
@@ -6428,7 +6615,7 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_sp_cold(
                        analytic,vis,continue_path,first,
                        penumbra,temporal,0,out_nee_scale,
                        control.area_stratify,0,control.unocc_area_spp,
-                       control.unocc_timber);
+                       control.unocc_timber,nullptr,control.unocc_cushion);
 }
 #endif
 
@@ -6539,7 +6726,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                     analytic,vis,continue_path,first,
                                     penumbra,temporal,&next_area_scale,control.primary_nee,
                                     control.area_stratify,control.flux_nee,control.unocc_area_spp,
-                                    control.unocc_timber,control.analytic_stratify);
+                                    control.unocc_timber,control.analytic_stratify,control.unocc_cushion);
     } else {
         out=lighting_primary_sp_cold(sp,m,view,balls,stage,rng,hit,
                                      analytic,vis,continue_path,first,
@@ -6547,13 +6734,12 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     }
     if(!continue_path) return out;
     const bool primary_ball=(Pass==FeltPass::Full) && (hit.mat==Ball);
+    const bool unocc_felt=ACG_UNLIKELY(control.rr_mode>=4) && felt_is_unocc_d0(hit,p,geometric,penumbra);
     float beta_scale=1.f;
-    if(control.rr_start<=0 && !(control.rr_mode>=1 && primary_ball)) {
+    if(control.rr_start<=0 && !rr_should_skip_d0(control.rr_mode,primary_ball,hit.mat,unocc_felt)) {
         const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
         const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
-        const float q=ACG_UNLIKELY(control.rr_mode==3)
-            ? clamp(sqrtf(hi(refl,0.f)),.35f,.95f)
-            : clamp(refl,.08f,.95f);
+        const float q=rr_survival_d0(control.rr_mode,refl,hit.mat,unocc_felt);
         float u_rr;
         if(first.stbn && first.sample!=~0u) {
             rng.advance();
@@ -6746,7 +6932,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                                      analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
                                                      penumbra,temporal,&next_area_scale,control.primary_nee,
                                                      control.area_stratify,control.flux_nee,control.unocc_area_spp,
-                                                     control.unocc_timber,control.analytic_stratify);
+                                                     control.unocc_timber,control.analytic_stratify,control.unocc_cushion);
             } else {
                 out=out+beta*lighting_sp(sp,m,view,balls,stage,rng,hit,
                                          analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
@@ -6756,7 +6942,8 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                          control.area_stratify,depth>0?control.flux_nee:0,
                                          depth==0?control.unocc_area_spp:0,
                                          depth==0?control.unocc_timber:0,
-                                         bounce_fs);
+                                         bounce_fs,
+                                         depth==0?control.unocc_cushion:0);
             }
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
@@ -6764,15 +6951,17 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             // Pre-sample directional-reflectance Russian roulette when early RR is active (rr_start < 3):
             // terminates low-throughput paths BEFORE calling sample_direction() + brdf(), strictly unbiased.
             if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
-                const bool skip_rr=((depth==0) && (control.rr_mode>=1 && primary_ball)) ||
-                                   ((depth==1) && (control.rr_mode==2 || (control.rr_mode>=1 && primary_ball)));
+                const bool unocc_felt=(depth==0) && ACG_UNLIKELY(control.rr_mode>=4) && felt_is_unocc_d0(hit,p,geometric,penumbra);
+                const bool skip_rr=(depth==0)
+                    ? rr_should_skip_d0(control.rr_mode,primary_ball,hit.mat,unocc_felt)
+                    : ((depth==1) && (control.rr_mode==2 || (control.rr_mode>=1 && primary_ball)));
                 if(!skip_rr) {
                     const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
                     const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
                     const float raw_q=peak(beta)*refl*eta_scale;
-                    const float q=ACG_UNLIKELY(control.rr_mode==3 && depth<=1)
-                        ? clamp(sqrtf(hi(raw_q,0.f)),.35f,.95f)
-                        : clamp(raw_q,.08f,.95f);
+                    const float q=(depth==0)
+                        ? rr_survival_d0(control.rr_mode,raw_q,hit.mat,unocc_felt)
+                        : rr_survival_bounce(control.rr_mode,depth,raw_q,primary_ball);
                     float u_rr;
                     if(ACG_UNLIKELY(depth==0 && first.stbn && first.sample!=~0u)) {
                         rng.advance();
@@ -6917,12 +7106,15 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
     }
     if(!continue_path) return out;
     float beta_scale=1.f;
-    if(control.rr_start<=0) {
+    const bool unocc_felt=ACG_UNLIKELY(control.rr_mode>=4) &&
+        (fabsf(p.y)<=.25f*eps && penumbra.certified_cell &&
+         penumbra.blocker_mask==0u && penumbra.contact_mask==0u &&
+         p.x>=penumbra.rx0 && p.x<=penumbra.rx1 &&
+         p.z>=penumbra.rz0 && p.z<=penumbra.rz1);
+    if(control.rr_start<=0 && !rr_should_skip_d0(control.rr_mode,false,Felt,unocc_felt)) {
         const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
         const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
-        const float q=ACG_UNLIKELY(control.rr_mode==3)
-            ? clamp(sqrtf(hi(refl,0.f)),.35f,.95f)
-            : clamp(refl,.08f,.95f);
+        const float q=rr_survival_d0(control.rr_mode,refl,Felt,unocc_felt);
         float u_rr;
         if(first.stbn && first.sample!=~0u) {
             rng.advance();
