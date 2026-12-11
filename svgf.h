@@ -344,8 +344,8 @@ struct Options {
     int gbuf_dirty_count = 0;
     bool ball_temporal = false;
     int ball_temporal_cap[16] = {};     // per-slot cap (0..15) for opaque balls (mid=100+slot, !is_glass)
-    int adaptive_levels = 0; // 0=off, 1=skip lvl>=1 on converged Felt/Cushion, 2=+skip lvl>=0 on converged Felt, 3=+variance-gated lvl>=1 skip on converged static_safe==1 flat-top Timber
-    std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12); // mesh_id mask (0=Felt, 12=CushionCloth; mode 3 adds 2=Timber top)
+    int adaptive_levels = 0; // 0=off, 1=skip lvl>=1 on converged Felt/Cushion, 2=+skip lvl>=0 on converged Felt, 3=+variance-gated lvl>=1 skip on converged static_safe==1 flat-top Timber, 4=+direct-lit flat Floor lvl>=1 skip & tighter L0 edge-stop on converged flat-top Timber
+    std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12); // mesh_id mask (0=Felt, 12=CushionCloth; mode 3 adds 2=Timber, mode 4 adds 6=Floor)
     std::uint32_t adaptive_lvl0_mask = (1u << 0);              // mesh_id mask (0=Felt)
     int ball_reproj = 0;     // 0=legacy stationary-only, 1=+motion-compensated opaque ball reprojection, 2=+slow glass ball reprojection
 };
@@ -501,6 +501,16 @@ inline int ctz32(std::uint32_t mask) {
 #endif
 }
 
+inline int clz32(std::uint32_t mask) {
+#if defined(_MSC_VER) && !defined(__CUDACC__)
+    unsigned long idx = 0;
+    _BitScanReverse(&idx, mask);
+    return 31 - static_cast<int>(idx);
+#else
+    return __builtin_clz(mask);
+#endif
+}
+
 // Fast inline exp(-x) for x >= 0 (returns 0 for x >= 16 or NaN, matching fast_exp_neg4).
 // Uses exact base-2 range reduction exp(-x) = 2^(-k) * 2^(-f), f in [0, 1),
 // with a degree-4 minimax polynomial for 2^(-f). Max relative error < 2e-4.
@@ -519,6 +529,12 @@ inline float fast_exp_neg(float x) {
 }
 
 #ifdef ACG_SVGF_NEON
+inline std::uint32_t pack_mask4_u8(uint32x4_t m) noexcept {
+    const uint16x4_t m16 = vmovn_u32(m);
+    const uint8x8_t m8 = vmovn_u16(vcombine_u16(m16, m16));
+    return vget_lane_u32(vreinterpret_u32_u8(m8), 0);
+}
+
 inline float32x4_t fast_exp_neg4(float32x4_t x) {
     const float32x4_t zero = vdupq_n_f32(0.f);
     const uint32x4_t valid = vcltq_f32(x, vdupq_n_f32(16.f));
@@ -879,7 +895,7 @@ public:
     }
 
 private:
-    static constexpr int kMaxSepRingRows = 17;
+    static constexpr int kMaxSepRingRows = 33;
 
     template<bool UseFp16>
     WorkingColor<UseFp16>* ping_col_ptr() {
@@ -942,12 +958,13 @@ private:
         for (int b = 0; b < 16; ++b) ball_cap[b] = std::max(1, opts.ball_temporal_cap[b]);
         const int ball_reproj = (opts.ball_reproj >= 2) ? 2 : ((opts.ball_reproj == 1) ? 1 : 0);
         const int adaptive_levels = (levels > 0)
-            ? ((opts.adaptive_levels >= 3) ? 3
-               : ((opts.adaptive_levels == 2) ? 2 : ((opts.adaptive_levels == 1) ? 1 : 0)))
+            ? ((opts.adaptive_levels >= 4) ? 4
+               : ((opts.adaptive_levels >= 3) ? 3
+                  : ((opts.adaptive_levels == 2) ? 2 : ((opts.adaptive_levels == 1) ? 1 : 0))))
             : 0;
-        const std::uint32_t adaptive_lvl1_mask = (adaptive_levels >= 3)
-            ? (opts.adaptive_lvl1_mask | (1u << 2))
-            : opts.adaptive_lvl1_mask;
+        const std::uint32_t adaptive_lvl1_mask = (adaptive_levels >= 4)
+            ? (opts.adaptive_lvl1_mask | (1u << 2) | (1u << 6))
+            : ((adaptive_levels >= 3) ? (opts.adaptive_lvl1_mask | (1u << 2)) : opts.adaptive_lvl1_mask);
         const std::uint32_t adaptive_lvl0_mask = opts.adaptive_lvl0_mask;
         stats.adaptive_levels = adaptive_levels;
 
@@ -1934,9 +1951,7 @@ private:
                     if (has_prev_ && static_safe && x + 3 < (w & ~3)) {
                         std::uint32_t s4;
                         std::memcpy(&s4, static_safe + i, sizeof(s4));
-                        const bool all_static_safe = (s4 == 0x01010101u) ||
-                            (s4 != 0u && static_safe[i + 0] != 0u && static_safe[i + 1] != 0u &&
-                             static_safe[i + 2] != 0u && static_safe[i + 3] != 0u);
+                        const bool all_static_safe = ((s4 - 0x01010101u) & ~s4 & 0x80808080u) == 0u;
                         if (all_static_safe) {
                             std::uint32_t f4;
                             std::memcpy(&f4, flgs_r + i, sizeof(f4));
@@ -2022,20 +2037,17 @@ private:
                                     const float32x4_t one_v = vdupq_n_f32(1.f);
                                     if (do_full) {
                                         vst1q_f32(grad_z_.data() + i, zero_v);
-                                        for (int k = 0; k < 4; ++k)
-                                            flags_[i + k] = static_cast<std::uint8_t>(flags_[i + k] | 8u);
+                                        f4 |= 0x08080808u;
+                                        std::memcpy(flags_.data() + i, &f4, sizeof(f4));
                                     }
                                     const float32x4_t inf_v = vdupq_n_f32(std::numeric_limits<float>::infinity());
                                     const float32x4x3_t rgb = vld3q_f32(linear_rgb + 3 * i);
                                     uint32x4_t skip_m = vandq_u32(vcltq_f32(rgb.val[0], zero_v),
                                                                   vcltq_f32(vabsq_f32(rgb.val[0]), inf_v));
                                     if (s4 != 0x01010101u && vmaxvq_u32(skip_m) != 0u) {
-                                        const uint32x4_t ss1_m = {
-                                            static_safe[i + 0] == 1u ? ~0u : 0u,
-                                            static_safe[i + 1] == 1u ? ~0u : 0u,
-                                            static_safe[i + 2] == 1u ? ~0u : 0u,
-                                            static_safe[i + 3] == 1u ? ~0u : 0u
-                                        };
+                                        const uint8x8_t sv8 = vceq_u8(vreinterpret_u8_u32(vdup_n_u32(s4)), vdup_n_u8(1u));
+                                        const uint32x4_t ss1_m = vreinterpretq_u32_s32(
+                                            vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_u8(sv8)))));
                                         skip_m = vandq_u32(skip_m, ss1_m);
                                     }
                                     const bool all_skip = (vminvq_u32(skip_m) != 0u);
@@ -2105,102 +2117,64 @@ private:
                                         const bool m1 = (((adaptive_lvl1_mask >> mid) & 1u) != 0u);
                                         const bool m0 = (adaptive_levels >= 2) && (((adaptive_lvl0_mask >> mid) & 1u) != 0u);
                                         if (m1 || m0) {
-                                            const bool all_ss1 = (s4 == 0x01010101u);
-                                            if (adaptive_levels >= 3 && mid == 2 && !m0) {
-                                                // Variance-gated L1 skip on converged flat-top Timber (ny > 0.99, rel std <= ~14%).
-                                                const float32x4_t ny4 = {geoms_all[i + 0].ny, geoms_all[i + 1].ny,
-                                                                         geoms_all[i + 2].ny, geoms_all[i + 3].ny};
-                                                const float32x4_t vthr4 = vmulq_n_f32(vfmaq_f32(vdupq_n_f32(1.e-4f), olum, olum), 0.02f);
-                                                const uint32x4_t gate4 = vandq_u32(
-                                                    vandq_u32(vcgtq_f32(ny4, vdupq_n_f32(0.99f)), vcleq_f32(ovar, vthr4)),
+                                            const std::uint32_t ss1_4 = (s4 == 0x01010101u)
+                                                ? 0xFFFFFFFFu
+                                                : vget_lane_u32(vreinterpret_u32_u8(
+                                                    vceq_u8(vreinterpret_u8_u32(vdup_n_u32(s4)), vdup_n_u8(1u))), 0);
+                                            const bool vgated_mesh =
+                                                (adaptive_levels >= 3 && mid == 2) ||
+                                                (adaptive_levels >= 4 && mid == 6);
+                                            std::uint32_t af4 = 0u;
+                                            if (vgated_mesh && !m0) {
+                                                // Variance-gated L1 skip: converged flat-top Timber (mode>=3, rel var<=0.02)
+                                                // and direct-lit flat Floor (mode>=4, lum>0.06 & rel var<=0.10, protecting umbra).
+                                                const float32x4_t ny4 = (((flat_mask >> mid) & 1u) != 0u)
+                                                    ? vdupq_n_f32(g_ny[mid])
+                                                    : float32x4_t{geoms_all[i + 0].ny, geoms_all[i + 1].ny,
+                                                                  geoms_all[i + 2].ny, geoms_all[i + 3].ny};
+                                                const float32x4_t lum2_eps = vfmaq_f32(vdupq_n_f32(1.e-4f), olum, olum);
+                                                uint32x4_t flat_ok4 = vcgtq_f32(ny4, vdupq_n_f32(0.99f));
+                                                const float v_rat = (mid == 6) ? 0.10f : 0.02f;
+                                                if (mid == 6) {
+                                                    flat_ok4 = vandq_u32(flat_ok4, vcgtq_f32(olum, vdupq_n_f32(0.06f)));
+                                                }
+                                                const uint32x4_t gate1 = vandq_u32(
+                                                    vandq_u32(flat_ok4, vcleq_f32(ovar, vmulq_n_f32(lum2_eps, v_rat))),
                                                     vcgeq_f32(new_len, vdupq_n_f32(8.f)));
-                                                if (all_ss1 && vminvq_u32(gate4) != 0u) {
-                                                    if ((f4 & 0x90909090u) != 0x10101010u) {
-                                                        for (int k = 0; k < 4; ++k) {
-                                                            const std::uint8_t cur_f = flags_[i + k];
-                                                            if ((cur_f & 0x90u) != 0x10u) {
-                                                                flags_[i + k] = static_cast<std::uint8_t>((cur_f & ~0x90u) | 0x10u);
-                                                            }
-                                                        }
-                                                    }
-                                                } else if (vmaxvq_u32(gate4) == 0u) {
-                                                    if ((f4 & 0x90909090u) != 0u) {
-                                                        for (int k = 0; k < 4; ++k) {
-                                                            const std::uint8_t cur_f = flags_[i + k];
-                                                            if (cur_f & 0x90u) flags_[i + k] = static_cast<std::uint8_t>(cur_f & ~0x90u);
-                                                        }
-                                                    }
-                                                } else {
-                                                    alignas(16) std::uint32_t gm[4];
-                                                    vst1q_u32(gm, gate4);
-                                                    for (int k = 0; k < 4; ++k) {
-                                                        const bool ss1 = all_ss1 || (static_safe[i + k] == 1u);
-                                                        const std::uint8_t af = (ss1 && gm[k] != 0u)
-                                                            ? static_cast<std::uint8_t>(0x10u) : static_cast<std::uint8_t>(0u);
-                                                        const std::uint8_t cur_f = flags_[i + k];
-                                                        if ((cur_f & 0x90u) != af) {
-                                                            flags_[i + k] = static_cast<std::uint8_t>((cur_f & ~0x90u) | af);
-                                                        }
-                                                    }
-                                                }
-                                            } else if (all_ss1 && m1 && !m0 && vminvq_u32(vcgeq_f32(new_len, vdupq_n_f32(8.f))) != 0u) {
-                                                if ((f4 & 0x90909090u) != 0x10101010u) {
-                                                    for (int k = 0; k < 4; ++k) {
-                                                        const std::uint8_t cur_f = flags_[i + k];
-                                                        if ((cur_f & 0x90u) != 0x10u) {
-                                                            flags_[i + k] = static_cast<std::uint8_t>((cur_f & ~0x90u) | 0x10u);
-                                                        }
-                                                    }
-                                                }
+                                                af4 = (pack_mask4_u8(gate1) & ss1_4) & 0x10101010u;
                                             } else {
-                                                bool fast_m0 = false;
-                                                if (all_ss1 && m0 && vminvq_u32(vcgeq_f32(new_len, vdupq_n_f32(12.f))) != 0u) {
-                                                    constexpr std::uint32_t kWakeMask4 =
-                                                        static_cast<std::uint32_t>(kDisWakeMask) * 0x01010101u;
+                                                if (m1) {
+                                                    af4 |= (pack_mask4_u8(vcgeq_f32(new_len, vdupq_n_f32(8.f))) & ss1_4) & 0x10101010u;
+                                                }
+                                                if (m0) {
                                                     std::uint32_t d4_w = 0u;
                                                     if (disocclude) std::memcpy(&d4_w, disocclude + i, sizeof(d4_w));
-                                                    if ((d4_w & kWakeMask4) == 0u) {
-                                                        if ((f4 & 0x90909090u) != 0x90909090u) {
-                                                            for (int k = 0; k < 4; ++k) {
-                                                                const std::uint8_t cur_f = flags_[i + k];
-                                                                if ((cur_f & 0x90u) != 0x90u) {
-                                                                    flags_[i + k] = static_cast<std::uint8_t>((cur_f & ~0x90u) | 0x90u);
-                                                                }
-                                                            }
-                                                        }
-                                                        fast_m0 = true;
-                                                    }
+                                                    const std::uint32_t nowake4 = (d4_w == 0u)
+                                                        ? 0xFFFFFFFFu
+                                                        : vget_lane_u32(vreinterpret_u32_u8(vceq_u8(
+                                                            vand_u8(vreinterpret_u8_u32(vdup_n_u32(d4_w)),
+                                                                    vdup_n_u8(kDisWakeMask)),
+                                                            vdup_n_u8(0u))), 0);
+                                                    af4 |= (pack_mask4_u8(vcgeq_f32(new_len, vdupq_n_f32(12.f))) & ss1_4 & nowake4) & 0x90909090u;
                                                 }
-                                                if (!fast_m0) {
-                                                    alignas(16) float alen[4];
-                                                    vst1q_f32(alen, new_len);
-                                                    for (int k = 0; k < 4; ++k) {
-                                                        const bool ss1 = all_ss1 || (static_safe[i + k] == 1u);
-                                                        std::uint8_t af = 0u;
-                                                        if (ss1 && m1 && alen[k] >= 8.f) af |= 0x10u;
-                                                        if (ss1 && m0 && alen[k] >= 12.f &&
-                                                            (!disocclude || (disocclude[i + k] & kDisWakeMask) == 0u)) af |= 0x90u;
-                                                        const std::uint8_t cur_f = flags_[i + k];
-                                                        if ((cur_f & 0x90u) != af) {
-                                                            flags_[i + k] = static_cast<std::uint8_t>((cur_f & ~0x90u) | af);
-                                                        }
-                                                    }
-                                                }
+                                            }
+                                            if ((f4 & 0x90909090u) != af4) {
+                                                f4 = (f4 & ~0x90909090u) | af4;
+                                                std::memcpy(flags_.data() + i, &f4, sizeof(f4));
                                             }
                                         }
                                     }
                                     const uint32x4_t sh_m = vcltq_f32(new_len, vdupq_n_f32(4.f));
                                     if (vmaxvq_u32(sh_m) != 0u) {
-                                        alignas(16) float alen[4];
-                                        vst1q_f32(alen, new_len);
-                                        for (int k = 0; k < 4; ++k) {
-                                            if (alen[k] < 4.f) {
-                                                flags_[i + k] = static_cast<std::uint8_t>(flags_[i + k] | 4u);
-                                                ++l_sh;
-                                                if (x + k < p3_min) p3_min = x + k;
-                                                if (x + k > p3_max) p3_max = x + k;
-                                            }
-                                        }
+                                        const std::uint32_t sh4 = pack_mask4_u8(sh_m);
+                                        f4 |= (sh4 & 0x04040404u);
+                                        std::memcpy(flags_.data() + i, &f4, sizeof(f4));
+                                        const std::uint32_t bits = sh4 & 0x01010101u;
+                                        l_sh += static_cast<std::uint64_t>(vaddvq_u32(vshrq_n_u32(sh_m, 31)));
+                                        const int lo_k = ctz32(bits) >> 3;
+                                        const int hi_k = (31 - clz32(bits)) >> 3;
+                                        if (x + lo_k < p3_min) p3_min = x + lo_k;
+                                        if (x + hi_k > p3_max) p3_max = x + hi_k;
                                     }
                                     l_acc += 4;
                                     x += 3;
@@ -2257,8 +2231,8 @@ private:
                                         const float32x4_t one_v = vdupq_n_f32(1.f);
                                         if (do_full) {
                                             vst1q_f32(grad_z_.data() + i, zero_v);
-                                            for (int k = 0; k < 4; ++k)
-                                                flags_[i + k] = static_cast<std::uint8_t>(flags_[i + k] | 8u);
+                                            f4 |= 0x08080808u;
+                                            std::memcpy(flags_.data() + i, &f4, sizeof(f4));
                                         }
                                         if (vec_win_x == x - 4) {
                                             vp1r = vc1r; vp1g = vc1g; vp1b = vc1b;
@@ -2328,41 +2302,59 @@ private:
                                         store_hist4(hist_out_all + i, or4, og4, ob4, om1, om2, new_len);
 
                                         if (adaptive_levels > 0) {
-                                            const bool timber_mode3 = (adaptive_levels >= 3) && (mid == 2);
-                                            const bool tf_blocked = timber_mode3 && (static_safe != nullptr);
+                                            const bool vgated_mesh =
+                                                (adaptive_levels >= 3 && mid == 2) ||
+                                                (adaptive_levels >= 4 && mid == 6);
+                                            const bool tf_blocked = vgated_mesh && (static_safe != nullptr);
                                             const bool m1 = !tf_blocked && (((adaptive_lvl1_mask >> mid) & 1u) != 0u);
                                             const bool m0 = (adaptive_levels >= 2) && (((adaptive_lvl0_mask >> mid) & 1u) != 0u);
                                             if (m1 || m0 || (!do_full && (f4 & 0x90909090u) != 0u)) {
-                                                alignas(16) float alen[4], avar[4]{}, alum[4]{};
-                                                vst1q_f32(alen, new_len);
-                                                if (timber_mode3 && m1) {
-                                                    vst1q_f32(avar, ovar);
-                                                    vst1q_f32(alum, olum);
+                                                std::uint32_t af4 = 0u;
+                                                if (m1) {
+                                                    if (vgated_mesh) {
+                                                        const float32x4_t ny4 = vdupq_n_f32(g_ny[mid]);
+                                                        const float32x4_t lum2_eps = vfmaq_f32(vdupq_n_f32(1.e-4f), olum, olum);
+                                                        uint32x4_t flat_ok4 = vcgtq_f32(ny4, vdupq_n_f32(0.99f));
+                                                        const float v_rat = (mid == 6) ? 0.10f : 0.02f;
+                                                        if (mid == 6) {
+                                                            flat_ok4 = vandq_u32(flat_ok4, vcgtq_f32(olum, vdupq_n_f32(0.06f)));
+                                                        }
+                                                        const uint32x4_t gate1 = vandq_u32(
+                                                            vandq_u32(flat_ok4, vcleq_f32(ovar, vmulq_n_f32(lum2_eps, v_rat))),
+                                                            vcgeq_f32(new_len, vdupq_n_f32(8.f)));
+                                                        af4 |= pack_mask4_u8(gate1) & 0x10101010u;
+                                                    } else {
+                                                        af4 |= pack_mask4_u8(vcgeq_f32(new_len, vdupq_n_f32(8.f))) & 0x10101010u;
+                                                    }
                                                 }
-                                                for (int k = 0; k < 4; ++k) {
-                                                    std::uint8_t af = 0u;
-                                                    const bool t_ok = !timber_mode3 || !m1 ||
-                                                        (geoms_all[i + k].ny > 0.99f &&
-                                                         avar[k] <= 0.02f * std::fmaf(alum[k], alum[k], 1.e-4f));
-                                                    if (m1 && t_ok && alen[k] >= 8.f) af |= 0x10u;
-                                                    if (m0 && alen[k] >= 12.f &&
-                                                        (!disocclude || (disocclude[i + k] & kDisWakeMask) == 0u)) af |= 0x90u;
-                                                    flags_[i + k] = static_cast<std::uint8_t>((flags_[i + k] & ~0x90u) | af);
+                                                if (m0) {
+                                                    std::uint32_t d4_w = 0u;
+                                                    if (disocclude) std::memcpy(&d4_w, disocclude + i, sizeof(d4_w));
+                                                    const std::uint32_t nowake4 = (d4_w == 0u)
+                                                        ? 0xFFFFFFFFu
+                                                        : vget_lane_u32(vreinterpret_u32_u8(vceq_u8(
+                                                            vand_u8(vreinterpret_u8_u32(vdup_n_u32(d4_w)),
+                                                                    vdup_n_u8(kDisWakeMask)),
+                                                            vdup_n_u8(0u))), 0);
+                                                    af4 |= (pack_mask4_u8(vcgeq_f32(new_len, vdupq_n_f32(12.f))) & nowake4) & 0x90909090u;
+                                                }
+                                                if ((f4 & 0x90909090u) != af4) {
+                                                    f4 = (f4 & ~0x90909090u) | af4;
+                                                    std::memcpy(flags_.data() + i, &f4, sizeof(f4));
                                                 }
                                             }
                                         }
                                         const uint32x4_t sh_m = vcltq_f32(new_len, vdupq_n_f32(4.f));
                                         if (vmaxvq_u32(sh_m) != 0u) {
-                                            alignas(16) float alen[4];
-                                            vst1q_f32(alen, new_len);
-                                            for (int k = 0; k < 4; ++k) {
-                                                if (alen[k] < 4.f) {
-                                                    flags_[i + k] = static_cast<std::uint8_t>(flags_[i + k] | 4u);
-                                                    ++l_sh;
-                                                    if (x + k < p3_min) p3_min = x + k;
-                                                    if (x + k > p3_max) p3_max = x + k;
-                                                }
-                                            }
+                                            const std::uint32_t sh4 = pack_mask4_u8(sh_m);
+                                            f4 |= (sh4 & 0x04040404u);
+                                            std::memcpy(flags_.data() + i, &f4, sizeof(f4));
+                                            const std::uint32_t bits = sh4 & 0x01010101u;
+                                            l_sh += static_cast<std::uint64_t>(vaddvq_u32(vshrq_n_u32(sh_m, 31)));
+                                            const int lo_k = ctz32(bits) >> 3;
+                                            const int hi_k = (31 - clz32(bits)) >> 3;
+                                            if (x + lo_k < p3_min) p3_min = x + lo_k;
+                                            if (x + hi_k > p3_max) p3_max = x + hi_k;
                                         }
                                         l_acc += 4;
                                         x += 3;
@@ -2773,10 +2765,16 @@ private:
                         if (mid >= 0 && mid < 32 && !is_glass) {
                             const std::uint8_t ss = static_safe ? static_safe[i] : 0u;
                             const bool allow_adapt = (!static_safe || ss != 2u);
-                            const bool timber_ok = !(adaptive_levels >= 3 && mid == 2) ||
-                                ((!static_safe || ss == 1u) && geoms_all[i].ny > 0.99f &&
-                                 ovar_s <= 0.02f * std::fmaf(ol_s, ol_s, 1.e-4f));
-                            if (allow_adapt && timber_ok && (((adaptive_lvl1_mask >> mid) & 1u) != 0u) && out.history_len >= 8.f) af |= 0x10u;
+                            const bool vgated_mesh =
+                                (adaptive_levels >= 3 && mid == 2) ||
+                                (adaptive_levels >= 4 && mid == 6);
+                            const float lum2_eps = std::fmaf(ol_s, ol_s, 1.e-4f);
+                            const bool flat_ss1 = (!static_safe || ss == 1u) && (geoms_all[i].ny > 0.99f);
+                            const bool vgated_ok = !vgated_mesh ||
+                                (flat_ss1 && ((mid == 6)
+                                    ? (ol_s > 0.06f && ovar_s <= 0.10f * lum2_eps)
+                                    : (ovar_s <= 0.02f * lum2_eps)));
+                            if (allow_adapt && vgated_ok && (((adaptive_lvl1_mask >> mid) & 1u) != 0u) && out.history_len >= 8.f) af |= 0x10u;
                             if (allow_adapt && adaptive_levels >= 2 && (((adaptive_lvl0_mask >> mid) & 1u) != 0u) &&
                                 out.history_len >= 12.f && (!disocclude || (disocclude[i] & kDisWakeMask) == 0u)) af |= 0x90u;
                         }
@@ -2814,7 +2812,7 @@ private:
             if (short_hist > 0) {
                 const HistoryPixel* const acc_all = hist_out_all;
 #if defined(_OPENMP) && !defined(__CUDACC__)
-                #pragma omp for schedule(dynamic, 2)
+                #pragma omp for schedule(dynamic, 4)
 #endif
                 for (int y = 0; y < h; ++y) {
                     const int x_start = row_p3_min_[static_cast<size_t>(y)];
@@ -2922,6 +2920,7 @@ private:
                     (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
                     : (lvl == 0) ? ((adaptive_levels >= 2) ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u))
                                  : static_cast<std::uint8_t>(0x10u);
+                const bool tighten_timber_l0 = (adaptive_levels >= 4 && lvl == 0);
                 const int lvl_radius = compact_3x3 ? 1 : 2;
                 const int lvl_ring_rows = 2 * lvl_radius * step + 1;
                 // When separable uses the per-thread L1D/L2 ring buffer, smooth_var is fused per-row
@@ -2938,7 +2937,7 @@ private:
                         for (int y = 0; y < h; ++y) {
                             compute_smooth_var_row<kSep, kHasSkip>(
                                 y, src_var, smooth_var_.data() + static_cast<size_t>(y) * w,
-                                ball_temporal, skip_mask);
+                                ball_temporal, skip_mask, tighten_timber_l0);
                         }
                     };
                     if (separable) {
@@ -2959,18 +2958,18 @@ private:
                         if (compact_3x3) {
                             if (write_var) {
                                 swapped_to_dst = run_atrous_separable_omp<1, true, false, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0);
                             } else {
                                 swapped_to_dst = run_atrous_separable_omp<1, false, true, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0);
                             }
                         } else {
                             if (write_var) {
                                 swapped_to_dst = run_atrous_separable_omp<2, true, false, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0);
                             } else {
                                 swapped_to_dst = run_atrous_separable_omp<2, false, true, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0);
                             }
                         }
                     } else {
@@ -3093,7 +3092,8 @@ private:
     // background (`mid < 0`), and `ball_temporal && mid >= 100`.
     template<bool Separable, bool HasSkip>
     void compute_smooth_var_row(int y, const float* src_var, float* out_svar,
-                                bool ball_temporal, std::uint8_t skip_mask) const {
+                                bool ball_temporal, std::uint8_t skip_mask,
+                                bool tighten_timber_l0 = false) const {
         static constexpr float g_var[3] = {1.f / 4.f, 1.f / 8.f, 1.f / 16.f};
         const int w = w_, h = h_;
         const int y0 = y > 0 ? y - 1 : 0;
@@ -3174,9 +3174,39 @@ private:
                                             (flgs_all[i + 1] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
                                             (flgs_all[i + 2] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
                                             (flgs_all[i + 3] & 1u) ? 1.4426950408889634f : 2.8853900817779268f};
-                            vst1q_f32(out_svar + x, vdivq_f32(phi_l2, sig4));
+                            float32x4_t inv_l = vdivq_f32(phi_l2, sig4);
+                            if (tighten_timber_l0 && (f4 & 0x10101010u) != 0u) {
+                                std::uint64_t m4;
+                                std::memcpy(&m4, mids_all + i, sizeof(m4));
+                                if (m4 == 0x0002000200020002ull && (f4 & 0x10101010u) == 0x10101010u) {
+                                    inv_l = vmulq_n_f32(inv_l, 2.0f);
+                                } else {
+                                    const float32x4_t scl = {
+                                        (mids_all[i + 0] == 2 && (flgs_all[i + 0] & 0x10u)) ? 2.0f : 1.0f,
+                                        (mids_all[i + 1] == 2 && (flgs_all[i + 1] & 0x10u)) ? 2.0f : 1.0f,
+                                        (mids_all[i + 2] == 2 && (flgs_all[i + 2] & 0x10u)) ? 2.0f : 1.0f,
+                                        (mids_all[i + 3] == 2 && (flgs_all[i + 3] & 0x10u)) ? 2.0f : 1.0f};
+                                    inv_l = vmulq_f32(inv_l, scl);
+                                }
+                            }
+                            vst1q_f32(out_svar + x, inv_l);
                         } else {
-                            vst1q_f32(out_svar + x, res);
+                            float32x4_t out_v = res;
+                            if (tighten_timber_l0 && (f4 & 0x10101010u) != 0u) {
+                                std::uint64_t m4;
+                                std::memcpy(&m4, mids_all + i, sizeof(m4));
+                                if (m4 == 0x0002000200020002ull && (f4 & 0x10101010u) == 0x10101010u) {
+                                    out_v = vmulq_n_f32(out_v, 0.25f);
+                                } else {
+                                    const float32x4_t scl = {
+                                        (mids_all[i + 0] == 2 && (flgs_all[i + 0] & 0x10u)) ? 0.25f : 1.0f,
+                                        (mids_all[i + 1] == 2 && (flgs_all[i + 1] & 0x10u)) ? 0.25f : 1.0f,
+                                        (mids_all[i + 2] == 2 && (flgs_all[i + 2] & 0x10u)) ? 0.25f : 1.0f,
+                                        (mids_all[i + 3] == 2 && (flgs_all[i + 3] & 0x10u)) ? 0.25f : 1.0f};
+                                    out_v = vmulq_f32(out_v, scl);
+                                }
+                            }
+                            vst1q_f32(out_svar + x, out_v);
                         }
                         x += 3;
                         continue;
@@ -3189,10 +3219,14 @@ private:
                 const float sv_u = 0.25f * v1[0] +
                                    0.125f * (v0[0] + v1[-1] + v1[1] + v2[0]) +
                                    0.0625f * (v0[-1] + v0[1] + v2[-1] + v2[1]);
-                out_svar[x] = Separable
+                float v_out = Separable
                     ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
                        (4.0f * std::sqrt(std::max(0.f, sv_u)) + 1.e-4f))
                     : sv_u;
+                if (tighten_timber_l0 && (flg & 0x10u) && mids_all[i] == 2) {
+                    v_out *= Separable ? 2.0f : 0.25f;
+                }
+                out_svar[x] = v_out;
                 continue;
             }
             const std::int16_t mid = mids_all[i];
@@ -3214,10 +3248,14 @@ private:
                 }
             }
             const float sv_g = vw > 0.f ? fv / vw : src_var[i];
-            out_svar[x] = Separable
+            float v_out = Separable
                 ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
                    (4.0f * std::sqrt(std::max(0.f, sv_g)) + 1.e-4f))
                 : sv_g;
+            if (tighten_timber_l0 && (flg & 0x10u) && mid == 2) {
+                v_out *= Separable ? 2.0f : 0.25f;
+            }
+            out_svar[x] = v_out;
         }
     }
 
@@ -3246,6 +3284,8 @@ private:
         const AtrousGeom* const geoms = geom_.data();
         const float* const gzs = grad_z_.data();
         const float* const svars = smooth_var_.data();
+        const Albedo32* const alb32 = albedo32_.data();
+        (void)alb32;
 #ifdef ACG_SVGF_HAS_FP16
         const Albedo16* const alb16 = UseFp16 ? albedo16_.data() : nullptr;
         (void)alb16;
@@ -3324,26 +3364,14 @@ private:
                                     } else
 #endif
                                     {
-                                        if (d4 == 0x01010101u) {
-                                            const float32x4_t ar_v = {gbuf[i].ar, gbuf[i + 1].ar, gbuf[i + 2].ar, gbuf[i + 3].ar};
-                                            const float32x4_t ag_v = {gbuf[i].ag, gbuf[i + 1].ag, gbuf[i + 2].ag, gbuf[i + 3].ag};
-                                            const float32x4_t ab_v = {gbuf[i].ab, gbuf[i + 1].ab, gbuf[i + 2].ab, gbuf[i + 3].ab};
-                                            sink.store4(i, x, row_buf,
-                                                vmulq_f32(cc4.val[0], ar_v),
-                                                vmulq_f32(cc4.val[1], ag_v),
-                                                vmulq_f32(cc4.val[2], ab_v));
-                                        } else if (d4 == 0u) {
+                                        if (d4 == 0u) {
                                             sink.store4(i, x, row_buf, cc4.val[0], cc4.val[1], cc4.val[2]);
                                         } else {
-                                            for (int k = 0; k < 4; ++k) {
-                                                const AtrousColor cc = unpack_col_scalar(src_col[i + k]);
-                                                const GBufferPixel& gb = gbuf[i + k];
-                                                if (gb.demodulate) {
-                                                    sink.store1(i + k, x + k, row_buf, cc.r * gb.ar, cc.g * gb.ag, cc.b * gb.ab);
-                                                } else {
-                                                    sink.store1(i + k, x + k, row_buf, cc.r, cc.g, cc.b);
-                                                }
-                                            }
+                                            const float32x4x3_t alb = vld3q_f32(&alb32[i].r);
+                                            sink.store4(i, x, row_buf,
+                                                vmulq_f32(cc4.val[0], alb.val[0]),
+                                                vmulq_f32(cc4.val[1], alb.val[1]),
+                                                vmulq_f32(cc4.val[2], alb.val[2]));
                                         }
                                     }
                                 } else {
@@ -3544,24 +3572,11 @@ private:
                                     } else
 #endif
                                     {
-                                        if (d4 == 0x01010101u) {
-                                            const float32x4_t ar_v = {gbuf[i].ar, gbuf[i + 1].ar, gbuf[i + 2].ar, gbuf[i + 3].ar};
-                                            const float32x4_t ag_v = {gbuf[i].ag, gbuf[i + 1].ag, gbuf[i + 2].ag, gbuf[i + 3].ag};
-                                            const float32x4_t ab_v = {gbuf[i].ab, gbuf[i + 1].ab, gbuf[i + 2].ab, gbuf[i + 3].ab};
-                                            sink.store4(i, x, row_buf, vmulq_f32(dr, ar_v), vmulq_f32(dg, ag_v), vmulq_f32(db, ab_v));
-                                        } else if (d4 == 0u) {
+                                        if (d4 == 0u) {
                                             sink.store4(i, x, row_buf, dr, dg, db);
                                         } else {
-                                            alignas(16) float ar[4], ag[4], ab[4];
-                                            vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
-                                            for (int k = 0; k < 4; ++k) {
-                                                const GBufferPixel& gb = gbuf[i + k];
-                                                if (gb.demodulate) {
-                                                    sink.store1(i + k, x + k, row_buf, ar[k] * gb.ar, ag[k] * gb.ag, ab[k] * gb.ab);
-                                                } else {
-                                                    sink.store1(i + k, x + k, row_buf, ar[k], ag[k], ab[k]);
-                                                }
-                                            }
+                                            const float32x4x3_t alb = vld3q_f32(&alb32[i].r);
+                                            sink.store4(i, x, row_buf, vmulq_f32(dr, alb.val[0]), vmulq_f32(dg, alb.val[1]), vmulq_f32(db, alb.val[2]));
                                         }
                                     }
                                 } else {
@@ -3743,7 +3758,8 @@ private:
                                   HistoryPixel* nhist,
                                   bool glass_temporal = false,
                                   bool ball_temporal = false,
-                                  std::uint8_t skip_mask = 0u) {
+                                  std::uint8_t skip_mask = 0u,
+                                  bool tighten_timber_l0 = false) {
         static_assert(Radius == 1 || Radius == 2);
         using ColT = WorkingColor<UseFp16>;
         constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
@@ -3760,6 +3776,8 @@ private:
         const AtrousGeom* const geoms = geom_.data();
         const float* const gzs = grad_z_.data();
         const float* const svars = smooth_var_.data();
+        const Albedo32* const alb32 = albedo32_.data();
+        (void)alb32;
 #ifdef ACG_SVGF_HAS_FP16
         const Albedo16* const alb16 = UseFp16 ? albedo16_.data() : nullptr;
         (void)alb16;
@@ -3803,6 +3821,18 @@ private:
                 if constexpr (HasSkip) {
                     if (flg & skip_mask) {
 #ifdef ACG_SVGF_NEON
+                        if constexpr (Radius == 1) {
+                            if (x + 15 < w) {
+                                const uint8x16_t sm16 = vdupq_n_u8(skip_mask);
+                                uint8x16_t fm16 = vld1q_u8(flgs + i);
+                                if (hy >= step) fm16 = vandq_u8(fm16, vld1q_u8(flgs + i - sw));
+                                if (hy + step < h) fm16 = vandq_u8(fm16, vld1q_u8(flgs + i + sw));
+                                if (vminvq_u8(vtstq_u8(fm16, sm16)) != 0u) {
+                                    x += 15;
+                                    continue;
+                                }
+                            }
+                        }
                         if (x + 3 < w) {
                             std::uint32_t f4;
                             std::memcpy(&f4, flgs + i, sizeof(f4));
@@ -4071,6 +4101,65 @@ private:
                 if constexpr (HasSkip) {
                     if (flg & skip_mask) {
 #ifdef ACG_SVGF_NEON
+                        if constexpr (!FuseRemod) {
+                            if (x + 15 < w) {
+                                const uint8x16_t sm16 = vdupq_n_u8(skip_mask);
+                                if (vminvq_u8(vtstq_u8(vld1q_u8(flgs + i), sm16)) != 0u) {
+                                    if (final_dst_col != src_col) {
+                                        std::memcpy(final_dst_col + i, src_col + i, 16 * sizeof(ColT));
+                                    }
+                                    if constexpr (WriteVar) {
+                                        if (final_dst_var != src_var) {
+                                            std::memcpy(final_dst_var + i, src_var + i, 16 * sizeof(float));
+                                        }
+                                    }
+                                    x += 15;
+                                    continue;
+                                }
+                            }
+                        }
+#ifdef ACG_SVGF_HAS_FP16
+                        if constexpr (FuseRemod && UseFp16) {
+                            if (x + 7 < w) {
+                                std::uint64_t f8;
+                                std::memcpy(&f8, flgs + i, sizeof(f8));
+                                const std::uint64_t skip_mask8 =
+                                    static_cast<std::uint64_t>(skip_mask) * 0x0101010101010101ull;
+                                if ((f8 & skip_mask8) == skip_mask8) {
+                                    const float16x8x4_t h8 = vld4q_f16(&src_col[i].r);
+                                    const float32x4_t r0 = vcvt_f32_f16(vget_low_f16(h8.val[0]));
+                                    const float32x4_t g0 = vcvt_f32_f16(vget_low_f16(h8.val[1]));
+                                    const float32x4_t b0 = vcvt_f32_f16(vget_low_f16(h8.val[2]));
+                                    const float32x4_t r1 = vcvt_high_f32_f16(h8.val[0]);
+                                    const float32x4_t g1 = vcvt_high_f32_f16(h8.val[1]);
+                                    const float32x4_t b1 = vcvt_high_f32_f16(h8.val[2]);
+                                    const std::uint64_t d8 = f8 & 0x0101010101010101ull;
+                                    if (d8 == 0ull) {
+                                        sink.store4(i, x, row_buf, r0, g0, b0);
+                                        sink.store4(i + 4, x + 4, row_buf, r1, g1, b1);
+                                    } else {
+                                        const float16x8x4_t a8 = vld4q_f16(&alb16[i].r);
+                                        sink.store4(i, x, row_buf,
+                                            vmulq_f32(r0, vcvt_f32_f16(vget_low_f16(a8.val[0]))),
+                                            vmulq_f32(g0, vcvt_f32_f16(vget_low_f16(a8.val[1]))),
+                                            vmulq_f32(b0, vcvt_f32_f16(vget_low_f16(a8.val[2]))));
+                                        sink.store4(i + 4, x + 4, row_buf,
+                                            vmulq_f32(r1, vcvt_high_f32_f16(a8.val[0])),
+                                            vmulq_f32(g1, vcvt_high_f32_f16(a8.val[1])),
+                                            vmulq_f32(b1, vcvt_high_f32_f16(a8.val[2])));
+                                    }
+                                    if constexpr (WriteVar) {
+                                        if (final_dst_var != src_var) {
+                                            vst1q_f32(final_dst_var + i, vld1q_f32(src_var + i));
+                                            vst1q_f32(final_dst_var + i + 4, vld1q_f32(src_var + i + 4));
+                                        }
+                                    }
+                                    x += 7;
+                                    continue;
+                                }
+                            }
+                        }
+#endif
                         if (x + 3 < w) {
                             std::uint32_t f4;
                             std::memcpy(&f4, flgs + i, sizeof(f4));
@@ -4092,26 +4181,14 @@ private:
                                     } else
 #endif
                                     {
-                                        if (d4 == 0x01010101u) {
-                                            const float32x4_t ar_v = {gbuf[i].ar, gbuf[i + 1].ar, gbuf[i + 2].ar, gbuf[i + 3].ar};
-                                            const float32x4_t ag_v = {gbuf[i].ag, gbuf[i + 1].ag, gbuf[i + 2].ag, gbuf[i + 3].ag};
-                                            const float32x4_t ab_v = {gbuf[i].ab, gbuf[i + 1].ab, gbuf[i + 2].ab, gbuf[i + 3].ab};
-                                            sink.store4(i, x, row_buf,
-                                                vmulq_f32(cc4.val[0], ar_v),
-                                                vmulq_f32(cc4.val[1], ag_v),
-                                                vmulq_f32(cc4.val[2], ab_v));
-                                        } else if (d4 == 0u) {
+                                        if (d4 == 0u) {
                                             sink.store4(i, x, row_buf, cc4.val[0], cc4.val[1], cc4.val[2]);
                                         } else {
-                                            for (int k = 0; k < 4; ++k) {
-                                                const AtrousColor cc = unpack_col_scalar(src_col[i + k]);
-                                                const GBufferPixel& gb = gbuf[i + k];
-                                                if (gb.demodulate) {
-                                                    sink.store1(i + k, x + k, row_buf, cc.r * gb.ar, cc.g * gb.ag, cc.b * gb.ab);
-                                                } else {
-                                                    sink.store1(i + k, x + k, row_buf, cc.r, cc.g, cc.b);
-                                                }
-                                            }
+                                            const float32x4x3_t alb = vld3q_f32(&alb32[i].r);
+                                            sink.store4(i, x, row_buf,
+                                                vmulq_f32(cc4.val[0], alb.val[0]),
+                                                vmulq_f32(cc4.val[1], alb.val[1]),
+                                                vmulq_f32(cc4.val[2], alb.val[2]));
                                         }
                                     }
                                 } else if (final_dst_col != src_col) {
@@ -4268,24 +4345,11 @@ private:
                                     } else
 #endif
                                     {
-                                        if (d4 == 0x01010101u) {
-                                            const float32x4_t ar_v = {gbuf[i].ar, gbuf[i + 1].ar, gbuf[i + 2].ar, gbuf[i + 3].ar};
-                                            const float32x4_t ag_v = {gbuf[i].ag, gbuf[i + 1].ag, gbuf[i + 2].ag, gbuf[i + 3].ag};
-                                            const float32x4_t ab_v = {gbuf[i].ab, gbuf[i + 1].ab, gbuf[i + 2].ab, gbuf[i + 3].ab};
-                                            sink.store4(i, x, row_buf, vmulq_f32(dr, ar_v), vmulq_f32(dg, ag_v), vmulq_f32(db, ab_v));
-                                        } else if (d4 == 0u) {
+                                        if (d4 == 0u) {
                                             sink.store4(i, x, row_buf, dr, dg, db);
                                         } else {
-                                            alignas(16) float ar[4], ag[4], ab[4];
-                                            vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
-                                            for (int k = 0; k < 4; ++k) {
-                                                const GBufferPixel& gb = gbuf[i + k];
-                                                if (gb.demodulate) {
-                                                    sink.store1(i + k, x + k, row_buf, ar[k] * gb.ar, ag[k] * gb.ag, ab[k] * gb.ab);
-                                                } else {
-                                                    sink.store1(i + k, x + k, row_buf, ar[k], ag[k], ab[k]);
-                                                }
-                                            }
+                                            const float32x4x3_t alb = vld3q_f32(&alb32[i].r);
+                                            sink.store4(i, x, row_buf, vmulq_f32(dr, alb.val[0]), vmulq_f32(dg, alb.val[1]), vmulq_f32(db, alb.val[2]));
                                         }
                                     }
                                 } else {
@@ -4301,10 +4365,7 @@ private:
                                     std::uint32_t s4h = 0u;
                                     if (static_safe && mid >= 0 && mid < 100) {
                                         std::memcpy(&s4h, static_safe + i, sizeof(s4h));
-                                        skip_all_hist = (s4h == 0x01010101u) ||
-                                            (s4h != 0u &&
-                                             static_safe[i + 0] != 0u && static_safe[i + 1] != 0u &&
-                                             static_safe[i + 2] != 0u && static_safe[i + 3] != 0u);
+                                        skip_all_hist = ((s4h - 0x01010101u) & ~s4h & 0x80808080u) == 0u;
                                     }
                                     if (!skip_all_hist) {
                                         alignas(16) float ar[4], ag[4], ab[4];
@@ -4400,7 +4461,9 @@ private:
             auto h_var_ring = [&](int ny) -> const float* {
                 return ring_var + static_cast<size_t>(ny % ring_rows) * var_rs;
             };
-            const int strip_h = HasSkip ? ((rad_step <= 1) ? 12 : 16) : ((rad_step <= 1) ? 8 : 12);
+            const int strip_h = (rad_step > 4)
+                ? 24
+                : (HasSkip ? ((rad_step <= 1) ? 12 : 16) : ((rad_step <= 1) ? 8 : 12));
             const int num_strips = (h + strip_h - 1) / strip_h;
             int prev_y1 = -1;
 #if defined(_OPENMP) && !defined(__CUDACC__)
@@ -4415,7 +4478,7 @@ private:
                     for (int hy = prime_lo; hy <= prime_hi; ++hy) {
                         const size_t slot = static_cast<size_t>(hy % ring_rows);
                         float* const sv_slot = ring_svar + slot * var_rs;
-                        compute_smooth_var_row<true, HasSkip>(hy, src_var, sv_slot, ball_temporal, skip_mask);
+                        compute_smooth_var_row<true, HasSkip>(hy, src_var, sv_slot, ball_temporal, skip_mask, tighten_timber_l0);
                         run_h_row(hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr, sv_slot);
                     }
                 }
@@ -4424,7 +4487,7 @@ private:
                     if (new_hy < h) {
                         const size_t slot = static_cast<size_t>(new_hy % ring_rows);
                         float* const sv_slot = ring_svar + slot * var_rs;
-                        compute_smooth_var_row<true, HasSkip>(new_hy, src_var, sv_slot, ball_temporal, skip_mask);
+                        compute_smooth_var_row<true, HasSkip>(new_hy, src_var, sv_slot, ball_temporal, skip_mask, tighten_timber_l0);
                         run_h_row(new_hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr, sv_slot);
                     }
                     const float* const v_svar = ring_svar + static_cast<size_t>(y % ring_rows) * var_rs;

@@ -805,7 +805,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     const acg_svgf::HistoryPixel* prev_hist_row=nullptr,int frame_parity=0,
     const std::uint8_t* dis_row=nullptr,int dis_uncover_spp=0,int dis_wake_spp=0,
     int rt_ball_spp=0,const std::uint8_t* ball_halo_row=nullptr,
-    int rt_static_ball_spp=0,std::uint16_t rt_static_ball_mask=0u) {
+    int rt_static_ball_spp=0,std::uint16_t rt_static_ball_mask=0u,
+    int rt_amortize_mode=0) {
     using namespace acg_scene_detail;
     // Match build_svgf_static_gbuffer(): Felt -> 0, Lamp -> 31, other static Surface -> 1 + int(mat).
     constexpr std::int16_t svgf_mesh_felt = 0;
@@ -823,6 +824,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     const PathControl path_control=sampling.path_control;
     const TemporalShadowAccess empty_temporal{};
     const float inv_spp=1.0f/spp;
+    // Mode 1: 50% checkerboard skip from history_len >= 12; Mode 2: delayed 50% skip from history_len >= 20.
+    const float amort_hist_min=(rt_amortize_mode >= 2) ? 20.f : 12.f;
+    (void)amort_hist_min;
     std::uint64_t samples_total=0;
     PenumbraHint ph{};
     for(int x0=0;x0<w;) {
@@ -974,7 +978,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 if constexpr(RtAdapt && SvGFOut) {
                     if(static_safe_row && dis_flg==0u && !is_ball_halo &&
                        (((x ^ y ^ frame_parity) & 1) == 0) &&
-                       static_safe_row[x]==1u && prev_hist_row[x].history_len >= 12.f) {
+                       static_safe_row[x]==1u && prev_hist_row[x].history_len >= amort_hist_min) {
                         float* const dst=lin_row + 3*static_cast<size_t>(x);
                         dst[0]=-1.f; dst[1]=0.f; dst[2]=0.f;
                         continue;
@@ -1149,7 +1153,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             if constexpr(RtAdapt && SvGFOut) {
                 if(static_safe_row && dis_flg==0u && !is_ball_halo &&
                    (((x ^ y ^ frame_parity) & 1) == 0) &&
-                   static_safe_row[x]==1u && prev_hist_row[x].history_len >= 12.f) {
+                   static_safe_row[x]==1u && prev_hist_row[x].history_len >= amort_hist_min) {
                     float* const dst=lin_row + 3*static_cast<size_t>(x);
                     dst[0]=-1.f;
                     dst[1]=0.f;
@@ -3390,7 +3394,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF_BALL_REPROJ requires ACG_SVGF=2 and ACG_SVGF_BALL_TEMPORAL=1 or ACG_SVGF_GLASS_TEMPORAL=1");
     }
     if(const char* al=std::getenv("ACG_SVGF_ADAPTIVE_LEVELS")) {
-        svgf_adaptive_levels=integer(al,0,3,"SVGF adaptive a-trous level bypass");
+        svgf_adaptive_levels=integer(al,0,4,"SVGF adaptive a-trous level bypass");
         if(svgf_adaptive_levels && !svgf_mode)
             throw std::runtime_error("ACG_SVGF_ADAPTIVE_LEVELS requires ACG_SVGF=1|2");
     }
@@ -3411,7 +3415,7 @@ int main(int argc, char** argv) try {
         }
     }
     if(const char* rtam=std::getenv("ACG_RT_AMORTIZE")) {
-        rt_amortize=integer(rtam,0,1,"real-time amortized static sampling");
+        rt_amortize=integer(rtam,0,2,"real-time amortized static sampling");
 #ifdef __CUDACC__
         if(rt_amortize) throw std::runtime_error("ACG_RT_AMORTIZE is currently CPU-only");
 #endif
@@ -3479,8 +3483,8 @@ int main(int argc, char** argv) try {
 #else
         if(!svgf_mode)
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
-        if(rt_amortize || svgf_ball_reproj || svgf_static_penumbra)
-            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_SVGF_BALL_REPROJ, ACG_SVGF_STATIC_PENUMBRA)");
+        if(rt_amortize || svgf_ball_reproj || svgf_static_penumbra || svgf_adaptive_levels > 3)
+            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_SVGF_BALL_REPROJ, ACG_SVGF_STATIC_PENUMBRA, ACG_SVGF_ADAPTIVE_LEVELS=4)");
         if(rt_disocclude && svgf_mode!=2)
             throw std::runtime_error("ACG_RT_DISOCCLUDE on CUDA requires ACG_SVGF=2 and ACG_CUDA_SVGF=1");
         if(svgf_separable_set && svgf_separable==0)
@@ -4569,7 +4573,10 @@ int main(int argc, char** argv) try {
                     rt_disocclude ? svgf_disocclude.data() : nullptr;
                 const std::uint8_t* const ball_halo_base =
                     active_ball_halo ? svgf_ball_halo.data() : nullptr;
-                const int frame_parity = static_cast<int>(frame & 1u);
+                // Mode 1: period-2 parity (0-byte exact legacy).
+                // Mode 2: paired-frame period-4 parity ((frame >> 1) & 1) samples consecutive pairs (4k, 4k+1),
+                // eliminating period-2 R2 beat aliasing (2*0.56984=1.1397 mod 1) while preserving QMC O(1/N) decay.
+                const int frame_parity = static_cast<int>((rt_amortize >= 2 ? (frame >> 1) : frame) & 1u);
 #ifdef _OPENMP
                 // LPT row order launches heavy glass/ball/wake rows first; dynamic,1 eliminates tail stragglers.
                 #pragma omp parallel for schedule(dynamic, 1) reduction(+:rt_adapt_samples)
@@ -4593,7 +4600,7 @@ int main(int argc, char** argv) try {
                         dis_budget.uncover_spp, dis_budget.wake_spp,
                         rt_ball_spp,
                         ball_halo_base ? (ball_halo_base + offset) : nullptr,
-                        rt_static_ball_spp, rt_static_ball_mask);
+                        rt_static_ball_spp, rt_static_ball_mask, rt_amortize);
 #ifdef _OPENMP
                     if (lpt_order) {
                         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - row_t0).count();
@@ -4867,6 +4874,9 @@ int main(int argc, char** argv) try {
                 (1u << 0) | (1u << (1 + static_cast<int>(acg_scene_detail::CushionCloth))) |
                 ((svgf_adaptive_levels >= 3)
                     ? (1u << (1 + static_cast<int>(acg_scene_detail::Timber)))
+                    : 0u) |
+                ((svgf_adaptive_levels >= 4)
+                    ? (1u << (1 + static_cast<int>(acg_scene_detail::Floor)))
                     : 0u);
             constexpr std::uint32_t kAdaptiveLvl0Mask = (1u << 0);
             acg_svgf::Options sv_opts{
@@ -4942,7 +4952,7 @@ int main(int argc, char** argv) try {
                 if(rt_ball_spp) cerr_line << " rt_ball_spp=" << rt_ball_spp;
                 if(rt_static_ball_spp) cerr_line << " rt_static_ball_spp=" << rt_static_ball_spp;
                 if(active_ball_halo) cerr_line << " rt_ball_halo=" << active_ball_halo;
-                if(rt_amortize) cerr_line << " rt_amortize=1";
+                if(rt_amortize) cerr_line << " rt_amortize=" << rt_amortize;
                 if(rt_disocclude) {
                     cerr_line << " rt_disocclude=" << rt_disocclude
                               << " dis_uncover=" << dis_uncover_cnt

@@ -12823,6 +12823,303 @@ int main() {
 #endif
                 std::puts("Wave-6C CPU hot-path exactness (4-lane TestScreen=true, clip_table_part, sample_direction_sp, precomputed felt, tail-call dispatch) passed.");
             }
+            // Wave-6A regression tests: adaptive_levels=4 (direct-lit Floor L1 skip + Timber L0 edge-stop),
+            // ACG_RT_AMORTIZE=2 paired-frame delayed schedule + SVGF sentinel hold, and kMaxSepRingRows=33 / FP32 albedo32.
+            {
+                const float z0[16]{};
+                // 1. adaptive_levels=4 Floor L1 gating (bright flat vs dark umbra vs noisy bright vs non-flat/unsafe)
+                //    + Timber L0 2x edge-stop tightening (both separable and non-separable, odd width for NEON+scalar).
+                for (int sep = 0; sep <= 1; ++sep) {
+                    const int fw = 19, fh = 15;
+                    const size_t fn = static_cast<size_t>(fw) * fh;
+                    std::vector<acg_svgf::GBufferPixel> gb(fn);
+                    std::vector<std::uint8_t> ss(fn, 1u);
+                    for (int y = 0; y < fh; ++y) {
+                        for (int x = 0; x < fw; ++x) {
+                            const size_t i = static_cast<size_t>(y) * fw + x;
+                            auto& g = gb[i];
+                            g.ar = 0.5f; g.ag = 0.5f; g.ab = 0.5f;
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 2.0f;
+                            g.mesh_id = 6; // 1 + Floor
+                            g.demodulate = 1; g.is_glass = 0;
+                        }
+                    }
+                    auto run_floor_case = [&](int al_mode, float lo_v, float hi_v, bool noisy, bool non_flat, std::uint8_t ss_val) {
+                        std::vector<acg_svgf::GBufferPixel> g_loc = gb;
+                        std::vector<std::uint8_t> s_loc(fn, ss_val);
+                        if (non_flat) {
+                            for (auto& g : g_loc) { g.nx = 0.8f; g.ny = 0.6f; g.nz = 0.f; }
+                        }
+                        acg_svgf::FilterState st;
+                        st.reset(fw, fh);
+                        acg_svgf::Options op{};
+                        op.separable = (sep != 0);
+                        op.step_base = 3;
+                        op.static_safe = s_loc.data();
+                        op.adaptive_levels = al_mode;
+                        op.adaptive_lvl1_mask = (1u << 0) | (1u << 12) | ((al_mode >= 3) ? (1u << 2) : 0u) | ((al_mode >= 4) ? (1u << 6) : 0u);
+                        op.adaptive_lvl0_mask = (1u << 0);
+                        std::vector<float> lin(fn * 3);
+                        for (int f = 0; f < 12; ++f) {
+                            // Clean case: +/-45% oscillation -> ovar/lum^2 ~ 0.017 <= 0.10 (large enough sigma_l so L1 visibly blurs if not skipped).
+                            // Noisy case: 4x spike every 4th frame -> ovar/lum^2 ~ 0.25 > 0.10 (must keep L1 active).
+                            const float jitter = noisy ? (((f & 3) == 0) ? 4.0f : 0.0f) : ((f & 1) ? 1.45f : 0.55f);
+                            for (int y = 0; y < fh; ++y) {
+                                for (int x = 0; x < fw; ++x) {
+                                    const size_t i = static_cast<size_t>(y) * fw + x;
+                                    // Step edge at x=9 (L1 step=3 blurs x=8 <-> x=11 strongly unless L1 is skipped).
+                                    const float base = (x < 9) ? lo_v : hi_v;
+                                    const float v = base * jitter;
+                                    lin[3 * i + 0] = v; lin[3 * i + 1] = v; lin[3 * i + 2] = v;
+                                }
+                            }
+                            const auto st_out = st.process(lin.data(), g_loc.data(), z0, z0, 2, 2, 3, op);
+                            if (st_out.adaptive_levels != al_mode) {
+                                std::fprintf(stderr, "W6-A1 stats.adaptive_levels=%d expected %d\n", st_out.adaptive_levels, al_mode);
+                                std::exit(1);
+                            }
+                        }
+                        return lin;
+                    };
+                    // (a) Direct-lit flat Floor (irrad 0.20 vs 0.28 -> lum > 0.06, var == 0): al=4 skips L1 -> sharper at x=7..8 vs x=10..11!
+                    const auto b_al3 = run_floor_case(3, 0.10f, 0.14f, false, false, 1u);
+                    const auto b_al4 = run_floor_case(4, 0.10f, 0.14f, false, false, 1u);
+                    const size_t probe_lo = static_cast<size_t>(7) * fw + 7; // 2px left of step; L1 (step=3) reaches x=10!
+                    const size_t probe_hi = static_cast<size_t>(7) * fw + 11; // 2px right of step; L1 reaches x=8!
+                    const float gap_al3 = b_al3[3 * probe_hi] - b_al3[3 * probe_lo];
+                    const float gap_al4 = b_al4[3 * probe_hi] - b_al4[3 * probe_lo];
+                    if (!(gap_al4 > gap_al3 + 1e-3f)) {
+                        std::fprintf(stderr, "W6-A1a bright flat Floor L1 skip failed (sep=%d): gap3=%.5f gap4=%.5f\n",
+                                     sep, gap_al3, gap_al4);
+                        return 1;
+                    }
+                    // (b) Dark umbra Floor (irrad 0.02 vs 0.04 -> lum <= 0.06, var == 0): MUST NOT skip L1 (al=4 == al=3).
+                    const auto d_al3 = run_floor_case(3, 0.01f, 0.02f, false, false, 1u);
+                    const auto d_al4 = run_floor_case(4, 0.01f, 0.02f, false, false, 1u);
+                    for (size_t k = 0; k < fn * 3; ++k) {
+                        if (d_al3[k] != d_al4[k]) {
+                            std::fprintf(stderr, "W6-A1b dark Floor unexpectedly skipped L1 (sep=%d) at k=%zu: %.6f vs %.6f\n",
+                                         sep, k, d_al3[k], d_al4[k]);
+                            return 1;
+                        }
+                    }
+                    // (c) Noisy bright Floor (rel var >> 0.10): MUST NOT skip L1 (al=4 == al=3).
+                    const auto n_al3 = run_floor_case(3, 0.10f, 0.14f, true, false, 1u);
+                    const auto n_al4 = run_floor_case(4, 0.10f, 0.14f, true, false, 1u);
+                    for (size_t k = 0; k < fn * 3; ++k) {
+                        if (n_al3[k] != n_al4[k]) {
+                            std::fprintf(stderr, "W6-A1c noisy bright Floor unexpectedly skipped L1 (sep=%d) at k=%zu\n", sep, k);
+                            return 1;
+                        }
+                    }
+                    // (d) Non-flat Floor (ny=0.6) and static_safe=2 Floor: MUST NOT skip L1 (al=4 == al=3).
+                    const auto nf_al3 = run_floor_case(3, 0.10f, 0.14f, false, true, 1u);
+                    const auto nf_al4 = run_floor_case(4, 0.10f, 0.14f, false, true, 1u);
+                    const auto s2_al3 = run_floor_case(3, 0.10f, 0.14f, false, false, 2u);
+                    const auto s2_al4 = run_floor_case(4, 0.10f, 0.14f, false, false, 2u);
+                    for (size_t k = 0; k < fn * 3; ++k) {
+                        if (nf_al3[k] != nf_al4[k] || s2_al3[k] != s2_al4[k]) {
+                            std::fprintf(stderr, "W6-A1d non-flat or static_safe=2 Floor unexpectedly skipped L1 (sep=%d)\n", sep);
+                            return 1;
+                        }
+                    }
+
+                    // (e) Converged flat-top Timber (mid=2, ny=1) L0 2x tighter edge-stop under al=4 vs al=3,
+                    //     while Timber_Side (ny=0) remains bit-identical between al=3 and al=4!
+                    auto run_timber_case = [&](int al_mode, bool side_face) {
+                        std::vector<acg_svgf::GBufferPixel> gt(fn);
+                        std::vector<std::uint8_t> st_safe(fn, 1u);
+                        for (size_t i = 0; i < fn; ++i) {
+                            auto& g = gt[i];
+                            g.ar = 0.5f; g.ag = 0.5f; g.ab = 0.5f;
+                            g.nx = side_face ? 1.f : 0.f;
+                            g.ny = side_face ? 0.f : 1.f;
+                            g.nz = 0.f; g.depth = 1.5f;
+                            g.mesh_id = 2; // 1 + Timber
+                            g.demodulate = 1; g.is_glass = 0;
+                        }
+                        acg_svgf::FilterState st;
+                        st.reset(fw, fh);
+                        acg_svgf::Options op{};
+                        op.separable = (sep != 0);
+                        op.step_base = 3;
+                        op.static_safe = st_safe.data();
+                        op.adaptive_levels = al_mode;
+                        op.adaptive_lvl1_mask = (1u << 0) | (1u << 12) | ((al_mode >= 3) ? (1u << 2) : 0u) | ((al_mode >= 4) ? (1u << 6) : 0u);
+                        op.adaptive_lvl0_mask = (1u << 0);
+                        std::vector<float> lin(fn * 3);
+                        for (int f = 0; f < 12; ++f) {
+                            // Small non-zero temporal variance (~0.5% rel var << 0.02) so sigma_l > 0 and 2x tightening is measurable.
+                            const float wob = (f & 1) ? 0.015f : -0.015f;
+                            for (int y = 0; y < fh; ++y) {
+                                for (int x = 0; x < fw; ++x) {
+                                    const size_t i = static_cast<size_t>(y) * fw + x;
+                                    const float base = (x < 9) ? 0.16f : 0.24f;
+                                    const float v = base + wob;
+                                    lin[3 * i + 0] = v; lin[3 * i + 1] = v; lin[3 * i + 2] = v;
+                                }
+                            }
+                            st.process(lin.data(), gt.data(), z0, z0, 2, 2, 3, op);
+                        }
+                        return lin;
+                    };
+                    const auto t_al3 = run_timber_case(3, false);
+                    const auto t_al4 = run_timber_case(4, false);
+                    const size_t tp_l = static_cast<size_t>(7) * fw + 8; // 1px left of step (L0 step=1 crosses edge!)
+                    const size_t tp_r = static_cast<size_t>(7) * fw + 9; // 1px right of step
+                    const float tgap3 = t_al3[3 * tp_r] - t_al3[3 * tp_l];
+                    const float tgap4 = t_al4[3 * tp_r] - t_al4[3 * tp_l];
+                    if (!(tgap4 > tgap3 + 1e-4f)) {
+                        std::fprintf(stderr, "W6-A1e Timber L0 2x edge-stop failed (sep=%d): gap3=%.5f gap4=%.5f\n",
+                                     sep, tgap3, tgap4);
+                        return 1;
+                    }
+                    const auto ts_al3 = run_timber_case(3, true);
+                    const auto ts_al4 = run_timber_case(4, true);
+                    for (size_t k = 0; k < fn * 3; ++k) {
+                        if (ts_al3[k] != ts_al4[k]) {
+                            std::fprintf(stderr, "W6-A1e Timber_Side changed under al=4 (sep=%d)\n", sep);
+                            return 1;
+                        }
+                    }
+                }
+
+                // 2. ACG_RT_AMORTIZE=2 schedule invariants (delayed >=20, paired-frame period-4 parity) + SVGF sentinel hold.
+                {
+                    // Check schedule invariants over 64 frames on 8x8 pixels:
+                    for (int y = 0; y < 8; ++y) {
+                        for (int x = 0; x < 8; ++x) {
+                            int hist_len = 0;
+                            int max_gap = 0, cur_gap = 0;
+                            for (int f = 0; f < 64; ++f) {
+                                const int parity = (f >> 1) & 1;
+                                const bool skip = (hist_len >= 20) && (((x ^ y ^ parity) & 1) == 0);
+                                if (f < 20 && skip) {
+                                    std::fprintf(stderr, "W6-A2 amortize=2 skipped early at f=%d\n", f);
+                                    return 1;
+                                }
+                                if (skip) {
+                                    ++cur_gap;
+                                    if (cur_gap > max_gap) max_gap = cur_gap;
+                                } else {
+                                    cur_gap = 0;
+                                    ++hist_len;
+                                }
+                            }
+                            // After f>=20 (44 frames = 11 4-frame cycles), every pixel must update exactly 22 times => hist_len == 42!
+                            if (hist_len != 42 || max_gap != 2) {
+                                std::fprintf(stderr, "W6-A2 schedule mismatch at (%d,%d): hist_len=%d max_gap=%d\n",
+                                             x, y, hist_len, max_gap);
+                                return 1;
+                            }
+                        }
+                    }
+                    // Verify SVGF Pass 2 NEON sentinel hold (-1.f) under paired-frame parity with mixed skip/update 4-wide vectors.
+                    const int aw = 16, ah = 8;
+                    const size_t an = static_cast<size_t>(aw) * ah;
+                    std::vector<acg_svgf::GBufferPixel> gba(an);
+                    std::vector<std::uint8_t> ssa(an, 1u);
+                    for (size_t i = 0; i < an; ++i) {
+                        auto& g = gba[i];
+                        g.ar = 0.4f; g.ag = 0.5f; g.ab = 0.6f;
+                        g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 1.5f;
+                        g.mesh_id = 0; g.demodulate = 1; g.is_glass = 0;
+                    }
+                    acg_svgf::FilterState sta;
+                    sta.reset(aw, ah);
+                    acg_svgf::Options opa{};
+                    opa.separable = true;
+                    opa.step_base = 3;
+                    opa.static_safe = ssa.data();
+                    opa.adaptive_levels = 4;
+                    std::vector<float> lina(an * 3);
+                    for (int f = 0; f < 24; ++f) {
+                        const int parity = (f >> 1) & 1;
+                        const auto* ph = sta.prev_history();
+                        for (int y = 0; y < ah; ++y) {
+                            for (int x = 0; x < aw; ++x) {
+                                const size_t i = static_cast<size_t>(y) * aw + x;
+                                const bool skip = (ph != nullptr) && (ph[i].history_len >= 20.f) &&
+                                                  (((x ^ y ^ parity) & 1) == 0);
+                                if (skip) {
+                                    lina[3 * i + 0] = -1.f; lina[3 * i + 1] = 0.f; lina[3 * i + 2] = 0.f;
+                                } else {
+                                    lina[3 * i + 0] = 0.20f; lina[3 * i + 1] = 0.25f; lina[3 * i + 2] = 0.30f;
+                                }
+                            }
+                        }
+                        sta.process(lina.data(), gba.data(), z0, z0, 2, 2, 3, opa);
+                    }
+                    const auto* ph_end = sta.prev_history();
+                    for (size_t i = 0; i < an; ++i) {
+                        if (ph_end[i].history_len != 22.f ||
+                            std::fabs(lina[3 * i + 0] - 0.20f) > 1e-4f ||
+                            std::fabs(lina[3 * i + 1] - 0.25f) > 1e-4f ||
+                            std::fabs(lina[3 * i + 2] - 0.30f) > 1e-4f) {
+                            std::fprintf(stderr, "W6-A2 sentinel hold mismatch at i=%zu len=%.1f rgb=(%.4f,%.4f,%.4f)\n",
+                                         i, ph_end[i].history_len, lina[3 * i], lina[3 * i + 1], lina[3 * i + 2]);
+                            return 1;
+                        }
+                    }
+                }
+
+                // 3. kMaxSepRingRows=33 (L4 k5 step_base=2 => 33 rows; L3 k3 step_base=3 => 19 rows) + FP32 albedo32 mixed demodulate.
+                {
+                    const int rw = 19, rh = 17;
+                    const size_t rn = static_cast<size_t>(rw) * rh;
+                    std::vector<acg_svgf::GBufferPixel> gbr(rn);
+                    std::vector<std::uint8_t> ssr(rn, 1u);
+                    for (int y = 0; y < rh; ++y) {
+                        for (int x = 0; x < rw; ++x) {
+                            const size_t i = static_cast<size_t>(y) * rw + x;
+                            const bool dem = ((x + y) & 1) == 0;
+                            auto& g = gbr[i];
+                            g.ar = dem ? 0.5f : 1.f; g.ag = dem ? 0.25f : 1.f; g.ab = dem ? 0.8f : 1.f;
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 1.5f;
+                            g.mesh_id = 0; g.demodulate = static_cast<std::uint8_t>(dem ? 1 : 0); g.is_glass = 0;
+                        }
+                    }
+                    for (int cfg = 0; cfg < 2; ++cfg) {
+                        const int lvls = (cfg == 0) ? 4 : 3;
+                        const int ksz = (cfg == 0) ? 5 : 3;
+                        const int sbase = (cfg == 0) ? 2 : 3;
+                        acg_svgf::FilterState str;
+                        str.reset(rw, rh);
+                        acg_svgf::Options opr{};
+                        opr.use_fp16 = false;
+                        opr.separable = true;
+                        opr.step_base = sbase;
+                        opr.static_safe = ssr.data();
+                        opr.adaptive_levels = 4;
+                        std::vector<float> linr(rn * 3);
+                        for (int f = 0; f < 3; ++f) {
+                            for (size_t i = 0; i < rn; ++i) {
+                                // Constant irradiance (0.20, 0.15, 0.40) across mixed demodulate=0|1 pixels:
+                                // after demod -> L3/L4 separable a-trous (ring_rows=19/33) -> albedo32 remod,
+                                // output must equal (0.20*ar, 0.15*ag, 0.40*ab) to <1e-5!
+                                linr[3 * i + 0] = 0.20f * gbr[i].ar;
+                                linr[3 * i + 1] = 0.15f * gbr[i].ag;
+                                linr[3 * i + 2] = 0.40f * gbr[i].ab;
+                            }
+                            str.process(linr.data(), gbr.data(), z0, z0, 2, lvls, ksz, opr);
+                        }
+                        for (size_t i = 0; i < rn; ++i) {
+                            const float er = 0.20f * gbr[i].ar;
+                            const float eg = 0.15f * gbr[i].ag;
+                            const float eb = 0.40f * gbr[i].ab;
+                            if (!std::isfinite(linr[3 * i + 0]) || !std::isfinite(linr[3 * i + 1]) || !std::isfinite(linr[3 * i + 2]) ||
+                                std::fabs(linr[3 * i + 0] - er) > 1e-5f ||
+                                std::fabs(linr[3 * i + 1] - eg) > 1e-5f ||
+                                std::fabs(linr[3 * i + 2] - eb) > 1e-5f) {
+                                std::fprintf(stderr, "W6-A3 ring33/albedo32 mismatch at cfg=%d i=%zu got=(%.5f,%.5f,%.5f) exp=(%.5f,%.5f,%.5f)\n",
+                                             cfg, i, linr[3 * i + 0], linr[3 * i + 1], linr[3 * i + 2], er, eg, eb);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                std::puts("Wave-6A tests (adaptive_levels=4 Floor/Timber bias gates, amortize=2 paired-frame + sentinel hold, ring33 & albedo32) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
