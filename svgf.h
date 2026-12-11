@@ -352,7 +352,7 @@ struct Options {
     int adaptive_levels = 0; // 0=off, 1=skip lvl>=1 on converged Felt/Cushion, 2=+skip lvl>=0 on converged Felt, 3=+variance-gated lvl>=1 skip on converged static_safe==1 flat-top Timber, 4=+direct-lit flat Floor lvl>=1 skip & tighter L0 edge-stop on converged flat-top Timber, 5=+variance-gated lvl>=1 skip & tighter L0 edge-stop on converged static_safe==2 Felt penumbra
     std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12); // mesh_id mask (0=Felt, 12=CushionCloth; mode 3 adds 2=Timber, mode 4 adds 6=Floor)
     std::uint32_t adaptive_lvl0_mask = (1u << 0);              // mesh_id mask (0=Felt)
-    int ball_reproj = 0;     // 0=legacy stationary-only, 1=+motion-compensated opaque ball reprojection, 2=+slow glass ball reprojection, 3=+anti-bias neighbor-motion cap, glossy reflection clamp, rolling-lag cap & parallax-safe glass
+    int ball_reproj = 0;     // 0=legacy stationary-only, 1=+motion-compensated opaque ball reprojection, 2=+slow glass ball reprojection, 3=+anti-bias neighbor-motion cap, glossy reflection clamp, rolling-lag cap & parallax-safe glass, 4=+medium-fast opaque (<=20px) dead-zone confidence rejection, reduced slow-glass lag & read-only moving-glass 3x3 micro-filter
     const float* direct_rgb = nullptr; // optional Felt depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on mesh_id==0
     int direct_split_mode = 0;         // 0=off, 1=L0-filtered indirect GI on Felt (keeps L1 skip), 2=full L0+L1 indirect GI on Felt
 };
@@ -486,6 +486,74 @@ inline void compute_ball_temporal_caps(
             } else {
                 out_cap[s] = max_cap;
             }
+        }
+    }
+}
+
+// Compute per-ball SPP table[16] from screen-space velocity hypot(ball_dx[b], ball_dy[b])
+// and temporal accumulation caps (zero per-pixel overhead in render_row_fast).
+// mode == 1 (ray-frugal balanced): stationary/slow-reprojected opaque (<=6px) -> sta_spp,
+//   medium (6..13px) -> rt_ball_spp, medium-fast (13..20px) -> 1.5x, very fast (>20px) -> 2x;
+//   glass slots (6, 9): stationary -> rt_glass_spp, slow moving (<=6px) -> 1.5x, fast (>6px) -> 2x.
+// mode == 2 (high-precision reallocation): slow-reprojected opaque (<=10px) -> sta_spp,
+//   medium-fast (10..18px) -> 1.5x, very fast (>18px) -> 2.5x;
+//   glass slots (6, 9): stationary -> rt_glass_spp, slow moving (<=6px) -> 1.5x, fast (>6px) -> 2.5x.
+inline void compute_rt_ball_spp_table(
+    std::uint16_t out_spp[16], const float ball_dx[16], const float ball_dy[16],
+    const int ball_cap[16], bool has_prev, int mode, int base_spp,
+    int rt_ball_spp, int rt_static_ball_spp, int rt_glass_spp,
+    bool ball_temporal, int ball_reproj) {
+    const int b_base = std::max(1, base_spp);
+    const int max_opq = (rt_ball_spp > 0) ? std::min(64, std::max(rt_ball_spp, 32)) : 0;
+    const int max_gl = (rt_glass_spp > 0) ? std::min(256, std::max(rt_glass_spp, 32)) : 0;
+    int sta_s = rt_ball_spp;
+    if (rt_ball_spp > 0 && ball_temporal) {
+        const int raw_sta = (rt_static_ball_spp > 0) ? rt_static_ball_spp : std::max(b_base, rt_ball_spp / 2);
+        const int lo_s = std::min(b_base, rt_ball_spp);
+        sta_s = std::max(lo_s, std::min(raw_sta, rt_ball_spp));
+    }
+    for (int b = 0; b < 16; ++b) {
+        const bool is_g = (b == 6 || b == 9);
+        if (is_g) {
+            if (rt_glass_spp <= 0) {
+                out_spp[b] = 0u;
+                continue;
+            }
+            int s_val = rt_glass_spp;
+            if (mode > 0 && has_prev && ball_dx && ball_dy &&
+                std::isfinite(ball_dx[b]) && std::isfinite(ball_dy[b])) {
+                const float spd = std::hypotf(ball_dx[b], ball_dy[b]);
+                if (spd > 6.f) {
+                    const int mult = (mode >= 2) ? ((rt_glass_spp * 5 + 1) / 2) : (rt_glass_spp * 2);
+                    s_val = std::min(max_gl, mult);
+                } else if (spd > 0.015f) {
+                    s_val = std::min(max_gl, (rt_glass_spp * 3 + 1) / 2);
+                }
+            }
+            out_spp[b] = static_cast<std::uint16_t>(std::max(0, std::min(s_val, 256)));
+        } else {
+            if (rt_ball_spp <= 0) {
+                out_spp[b] = 0u;
+                continue;
+            }
+            int s_val = rt_ball_spp;
+            const int cap = (ball_temporal && ball_cap) ? ball_cap[b] : 1;
+            if (ball_temporal && has_prev && cap >= 8) {
+                s_val = sta_s;
+            } else if (mode > 0 && has_prev && ball_dx && ball_dy &&
+                       std::isfinite(ball_dx[b]) && std::isfinite(ball_dy[b])) {
+                const float spd = std::hypotf(ball_dx[b], ball_dy[b]);
+                if (mode == 1) {
+                    if (spd > 20.f) s_val = std::min(max_opq, rt_ball_spp * 2);
+                    else if (spd > 13.f) s_val = std::min(max_opq, (rt_ball_spp * 3 + 1) / 2);
+                    else if (spd > 0.015f && spd <= 6.f && ball_temporal && ball_reproj >= 1) s_val = sta_s;
+                } else {
+                    if (spd > 18.f) s_val = std::min(max_opq, (rt_ball_spp * 5 + 1) / 2);
+                    else if (spd > 10.f) s_val = std::min(max_opq, (rt_ball_spp * 3 + 1) / 2);
+                    else if (spd > 0.015f && spd <= 10.f && ball_temporal && ball_reproj >= 1) s_val = sta_s;
+                }
+            }
+            out_spp[b] = static_cast<std::uint16_t>(std::max(0, std::min(s_val, 64)));
         }
     }
 }
@@ -866,6 +934,7 @@ public:
         prev_dirty_count_ = 0;
         albedo16_valid_ = false;
         prev_ball_temporal_ = false;
+        ball_glass_micro_filter_ = false;
         prev_adaptive_levels_ = 0;
         prev_adaptive_lvl1_mask_ = 0u;
         prev_adaptive_lvl0_mask_ = 0u;
@@ -1045,8 +1114,10 @@ private:
         const bool ball_temporal = opts.ball_temporal;
         int ball_cap[16];
         for (int b = 0; b < 16; ++b) ball_cap[b] = std::max(1, opts.ball_temporal_cap[b]);
-        const int ball_reproj = (opts.ball_reproj >= 3) ? 3
-            : ((opts.ball_reproj == 2) ? 2 : ((opts.ball_reproj == 1) ? 1 : 0));
+        const int ball_reproj = (opts.ball_reproj >= 4) ? 4
+            : ((opts.ball_reproj == 3) ? 3
+               : ((opts.ball_reproj == 2) ? 2 : ((opts.ball_reproj == 1) ? 1 : 0)));
+        ball_glass_micro_filter_ = (ball_reproj >= 4 && glass_temporal);
         bool any_other_ball_moving[16]{};
         if (ball_reproj >= 3 && ball_dx && ball_dy) {
             int mov_cnt = 0;
@@ -1878,7 +1949,9 @@ private:
                                              bool is_glass_ball_px,
                                              HistoryPixel& out,
                                              std::uint64_t& acc_cnt, std::uint64_t& cl_cnt) -> bool {
-                const float max_spd = is_glass_ball_px ? 6.f : 13.f;
+                const float max_spd = (ball_reproj >= 4)
+                    ? (is_glass_ball_px ? 6.f : 20.f)
+                    : (is_glass_ball_px ? 6.f : 13.f);
                 if (!std::isfinite(dx) || !std::isfinite(dy) || !(spd > 0.015f && spd <= max_spd)) return false;
                 const AtrousGeom& cur_g = geoms_all[i];
                 const float z_tol = std::max(0.025f, 3.0f * gz);
@@ -1972,6 +2045,7 @@ private:
                 const float hi_g = std::max(lo_g, std::min(max_tg, mg + gamma * vg));
                 const float lo_b = std::max(0.f, std::max(min_tb, mb - gamma * vb));
                 const float hi_b = std::max(lo_b, std::min(max_tb, mb + gamma * vb));
+                const float raw_htr = htr, raw_htg = htg, raw_htb = htb;
                 const float htr_cl = std::min(std::max(htr, lo_r), hi_r);
                 const float htg_cl = std::min(std::max(htg, lo_g), hi_g);
                 const float htb_cl = std::min(std::max(htb, lo_b), hi_b);
@@ -1999,8 +2073,36 @@ private:
                         ? std::clamp(int(std::lround(6.f / (1.f + 0.8f * spd))), 2, 6)
                         : std::clamp(int(std::lround(10.f / (1.f + 0.35f * spd))), 2, 12));
                 if (was_clamped) eff_cap = std::min(eff_cap, 2);
-                const float new_n = std::min(hn + 1.f, static_cast<float>(eff_cap));
-                const float alpha = 1.f / new_n;
+                float new_n = std::min(hn + 1.f, static_cast<float>(eff_cap));
+                float alpha = 1.f / new_n;
+                if (ball_reproj >= 4 && (is_glass_ball_px || spd > 13.f)) {
+                    const float c_lum = std::max(0.f, luma(cr, cg, cb));
+                    const float c_ts = 1.f / (1.f + c_lum);
+                    const float ctr = std::max(0.f, cr) * c_ts;
+                    const float ctg = std::max(0.f, cg) * c_ts;
+                    const float ctb = std::max(0.f, cb) * c_ts;
+                    const float dev_c = std::max(std::fabs(raw_htr - ctr),
+                                                 std::max(std::fabs(raw_htg - ctg), std::fabs(raw_htb - ctb)));
+                    const float dev_m = std::max(std::fabs(raw_htr - mr),
+                                                 std::max(std::fabs(raw_htg - mg), std::fabs(raw_htb - mb)));
+                    const float d_comb = 0.5f * (dev_c + dev_m);
+                    if (is_glass_ball_px) {
+                        alpha = std::max(alpha, 0.65f);
+                        if (std::isfinite(d_comb)) {
+                            const float ex = std::max(0.f, d_comb - 0.03f);
+                            const float conf = fast_exp_neg((ex * ex) / (2.f * 0.05f * 0.05f));
+                            alpha = 1.f - (1.f - alpha) * conf;
+                        }
+                    } else {
+                        alpha = std::max(alpha, 0.55f);
+                        if (std::isfinite(d_comb)) {
+                            const float ex = std::max(0.f, d_comb - 0.025f);
+                            const float conf = fast_exp_neg((ex * ex) / (2.f * 0.04f * 0.04f));
+                            alpha = 1.f - (1.f - alpha) * conf;
+                        }
+                    }
+                    new_n = 1.f / std::max(0.05f, alpha);
+                }
                 out.r = (1.f - alpha) * hr + alpha * cr;
                 out.g = (1.f - alpha) * hg + alpha * cg;
                 out.b = (1.f - alpha) * hb + alpha * cb;
@@ -3356,12 +3458,19 @@ private:
                         const size_t i = row_off + static_cast<size_t>(x);
                         const std::uint8_t flg = flags_[i];
                         if ((glass_temporal && (flg & 2u)) || (ball_temporal && mesh_id_[i] >= 100 && !(flg & 2u))) {
-                            const HistoryPixel& nh = hist_out_all[i];
+                            float br, bg, bb;
+                            const std::int16_t cmid = mesh_id_[i];
+                            if (ball_glass_micro_filter_ && (flg & 2u) && (cmid == 106 || cmid == 109)) {
+                                eval_ball_glass_micro_filter(x, y, i, cmid, hist_out_all, br, bg, bb);
+                            } else {
+                                const HistoryPixel& nh = hist_out_all[i];
+                                br = nh.r; bg = nh.g; bb = nh.b;
+                            }
                             const GBufferPixel& g = gbuf[i];
                             if (g.demodulate) {
-                                sink.store1(i, x, row_buf, nh.r * g.ar, nh.g * g.ag, nh.b * g.ab);
+                                sink.store1(i, x, row_buf, br * g.ar, bg * g.ag, bb * g.ab);
                             } else {
-                                sink.store1(i, x, row_buf, nh.r, nh.g, nh.b);
+                                sink.store1(i, x, row_buf, br, bg, bb);
                             }
                             continue;
                         }
@@ -3426,6 +3535,67 @@ private:
     }
 
 private:
+    // Surgical read-only 3x3 same-ball edge-aware bilateral micro-filter for short-history moving
+    // glass balls (mid == 106 || mid == 109, -history_len <= 2.1). Uses Karis-RGB Gaussian edge-stop
+    // weights applied to linear radiance (preventing HDR specular bleed without Jensen darkening),
+    // and reads finalized Pass-2 nhist without mutating it (zero recursive temporal blur, race-free).
+    inline void eval_ball_glass_micro_filter(int x, int y, size_t i, std::int16_t mid,
+                                             const HistoryPixel* nhist,
+                                             float& out_r, float& out_g, float& out_b) const noexcept {
+        const HistoryPixel& nh = nhist[i];
+        out_r = nh.r; out_g = nh.g; out_b = nh.b;
+        if (mid != 106 && mid != 109) return;
+        const float hlen = -nh.history_len;
+        if (!(hlen > 0.f && hlen <= 2.1f)) return;
+        if (!std::isfinite(nh.r) || !std::isfinite(nh.g) || !std::isfinite(nh.b)) return;
+        const int w = w_, h = h_;
+        const std::int16_t* const mids = mesh_id_.data();
+        const std::uint8_t* const flgs = flags_.data();
+        const AtrousGeom* const geoms = geom_.data();
+        const AtrousGeom g = geoms[i];
+        const float clum = std::max(0.f, luma(nh.r, nh.g, nh.b));
+        const float cts = 1.f / (1.f + clum);
+        const float ctr = std::max(0.f, nh.r) * cts;
+        const float ctg = std::max(0.f, nh.g) * cts;
+        const float ctb = std::max(0.f, nh.b) * cts;
+        const float sig_eff = (hlen > 1.5f) ? (0.075f * 0.80f) : 0.075f;
+        const float inv_2s2 = 0.5f / (sig_eff * sig_eff);
+        float sr = nh.r, sg = nh.g, sb = nh.b, wsum = 1.f;
+        const int y0 = y > 0 ? y - 1 : 0;
+        const int y1 = y + 1 < h ? y + 1 : h - 1;
+        const int x0 = x > 0 ? x - 1 : 0;
+        const int x1 = x + 1 < w ? x + 1 : w - 1;
+        for (int ny = y0; ny <= y1; ++ny) {
+            const size_t row = static_cast<size_t>(ny) * w;
+            const int dy = std::abs(ny - y);
+            for (int nx = x0; nx <= x1; ++nx) {
+                const int dx = std::abs(nx - x);
+                if (dx == 0 && dy == 0) continue;
+                const size_t ni = row + static_cast<size_t>(nx);
+                if (mids[ni] != mid || !(flgs[ni] & 2u)) continue;
+                const AtrousGeom ng = geoms[ni];
+                const float ndot = g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz;
+                if (!(ndot >= 0.95f)) continue;
+                const HistoryPixel& nnh = nhist[ni];
+                if (!std::isfinite(nnh.r) || !std::isfinite(nnh.g) || !std::isfinite(nnh.b)) continue;
+                const float nlum = std::max(0.f, luma(nnh.r, nnh.g, nnh.b));
+                const float nts = 1.f / (1.f + nlum);
+                const float ntr = std::max(0.f, nnh.r) * nts;
+                const float ntg = std::max(0.f, nnh.g) * nts;
+                const float ntb = std::max(0.f, nnh.b) * nts;
+                const float dr = ntr - ctr, dg = ntg - ctg, db = ntb - ctb;
+                const float expo = (dr * dr + dg * dg + db * db) * inv_2s2;
+                if (!(expo < 12.f)) continue;
+                const float ws = (dx + dy == 1) ? 0.5f : 0.25f;
+                const float wt = ws * pow128(ndot) * fast_exp_neg(expo);
+                sr += wt * nnh.r; sg += wt * nnh.g; sb += wt * nnh.b;
+                wsum += wt;
+            }
+        }
+        const float inv_w = 1.f / wsum;
+        out_r = sr * inv_w; out_g = sg * inv_w; out_b = sb * inv_w;
+    }
+
     // Pre-filter 3x3 Gaussian variance for a single row `y` into `out_svar` (length >= w).
     // Safely skips pixels never read by any a-trous pass: adaptive `skip_mask`, `is_glass` (bit 1),
     // background (`mid < 0`), and `ball_temporal && mid >= 100`.
@@ -3759,12 +3929,18 @@ private:
                     if constexpr (FuseRemod) {
                         if ((glass_temporal && (flg & 2u)) ||
                             (ball_temporal && mid >= 100 && !(flg & 2u))) {
-                            const HistoryPixel& nh = nhist[i];
+                            float br, bg, bb;
+                            if (ball_glass_micro_filter_ && (flg & 2u) && (mid == 106 || mid == 109)) {
+                                eval_ball_glass_micro_filter(x, y, i, mid, nhist, br, bg, bb);
+                            } else {
+                                const HistoryPixel& nh = nhist[i];
+                                br = nh.r; bg = nh.g; bb = nh.b;
+                            }
                             const GBufferPixel& gb = gbuf[i];
                             if (gb.demodulate) {
-                                sink.store1(i, x, row_buf, nh.r * gb.ar, nh.g * gb.ag, nh.b * gb.ab);
+                                sink.store1(i, x, row_buf, br * gb.ar, bg * gb.ag, bb * gb.ab);
                             } else {
-                                sink.store1(i, x, row_buf, nh.r, nh.g, nh.b);
+                                sink.store1(i, x, row_buf, br, bg, bb);
                             }
                             if constexpr (WriteVar) dst_var[i] = src_var[i];
                             continue;
@@ -4580,12 +4756,18 @@ private:
                     if constexpr (FuseRemod) {
                         if ((glass_temporal && (flg & 2u)) ||
                             (ball_temporal && mid >= 100 && !(flg & 2u))) {
-                            const HistoryPixel& nh = nhist[i];
+                            float br, bg, bb;
+                            if (ball_glass_micro_filter_ && (flg & 2u) && (mid == 106 || mid == 109)) {
+                                eval_ball_glass_micro_filter(x, y, i, mid, nhist, br, bg, bb);
+                            } else {
+                                const HistoryPixel& nh = nhist[i];
+                                br = nh.r; bg = nh.g; bb = nh.b;
+                            }
                             const GBufferPixel& gb = gbuf[i];
                             if (gb.demodulate) {
-                                sink.store1(i, x, row_buf, nh.r * gb.ar, nh.g * gb.ag, nh.b * gb.ab);
+                                sink.store1(i, x, row_buf, br * gb.ar, bg * gb.ag, bb * gb.ab);
                             } else {
-                                sink.store1(i, x, row_buf, nh.r, nh.g, nh.b);
+                                sink.store1(i, x, row_buf, br, bg, bb);
                             }
                             if constexpr (WriteVar) final_dst_var[i] = hv_mid[x];
                             continue;
@@ -4875,6 +5057,7 @@ private:
     bool has_prev_ = false;
     bool albedo16_valid_ = false;
     bool prev_ball_temporal_ = false;
+    bool ball_glass_micro_filter_ = false;
     int prev_adaptive_levels_ = 0;
     std::uint32_t prev_adaptive_lvl1_mask_ = 0u;
     std::uint32_t prev_adaptive_lvl0_mask_ = 0u;

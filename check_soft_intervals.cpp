@@ -15666,6 +15666,313 @@ int main() {
                 }
                 std::puts("Wave-7B Felt penumbra adaptive_levels=5 and direct/indirect split (zero wake lag, glass halo, amortize, NaN/odd-res) passed.");
             }
+            // Wave-7C Fast-Moving Ball & Glass tests:
+            //   (W7C-1) compute_rt_ball_spp_table velocity tiers, mode 1/2, F0 invariance, base_spp/256/NaN edge cases
+            //   (W7C-2) ball_reproj=4 extended opaque <=20px reprojection, >20px bypass, dead-zone confidence rejection & slow-glass lag reduction
+            //   (W7C-3) ball_reproj=4 read-only 3x3 same-ball moving-glass micro-filter (variance drop, zero Jensen darkening, specular/cross-mesh protection, stationary/opaque parity, in_place_hist 0-ULP)
+            {
+                // (W7C-1) compute_rt_ball_spp_table exhaustive contract
+                {
+                    float dx[16]{}, dy[16]{};
+                    int cap[16]{};
+                    for (int b = 0; b < 16; ++b) cap[b] = 1;
+                    // Stationary slots: 3, 4 (cap=16)
+                    cap[3] = 16; cap[4] = 8;
+                    // Slow opaque (<=6px): slot 1 (4.5px)
+                    dx[1] = 4.5f;
+                    // Medium opaque (6..13px): slot 7 (9.0px)
+                    dx[7] = 9.0f;
+                    // Medium-fast opaque (13..20px): slot 12 (16.5px)
+                    dx[12] = 16.5f;
+                    // Very fast opaque (>20px): slot 2 (28.0px), slot 15 (22.5px)
+                    dx[2] = 28.0f; dx[15] = 22.5f;
+                    // Slow glass (slot 6: 0.8px), fast glass (slot 9: 35.0px)
+                    dx[6] = 0.8f; dx[9] = 35.0f;
+                    // Non-finite velocity edge case: slot 0
+                    dx[0] = std::numeric_limits<float>::quiet_NaN();
+                    dy[0] = std::numeric_limits<float>::infinity();
+
+                    std::uint16_t tbl[16]{};
+                    // (a) has_prev=false -> flat rt_ball_spp / rt_glass_spp on every slot
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, false, 1, 2, 8, 4, 8, true, 4);
+                    for (int b = 0; b < 16; ++b) {
+                        if (tbl[b] != 8u) {
+                            std::fprintf(stderr, "W7C-1a has_prev=false expected 8 on slot %d, got %u\n", b, unsigned(tbl[b]));
+                            return 1;
+                        }
+                    }
+                    // (b) Mode 1 balanced tiers with ball_reproj=4
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 1, 2, 8, 4, 8, true, 4);
+                    if (tbl[3] != 4u || tbl[4] != 4u || tbl[1] != 4u || tbl[7] != 8u ||
+                        tbl[12] != 12u || tbl[2] != 16u || tbl[15] != 16u ||
+                        tbl[6] != 12u || tbl[9] != 16u || tbl[0] != 8u) {
+                        std::fprintf(stderr, "W7C-1b mode=1 tiers mismatch: s3=%u s1=%u s7=%u s12=%u s2=%u s6=%u s9=%u s0=%u\n",
+                                     unsigned(tbl[3]), unsigned(tbl[1]), unsigned(tbl[7]), unsigned(tbl[12]),
+                                     unsigned(tbl[2]), unsigned(tbl[6]), unsigned(tbl[9]), unsigned(tbl[0]));
+                        return 1;
+                    }
+                    // (c) Mode 1 with ball_reproj=0 must NOT drop slow moving opaque ball below rt_ball_spp
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 1, 2, 8, 4, 8, true, 0);
+                    if (tbl[1] != 8u || tbl[3] != 4u || tbl[2] != 16u) {
+                        std::fprintf(stderr, "W7C-1c ball_reproj=0 slow opaque guard failed: s1=%u s3=%u s2=%u\n",
+                                     unsigned(tbl[1]), unsigned(tbl[3]), unsigned(tbl[2]));
+                        return 1;
+                    }
+                    // (d) Mode 2 aggressive reallocation tiers
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 2, 2, 8, 4, 8, true, 4);
+                    if (tbl[1] != 4u || tbl[7] != 4u || tbl[12] != 12u || tbl[2] != 20u ||
+                        tbl[6] != 12u || tbl[9] != 20u) {
+                        std::fprintf(stderr, "W7C-1d mode=2 tiers mismatch: s1=%u s7=%u s12=%u s2=%u s6=%u s9=%u\n",
+                                     unsigned(tbl[1]), unsigned(tbl[7]), unsigned(tbl[12]),
+                                     unsigned(tbl[2]), unsigned(tbl[6]), unsigned(tbl[9]));
+                        return 1;
+                    }
+                    // (e) Stationary frame (all dx=dy=0, opaque cap=16): 0 boost on glass, sta_spp on opaque
+                    float zdx[16]{}, zdy[16]{};
+                    int all_sta[16];
+                    for (int b = 0; b < 16; ++b) all_sta[b] = 16;
+                    acg_svgf::compute_rt_ball_spp_table(tbl, zdx, zdy, all_sta, true, 2, 2, 8, 4, 8, true, 4);
+                    if (tbl[6] != 8u || tbl[9] != 8u || tbl[2] != 4u || tbl[15] != 4u) {
+                        std::fprintf(stderr, "W7C-1e stationary invariance failed: s6=%u s9=%u s2=%u\n",
+                                     unsigned(tbl[6]), unsigned(tbl[9]), unsigned(tbl[2]));
+                        return 1;
+                    }
+                    // (f) Edge cases: base_spp > rt_ball_spp (no clamp UB), rt_glass_spp=256 (no uint8 truncation), zero spp
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 1, 16, 8, 4, 256, true, 4);
+                    if (tbl[3] != 8u || tbl[6] != 256u || tbl[9] != 256u) {
+                        std::fprintf(stderr, "W7C-1f high base_spp / 256 glass failed: s3=%u s6=%u s9=%u\n",
+                                     unsigned(tbl[3]), unsigned(tbl[6]), unsigned(tbl[9]));
+                        return 1;
+                    }
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 1, 2, 0, 0, 8, false, 4);
+                    if (tbl[2] != 0u || tbl[9] != 16u || tbl[6] != 12u) {
+                        std::fprintf(stderr, "W7C-1f glass-only adapt failed: s2=%u s6=%u s9=%u\n",
+                                     unsigned(tbl[2]), unsigned(tbl[6]), unsigned(tbl[9]));
+                        return 1;
+                    }
+                }
+                // (W7C-2) ball_reproj=4 extended opaque <=20px, >20px bypass, dead-zone rejection & slow-glass lag reduction
+                {
+                    constexpr int tw = 48, th = 24;
+                    constexpr size_t tn = size_t(tw) * th;
+                    auto make_ball_gb = [&](int cx, int cy, int rad, std::int16_t mid, bool is_g) {
+                        std::vector<acg_svgf::GBufferPixel> gb(tn);
+                        for (int y = 0; y < th; ++y) {
+                            for (int x = 0; x < tw; ++x) {
+                                acg_svgf::GBufferPixel g{};
+                                g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 2.0f;
+                                g.ar = 1.f; g.ag = 1.f; g.ab = 1.f; g.mesh_id = 0;
+                                const int ddx = x - cx, ddy = y - cy;
+                                if (ddx * ddx + ddy * ddy <= rad * rad) {
+                                    g.depth = 1.2f; g.mesh_id = mid; g.is_glass = is_g ? 1u : 0u;
+                                }
+                                gb[size_t(y) * tw + x] = g;
+                            }
+                        }
+                        return gb;
+                    };
+                    // (a) Opaque ball moving 16px: br=3 rejects (|h|==1), br=4 reprojects consistent patch (|h|>1.4)
+                    //     and rejects sudden large reflection jump cleanly toward curr!
+                    for (int reproj : {3, 4}) {
+                        acg_svgf::FilterState st; st.reset(tw, th);
+                        float bdx[16]{}, bdy[16]{};
+                        bdx[12] = 16.0f;
+                        acg_svgf::Options op{};
+                        op.separable = true; op.ball_temporal = true; op.ball_reproj = reproj;
+                        for (int b = 0; b < 16; ++b) op.ball_temporal_cap[b] = 1;
+                        auto gb0 = make_ball_gb(10, 12, 6, 112, false);
+                        std::vector<float> lin0(tn * 3, 0.50f);
+                        (void)st.process(lin0.data(), gb0.data(), bdx, bdy, 2, 2, 3, op);
+                        auto gb1 = make_ball_gb(26, 12, 6, 112, false);
+                        std::vector<float> lin1(tn * 3, 0.52f); // smooth consistent patch (d_comb ~ 0.01 < 0.025)
+                        (void)st.process(lin1.data(), gb1.data(), bdx, bdy, 2, 2, 3, op);
+                        const size_t ci = size_t(12) * tw + 26;
+                        const float hlen = -st.prev_history()[ci].history_len;
+                        if (reproj == 3 && std::fabs(hlen - 1.0f) > 1e-4f) {
+                            std::fprintf(stderr, "W7C-2a br=3 should not reproject 16px opaque: hlen=%.3f\n", hlen);
+                            return 1;
+                        }
+                        if (reproj == 4 && !(hlen > 1.4f && hlen <= 2.05f)) {
+                            std::fprintf(stderr, "W7C-2a br=4 failed to reproject smooth 16px opaque: hlen=%.3f\n", hlen);
+                            return 1;
+                        }
+                    }
+                    // (b) Ultra-fast opaque (25px > 20px) stays un-reprojected under br=4
+                    {
+                        acg_svgf::FilterState st; st.reset(tw, th);
+                        float bdx[16]{}, bdy[16]{};
+                        bdx[2] = 25.0f;
+                        acg_svgf::Options op{};
+                        op.separable = true; op.ball_temporal = true; op.ball_reproj = 4;
+                        for (int b = 0; b < 16; ++b) op.ball_temporal_cap[b] = 1;
+                        auto gb0 = make_ball_gb(8, 12, 5, 102, false);
+                        std::vector<float> lin0(tn * 3, 0.4f);
+                        (void)st.process(lin0.data(), gb0.data(), bdx, bdy, 2, 2, 3, op);
+                        auto gb1 = make_ball_gb(33, 12, 5, 102, false);
+                        std::vector<float> lin1(tn * 3, 0.4f);
+                        (void)st.process(lin1.data(), gb1.data(), bdx, bdy, 2, 2, 3, op);
+                        const float hlen = -st.prev_history()[size_t(12) * tw + 33].history_len;
+                        if (std::fabs(hlen - 1.0f) > 1e-4f) {
+                            std::fprintf(stderr, "W7C-2b br=4 must not reproject >20px opaque: hlen=%.3f\n", hlen);
+                            return 1;
+                        }
+                    }
+                    // (c) Slow glass (1px shift) with refraction jump: br=4 has strictly less lag bias than br=3
+                    {
+                        float out_r[2]{};
+                        for (int idx = 0; idx < 2; ++idx) {
+                            const int reproj = (idx == 0) ? 3 : 4;
+                            acg_svgf::FilterState st; st.reset(tw, th);
+                            float bdx[16]{}, bdy[16]{};
+                            bdx[6] = 1.0f;
+                            acg_svgf::Options op{};
+                            op.separable = true; op.glass_temporal = true; op.ball_reproj = reproj;
+                            op.glass_temporal_cap[0] = 1; op.glass_temporal_cap[1] = 1;
+                            auto gb0 = make_ball_gb(20, 12, 6, 106, true);
+                            std::vector<float> lin0(tn * 3, 0.15f);
+                            (void)st.process(lin0.data(), gb0.data(), bdx, bdy, 2, 2, 3, op);
+                            auto gb1 = make_ball_gb(21, 12, 6, 106, true);
+                            std::vector<float> lin1(tn * 3, 0.65f); // refracted background jump 0.15 -> 0.65
+                            // Realistic refractive spatial contrast in 3x3 so vr > 0 while center pixel is 0.65
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                lin1[(size_t(12 + dy) * tw + 20) * 3] = 0.35f;
+                                lin1[(size_t(12 + dy) * tw + 22) * 3] = 0.95f;
+                            }
+                            (void)st.process(lin1.data(), gb1.data(), bdx, bdy, 2, 2, 3, op);
+                            out_r[idx] = st.prev_history()[size_t(12) * tw + 21].r;
+                        }
+                        if (!(out_r[1] > out_r[0] + 0.03f && std::fabs(out_r[1] - 0.65f) < 0.01f)) {
+                            std::fprintf(stderr, "W7C-2c br=4 slow-glass dead-zone lag rejection failed: br3=%.4f br4=%.4f (target 0.65)\n",
+                                         out_r[0], out_r[1]);
+                            return 1;
+                        }
+                    }
+                }
+                // (W7C-3) ball_reproj=4 read-only 3x3 same-ball moving-glass micro-filter contract
+                {
+                    constexpr int tw = 24, th = 24;
+                    constexpr size_t tn = size_t(tw) * th;
+                    std::vector<acg_svgf::GBufferPixel> gb(tn);
+                    for (int y = 0; y < th; ++y) {
+                        for (int x = 0; x < tw; ++x) {
+                            acg_svgf::GBufferPixel g{};
+                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f; g.depth = 2.0f;
+                            g.ar = 1.f; g.ag = 1.f; g.ab = 1.f; g.mesh_id = 0;
+                            // Moving glass ball mid=109 at [6..14]x[6..14], adjacent opaque ball mid=102 at [15..19]x[6..14]
+                            if (x >= 6 && x <= 14 && y >= 6 && y <= 14) {
+                                g.depth = 1.2f; g.mesh_id = 109; g.is_glass = 1u;
+                            } else if (x >= 15 && x <= 19 && y >= 6 && y <= 14) {
+                                g.depth = 1.2f; g.mesh_id = 102; g.is_glass = 0u;
+                            }
+                            gb[size_t(y) * tw + x] = g;
+                        }
+                    }
+                    // (a) Symmetric noise 1.0 +- 0.08 on glass interior -> variance drops, mean preserved (zero Jensen darkening!),
+                    //     HDR specular outlier (100.0) does NOT bleed, adjacent opaque/felt (50.0) does NOT bleed,
+                    //     and prev_history() remains exact unfiltered input (read-only)!
+                    for (int cfg = 0; cfg < 4; ++cfg) {
+                        const bool sep = (cfg == 0 || cfg == 3);
+                        const bool fp16 = (cfg == 3);
+                        const int lvls = (cfg == 2) ? 0 : 2;
+                        acg_svgf::FilterState st; st.reset(tw, th);
+                        std::vector<float> lin(tn * 3, 50.0f); // bright background/opaque neighbor
+                        for (int y = 6; y <= 14; ++y) {
+                            for (int x = 6; x <= 14; ++x) {
+                                const size_t idx = size_t(y) * tw + x;
+                                const float v = (((x + y) & 1) == 0) ? 1.08f : 0.92f;
+                                lin[3 * idx + 0] = v; lin[3 * idx + 1] = v; lin[3 * idx + 2] = v;
+                            }
+                        }
+                        // Plant an HDR specular highlight inside the glass ball at (12, 10)
+                        const size_t spec_i = size_t(10) * tw + 12;
+                        lin[3 * spec_i + 0] = 100.f; lin[3 * spec_i + 1] = 100.f; lin[3 * spec_i + 2] = 100.f;
+                        // Plant a NaN neighbor at (8, 8) to verify NaN immunity
+                        lin[3 * (size_t(8) * tw + 8) + 0] = std::numeric_limits<float>::quiet_NaN();
+
+                        acg_svgf::Options op{};
+                        op.separable = sep; op.use_fp16 = fp16;
+                        op.glass_temporal = true; op.ball_temporal = true; op.ball_reproj = 4;
+                        op.glass_temporal_cap[0] = 1; op.glass_temporal_cap[1] = 1;
+                        for (int b = 0; b < 16; ++b) op.ball_temporal_cap[b] = 1;
+                        (void)st.process(lin.data(), gb.data(), nullptr, nullptr, 2, lvls, 3, op);
+
+                        // Center interior pixel (9, 10): raw=0.92 -> filtered closer to 1.00, while prev_history stays 0.92!
+                        const size_t c1 = size_t(10) * tw + 9;
+                        const size_t c2 = size_t(10) * tw + 10;
+                        const float mean12 = 0.5f * (lin[3 * c1] + lin[3 * c2]);
+                        const float diff12 = std::fabs(lin[3 * c2] - lin[3 * c1]);
+                        if (!(diff12 < 0.08f && std::fabs(mean12 - 1.0f) < 0.005f)) {
+                            std::fprintf(stderr, "W7C-3a cfg=%d micro-filter variance/mean check failed: c1=%.4f c2=%.4f mean=%.4f\n",
+                                         cfg, lin[3 * c1], lin[3 * c2], mean12);
+                            return 1;
+                        }
+                        if (std::fabs(st.prev_history()[c1].r - 0.92f) > 1e-6f ||
+                            std::fabs(st.prev_history()[c2].r - 1.08f) > 1e-6f) {
+                            std::fprintf(stderr, "W7C-3a cfg=%d micro-filter mutated prev_history! got %.4f / %.4f\n",
+                                         cfg, st.prev_history()[c1].r, st.prev_history()[c2].r);
+                            return 1;
+                        }
+                        // Pixel next to HDR specular (11, 10): must NOT bleed 100.0!
+                        const size_t adj_spec = size_t(10) * tw + 11;
+                        if (!(std::isfinite(lin[3 * adj_spec]) && lin[3 * adj_spec] < 1.25f)) {
+                            std::fprintf(stderr, "W7C-3a cfg=%d specular bleed into glass neighbor: %.4f\n", cfg, lin[3 * adj_spec]);
+                            return 1;
+                        }
+                        // Glass edge pixel (14, 10) adjacent to mid=102 opaque ball (value 50.0): zero cross-mesh bleed!
+                        const size_t adj_opq = size_t(10) * tw + 14;
+                        if (!(std::isfinite(lin[3 * adj_opq]) && lin[3 * adj_opq] < 1.25f)) {
+                            std::fprintf(stderr, "W7C-3a cfg=%d cross-mesh bleed from opaque into glass: %.4f\n", cfg, lin[3 * adj_opq]);
+                            return 1;
+                        }
+                        // Pixel next to NaN (9, 8): must stay finite!
+                        const size_t adj_nan = size_t(8) * tw + 9;
+                        if (!std::isfinite(lin[3 * adj_nan])) {
+                            std::fprintf(stderr, "W7C-3a cfg=%d NaN leaked from neighbor!\n", cfg);
+                            return 1;
+                        }
+                        // Opaque ball pixel (17, 10): untouched (exact 50.0)!
+                        const size_t opq_i = size_t(10) * tw + 17;
+                        if (std::fabs(lin[3 * opq_i] - 50.0f) > 1e-3f) {
+                            std::fprintf(stderr, "W7C-3a cfg=%d opaque ball must be untouched by glass micro-filter: %.4f\n",
+                                         cfg, lin[3 * opq_i]);
+                            return 1;
+                        }
+                    }
+                    // (b) Stationary converged glass (history_len <= -3) is 0-ULP identical between br=3 and br=4,
+                    //     and in_place_hist dirty-rect path is 0-ULP identical to full refresh on br=4!
+                    {
+                        acg_svgf::FilterState s3, s4, s4_dirty;
+                        s3.reset(tw, th); s4.reset(tw, th); s4_dirty.reset(tw, th);
+                        acg_svgf::BallStampRect dirty_rc{5, 20, 5, 15};
+                        std::vector<float> l3(tn * 3), l4(tn * 3), l4d(tn * 3);
+                        for (int f = 0; f < 4; ++f) {
+                            for (size_t i = 0; i < tn; ++i) {
+                                const float v = (((i + size_t(f)) & 1u) == 0u) ? 0.8f : 0.4f;
+                                l3[3 * i] = l3[3 * i + 1] = l3[3 * i + 2] = v;
+                            }
+                            l4 = l3; l4d = l3;
+                            acg_svgf::Options o3{};
+                            o3.separable = true; o3.glass_temporal = true; o3.ball_temporal = true;
+                            o3.ball_reproj = 3; o3.glass_temporal_cap[0] = 8; o3.glass_temporal_cap[1] = 8;
+                            for (int b = 0; b < 16; ++b) o3.ball_temporal_cap[b] = 8;
+                            acg_svgf::Options o4 = o3; o4.ball_reproj = 4;
+                            acg_svgf::Options o4d = o4; o4d.gbuf_dirty_rects = &dirty_rc; o4d.gbuf_dirty_count = 1;
+                            (void)s3.process(l3.data(), gb.data(), nullptr, nullptr, 2, 2, 3, o3);
+                            (void)s4.process(l4.data(), gb.data(), nullptr, nullptr, 2, 2, 3, o4);
+                            (void)s4_dirty.process(l4d.data(), gb.data(), nullptr, nullptr, 2, 2, 3, o4d);
+                        }
+                        if (l3 != l4) {
+                            std::fprintf(stderr, "W7C-3b stationary converged glass br=4 must be 0-ULP identical to br=3!\n");
+                            return 1;
+                        }
+                        if (l4 != l4d) {
+                            std::fprintf(stderr, "W7C-3b in_place_hist dirty-rect path diverged from full refresh on br=4!\n");
+                            return 1;
+                        }
+                    }
+                }
+                std::puts("Wave-7C Fast-Moving Ball & Glass (velocity-adaptive SPP table, ball_reproj=4 dead-zone/extended-range & read-only glass micro-filter) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
