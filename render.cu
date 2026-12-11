@@ -665,7 +665,8 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
                                   std::uint64_t* temporal_hits=nullptr,
                                   std::uint64_t* temporal_misses=nullptr,
                                   std::uint64_t* temporal_stores=nullptr,
-                                  float* linear_out=nullptr) {
+                                  float* linear_out=nullptr,
+                                  float* direct_out=nullptr) {
     // No dependency on launch order, stage, spp budget or time. Matching pixels
     // share the same prefix of random samples in all comparison renders.
     using namespace acg_scene_detail;
@@ -768,6 +769,7 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
     const bool temporal_active=(temporal_pixel_vis && temporal_state && temporal_state->active);
     const TemporalShadowAccess empty_temporal{};
     float r = 0, g = 0, b = 0;
+    float dr = 0, dg = 0, db = 0;
     for (int s = 0; s < spp; ++s) {
         const u32 seed = mix_bits(first + static_cast<u32>(s));
         const unsigned pose = SinglePose ? 0u :
@@ -781,22 +783,33 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
                                   temporal_state, temporal_cell, temporal_hits, temporal_misses, temporal_stores})
             : empty_temporal;
         const bool use_analytic=(FixedAnalytic==0)?false:(sampling.penumbra.mode!=AnalyticMode::Off);
+        Vec vd{};
         const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
             ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
-            sampling.path_control);
+            sampling.path_control,direct_out?&vd:nullptr);
         r += v.x; g += v.y; b += v.z;
+        if (direct_out) { dr += vd.x; dg += vd.y; db += vd.z; }
     }
     const float inv = 1.0f / spp;
     if (linear_out) {
-        float or0 = r * inv, og0 = g * inv, ob0 = b * inv;
-        if (ACG_UNLIKELY(sampling.path_control.indirect_cv != 0)) {
-            if (or0 < 0.f) or0 = 0.f;
-            if (og0 < 0.f) og0 = 0.f;
-            if (ob0 < 0.f) ob0 = 0.f;
+        if (direct_out) {
+            direct_out[0] = dr * inv;
+            direct_out[1] = dg * inv;
+            direct_out[2] = db * inv;
+            linear_out[0] = fmaxf(0.f, (r - dr) * inv);
+            linear_out[1] = fmaxf(0.f, (g - dg) * inv);
+            linear_out[2] = fmaxf(0.f, (b - db) * inv);
+        } else {
+            float or0 = r * inv, og0 = g * inv, ob0 = b * inv;
+            if (ACG_UNLIKELY(sampling.path_control.indirect_cv != 0)) {
+                if (or0 < 0.f) or0 = 0.f;
+                if (og0 < 0.f) og0 = 0.f;
+                if (ob0 < 0.f) ob0 = 0.f;
+            }
+            linear_out[0] = or0;
+            linear_out[1] = og0;
+            linear_out[2] = ob0;
         }
-        linear_out[0] = or0;
-        linear_out[1] = og0;
-        linear_out[2] = ob0;
         return {};
     }
     return {display_byte(r * inv), display_byte(g * inv), display_byte(b * inv)};
@@ -874,7 +887,7 @@ inline bool rt_amortize_should_skip(
     return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
 }
 
-template<int FixedStage,int FixedAnalytic,bool SvGFOut,bool RtAdapt>
+template<int FixedStage,int FixedAnalytic,bool SvGFOut,bool RtAdapt,bool SplitDirect=false>
 static ACG_NOINLINE std::uint64_t render_row_fast(
     int y,int w,int h,float footprint,int stage,int spp,
     const Balls& b0,RowSeed seed,const float* shadows,const Sampling& sampling,
@@ -884,7 +897,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     const std::uint8_t* dis_row=nullptr,int dis_uncover_spp=0,int dis_wake_spp=0,
     int rt_ball_spp=0,const std::uint8_t* ball_halo_row=nullptr,
     int rt_static_ball_spp=0,std::uint16_t rt_static_ball_mask=0u,
-    int rt_amortize_mode=0,int amort_target4=0,std::uint16_t* amort_qmc_row=nullptr) {
+    int rt_amortize_mode=0,int amort_target4=0,std::uint16_t* amort_qmc_row=nullptr,
+    float* dir_row=nullptr) {
     using namespace acg_scene_detail;
     // Match build_svgf_static_gbuffer(): Felt -> 0, Lamp -> 31, other static Surface -> 1 + int(mat).
     constexpr std::int16_t svgf_mesh_felt = 0;
@@ -927,15 +941,32 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
         if constexpr(FixedStage==2) {
             const float half_px=hi(.5f*footprint,0.f);
             const bool ball_free=(ph.primary_ball_mask==0u);
-            auto emit_pixel=[&](int px,float r,float g,float b) {
+            auto emit_pixel=[&](int px,float r,float g,float b,float dr=0.f,float dg=0.f,float db=0.f) {
                 if constexpr(SvGFOut) {
-                    if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
-                        if(r<0.f) r=0.f;
-                        if(g<0.f) g=0.f;
-                        if(b<0.f) b=0.f;
-                    }
                     float* const dst=lin_row + 3*static_cast<size_t>(px);
-                    dst[0]=r; dst[1]=g; dst[2]=b;
+                    if constexpr(SplitDirect) {
+                        if(gb_row && gb_row[px].mesh_id==0) {
+                            float* const ddst=dir_row + 3*static_cast<size_t>(px);
+                            ddst[0]=dr; ddst[1]=dg; ddst[2]=db;
+                            dst[0]=std::max(0.f, r - dr);
+                            dst[1]=std::max(0.f, g - dg);
+                            dst[2]=std::max(0.f, b - db);
+                        } else {
+                            if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                                if(r<0.f) r=0.f;
+                                if(g<0.f) g=0.f;
+                                if(b<0.f) b=0.f;
+                            }
+                            dst[0]=r; dst[1]=g; dst[2]=b;
+                        }
+                    } else {
+                        if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                            if(r<0.f) r=0.f;
+                            if(g<0.f) g=0.f;
+                            if(b<0.f) b=0.f;
+                        }
+                        dst[0]=r; dst[1]=g; dst[2]=b;
+                    }
                 } else {
                     row[px]={display_byte(r), display_byte(g), display_byte(b)};
                 }
@@ -952,19 +983,22 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     for(int k=0;k<4;++k) {
                         const int px=b1_x[k];
                         const float cv=shadows?shadows[px]:-1.f;
+                        Vec vd{};
                         const Vec v=trace_primary_felt_precomputed(
                             brays[k],bdepths[k],fes[k],b0,0.f,b1_rng[k],use_analytic,cv,
-                            footprint,b1_light[k],ph,empty_temporal,path_control);
-                        emit_pixel(px,v.x,v.y,v.z);
+                            footprint,b1_light[k],ph,empty_temporal,path_control,
+                            SplitDirect ? &vd : nullptr);
+                        emit_pixel(px,v.x,v.y,v.z,vd.x,vd.y,vd.z);
                     }
                 } else {
                     for(int k=0;k<4;++k) {
                         const int px=b1_x[k];
                         const float cv=shadows?shadows[px]:-1.f;
+                        Vec vd{};
                         const Vec v=trace_felt_pass<FeltPass::Full,2>(
                             brays[k],b0,2,0.f,b1_rng[k],use_analytic,cv,{},footprint,b1_light[k],ph,
-                            empty_temporal,path_control);
-                        emit_pixel(px,v.x,v.y,v.z);
+                            empty_temporal,path_control,SplitDirect ? &vd : nullptr);
+                        emit_pixel(px,v.x,v.y,v.z,vd.x,vd.y,vd.z);
                     }
                 }
                 n1=0;
@@ -983,31 +1017,35 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     for(int p=0;p<2;++p) {
                         const int px=b2_x[p];
                         const float cv=shadows?shadows[px]:-1.f;
+                        Vec vd0{}, vd1{};
                         const Vec v0=trace_primary_felt_precomputed(
                             brays[2*p],bdepths[2*p],fes[2*p],b0,0.f,b2_rng[2*p],use_analytic,cv,
-                            footprint,b2_light[2*p],ph,empty_temporal,path_control);
+                            footprint,b2_light[2*p],ph,empty_temporal,path_control,
+                            SplitDirect ? &vd0 : nullptr);
                         const Vec v1=trace_primary_felt_precomputed(
                             brays[2*p+1],bdepths[2*p+1],fes[2*p+1],b0,0.f,b2_rng[2*p+1],use_analytic,cv,
-                            footprint,b2_light[2*p+1],ph,empty_temporal,path_control);
+                            footprint,b2_light[2*p+1],ph,empty_temporal,path_control,
+                            SplitDirect ? &vd1 : nullptr);
                         float r=0.f, g=0.f, b=0.f;
                         r+=v0.x; g+=v0.y; b+=v0.z;
                         r+=v1.x; g+=v1.y; b+=v1.z;
-                        emit_pixel(px,r*inv2,g*inv2,b*inv2);
+                        emit_pixel(px,r*inv2,g*inv2,b*inv2,(vd0.x+vd1.x)*inv2,(vd0.y+vd1.y)*inv2,(vd0.z+vd1.z)*inv2);
                     }
                 } else {
                     for(int p=0;p<2;++p) {
                         const int px=b2_x[p];
                         const float cv=shadows?shadows[px]:-1.f;
+                        Vec vd0{}, vd1{};
                         const Vec v0=trace_felt_pass<FeltPass::Full,2>(
                             brays[2*p],b0,2,0.f,b2_rng[2*p],use_analytic,cv,{},footprint,b2_light[2*p],ph,
-                            empty_temporal,path_control);
+                            empty_temporal,path_control,SplitDirect ? &vd0 : nullptr);
                         const Vec v1=trace_felt_pass<FeltPass::Full,2>(
                             brays[2*p+1],b0,2,0.f,b2_rng[2*p+1],use_analytic,cv,{},footprint,b2_light[2*p+1],ph,
-                            empty_temporal,path_control);
+                            empty_temporal,path_control,SplitDirect ? &vd1 : nullptr);
                         float r=0.f, g=0.f, b=0.f;
                         r+=v0.x; g+=v0.y; b+=v0.z;
                         r+=v1.x; g+=v1.y; b+=v1.z;
-                        emit_pixel(px,r*inv2,g*inv2,b*inv2);
+                        emit_pixel(px,r*inv2,g*inv2,b*inv2,(vd0.x+vd1.x)*inv2,(vd0.y+vd1.y)*inv2,(vd0.z+vd1.z)*inv2);
                     }
                 }
                 n2=0;
@@ -1109,6 +1147,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 const u32 light_key=mix_bits(first ^ 0x9e764389u);
                 const float cached=shadows?shadows[x]:-1.f;
                 float r=0.f, g=0.f, b=0.f;
+                float dr=0.f, dg=0.f, db=0.f;
                 int s=0;
                 const int px4[4]={x,x,x,x};
                 for(;s+3<px_spp;s+=4) {
@@ -1124,17 +1163,21 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     }
                     if(build_camera_slate4(px4,y,w,h,footprint,half_px,ball_free,rngs,lights,rays,depths,fes)) {
                         for(int k=0;k<4;++k) {
+                            Vec vd{};
                             const Vec v=trace_primary_felt_precomputed(
                                 rays[k],depths[k],fes[k],b0,0.f,rngs[k],use_analytic,cached,
-                                footprint,lights[k],ph,empty_temporal,px_pc);
+                                footprint,lights[k],ph,empty_temporal,px_pc,SplitDirect ? &vd : nullptr);
                             r+=v.x; g+=v.y; b+=v.z;
+                            if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
                         }
                     } else {
                         for(int k=0;k<4;++k) {
+                            Vec vd{};
                             const Vec v=trace_felt_pass<FeltPass::Full,2>(
                                 rays[k],b0,2,0.f,rngs[k],use_analytic,cached,{},footprint,lights[k],ph,
-                                empty_temporal,px_pc);
+                                empty_temporal,px_pc,SplitDirect ? &vd : nullptr);
                             r+=v.x; g+=v.y; b+=v.z;
+                            if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
                         }
                     }
                 }
@@ -1143,41 +1186,45 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     Rng rng={hash32((sseed?sseed:base_seed) ^ path_key)};
                     const FirstSample light=make_first_sample(random_light,s,light_key,px_sobol,sampling,x,y,0u,false,px_qmc_f,use_qmc_ovr);
                     const Ray ray=camera(x,y,w,h,2,footprint,rng,light);
+                    Vec vd{};
                     const Vec v=trace_felt_pass<FeltPass::Full,2>(
                         ray,b0,2,0.f,rng,use_analytic,cached,{},footprint,light,ph,
-                        empty_temporal,px_pc);
+                        empty_temporal,px_pc,SplitDirect ? &vd : nullptr);
                     r+=v.x; g+=v.y; b+=v.z;
+                    if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
                 }
                 const float inv=RtAdapt?(px_spp==spp?inv_spp:(px_spp==1?1.0f:1.0f/px_spp)):inv_spp;
-                emit_pixel(x,r*inv,g*inv,b*inv);
+                emit_pixel(x,r*inv,g*inv,b*inv,dr*inv,dg*inv,db*inv);
             }
             if(n1) {
                 for(int k=0;k<n1;++k) {
                     const int px=b1_x[k];
                     const float cv=shadows?shadows[px]:-1.f;
                     const Ray r1=camera(px,y,w,h,2,footprint,b1_rng[k],b1_light[k]);
+                    Vec vd{};
                     const Vec v=trace_felt_pass<FeltPass::Full,2>(
                         r1,b0,2,0.f,b1_rng[k],use_analytic,cv,{},footprint,b1_light[k],ph,
-                        empty_temporal,path_control);
-                    emit_pixel(px,v.x,v.y,v.z);
+                        empty_temporal,path_control,SplitDirect ? &vd : nullptr);
+                    emit_pixel(px,v.x,v.y,v.z,vd.x,vd.y,vd.z);
                 }
             }
             if(n2) {
                 const int px=b2_x[0];
                 const float cv=shadows?shadows[px]:-1.f;
                 const Ray r0=camera(px,y,w,h,2,footprint,b2_rng[0],b2_light[0]);
+                Vec vd0{}, vd1{};
                 const Vec v0=trace_felt_pass<FeltPass::Full,2>(
                     r0,b0,2,0.f,b2_rng[0],use_analytic,cv,{},footprint,b2_light[0],ph,
-                    empty_temporal,path_control);
+                    empty_temporal,path_control,SplitDirect ? &vd0 : nullptr);
                 const Ray r1=camera(px,y,w,h,2,footprint,b2_rng[1],b2_light[1]);
                 const Vec v1=trace_felt_pass<FeltPass::Full,2>(
                     r1,b0,2,0.f,b2_rng[1],use_analytic,cv,{},footprint,b2_light[1],ph,
-                    empty_temporal,path_control);
+                    empty_temporal,path_control,SplitDirect ? &vd1 : nullptr);
                 float r=0.f, g=0.f, b=0.f;
                 r+=v0.x; g+=v0.y; b+=v0.z;
                 r+=v1.x; g+=v1.y; b+=v1.z;
                 const float inv2=RtAdapt?(spp==2?inv_spp:0.5f):inv_spp;
-                emit_pixel(px,r*inv2,g*inv2,b*inv2);
+                emit_pixel(px,r*inv2,g*inv2,b*inv2,(vd0.x+vd1.x)*inv2,(vd0.y+vd1.y)*inv2,(vd0.z+vd1.z)*inv2);
             }
         }
 #endif
@@ -1241,28 +1288,49 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             const u32 light_key=mix_bits(first ^ 0x9e764389u);
             const float cached=shadows?shadows[x]:-1.f;
             float r=0, g=0, b=0;
+            float dr=0, dg=0, db=0;
             for(int s=0;s<px_spp;++s) {
                 const u32 sseed=mix_bits(first + static_cast<u32>(s));
                 Rng rng={hash32((sseed?sseed:base_seed) ^ path_key)};
                 const FirstSample light=make_first_sample(random_light,s,light_key,px_sobol,sampling,x,y,0u,false,px_qmc_f,use_qmc_ovr);
                 const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
+                Vec vd{};
                 const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
                     ray,b0,stage,0.f,rng,use_analytic,cached,{},footprint,light,ph,
-                    empty_temporal,px_pc);
+                    empty_temporal,px_pc,SplitDirect ? &vd : nullptr);
                 r+=v.x; g+=v.y; b+=v.z;
+                if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
             }
             const float inv=RtAdapt?(px_spp==spp?inv_spp:(px_spp==1?1.0f:1.0f/px_spp)):inv_spp;
             if constexpr(SvGFOut) {
-                float or0=r*inv, og0=g*inv, ob0=b*inv;
-                if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
-                    if(or0<0.f) or0=0.f;
-                    if(og0<0.f) og0=0.f;
-                    if(ob0<0.f) ob0=0.f;
-                }
                 float* const dst=lin_row + 3*static_cast<size_t>(x);
-                dst[0]=or0;
-                dst[1]=og0;
-                dst[2]=ob0;
+                if constexpr(SplitDirect) {
+                    if(gb_row && gb_row[x].mesh_id==0) {
+                        float* const ddst=dir_row + 3*static_cast<size_t>(x);
+                        ddst[0]=dr*inv; ddst[1]=dg*inv; ddst[2]=db*inv;
+                        dst[0]=std::max(0.f, (r - dr)*inv);
+                        dst[1]=std::max(0.f, (g - dg)*inv);
+                        dst[2]=std::max(0.f, (b - db)*inv);
+                    } else {
+                        float or0=r*inv, og0=g*inv, ob0=b*inv;
+                        if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                            if(or0<0.f) or0=0.f;
+                            if(og0<0.f) og0=0.f;
+                            if(ob0<0.f) ob0=0.f;
+                        }
+                        dst[0]=or0; dst[1]=og0; dst[2]=ob0;
+                    }
+                } else {
+                    float or0=r*inv, og0=g*inv, ob0=b*inv;
+                    if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                        if(or0<0.f) or0=0.f;
+                        if(og0<0.f) og0=0.f;
+                        if(ob0<0.f) ob0=0.f;
+                    }
+                    dst[0]=or0;
+                    dst[1]=og0;
+                    dst[2]=ob0;
+                }
             } else {
                 row[x]={display_byte(r*inv), display_byte(g*inv), display_byte(b*inv)};
             }
@@ -3444,6 +3512,7 @@ int main(int argc, char** argv) try {
     int svgf_ball_temporal=0;
     int svgf_ball_reproj=0;
     int svgf_adaptive_levels=0;
+    int svgf_direct_split=0;
     int svgf_spec_demod=0;
     int rt_adaptive=0;
     int rt_amortize=0;
@@ -3516,9 +3585,17 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF_BALL_REPROJ requires ACG_SVGF=2 and ACG_SVGF_BALL_TEMPORAL=1 or ACG_SVGF_GLASS_TEMPORAL=1");
     }
     if(const char* al=std::getenv("ACG_SVGF_ADAPTIVE_LEVELS")) {
-        svgf_adaptive_levels=integer(al,0,4,"SVGF adaptive a-trous level bypass");
+        svgf_adaptive_levels=integer(al,0,5,"SVGF adaptive a-trous level bypass");
         if(svgf_adaptive_levels && !svgf_mode)
             throw std::runtime_error("ACG_SVGF_ADAPTIVE_LEVELS requires ACG_SVGF=1|2");
+    }
+    if(const char* ds=std::getenv("ACG_SVGF_DIRECT_SPLIT")) {
+        svgf_direct_split=integer(ds,0,2,"SVGF direct/indirect split on Felt");
+#ifdef __CUDACC__
+        if(svgf_direct_split) throw std::runtime_error("ACG_SVGF_DIRECT_SPLIT is currently CPU-only");
+#endif
+        if(svgf_direct_split && !svgf_mode)
+            throw std::runtime_error("ACG_SVGF_DIRECT_SPLIT requires ACG_SVGF=1|2");
     }
     if(const char* sd=std::getenv("ACG_SVGF_SPEC_DEMOD")) {
         svgf_spec_demod=integer(sd,0,2,"SVGF specular-safe static G-buffer demodulation");
@@ -3604,8 +3681,8 @@ int main(int argc, char** argv) try {
 #else
         if(!svgf_mode)
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
-        if(rt_amortize || svgf_ball_reproj > 2 || svgf_static_penumbra > 1 || svgf_adaptive_levels > 3)
-            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_SVGF_BALL_REPROJ=3, ACG_SVGF_STATIC_PENUMBRA=2, ACG_SVGF_ADAPTIVE_LEVELS=4)");
+        if(rt_amortize || svgf_ball_reproj > 2 || svgf_static_penumbra > 1 || svgf_adaptive_levels > 3 || svgf_direct_split)
+            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_SVGF_BALL_REPROJ=3, ACG_SVGF_STATIC_PENUMBRA=2, ACG_SVGF_ADAPTIVE_LEVELS=4|5, ACG_SVGF_DIRECT_SPLIT)");
         if(rt_disocclude && svgf_mode!=2)
             throw std::runtime_error("ACG_RT_DISOCCLUDE on CUDA requires ACG_SVGF=2 and ACG_CUDA_SVGF=1");
         if(svgf_separable_set && svgf_separable==0)
@@ -3779,6 +3856,7 @@ int main(int argc, char** argv) try {
     acg_scene_detail::TemporalShadowState temporal_state{};
     Balls temporal_base_balls{};
     std::vector<float> svgf_linear;
+    std::vector<float> svgf_direct;
     std::vector<acg_svgf::GBufferPixel> svgf_gbuf, svgf_static_gbuf;
     std::vector<std::uint8_t> svgf_static_safe, svgf_static_base_safe;
     std::vector<std::uint8_t> svgf_prev_penumbra_unocc;
@@ -3810,6 +3888,7 @@ int main(int argc, char** argv) try {
         if(!cuda_svgf) svgf_linear.resize(count*3);
 #else
         svgf_linear.resize(count*3);
+        if(svgf_direct_split) svgf_direct.assign(count*3,0.f);
 #endif
         svgf_gbuf.resize(count);
         svgf_static_gbuf.resize(count);
@@ -4782,18 +4861,34 @@ int main(int argc, char** argv) try {
                     const float* const shadows = shadow_cache?shadow_cache + offset:nullptr;
                     const RowSeed seed = row_seed(y,frame_seed);
                     float* const lin_row = svgf_linear.data() + 3 * offset;
-                    rt_adapt_samples += render_row_fast<specialized_stage, specialized_analytic, true, true>(
-                        y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                        nullptr, lin_row, svgf_gbuf.data() + offset, rt_adaptive, rt_glass_spp,
-                        static_safe_base ? (static_safe_base + offset) : nullptr,
-                        prev_hist_base ? (prev_hist_base + offset) : nullptr,
-                        frame_parity,
-                        dis_base ? (dis_base + offset) : nullptr,
-                        dis_budget.uncover_spp, dis_budget.wake_spp,
-                        rt_ball_spp,
-                        ball_halo_base ? (ball_halo_base + offset) : nullptr,
-                        rt_static_ball_spp, rt_static_ball_mask, rt_amortize,
-                        amort_target4, amort_qmc_base ? (amort_qmc_base + offset) : nullptr);
+                    if (svgf_direct_split) {
+                        rt_adapt_samples += render_row_fast<specialized_stage, specialized_analytic, true, true, true>(
+                            y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
+                            nullptr, lin_row, svgf_gbuf.data() + offset, rt_adaptive, rt_glass_spp,
+                            static_safe_base ? (static_safe_base + offset) : nullptr,
+                            prev_hist_base ? (prev_hist_base + offset) : nullptr,
+                            frame_parity,
+                            dis_base ? (dis_base + offset) : nullptr,
+                            dis_budget.uncover_spp, dis_budget.wake_spp,
+                            rt_ball_spp,
+                            ball_halo_base ? (ball_halo_base + offset) : nullptr,
+                            rt_static_ball_spp, rt_static_ball_mask, rt_amortize,
+                            amort_target4, amort_qmc_base ? (amort_qmc_base + offset) : nullptr,
+                            svgf_direct.data() + 3 * offset);
+                    } else {
+                        rt_adapt_samples += render_row_fast<specialized_stage, specialized_analytic, true, true, false>(
+                            y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
+                            nullptr, lin_row, svgf_gbuf.data() + offset, rt_adaptive, rt_glass_spp,
+                            static_safe_base ? (static_safe_base + offset) : nullptr,
+                            prev_hist_base ? (prev_hist_base + offset) : nullptr,
+                            frame_parity,
+                            dis_base ? (dis_base + offset) : nullptr,
+                            dis_budget.uncover_spp, dis_budget.wake_spp,
+                            rt_ball_spp,
+                            ball_halo_base ? (ball_halo_base + offset) : nullptr,
+                            rt_static_ball_spp, rt_static_ball_mask, rt_amortize,
+                            amort_target4, amort_qmc_base ? (amort_qmc_base + offset) : nullptr);
+                    }
 #ifdef _OPENMP
                     if (lpt_order) {
                         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - row_t0).count();
@@ -4830,9 +4925,17 @@ int main(int argc, char** argv) try {
                     const auto& b0 = prepared[0];
                     if (svgf_mode) {
                         float* const lin_row = svgf_linear.data() + 3 * offset;
-                        (void)render_row_fast<specialized_stage, specialized_analytic, true, false>(
-                            y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                            nullptr, lin_row, nullptr, 0, 0);
+                        if (svgf_direct_split) {
+                            (void)render_row_fast<specialized_stage, specialized_analytic, true, false, true>(
+                                y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
+                                nullptr, lin_row, svgf_gbuf.data() + offset, 0, 0,
+                                nullptr, nullptr, 0, nullptr, 0, 0, 0, nullptr, 0, 0u, 0,
+                                0, nullptr, svgf_direct.data() + 3 * offset);
+                        } else {
+                            (void)render_row_fast<specialized_stage, specialized_analytic, true, false, false>(
+                                y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
+                                nullptr, lin_row, nullptr, 0, 0);
+                        }
                     } else {
                         (void)render_row_fast<specialized_stage, specialized_analytic, false, false>(
                             y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
@@ -4850,6 +4953,7 @@ int main(int argc, char** argv) try {
             }
             if (svgf_mode) {
                 float* const lin_row = svgf_linear.data() + 3 * offset;
+                float* const dir_row = svgf_direct_split ? (svgf_direct.data() + 3 * offset) : nullptr;
                 for (int x = 0; x < w; ++x)
                     (void)render_pixel<single,specialized_stage,specialized_analytic>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
                                                                   shadows?shadows[x]:-1.f,sampling,
@@ -4858,7 +4962,9 @@ int main(int argc, char** argv) try {
                                                                   tstate_ptr?&t_hits:nullptr,
                                                                   tstate_ptr?&t_misses:nullptr,
                                                                   tstate_ptr?&t_stores:nullptr,
-                                                                  lin_row + 3 * static_cast<size_t>(x));
+                                                                  lin_row + 3 * static_cast<size_t>(x),
+                                                                  (dir_row && svgf_gbuf[offset + static_cast<size_t>(x)].mesh_id == 0)
+                                                                      ? (dir_row + 3 * static_cast<size_t>(x)) : nullptr);
             } else {
                 for (int x = 0; x < w; ++x)
                     row[x] = render_pixel<single,specialized_stage,specialized_analytic>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
@@ -5102,7 +5208,9 @@ int main(int argc, char** argv) try {
                 svgf_have_gbuf_dirty?svgf_gbuf_dirty_count:0,
                 svgf_ball_temporal!=0, {},
                 svgf_adaptive_levels, kAdaptiveLvl1Mask, kAdaptiveLvl0Mask,
-                svgf_ball_reproj
+                svgf_ball_reproj,
+                svgf_direct_split ? svgf_direct.data() : nullptr,
+                svgf_direct_split
             };
             if(svgf_ball_temporal) {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));
@@ -5152,6 +5260,7 @@ int main(int argc, char** argv) try {
                 if(svgf_static_alpha_min!=0.05f) cerr_line << " static_alpha_min=" << svgf_static_alpha_min;
             }
             if(svgf_adaptive_levels) cerr_line << " adaptive_levels=" << sv_stats.adaptive_levels;
+            if(svgf_direct_split) cerr_line << " direct_split=" << svgf_direct_split;
             if(svgf_spec_demod) cerr_line << " spec_demod=" << svgf_spec_demod;
             if(svgf_glass_temporal) cerr_line << " glass_temp=" << svgf_glass_cap[0] << ',' << svgf_glass_cap[1];
             if(svgf_ball_temporal) {

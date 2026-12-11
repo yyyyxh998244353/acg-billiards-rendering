@@ -15331,6 +15331,341 @@ int main() {
                 }
                 std::puts("Wave-7A Unbiased Static-Room Indirect CV (PathControl 8B, bin bijection, Arvo/Stokes quadrature, precomputed parity, 16384-sample static+moving Z-tests, 10x negative-residual unbiasedness, 0-byte OFF parity) passed.");
             }
+            // Wave-7B Felt Penumbra & Wake Bias Elimination tests:
+            // (1) ACG_SVGF_ADAPTIVE_LEVELS=5 variance-gated L1 skip & 2x L0 edge-stop tightening on static_safe==2u Felt,
+            // (2) scene.h out_direct exactness & energy conservation (trace_felt_pass & trace_primary_felt_precomputed),
+            // (3) ACG_SVGF_DIRECT_SPLIT=1|2 zero-lag wake reset, sharp penumbra + GI denoising, ball cover/uncover,
+            //     stationary glass_halo accumulation, amortized skip, NaN/Inf/neg safety, mid-seq toggle, 1x1/7x5/25x17.
+            {
+                // (1) ACG_SVGF_ADAPTIVE_LEVELS=5 penumbra ramp sharpening & high-variance gate protection (odd 25x21 -> NEON + scalar)
+                for (int use_sep = 0; use_sep <= 1; ++use_sep) {
+                    for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                        constexpr int tw = 25, th = 21;
+                        constexpr size_t tn = tw * th;
+                        std::vector<acg_svgf::GBufferPixel> gb(tn);
+                        std::vector<std::uint8_t> safe(tn, 2u);
+                        for (int y = 0; y < th; ++y) {
+                            for (int x = 0; x < tw; ++x) {
+                                const size_t i = static_cast<size_t>(y) * tw + x;
+                                gb[i] = {0.f, 1.f, 0.f, 1.0f, 0.03f, 0.24f, 0.14f, 0, true, false};
+                                // Mix static_safe 1u and 2u inside 4-wide NEON lanes at x=4..7
+                                if (x < 6) safe[i] = 1u;
+                            }
+                        }
+                        auto penumbra_ref = [](int x) -> float {
+                            if (x <= 10) return 0.36f;
+                            if (x >= 18) return 0.12f;
+                            const float t = static_cast<float>(x - 10) / 8.f;
+                            return 0.36f - 0.24f * (t * t * (3.f - 2.f * t));
+                        };
+                        acg_svgf::FilterState st4, st5;
+                        st4.reset(tw, th);
+                        st5.reset(tw, th);
+                        std::vector<float> l4(tn * 3), l5(tn * 3);
+                        float z16[16]{};
+                        for (int f = 0; f < 16; ++f) {
+                            // Rows y < 12: realistic converged penumbra jitter (ovar/lum^2 << 0.05) -> al=5 skips L1 & tightens L0;
+                            // Rows y >= 12: strong firefly variance (ovar/lum^2 > 0.05 even after 1/len) -> gate preserves exact al=4 parity!
+                            for (int y = 0; y < th; ++y) {
+                                for (int x = 0; x < tw; ++x) {
+                                    const size_t i = static_cast<size_t>(y) * tw + x;
+                                    const float base = penumbra_ref(x);
+                                    const float v = (y < 12)
+                                        ? std::max(0.01f, base + ((f & 1) ? 0.012f : -0.012f))
+                                        : (((f & 3) == 0) ? (base * 5.0f) : (base * 0.10f));
+                                    l4[3 * i + 0] = l5[3 * i + 0] = v * 0.2f;
+                                    l4[3 * i + 1] = l5[3 * i + 1] = v;
+                                    l4[3 * i + 2] = l5[3 * i + 2] = v * 0.6f;
+                                }
+                            }
+                            acg_svgf::Options o4{};
+                            o4.separable = (use_sep != 0);
+                            o4.use_fp16 = (use_fp16 != 0);
+                            o4.step_base = 3;
+                            o4.static_safe = (f > 0) ? safe.data() : nullptr;
+                            o4.adaptive_levels = 4;
+                            acg_svgf::Options o5 = o4;
+                            o5.adaptive_levels = 5;
+                            const auto s4 = st4.process(l4.data(), gb.data(), z16, z16, 2, 2, 3, o4);
+                            const auto s5 = st5.process(l5.data(), gb.data(), z16, z16, 2, 2, 3, o5);
+                            if (s4.adaptive_levels != 4 || s5.adaptive_levels != 5) {
+                                std::fprintf(stderr, "W7-B1 stats.adaptive_levels mismatch: s4=%d s5=%d\n",
+                                             s4.adaptive_levels, s5.adaptive_levels);
+                                return 1;
+                            }
+                        }
+                        double err4 = 0.0, err5 = 0.0, max_hi_diff = 0.0;
+                        for (int x = 10; x <= 18; ++x) {
+                            const size_t il = static_cast<size_t>(5) * tw + x;
+                            const float r = penumbra_ref(x);
+                            err4 += std::fabs(l4[3 * il + 1] - r);
+                            err5 += std::fabs(l5[3 * il + 1] - r);
+                            const size_t ih = static_cast<size_t>(17) * tw + x;
+                            max_hi_diff = std::max(max_hi_diff, static_cast<double>(std::fabs(l5[3 * ih + 1] - l4[3 * ih + 1])));
+                        }
+                        // Also verify scalar tail x=24 on high-variance row y=17 matches al=4 exactly
+                        {
+                            const size_t it = static_cast<size_t>(17) * tw + (tw - 1);
+                            max_hi_diff = std::max(max_hi_diff, static_cast<double>(std::fabs(l5[3 * it + 1] - l4[3 * it + 1])));
+                        }
+                        if (!(err5 < 0.75 * err4)) {
+                            std::fprintf(stderr, "W7-B1 al=5 did not sharpen penumbra ramp sep=%d fp16=%d: err4=%.6f err5=%.6f\n",
+                                         use_sep, use_fp16, err4, err5);
+                            return 1;
+                        }
+                        if (!(max_hi_diff == 0.0)) {
+                            std::fprintf(stderr, "W7-B1 al=5 variance gate leaked on high-var row sep=%d fp16=%d: max_diff=%.8f\n",
+                                         use_sep, use_fp16, max_hi_diff);
+                            return 1;
+                        }
+                        for (size_t k = 0; k < tn * 3; ++k) {
+                            if (!std::isfinite(l5[k]) || l5[k] < 0.f) {
+                                std::fprintf(stderr, "W7-B1 non-finite/neg output at k=%zu: %g\n", k, l5[k]);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+
+                // (2) scene.h out_direct exactness & energy conservation
+                {
+                    Balls balls{};
+                    place_balls(balls, 0.f, nullptr);
+                    const int w = 320, h = 180;
+                    const float fp = camera_pixel_width(w, h);
+                    const PathControl pc{0, 2, 2, 3, 1, 1, 2, 3, 1, 1, 4, 1};
+                    int felt_checked = 0, nonfelt_checked = 0;
+                    for (int y = 20; y < h - 20; y += 17) {
+                        for (int x = 20; x < w - 20; x += 23) {
+                            const Ray ray = camera_guide(camera_plane(x + 0.5f, y + 0.5f, w, h, fp), 2);
+                            Hit hh{};
+                            const bool found = intersect_primary(ray, balls, 2, eps, far_t, hh);
+                            Rng r0{hash32(uint32_t(x * 73856093u ^ y * 19349663u ^ 0x51a7c3d9u))};
+                            Rng r1 = r0;
+                            Vec vd{123.f, 456.f, 789.f};
+                            const Vec v0 = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r0, true, -1.f, {}, fp, {}, {}, {}, pc);
+                            const Vec v1 = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r1, true, -1.f, {}, fp, {}, {}, {}, pc, &vd);
+                            if (v0.x != v1.x || v0.y != v1.y || v0.z != v1.z) {
+                                std::fprintf(stderr, "W7-B2 trace_felt_pass out_direct changed total at (%d,%d)\n", x, y);
+                                return 1;
+                            }
+                            if (found && hh.mat == Felt) {
+                                ++felt_checked;
+                                if (!std::isfinite(vd.x) || !std::isfinite(vd.y) || !std::isfinite(vd.z) ||
+                                    v1.x - vd.x < -1.e-5f || v1.y - vd.y < -1.e-5f || v1.z - vd.z < -1.e-5f) {
+                                    std::fprintf(stderr, "W7-B2 Felt indirect negative/NaN at (%d,%d): tot=(%g,%g,%g) dir=(%g,%g,%g)\n",
+                                                 x, y, v1.x, v1.y, v1.z, vd.x, vd.y, vd.z);
+                                    return 1;
+                                }
+#if !defined(ACG_NO_FAST_HOTPATH) && defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_COUNT_TRAVERSAL)
+                                const float dd = primary_slate_cross_depth_lazy(ray, eps, far_t);
+                                if (dd < far_t && std::fabs(dd - hh.t) < 1.e-4f) {
+                                    const Vec pt = ray.o + ray.d * dd;
+                                    const FeltSlateEval fe = eval_felt_slate(pt, hi(.5f * fp, 0.f) / (-ray.d.y));
+                                    Rng r2{hash32(uint32_t(x * 73856093u ^ y * 19349663u ^ 0x51a7c3d9u))};
+                                    Rng r3 = r2;
+                                    Vec vdp{};
+                                    const Vec vp0 = trace_primary_felt_precomputed(ray, dd, fe, balls, 0.f, r2, true, -1.f, fp, {}, {}, {}, pc);
+                                    const Vec vp1 = trace_primary_felt_precomputed(ray, dd, fe, balls, 0.f, r3, true, -1.f, fp, {}, {}, {}, pc, &vdp);
+                                    if (vp0.x != vp1.x || vp0.y != vp1.y || vp0.z != vp1.z ||
+                                        std::fabs(vdp.x - vd.x) > 1.e-5f || std::fabs(vdp.y - vd.y) > 1.e-5f || std::fabs(vdp.z - vd.z) > 1.e-5f) {
+                                        std::fprintf(stderr, "W7-B2 trace_primary_felt_precomputed out_direct mismatch at (%d,%d)\n", x, y);
+                                        return 1;
+                                    }
+                                }
+#endif
+                            } else {
+                                ++nonfelt_checked;
+                                if (vd.x != 0.f || vd.y != 0.f || vd.z != 0.f) {
+                                    std::fprintf(stderr, "W7-B2 non-Felt pixel returned non-zero out_direct at (%d,%d): (%g,%g,%g)\n",
+                                                 x, y, vd.x, vd.y, vd.z);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                    if (felt_checked == 0 || nonfelt_checked == 0) {
+                        std::fprintf(stderr, "W7-B2 insufficient ray coverage: felt=%d nonfelt=%d\n", felt_checked, nonfelt_checked);
+                        return 1;
+                    }
+                }
+
+                // (3) ACG_SVGF_DIRECT_SPLIT=1|2 comprehensive invariants
+                {
+                    constexpr int tw = 25, th = 17;
+                    constexpr size_t tn = tw * th;
+                    std::vector<acg_svgf::GBufferPixel> gb(tn);
+                    std::vector<std::uint8_t> safe(tn, 1u);
+                    std::vector<std::uint8_t> dis(tn, 0u);
+                    for (int y = 0; y < th; ++y) {
+                        for (int x = 0; x < tw; ++x) {
+                            const size_t i = static_cast<size_t>(y) * tw + x;
+                            if (y < 3) {
+                                // Timber strip (non-Felt): direct_hist_ must stay 0!
+                                gb[i] = {0.f, 1.f, 0.f, 0.9f, 0.4f, 0.25f, 0.15f, 2, true, false};
+                            } else {
+                                gb[i] = {0.f, 1.f, 0.f, 1.0f, 0.03f, 0.24f, 0.14f, 0, true, false};
+                            }
+                            if (x >= 12 && y >= 3) safe[i] = 0u; // exercises Path B + Scalar
+                        }
+                    }
+                    // Mark (x=2, y=10) as stationary glass_halo on Felt (mid==0, is_glass==1)
+                    const size_t gh_i = static_cast<size_t>(10) * tw + 2;
+                    gb[gh_i].is_glass = 1u;
+                    safe[gh_i] = 0u;
+
+                    acg_svgf::FilterState st;
+                    st.reset(tw, th);
+                    float z16[16]{};
+                    std::vector<float> ind(tn * 3), dir(tn * 3);
+                    const size_t wake_i = static_cast<size_t>(8) * tw + 16;
+                    const size_t amort_i = static_cast<size_t>(8) * tw + 4; // static_safe==1u Felt
+                    const size_t ball_i = static_cast<size_t>(12) * tw + 18;
+                    const size_t timber_i = static_cast<size_t>(1) * tw + 10;
+
+                    for (int f = 0; f < 16; ++f) {
+                        std::fill(dis.begin(), dis.end(), 0u);
+                        auto gb_f = gb;
+                        auto safe_f = safe;
+                        // Cover ball_i with moving ball (mid=101) on f==8, uncover on f==9!
+                        if (f == 8) {
+                            gb_f[ball_i] = {0.f, 1.f, 0.f, 0.95f, 1.f, 1.f, 1.f, 101, false, false};
+                            safe_f[ball_i] = 0u;
+                        } else if (f == 9) {
+                            dis[ball_i] = acg_svgf::kDisGeoUncover;
+                            safe_f[ball_i] = 0u;
+                        }
+                        // On f==10, wake_i jumps from direct=0.10 to direct=0.50 with kDisWakeArea|kDisLighten!
+                        if (f == 10) {
+                            dis[wake_i] = static_cast<std::uint8_t>(acg_svgf::kDisWakeArea | acg_svgf::kDisLighten);
+                            safe_f[wake_i] = 0u;
+                        }
+                        for (size_t i = 0; i < tn; ++i) {
+                            if (gb_f[i].mesh_id == 0) {
+                                const float dval = (i == wake_i)
+                                    ? ((f >= 10) ? 0.50f : 0.10f)
+                                    : ((i == gh_i) ? ((f & 1) ? 0.30f : 0.10f) : 0.25f);
+                                const float ival = 0.02f;
+                                dir[3 * i + 0] = dval * 0.2f; dir[3 * i + 1] = dval; dir[3 * i + 2] = dval * 0.6f;
+                                ind[3 * i + 0] = ival * 0.2f; ind[3 * i + 1] = ival; ind[3 * i + 2] = ival * 0.6f;
+                            } else if (gb_f[i].mesh_id == 101) {
+                                // Ball pixel: inject non-zero garbage in dir to prove mid!=0 ignores direct_rgb!
+                                dir[3 * i + 0] = 99.f; dir[3 * i + 1] = 99.f; dir[3 * i + 2] = 99.f;
+                                ind[3 * i + 0] = 0.70f; ind[3 * i + 1] = 0.10f; ind[3 * i + 2] = 0.10f;
+                            } else {
+                                dir[3 * i + 0] = 50.f; dir[3 * i + 1] = 50.f; dir[3 * i + 2] = 50.f;
+                                ind[3 * i + 0] = 0.30f; ind[3 * i + 1] = 0.20f; ind[3 * i + 2] = 0.10f;
+                            }
+                        }
+                        // On f==12, amortize-skip amort_i with sentinel -1.f and garbage NaN in direct_rgb!
+                        if (f == 12) {
+                            ind[3 * amort_i + 0] = -1.f; ind[3 * amort_i + 1] = 0.f; ind[3 * amort_i + 2] = 0.f;
+                            dir[3 * amort_i + 0] = std::numeric_limits<float>::quiet_NaN();
+                            dir[3 * amort_i + 1] = std::numeric_limits<float>::infinity();
+                            dir[3 * amort_i + 2] = -7.f;
+                        }
+                        // On f==13, inject NaN/Inf/neg direct_rgb on a normal pixel to check sanitization!
+                        const size_t nan_i = static_cast<size_t>(6) * tw + 20;
+                        if (f == 13) {
+                            dir[3 * nan_i + 0] = std::numeric_limits<float>::quiet_NaN();
+                            dir[3 * nan_i + 1] = std::numeric_limits<float>::infinity();
+                            dir[3 * nan_i + 2] = -3.f;
+                        }
+                        acg_svgf::Options opts{};
+                        opts.separable = true;
+                        opts.use_fp16 = (f % 2 == 1);
+                        opts.step_base = 3;
+                        opts.static_safe = (f > 0) ? safe_f.data() : nullptr;
+                        opts.disocclude = (f > 0) ? dis.data() : nullptr;
+                        opts.glass_temporal = true;
+                        opts.glass_temporal_cap[0] = 8;
+                        opts.glass_temporal_cap[1] = 8;
+                        opts.ball_temporal = true;
+                        for (int b = 0; b < 16; ++b) opts.ball_temporal_cap[b] = 1;
+                        opts.adaptive_levels = 5;
+                        opts.direct_rgb = dir.data();
+                        opts.direct_split_mode = (f < 14) ? 2 : 1;
+                        acg_svgf::BallStampRect dirty[1] = {{17, 19, 11, 13}};
+                        if (f >= 7 && f <= 10) {
+                            opts.gbuf_dirty_rects = dirty;
+                            opts.gbuf_dirty_count = 1;
+                        }
+                        st.process(ind.data(), gb_f.data(), z16, z16, 2, 2, 3, opts);
+
+                        // Verify non-Felt Timber never picks up direct_rgb garbage
+                        if (std::fabs(ind[3 * timber_i + 1] - 0.20f) > 0.02f) {
+                            std::fprintf(stderr, "W7-B3 Timber leaked direct_rgb on f=%d: got %.4f\n", f, ind[3 * timber_i + 1]);
+                            return 1;
+                        }
+                        // Verify ball cover (f==8) zeroes direct_hist_ (no Felt direct bleed onto ball!)
+                        if (f == 8 && (std::fabs(ind[3 * ball_i + 0] - 0.70f) > 0.01f || std::fabs(ind[3 * ball_i + 1] - 0.10f) > 0.01f)) {
+                            std::fprintf(stderr, "W7-B3 ball pixel leaked Felt direct_hist on f=8: (%g,%g,%g)\n",
+                                         ind[3 * ball_i + 0], ind[3 * ball_i + 1], ind[3 * ball_i + 2]);
+                            return 1;
+                        }
+                        // Verify uncover (f==9) immediately restores exact Felt direct+indirect (0.25+0.02=0.27)
+                        if (f == 9 && std::fabs(ind[3 * ball_i + 1] - 0.27f) > 0.015f) {
+                            std::fprintf(stderr, "W7-B3 ball uncover failed direct reset on f=9: got %.4f\n", ind[3 * ball_i + 1]);
+                            return 1;
+                        }
+                        // Verify ZERO shadow lag on wake_i (f==10) and ZERO residual ghosting (f==11)
+                        if ((f == 10 || f == 11) && std::fabs(ind[3 * wake_i + 1] - 0.52f) > 0.01f) {
+                            std::fprintf(stderr, "W7-B3 wake direct lag on f=%d: expected 0.52 got %.4f\n", f, ind[3 * wake_i + 1]);
+                            return 1;
+                        }
+                        // Verify stationary glass_halo accumulates alternating 0.10/0.30 direct toward ~0.20 (+0.02 ind = 0.22)!
+                        if (f == 11 && !(ind[3 * gh_i + 1] > 0.18f && ind[3 * gh_i + 1] < 0.26f)) {
+                            std::fprintf(stderr, "W7-B3 stationary glass_halo failed direct temporal avg on f=11: got %.4f\n", ind[3 * gh_i + 1]);
+                            return 1;
+                        }
+                        // Verify amortized skip on f==12 preserved 0.27 despite NaN/Inf in direct_rgb!
+                        if (f == 12 && std::fabs(ind[3 * amort_i + 1] - 0.27f) > 0.01f) {
+                            std::fprintf(stderr, "W7-B3 amortized skip corrupted direct_hist on f=12: got %.4f\n", ind[3 * amort_i + 1]);
+                            return 1;
+                        }
+                        for (size_t k = 0; k < tn * 3; ++k) {
+                            if (!std::isfinite(ind[k]) || ind[k] < 0.f) {
+                                std::fprintf(stderr, "W7-B3 non-finite/neg output f=%d k=%zu: %g\n", f, k, ind[k]);
+                                return 1;
+                            }
+                        }
+                    }
+
+                    // Test mid-sequence toggle (direct_split OFF -> ON -> OFF) + levels==0 + non-separable + process_to_rgb8 on 1x1 & 7x5
+                    for (int sz = 0; sz < 2; ++sz) {
+                        const int ew = (sz == 0) ? 1 : 7;
+                        const int eh = (sz == 0) ? 1 : 5;
+                        const size_t en = static_cast<size_t>(ew) * eh;
+                        std::vector<acg_svgf::GBufferPixel> egb(en, {0.f, 1.f, 0.f, 1.0f, 0.03f, 0.24f, 0.14f, 0, true, false});
+                        std::vector<float> elin(en * 3, 0.02f), edir(en * 3, 0.25f);
+                        std::vector<std::uint8_t> ergb(en * 3, 0u);
+                        acg_svgf::FilterState est;
+                        est.reset(ew, eh);
+                        auto tm = [](float v) noexcept -> std::uint8_t {
+                            const float t = (v > 0.f) ? (v / (1.f + v)) : 0.f;
+                            return static_cast<std::uint8_t>(std::clamp(int(std::lround(t * 255.f)), 0, 255));
+                        };
+                        for (int f = 0; f < 4; ++f) {
+                            std::fill(elin.begin(), elin.end(), (f == 1 || f == 2) ? 0.02f : 0.27f);
+                            acg_svgf::Options eo{};
+                            eo.separable = (f % 2 == 0);
+                            eo.use_fp16 = (f >= 2);
+                            eo.adaptive_levels = 5;
+                            eo.direct_rgb = (f == 1 || f == 2) ? edir.data() : nullptr;
+                            eo.direct_split_mode = (f == 1) ? 1 : 2;
+                            const int lvls = (f == 2) ? 0 : 2;
+                            est.process_to_rgb8(elin.data(), ergb.data(), tm, egb.data(), z16, z16, 2, lvls, 3, eo);
+                            for (size_t k = 0; k < en * 3; ++k) {
+                                if (ergb[k] == 0u) {
+                                    std::fprintf(stderr, "W7-B3 %dx%d process_to_rgb8 zero byte on f=%d k=%zu\n", ew, eh, f, k);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::puts("Wave-7B Felt penumbra adaptive_levels=5 and direct/indirect split (zero wake lag, glass halo, amortize, NaN/odd-res) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");

@@ -7177,7 +7177,9 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                   bool analytic=false,float cached=-1,Vec irradiance={},float pixel_width=0,
                                   FirstSample first={},const PenumbraHint& penumbra={},
                                   const TemporalShadowAccess& temporal={},
-                                  const PathControl& control={}) {
+                                  const PathControl& control={},
+                                  Vec* out_direct=nullptr) {
+    if(out_direct) *out_direct={};
     const int stage=FixedStage<0?requested_stage:FixedStage;
     constexpr int ordinary_max_hits=ACG_MAX_HITS;
     static_assert(ordinary_max_hits>=1 && ordinary_max_hits<=14,"Invalid path depth");
@@ -7285,6 +7287,8 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                      analytic,vis,continue_path,first,
                                      penumbra,temporal,&next_area_scale,control);
     }
+    if(out_direct && Pass==FeltPass::Full && hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps)
+        *out_direct=out;
     if(!continue_path) return out;
     const bool primary_ball=(Pass==FeltPass::Full) && (hit.mat==Ball);
     uint32_t cv_flags=0u;
@@ -7532,6 +7536,8 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                          bounce_fs,
                                          depth==0?control.unocc_cushion:0);
             }
+            if(out_direct && depth==0 && Pass==FeltPass::Full && hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps)
+                *out_direct=out;
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
             if(!continue_path) break;
@@ -7701,7 +7707,8 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
     const Balls &balls,float t,Rng &rng,
     bool analytic,float cached,float pixel_width,
     const FirstSample& first,const PenumbraHint& penumbra,
-    const TemporalShadowAccess& temporal,const PathControl& control) {
+    const TemporalShadowAccess& temporal,const PathControl& control,
+    Vec* out_direct=nullptr) {
     const Vec p=ray.o+ray.d*direct_depth, wo=-ray.d;
     const Vec geometric={0,1,0};
     const Material m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
@@ -7784,6 +7791,7 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
         out=lighting_primary_felt_cold(sp,m,view,balls,rng,direct_depth,analytic,vis,continue_path,
                                        first,penumbra,temporal,control,&next_area_scale);
     }
+    if(out_direct) *out_direct=out;
     if(!continue_path) return out;
     uint32_t cv_flags=0u;
     int cv_cid=-1;
