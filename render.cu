@@ -34,6 +34,7 @@ using acg_scene_detail::Balls;
 #include "sequence.h"
 #include "interpolate.h"
 #include "adaptive_sampling.h"
+#include "svgf.h"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -443,7 +444,8 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
                                   const acg_scene_detail::TemporalShadowState* temporal_state=nullptr,
                                   std::uint64_t* temporal_hits=nullptr,
                                   std::uint64_t* temporal_misses=nullptr,
-                                  std::uint64_t* temporal_stores=nullptr) {
+                                  std::uint64_t* temporal_stores=nullptr,
+                                  float* linear_out=nullptr) {
     // No dependency on launch order, stage, spp budget or time. Matching pixels
     // share the same prefix of random samples in all comparison renders.
     using namespace acg_scene_detail;
@@ -552,11 +554,17 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
             temporal_access = {temporal_pixel_vis + static_cast<size_t>(s),
                                temporal_state, temporal_cell, temporal_hits, temporal_misses, temporal_stores};
         }
+        const bool use_analytic=(FixedAnalytic==0)?false:(sampling.penumbra.mode!=AnalyticMode::Off);
         const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
-            ray,balls[pose],stage,0.f,rng,FixedAnalytic==0?false:analytic_shadow,cached,{},footprint,light,penumbra_hint,temporal_access);
+            ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,temporal_access);
         r += v.x; g += v.y; b += v.z;
     }
     const float inv = 1.0f / spp;
+    if (linear_out) {
+        linear_out[0] = r * inv;
+        linear_out[1] = g * inv;
+        linear_out[2] = b * inv;
+    }
     return {display_byte(r * inv), display_byte(g * inv), display_byte(b * inv)};
 }
 
@@ -590,7 +598,7 @@ __global__ void pilot_pixel_stats(float2* out_stats,size_t count,int w,int h,flo
             const FirstSample light={sampling.random_light?~0u:static_cast<u32>(s),light_key,sampling.primary_sobol};
             const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
             const Vec v=trace_felt_pass<FeltPass::Full,2>(
-                ray,device_balls[0],stage,0.f,rng,analytic_shadow,cache?cache[i]:-1.f,{},footprint,light,penumbra_hint);
+                ray,device_balls[0],stage,0.f,rng,sampling.penumbra.mode!=AnalyticMode::Off,cache?cache[i]:-1.f,{},footprint,light,penumbra_hint);
             const float dr=cuda_linear_to_display_unit(v.x);
             const float dg=cuda_linear_to_display_unit(v.y);
             const float db=cuda_linear_to_display_unit(v.z);
@@ -669,7 +677,8 @@ static_assert(threads%32==0 && 32%felt_tile_width==0 &&
 template<bool SharedPose,PixelPass Pass=PixelPass::Full>
 __global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,float footprint,int stage,int spp,const Balls* device_balls,
                               unsigned poses,u32 sample_seed,const float* cache,Sampling sampling,Grid felt={},
-                              std::uint8_t* temporal_vis=nullptr,acg_scene_detail::TemporalShadowState temporal_state={}) {
+                              std::uint8_t* temporal_vis=nullptr,acg_scene_detail::TemporalShadowState temporal_state={},
+                              float* linear_hdr=nullptr) {
     if constexpr (SharedPose) {
         // The shared-tree launches always receive exactly one pose.
         __shared__ BallBVH block_tree;
@@ -696,7 +705,9 @@ __global__ void render_pixels(RGB8* pixels,size_t count,int w,int h,float footpr
             pixels[i]=render_pixel<SharedPose>(x,y,w,h,footprint,stage,spp,device_balls,poses,row_seed(y,sample_seed),
                                               cache?cache[i]:-1.f,sampling,
                                               (temporal_vis && tstride)?(temporal_vis+i*tstride):nullptr,
-                                              temporal_state.active?&temporal_state:nullptr);
+                                              temporal_state.active?&temporal_state:nullptr,
+                                              nullptr,nullptr,nullptr,
+                                              linear_hdr?(linear_hdr+3*i):nullptr);
         }
     } else {
         // Keep the mask decision uniform across each in-bounds warp.
@@ -787,6 +798,62 @@ inline Receiver probe_receiver(acg_scene_detail::Ray ray,const Balls& balls,cons
 
 double elapsed_ms(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+void build_svgf_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float footprint,
+                        const Balls& balls, float time, int stage) {
+    using namespace acg_scene_detail;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t idx = static_cast<size_t>(y) * w + x;
+            acg_svgf::GBufferPixel gp{};
+            const Ray ray = camera_guide(camera_plane(x + 0.5f, y + 0.5f, w, h, footprint), stage);
+            Hit hit;
+            if (!intersect_primary(ray, balls, stage, eps, far_t, hit)) {
+                gbuf[idx] = gp;
+                continue;
+            }
+            const Vec p = ray.o + ray.d * hit.t;
+            const Vec wo = -ray.d;
+            const float ncos = dot(wo, hit.normal);
+            const Vec geom = ncos > 0.f ? hit.normal : -hit.normal;
+            gp.nx = geom.x; gp.ny = geom.y; gp.nz = geom.z;
+            gp.depth = hit.t;
+            if (hit.mat == Ball) {
+                gp.mesh_id = static_cast<std::int16_t>(100 + hit.id);
+                gp.is_glass = (stage == 2 && is_glass_ball(hit.id)) ? 1u : 0u;
+                gp.demodulate = 0u;
+            } else if (hit.mat == Felt) {
+                gp.mesh_id = 0;
+                const float fp = (0.5f * footprint) / hi(0.20f, fabsf(ncos));
+                const Material m = material(hit, p, balls, time, stage, fp, 0.f);
+                gp.ar = hi(m.diffuse.x, 0.02f);
+                gp.ag = hi(m.diffuse.y, 0.02f);
+                gp.ab = hi(m.diffuse.z, 0.02f);
+                gp.demodulate = 1u;
+            } else if (hit.mat == Lamp) {
+                gp.mesh_id = 31;
+                gp.demodulate = 0u;
+            } else {
+                gp.mesh_id = static_cast<std::int16_t>(1 + static_cast<int>(hit.mat));
+                const bool diffuse_surface = (hit.mat == CushionCloth || hit.mat == Timber ||
+                                              hit.mat == Wall || hit.mat == Floor ||
+                                              hit.mat == Ceiling || hit.mat == Leather || hit.mat == Ebony);
+                if (diffuse_surface) {
+                    const float fp = (0.5f * footprint) / hi(0.20f, fabsf(ncos));
+                    const Material m = material(hit, p, balls, time, stage, fp, 0.f);
+                    gp.ar = hi(m.diffuse.x, 0.02f);
+                    gp.ag = hi(m.diffuse.y, 0.02f);
+                    gp.ab = hi(m.diffuse.z, 0.02f);
+                    gp.demodulate = 1u;
+                }
+            }
+            gbuf[idx] = gp;
+        }
+    }
 }
 } // namespace
 
@@ -932,8 +999,8 @@ int main(int argc, char** argv) try {
         if(spp<=adaptive_pilot_spp)
             throw std::runtime_error("ACG_ADAPTIVE_MODE requires spp > ACG_ADAPTIVE_PILOT_SPP");
         if(sampling.local_spp || sampling.background_spp || sampling.glass_spp || sampling.bed_spp ||
-           sampling.rail_spp || filter_preview || std::getenv("ACG_FELT_CACHE"))
-            throw std::runtime_error("ACG_ADAPTIVE_MODE cannot be combined with static region budgets or felt cache");
+           sampling.rail_spp || sampling.rail_sobol || filter_preview || std::getenv("ACG_FELT_CACHE"))
+            throw std::runtime_error("ACG_ADAPTIVE_MODE cannot be combined with static region budgets, rail Sobol, or felt cache");
     }
     const int adaptive_tx=(w+adaptive_tile_px-1)/adaptive_tile_px;
     const int adaptive_ty=(h+adaptive_tile_px-1)/adaptive_tile_px;
@@ -953,10 +1020,25 @@ int main(int argc, char** argv) try {
     if(temporal_window>1) {
         if(stage!=2 || poses!=1 || std::getenv("ACG_FELT_CACHE"))
             throw std::runtime_error("ACG_TEMPORAL_SHADOW_WINDOW requires single-pose stage 2 and no felt cache");
+        if(sampling.local_sobol || sampling.glass_spp || sampling.bed_spp || filter_preview ||
+           (sampling.rail_sobol && sampling.local_spp))
+            throw std::runtime_error("ACG_TEMPORAL_SHADOW_WINDOW cannot be combined with pose-dependent Sobol switching");
     }
     const int temporal_cached_spp=temporal_window>1?std::min(spp,32):0;
     const size_t temporal_pixel_stride=static_cast<size_t>(temporal_cached_spp);
     constexpr int temporal_cell_px=8;
+    int svgf_mode=0;
+    int svgf_levels=4;
+    if(const char* sv=std::getenv("ACG_SVGF"))
+        svgf_mode=integer(sv,0,2,"SVGF denoising mode");
+    if(const char* sl=std::getenv("ACG_SVGF_LEVELS")) {
+        if(!svgf_mode) throw std::runtime_error("ACG_SVGF_LEVELS requires ACG_SVGF=1|2");
+        svgf_levels=integer(sl,0,5,"SVGF a-trous levels");
+    }
+    if(svgf_mode) {
+        if(stage!=2 || poses!=1 || filter_preview || sampling.far_rail_filter || std::getenv("ACG_FELT_CACHE"))
+            throw std::runtime_error("ACG_SVGF requires single-pose stage 2 without preview/rail filters or felt cache");
+    }
     const char* felt_setting=std::getenv("ACG_FELT_CACHE");
     const char* felt_local=std::getenv("ACG_FELT_LOCAL_SPP");
     if(felt_local && !felt_setting) throw std::runtime_error("ACG_FELT_LOCAL_SPP requires ACG_FELT_CACHE");
@@ -1021,6 +1103,16 @@ int main(int argc, char** argv) try {
     std::vector<acg_scene_detail::TemporalCellMask> temporal_cells;
     acg_scene_detail::TemporalShadowState temporal_state{};
     Balls temporal_base_balls{};
+    std::vector<float> svgf_linear;
+    std::vector<acg_svgf::GBufferPixel> svgf_gbuf;
+    acg_svgf::FilterState svgf_state;
+    Balls svgf_prev_balls{};
+    bool svgf_have_prev=false;
+    if(svgf_mode) {
+        svgf_linear.resize(count*3);
+        svgf_gbuf.resize(count);
+        svgf_state.reset(w,h);
+    }
     if(temporal_window>1) {
         temporal_state.cell_px=temporal_cell_px;
         temporal_state.gx=(w+temporal_cell_px-1)/temporal_cell_px;
@@ -1053,6 +1145,9 @@ int main(int argc, char** argv) try {
     std::vector<float2> host_pilot_stats;
     std::uint8_t* device_temporal_vis=nullptr;
     acg_scene_detail::TemporalCellMask* device_temporal_cells=nullptr;
+    float* device_linear_hdr=nullptr;
+    if(svgf_mode)
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_linear_hdr),count*3*sizeof(float)));
     if(temporal_window>1) {
         CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_temporal_vis),
                               count*temporal_pixel_stride*sizeof(std::uint8_t)));
@@ -1232,8 +1327,12 @@ int main(int argc, char** argv) try {
         if(!device_trees) CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device_trees),poses*sizeof(BallBVH)));
         CUDA_CHECK(cudaMemcpy(device_trees,trees,poses*sizeof(BallBVH),cudaMemcpyHostToDevice));
     }
-    for(unsigned i=0;i<poses;++i) prepared[i].tree=use_tree?device_trees+i:nullptr;
-    CUDA_CHECK(cudaMemcpy(device_balls,prepared,poses*sizeof(Balls),cudaMemcpyHostToDevice));
+    Balls device_upload[64];
+    for(unsigned i=0;i<poses;++i) {
+        device_upload[i]=prepared[i];
+        device_upload[i].tree=use_tree?device_trees+i:nullptr;
+    }
+    CUDA_CHECK(cudaMemcpy(device_balls,device_upload,poses*sizeof(Balls),cudaMemcpyHostToDevice));
     if(filter_preview)
         CUDA_CHECK(cudaMemcpy(device_preview_mask,preview_mask.get(),count,cudaMemcpyHostToDevice));
     if(use_penumbra_grid)
@@ -1316,9 +1415,9 @@ int main(int argc, char** argv) try {
             render_pixels<false,PixelPass::Fallback><<<felt_blocks,threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,nullptr,sampling,fine_grid);
         }
     } else if (poses == 1 && use_tree)
-        render_pixels<true><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,device_cache,sampling,{},device_temporal_vis,temporal_state);
+        render_pixels<true><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,device_cache,sampling,{},device_temporal_vis,temporal_state,device_linear_hdr);
     else
-        render_pixels<false><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,device_cache,sampling,{},device_temporal_vis,temporal_state);
+        render_pixels<false><<<blocks, threads>>>(device,count,w,h,footprint,stage,spp,device_balls,poses,frame_seed,device_cache,sampling,{},device_temporal_vis,temporal_state,device_linear_hdr);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(end));
     CUDA_CHECK(cudaEventSynchronize(end));
@@ -1331,7 +1430,10 @@ int main(int argc, char** argv) try {
         std::cerr << "felt_pyramid_ms=" << felt_ms << " pixel_ms=" << render_ms-felt_ms << '\n';
     }
     const auto copy_start = Clock::now();
-    CUDA_CHECK(cudaMemcpy(image.get(), device, bytes, cudaMemcpyDeviceToHost));
+    if(svgf_mode)
+        CUDA_CHECK(cudaMemcpy(svgf_linear.data(), device_linear_hdr, count*3*sizeof(float), cudaMemcpyDeviceToHost));
+    else
+        CUDA_CHECK(cudaMemcpy(image.get(), device, bytes, cudaMemcpyDeviceToHost));
     const double d2h_ms = elapsed_ms(copy_start);
     constexpr const char* backend = "cuda";
 #else
@@ -1436,7 +1538,8 @@ int main(int argc, char** argv) try {
                                                               tstate_ptr,
                                                               tstate_ptr?&t_hits:nullptr,
                                                               tstate_ptr?&t_misses:nullptr,
-                                                              tstate_ptr?&t_stores:nullptr);
+                                                              tstate_ptr?&t_stores:nullptr,
+                                                              svgf_mode?(svgf_linear.data()+3*(offset+static_cast<size_t>(x))):nullptr);
         }
     };
     using DynamicStage=std::integral_constant<int,-1>;
@@ -1495,6 +1598,38 @@ int main(int argc, char** argv) try {
     if(sampling.far_rail_filter)
         smooth_far_rail(image.get(),w,h,footprint,prepared[0],far_rail_filter);
     const double far_filter_ms=elapsed_ms(far_filter_start);
+    if(svgf_mode) {
+        const auto gb_start=Clock::now();
+        build_svgf_gbuffer(svgf_gbuf.data(),w,h,footprint,prepared[0],time,stage);
+        const double gbuffer_ms=elapsed_ms(gb_start);
+        float ball_dx[16]{}, ball_dy[16]{};
+        if(svgf_have_prev) {
+            for(int b=0;b<16;++b) {
+                ball_dx[b]=(prepared[0].c[b].x-svgf_prev_balls.c[b].x)/footprint;
+                ball_dy[b]=((prepared[0].c[b].z-svgf_prev_balls.c[b].z)*acg_scene_detail::camera_cos)/footprint;
+            }
+        }
+        const auto sv_start=Clock::now();
+        const acg_svgf::Stats sv_stats=svgf_state.process(svgf_linear.data(),svgf_gbuf.data(),
+                                                          ball_dx,ball_dy,svgf_mode,svgf_levels);
+        RGB8* const out_px=image.get();
+#if defined(_OPENMP) && !defined(__CUDACC__)
+        #pragma omp parallel for schedule(static)
+#endif
+        for(size_t i=0;i<count;++i) {
+            out_px[i]={display_byte(svgf_linear[3*i+0]),
+                       display_byte(svgf_linear[3*i+1]),
+                       display_byte(svgf_linear[3*i+2])};
+        }
+        const double svgf_ms=elapsed_ms(sv_start);
+        svgf_prev_balls=prepared[0];
+        svgf_have_prev=true;
+        std::cerr << "svgf=" << svgf_mode << " levels=" << sv_stats.a_trous_levels
+                  << " gbuffer_ms=" << std::fixed << std::setprecision(3) << gbuffer_ms
+                  << " svgf_ms=" << svgf_ms
+                  << " accept_rate=" << std::setprecision(4) << sv_stats.accept_rate
+                  << " clamp_rate=" << sv_stats.clamp_rate << '\n';
+    }
     double io_ms=0;
     if(!timing_only) {
         const auto io_start = Clock::now();
@@ -1528,6 +1663,7 @@ int main(int argc, char** argv) try {
     if(device_adaptive_spp) CUDA_CHECK(cudaFree(device_adaptive_spp));
     if(device_temporal_vis) CUDA_CHECK(cudaFree(device_temporal_vis));
     if(device_temporal_cells) CUDA_CHECK(cudaFree(device_temporal_cells));
+    if(device_linear_hdr) CUDA_CHECK(cudaFree(device_linear_hdr));
     if(anchor_spp) {
         CUDA_CHECK(cudaEventDestroy(felt_end));
         CUDA_CHECK(cudaFree(coarse));

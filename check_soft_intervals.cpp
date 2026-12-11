@@ -3,6 +3,8 @@
 // Add -DACG_SOBOL_PREFIX to exercise the lookup across sample blocks.
 #include "felt_pyramid.h"
 #include "adaptive_sampling.h"
+#include "svgf.h"
+#include <array>
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
@@ -1490,6 +1492,16 @@ int main() {
             std::fputs("Neyman variance allocation failed to beat uniform and luminance MSE.\n", stderr);
             return 1;
         }
+        // Non-divisible edge tiles with heterogeneous pixel_count must conserve total sample budget.
+        std::vector<acg_adaptive::TileStats> edge_tiles = {
+            {0.50, 0.0025, 256, 0}, {0.50, 0.0100, 112, 0},
+            {0.20, 0.0400, 160, 0}, {0.10, 0.0004,  70, 0},
+        };
+        const auto s_edge = acg_adaptive::allocate_tile_spp(edge_tiles, acg_adaptive::Mode::Variance, 12, 2);
+        if (std::fabs(s_edge.avg_total_spp - 12.0) > 0.35) {
+            std::fputs("Adaptive sampler failed budget conservation on heterogeneous edge tiles.\n", stderr);
+            return 1;
+        }
     }
     {
         // Unit tests for conservative swept-bounds temporal shadow visibility reuse.
@@ -1547,7 +1559,143 @@ int main() {
             std::fputs("Temporal shadow oracle did not exercise both clear and rejected rays.\n",stderr);
             return 1;
         }
+        // Verify 2-bit packed vis encoding/decoding (invalid=0, occluded=1, visible=2, partial grille=3).
+        uint8_t packed=0;
+        float decoded=-1.f;
+        if(temporal_vis_decode(packed,0,decoded)) {
+            std::fputs("Uncached 2-bit temporal slot must not decode as valid.\n",stderr);
+            return 1;
+        }
+        temporal_vis_store(packed,0,0.f);
+        temporal_vis_store(packed,1,1.f);
+        temporal_vis_store(packed,2,0.35f); // Fractional alpha grille -> code 3 (recompute).
+        if(!temporal_vis_decode(packed,0,decoded) || decoded!=0.f ||
+           !temporal_vis_decode(packed,1,decoded) || decoded!=1.f ||
+           temporal_vis_decode(packed,2,decoded)) {
+            std::fputs("2-bit temporal visibility pack/unpack mismatch.\n",stderr);
+            return 1;
+        }
+        // Verify cell-level swept-hull culling via init_temporal_cells + update_temporal_cells + lookup.
+        constexpr int tw=161, th=91, tcell=8;
+        const float tpitch=camera_pixel_width(tw,th);
+        st.cell_px=tcell;
+        st.gx=(tw+tcell-1)/tcell;
+        st.gy=(th+tcell-1)/tcell;
+        std::vector<TemporalCellMask> tcells(size_t(st.gx)*st.gy);
+        init_temporal_cells(tcells.data(),tw,th,tcell,tpitch);
+        update_temporal_cells(tcells.data(),st.gx,st.gy,st);
+        st.cells=tcells.data();
+        int cell_cleared=0;
+        for(int k=0;k<600;++k) {
+            const int px=int(rng.next()*tw), py=int(rng.next()*th);
+            const Ray r=camera(px,py,tw,th,2,tpitch,rng);
+            Hit hit;
+            if(!intersect_primary(r,b0,2,eps,far_t,hit) || hit.mat!=Felt || hit.normal.y!=1) continue;
+            const Vec p=r.o+r.d*hit.t, org=p+Vec{0,eps,0};
+            const TemporalCellMask* cell=lookup_temporal_cell(st,px,py);
+            const bool is_area=(k%2!=0);
+            const Vec src=is_area?Vec{(2*rng.next()-1)*light_hx,light_y,light_z+(2*rng.next()-1)*light_hz}:point_light_position;
+            if(temporal_shadow_ray_clear_fast(p,org,src,is_area,st,cell)) {
+                ++cell_cleared;
+                if(visibility_to_light(org,src,b0,2)!=visibility_to_light(org,src,b1,2)) {
+                    std::fputs("Cell-culled temporal shadow clear returned false positive!\n",stderr);
+                    return 1;
+                }
+            }
+        }
+        if(cell_cleared<50) {
+            std::fputs("Cell-culled temporal oracle did not clear enough felt rays.\n",stderr);
+            return 1;
+        }
     }
+    {
+        // Unit tests for SVGF temporal accumulation, mesh edge stopping, and shadow ghosting clamp.
+        constexpr int sw=32, sh=32;
+        std::vector<acg_svgf::GBufferPixel> gbuf(sw*sh);
+        for(int y=0;y<sh;++y) for(int x=0;x<sw;++x) {
+            auto& g=gbuf[size_t(y)*sw+x];
+            g.nx=0.f; g.ny=1.f; g.nz=0.f; g.depth=1.2f;
+            g.mesh_id=(x<16)?0:101;
+            g.ar=0.1f; g.ag=0.4f; g.ab=0.2f;
+            g.demodulate=(x<16)?1u:0u;
+        }
+        float zero_d[16]{};
+        acg_svgf::FilterState st_std, st_clamp;
+        st_std.reset(sw,sh);
+        st_clamp.reset(sw,sh);
+        std::vector<float> buf_std(sw*sh*3), buf_clamp(sw*sh*3);
+        // 1. Cross-mesh edge stopping: constant distinct values on left (felt) vs right (ball) must never bleed.
+        for(int y=0;y<sh;++y) for(int x=0;x<sw;++x) {
+            const size_t i=size_t(y)*sw+x;
+            buf_std[3*i+0]=(x<16)?0.2f:2.0f;
+            buf_std[3*i+1]=(x<16)?0.8f:0.1f;
+            buf_std[3*i+2]=(x<16)?0.4f:0.3f;
+        }
+        st_std.process(buf_std.data(),gbuf.data(),zero_d,zero_d,1,4);
+        for(int y=0;y<sh;++y) for(int x=0;x<sw;++x) {
+            const size_t i=size_t(y)*sw+x;
+            const float exp_r=(x<16)?0.2f:2.0f;
+            if(std::fabs(buf_std[3*i+0]-exp_r)>1.e-4f) {
+                std::fputs("SVGF leaked color across mesh_id boundary.\n",stderr);
+                return 1;
+            }
+        }
+        // 2. Moving shadow ghosting test on static felt (frames 0..4 lit=1.0, frame 5 sudden shadow=0.1).
+        st_std.reset(sw,sh);
+        st_clamp.reset(sw,sh);
+        for(int f=0;f<6;++f) {
+            const float val=(f<5)?1.0f:0.1f;
+            for(size_t i=0;i<size_t(sw)*sh;++i) {
+                const float c=(int(i%sw)<16)?val:0.5f;
+                buf_std[3*i+0]=buf_clamp[3*i+0]=c;
+                buf_std[3*i+1]=buf_clamp[3*i+1]=c;
+                buf_std[3*i+2]=buf_clamp[3*i+2]=c;
+            }
+            st_std.process(buf_std.data(),gbuf.data(),zero_d,zero_d,1,2);
+            st_clamp.process(buf_clamp.data(),gbuf.data(),zero_d,zero_d,2,2);
+        }
+        // At center of felt (x=8, y=16), frame 5 target is 0.1. Standard SVGF retains bright ghost (~0.82),
+        // while variance-clamped SVGF must snap cleanly to 0.1.
+        const size_t probe=16*sw+8;
+        if(!(buf_std[3*probe+0]>0.60f && std::fabs(buf_clamp[3*probe+0]-0.1f)<0.05f)) {
+            std::fprintf(stderr,"SVGF ghosting test unexpected: std=%.3f clamp=%.3f\n",
+                         buf_std[3*probe+0],buf_clamp[3*probe+0]);
+            return 1;
+        }
+        // 3. Non-divisible resolution (37x23), non-zero ball motion reprojection, is_glass preservation, levels=0.
+        constexpr int nw=37, nh=23;
+        std::vector<acg_svgf::GBufferPixel> g0(nw*nh), g1(nw*nh);
+        std::vector<float> img0(nw*nh*3,0.2f), img1(nw*nh*3,0.2f);
+        for(int y=0;y<nh;++y) for(int x=0;x<nw;++x) {
+            const size_t i=size_t(y)*nw+x;
+            g0[i]={0,1,0,1.2f,1,1,1,0,0,0};
+            g1[i]={0,1,0,1.2f,1,1,1,0,0,0};
+            // Moving non-glass ball slot 3 moves (+2, +1) pixels from frame 0 to frame 1.
+            if(x>=10 && x<=16 && y>=6 && y<=12) { g0[i].mesh_id=103; img0[3*i+0]=0.8f; }
+            if(x>=12 && x<=18 && y>=7 && y<=13) { g1[i].mesh_id=103; img1[3*i+0]=0.4f; }
+            // Glass pixel at (30, 10) must be preserved unmodified.
+            if(x==30 && y==10) {
+                g0[i].mesh_id=106; g0[i].is_glass=1; img0[3*i+0]=1.75f;
+                g1[i].mesh_id=106; g1[i].is_glass=1; img1[3*i+0]=1.75f;
+            }
+        }
+        float bdx[16]{}, bdy[16]{};
+        bdx[3]=2.f; bdy[3]=1.f;
+        acg_svgf::FilterState st_mv;
+        st_mv.reset(nw,nh);
+        st_mv.process(img0.data(),g0.data(),zero_d,zero_d,1,0);
+        const auto mv_stats=st_mv.process(img1.data(),g1.data(),bdx,bdy,1,2);
+        const size_t ball_center=size_t(10)*nw+15;
+        const size_t glass_px=size_t(10)*nw+30;
+        // Reprojected ball center blends previous 0.8 with current 0.4 -> ~0.6; glass stays exact 1.75.
+        if(!(mv_stats.accept_rate>0.80 && img1[3*ball_center+0]>0.50f && img1[3*ball_center+0]<0.70f &&
+             std::fabs(img1[3*glass_px+0]-1.75f)<1.e-5f)) {
+            std::fprintf(stderr,"SVGF moving-ball/glass test failed: acc=%.3f ball=%.3f glass=%.3f\n",
+                         mv_stats.accept_rate,img1[3*ball_center+0],img1[3*glass_px+0]);
+            return 1;
+        }
+    }
+    std::puts("SVGF edge-stopping and shadow-ghosting clamp passed.");
     std::puts("Swept-bounds temporal shadow reuse oracle passed.");
     std::puts("Independent pilot luminance/variance adaptive allocation passed.");
     std::puts("Penumbra grid oracle and relief-normal analytic CV passed.");
