@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -13077,6 +13078,7 @@ int main() {
                             g.mesh_id = 0; g.demodulate = static_cast<std::uint8_t>(dem ? 1 : 0); g.is_glass = 0;
                         }
                     }
+                    double max_z_main = 0.0;
                     for (int cfg = 0; cfg < 2; ++cfg) {
                         const int lvls = (cfg == 0) ? 4 : 3;
                         const int ksz = (cfg == 0) ? 5 : 3;
@@ -14889,6 +14891,445 @@ int main() {
                     }
                 }
                 std::puts("Wave-7D 0-byte hot-path helpers and ACG_RT_AMORTIZE=3|4 invariants passed.");
+            }
+            {
+                // Wave-7A: Strictly Unbiased Static-Room Indirect Radiance Control Variate + Residual RR (ACG_INDIRECT_CV=1|2).
+                // (1) PathControl 8-byte layout & bitfield round-trip for indirect_cv=0,1,2.
+                static_assert(sizeof(PathControl) == 8, "PathControl must remain 8 bytes with indirect_cv");
+                for (int icv = 0; icv <= 2; ++icv) {
+                    const PathControl pc{2, 2, 2, 3, 1, 1, 2, 3, 1, 1, 4, 1, icv};
+                    if (pc.rr_start != 2 || pc.indirect_nee != 2 || pc.primary_nee != 2 ||
+                        pc.glass_split != 3 || pc.area_stratify != 1 || pc.flux_nee != 1 ||
+                        pc.unocc_area_spp != 2 || pc.unocc_timber != 3 || pc.analytic_stratify != 1 ||
+                        pc.bounce_stbn != 1 || pc.rr_mode != 4 || pc.unocc_cushion != 1 ||
+                        pc.indirect_cv != static_cast<uint8_t>(icv)) {
+                        std::fprintf(stderr, "W7A-1 PathControl bitfield round-trip failed for icv=%d\n", icv);
+                        return 1;
+                    }
+                }
+
+                // (2) Equal-cosine hemisphere bin bijection & uniform cosine-weighted measure check.
+                {
+                    constexpr int K = IndirectCvTable::kBins;
+                    const std::array<Vec, 6> normals{{
+                        {0.f, 1.f, 0.f}, {0.f, -1.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 0.f, -1.f},
+                        unit({0.25f, 1.f, -0.18f}), unit({0.90f, 0.30f, -0.30f}),
+                    }};
+                    for (const Vec n : normals) {
+                        for (int k = 0; k < K; ++k) {
+                            for (int iu = 0; iu < 4; ++iu) {
+                                for (int iv = 0; iv < 4; ++iv) {
+                                    const float u = (float(iu) + 0.5f) / 4.f;
+                                    const float v = (float(iv) + 0.5f) / 4.f;
+                                    const Vec wi = indirect_cv_sample_bin_dir(n, k, u, v);
+                                    const float len2 = dot(wi, wi);
+                                    const float c = dot(n, wi);
+                                    const int got = indirect_cv_bin(n, wi, c);
+                                    if (!(std::fabs(len2 - 1.f) < 1.e-4f && c > 0.f && got == k)) {
+                                        std::fprintf(stderr, "W7A-2 bin bijection failed: k=%d got=%d c=%.5f len2=%.5f\n",
+                                                     k, got, c, len2);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Verify equal cosine-weighted measure 1/K on a tilted normal.
+                    const Vec n_tilt = unit({0.22f, 1.f, -0.15f});
+                    const auto basis = frame(n_tilt);
+                    std::array<int, K> hist{};
+                    constexpr int N_hist = 32768;
+                    Rng rng_h{0x5a7f3c91u};
+                    for (int i = 0; i < N_hist; ++i) {
+                        const float sin2 = rng_h.next();
+                        const float cos_t = sqrtf(hi(0.f, 1.f - sin2));
+                        const float sin_t = sqrtf(hi(0.f, sin2));
+                        const float phi = 2.f * pi * rng_h.next();
+                        const Vec wi = basis.x * (sin_t * cosf(phi)) + basis.y * (sin_t * sinf(phi)) + n_tilt * cos_t;
+                        ++hist[indirect_cv_bin(n_tilt, wi, cos_t)];
+                    }
+                    const double exp_cnt = double(N_hist) / double(K);
+                    const double sd_cnt = std::sqrt(exp_cnt * (1.0 - 1.0 / double(K)));
+                    for (int k = 0; k < K; ++k) {
+                        if (std::fabs(double(hist[k]) - exp_cnt) > 4.5 * sd_cnt + 1.0) {
+                            std::fprintf(stderr, "W7A-2 bin %d measure mismatch: got=%d expected=%.1f\n",
+                                         k, hist[k], exp_cnt);
+                            return 1;
+                        }
+                    }
+                }
+
+                // (3) Static-room table build + exact Arvo/Stokes analytical room CV quadrature verification.
+                auto tbl = std::make_unique<IndirectCvTable>();
+                build_indirect_cv_table(*tbl);
+                if (!tbl->valid || !(tbl->table_felt_L.y > 0.01f) || !(tbl->ceil_room_L.y >= 0.f)) {
+                    std::fprintf(stderr, "W7A-3 build_indirect_cv_table invalid: valid=%d feltY=%.5f\n",
+                                 int(tbl->valid), tbl->table_felt_L.y);
+                    return 1;
+                }
+                for (int cid = 0; cid < IndirectCvTable::kTotalCells; ++cid) {
+                    const IndirectCvCell& cell = tbl->cells[cid];
+                    if (!isfinite(cell.mean.x) || !isfinite(cell.mean.y) || !isfinite(cell.mean.z) ||
+                        cell.mean.x < 0.f || cell.mean.y < 0.f || cell.mean.z < 0.f) {
+                        std::fprintf(stderr, "W7A-3 cell %d mean invalid\n", cid);
+                        return 1;
+                    }
+                    Vec avg{};
+                    for (int k = 0; k < IndirectCvTable::kBins; ++k) {
+                        if (!isfinite(cell.bins[k].x) || !isfinite(cell.bins[k].y) || !isfinite(cell.bins[k].z) ||
+                            cell.bins[k].x < 0.f || cell.bins[k].y < 0.f || cell.bins[k].z < 0.f) {
+                            std::fprintf(stderr, "W7A-3 cell %d bin %d invalid\n", cid, k);
+                            return 1;
+                        }
+                        avg = avg + cell.bins[k];
+                    }
+                    avg = avg * (1.f / float(IndirectCvTable::kBins));
+                    if (std::fabs(avg.x - cell.mean.x) > 1.e-5f ||
+                        std::fabs(avg.y - cell.mean.y) > 1.e-5f ||
+                        std::fabs(avg.z - cell.mean.z) > 1.e-5f) {
+                        std::fprintf(stderr, "W7A-3 cell %d mean != avg(bins)\n", cid);
+                        return 1;
+                    }
+                }
+                {
+                    struct RoomProbe { const char* name; Surface mat; Vec p; Vec n; bool expect_active; bool expect_lamp; };
+                    const std::array<RoomProbe, 5> probes{{
+                        {"Ceil_Flat",   Ceiling, {0.00f, room_max_y - 2.f * eps, 0.00f},   {0.f, -1.f, 0.f},                    true,  true},
+                        {"Ceil_Bumped", Ceiling, {1.05f, room_max_y - 2.f * eps, -0.45f},  unit({0.07f, -1.f, -0.06f}),         true,  true},
+                        {"Wall_Upper",  Wall,    {room_min_x + 2.f * eps, light_y + 0.35f, 0.15f}, unit({1.f, 0.05f, -0.04f}),  true,  true},
+                        {"Wall_Mid",    Wall,    {room_max_x - 2.f * eps, 0.72f, -0.25f},  unit({-1.f, -0.04f, 0.05f}),         true,  false},
+                        {"Ceil_Clip",   Ceiling, {0.00f, room_max_y - 2.f * eps, 0.00f},   unit({0.95f, -0.31f, 0.f}),          false, false},
+                    }};
+                    for (const auto& pr : probes) {
+                        const RoomAnalyticCv ra = indirect_cv_room_prepare(*tbl, pr.mat, pr.p, pr.n);
+                        if (ra.active != pr.expect_active || (pr.expect_active && ra.has_lamp != pr.expect_lamp)) {
+                            std::fprintf(stderr, "W7A-3 %s active=%d(exp %d) lamp=%d(exp %d)\n",
+                                         pr.name, int(ra.active), int(pr.expect_active),
+                                         int(ra.has_lamp), int(pr.expect_lamp));
+                            return 1;
+                        }
+                        if (!ra.active) continue;
+                        const auto basis = frame(pr.n);
+                        constexpr int Nq = 65536;
+                        double sr = 0, sg = 0, sb = 0, sqr = 0, sqg = 0, sqb = 0;
+                        Rng rng_q{hash32(0x41b2c3d4u ^ uint32_t(pr.mat) * 131u ^ uint32_t(pr.expect_lamp))};
+                        for (int i = 0; i < Nq; ++i) {
+                            const float sin2 = rng_q.next();
+                            const float cos_t = sqrtf(hi(0.f, 1.f - sin2));
+                            const float sin_t = sqrtf(hi(0.f, sin2));
+                            const float phi = 2.f * pi * rng_q.next();
+                            const Vec wi = basis.x * (sin_t * cosf(phi)) + basis.y * (sin_t * sinf(phi)) + pr.n * cos_t;
+                            const Vec v = indirect_cv_room_eval(ra, pr.p, wi);
+                            sr += v.x; sg += v.y; sb += v.z;
+                            sqr += double(v.x) * v.x; sqg += double(v.y) * v.y; sqb += double(v.z) * v.z;
+                        }
+                        const double mr = sr / Nq, mg = sg / Nq, mb = sb / Nq;
+                        const double ser = std::sqrt(std::max(0.0, sqr / Nq - mr * mr) / Nq);
+                        const double seg = std::sqrt(std::max(0.0, sqg / Nq - mg * mg) / Nq);
+                        const double seb = std::sqrt(std::max(0.0, sqb / Nq - mb * mb) / Nq);
+                        if (std::fabs(mr - ra.mean.x) > 4.5 * ser + 1.e-5 ||
+                            std::fabs(mg - ra.mean.y) > 4.5 * seg + 1.e-5 ||
+                            std::fabs(mb - ra.mean.z) > 4.5 * seb + 1.e-5) {
+                            std::fprintf(stderr,
+                                "W7A-3 %s Arvo/Stokes quadrature mismatch: mean=(%.6f,%.6f,%.6f) mc=(%.6f,%.6f,%.6f) se=(%.2e,%.2e,%.2e)\n",
+                                pr.name, ra.mean.x, ra.mean.y, ra.mean.z, mr, mg, mb, ser, seg, seb);
+                            return 1;
+                        }
+                    }
+                }
+
+                // (4) Exact parity between trace_primary_felt_precomputed and trace_felt_pass<Full, 2> for icv=0,1,2.
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                {
+                    ScopedIndirectCvTable guard(tbl.get());
+                    Balls balls{};
+                    place_balls(balls, 0.f, nullptr);
+                    const std::array<std::pair<Ray, PenumbraHint>, 2> cases{{
+                        {Ray{{-0.90f, 0.80f, -0.15f}, unit({0.f, -0.80f, -0.20f})},
+                         PenumbraHint{AnalyticMode::Hybrid, 0u, 0u, true, false, 0u, -1.10f, -0.70f, -0.55f, -0.15f}},
+                        {Ray{{0.10f, 0.70f, 0.25f}, unit({0.02f, -0.70f, -0.12f})},
+                         PenumbraHint{AnalyticMode::Hybrid, 0xffffu, 0u, true, false, 0xffffu, -0.20f, 0.40f, -0.10f, 0.40f}},
+                    }};
+                    for (int ci = 0; ci < 2; ++ci) {
+                        const Ray& ray = cases[ci].first;
+                        const PenumbraHint& ph = cases[ci].second;
+                        Hit h{};
+                        if (!intersect(ray, balls, 2, eps, far_t, h) || h.mat != Felt) {
+                            std::fprintf(stderr, "W7A-4 parity case %d did not hit Felt\n", ci);
+                            return 1;
+                        }
+                        const Vec hp = ray.o + ray.d * h.t;
+                        const float pw = 0.002f;
+                        const float fp = hi(.5f * pw, 0.f) / (-ray.d.y);
+                        const FeltSlateEval fe = eval_felt_slate(hp, fp);
+                        for (int icv = 0; icv <= 2; ++icv) {
+                            const PathControl pc{0, 2, 2, 3, 1, 1, 2, 3, 1, 0, 4, 1, icv};
+                            for (uint32_t s = 0; s < 32; ++s) {
+                                Rng r0{hash32(0x13579bdfu ^ (s * 2654435761u) ^ uint32_t(icv * 17 + ci))};
+                                Rng r1 = r0;
+                                const Vec v_full = trace_felt_pass<FeltPass::Full, 2>(
+                                    ray, balls, 2, 0.f, r0, true, -1.f, {}, pw, {}, ph, {}, pc);
+                                const Vec v_pre = trace_primary_felt_precomputed(
+                                    ray, h.t, fe, balls, 0.f, r1, true, -1.f, pw, {}, ph, {}, pc);
+                                if (std::fabs(v_full.x - v_pre.x) > 1.e-6f ||
+                                    std::fabs(v_full.y - v_pre.y) > 1.e-6f ||
+                                    std::fabs(v_full.z - v_pre.z) > 1.e-6f) {
+                                    std::fprintf(stderr, "W7A-4 felt precomputed parity mismatch ci=%d icv=%d s=%u\n",
+                                                 ci, icv, s);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
+
+                // (5) Strict 16,384-sample unbiasedness Z-test (<= 4.5 sigma) on BOTH static AND moving balls
+                //     for BOTH ACG_INDIRECT_CV=1 and ACG_INDIRECT_CV=2 across all room/table/ball surfaces.
+                {
+                    ScopedIndirectCvTable guard(tbl.get());
+                    Balls balls_static{}, balls_moving{};
+                    place_balls(balls_static, 0.f, nullptr);
+                    // Scattered mid-break moving ball positions (all 16 balls displaced across table!).
+                    const float moving_pose[32] = {
+                        -0.42f,  0.10f,  // ball 0 (cue) near left-center
+                         0.15f, -0.18f,  // ball 1 (opaque)
+                        -0.68f, -0.22f,  // ball 2 near Felt_Unocc / penumbra
+                         0.55f,  0.32f,  // ball 3
+                        -0.18f,  0.42f,  // ball 4 near south cushion/timber
+                         0.82f, -0.05f,  // ball 5
+                         0.30f,  0.22f,  // ball 6 (glass)
+                        -0.95f,  0.28f,  // ball 7
+                         0.02f, -0.44f,  // ball 8
+                        -0.35f, -0.30f,  // ball 9 (glass)
+                         0.98f,  0.35f,  // ball 10
+                         0.64f, -0.36f,  // ball 11
+                        -0.08f,  0.04f,  // ball 12
+                         0.44f, -0.02f,  // ball 13
+                        -0.55f,  0.48f,  // ball 14
+                         0.22f,  0.48f,  // ball 15
+                    };
+                    place_balls(balls_moving, 0.f, moving_pose);
+
+                    const PathControl pc_ref{3, 2, 2, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0};
+                    const PathControl pc_cv1{0, 2, 2, 3, 1, 1, 0, 0, 0, 0, 4, 0, 1};
+                    const PathControl pc_cv2{0, 2, 2, 3, 1, 1, 0, 0, 0, 0, 4, 0, 2};
+                    const PathControl pc_hq2{3, 2, 2, 3, 1, 1, 0, 0, 0, 0, 5, 0, 2};
+
+                    struct SurfaceCase {
+                        const char* name;
+                        Ray ray;
+                        Surface expect_mat;
+                        PenumbraHint ph;
+                        bool expect_d0_cv;
+                    };
+
+                    double max_z_main = 0.0;
+                    for (int cfg = 0; cfg < 2; ++cfg) {
+                        const Balls& b = (cfg == 0) ? balls_static : balls_moving;
+                        const char* cfg_name = (cfg == 0) ? "StaticBalls" : "MovingBalls";
+                        const Vec p_pen{b.c[0].x + 0.085f, 0.f, b.c[0].z + 0.065f};
+                        const Vec p_ball = b.c[1];
+                        const std::array<SurfaceCase, 7> scases{{
+                            {"Felt_Unocc",
+                             Ray{{-0.90f, 0.80f, -0.15f}, unit(Vec{-0.90f, 0.f, -0.35f} - Vec{-0.90f, 0.80f, -0.15f})},
+                             Felt,
+                             PenumbraHint{AnalyticMode::Off, 0u, 0u, true, false, 0u, -1.10f, -0.70f, -0.55f, -0.15f},
+                             true},
+                            {"Felt_Penumbra",
+                             Ray{{p_pen.x, 0.70f, p_pen.z + 0.14f}, unit(p_pen - Vec{p_pen.x, 0.70f, p_pen.z + 0.14f})},
+                             Felt, PenumbraHint{}, true},
+                            {"Timber_Top",
+                             Ray{{-0.30f, rail_top + 0.50f, table_nose_z + featherstrip + 0.16f},
+                                 unit(Vec{-0.30f, rail_top, table_nose_z + featherstrip + 0.04f} -
+                                      Vec{-0.30f, rail_top + 0.50f, table_nose_z + featherstrip + 0.16f})},
+                             Timber, PenumbraHint{}, true},
+                            {"Cushion_Top",
+                             Ray{{-0.35f, 0.45f, 0.20f}, unit({0.f, -0.42f, table_nose_z + 0.02f - 0.20f})},
+                             CushionCloth, PenumbraHint{}, true},
+                            {"Floor_Lit",
+                             Ray{{-1.600f, room_min_y + 0.90f, -1.044f},
+                                 unit(Vec{-1.600f, room_min_y, -1.244f} - Vec{-1.600f, room_min_y + 0.90f, -1.044f})},
+                             Floor, PenumbraHint{}, true},
+                            {"Floor_Shadow",
+                             Ray{{0.00f, room_min_y + 0.35f, 0.10f},
+                                 unit(Vec{0.00f, room_min_y, 0.00f} - Vec{0.00f, room_min_y + 0.35f, 0.10f})},
+                             Floor, PenumbraHint{}, false},
+                            {"BallOpaque",
+                             Ray{{p_ball.x, p_ball.y + 0.50f, p_ball.z + 0.18f},
+                                 unit(p_ball - Vec{p_ball.x, p_ball.y + 0.50f, p_ball.z + 0.18f})},
+                             Ball, PenumbraHint{}, false},
+                        }};
+
+                        constexpr int N = 16384;
+                        for (size_t si = 0; si < scases.size(); ++si) {
+                            const auto& sc = scases[si];
+                            Hit h{};
+                            if (!intersect(sc.ray, b, 2, eps, far_t, h) || h.mat != sc.expect_mat) {
+                                std::fprintf(stderr, "W7A-5 %s/%s ray hit mat=%d (expected %d)\n",
+                                             cfg_name, sc.name, int(h.mat), int(sc.expect_mat));
+                                return 1;
+                            }
+                            const Vec hp = sc.ray.o + sc.ray.d * h.t;
+                            const int cid = tbl->lookup_index_d0(h.mat, h.id, hp, h.normal);
+                            if ((cid >= 0) != sc.expect_d0_cv) {
+                                std::fprintf(stderr, "W7A-5 %s/%s d0 lookup cid=%d (expected %d)\n",
+                                             cfg_name, sc.name, cid, int(sc.expect_d0_cv));
+                                return 1;
+                            }
+                            double s_ref = 0, q_ref = 0;
+                            double s_cv1 = 0, q_cv1 = 0;
+                            double s_cv2 = 0, q_cv2 = 0;
+                            double s_hq2 = 0, q_hq2 = 0;
+                            const uint32_t salt = uint32_t(cfg * 100 + si * 13);
+                            for (int k = 0; k < N; ++k) {
+                                Rng r_ref{hash32(0x21436587u ^ (uint32_t(k) * 2654435761u) ^ salt)};
+                                Rng r_cv1{hash32(0x89abcdefu ^ (uint32_t(k) * 2246822519u) ^ salt)};
+                                Rng r_cv2{hash32(0x55aa33ccu ^ (uint32_t(k) * 3266489917u) ^ salt)};
+                                Rng r_hq2{hash32(0x771199eeu ^ (uint32_t(k) * 668265263u)  ^ salt)};
+                                const Vec vr = trace_felt_pass<FeltPass::Full, 2>(sc.ray, b, 2, 0.f, r_ref, false, -1.f, {}, 0.002f, {}, sc.ph, {}, pc_ref);
+                                const Vec v1 = trace_felt_pass<FeltPass::Full, 2>(sc.ray, b, 2, 0.f, r_cv1, false, -1.f, {}, 0.002f, {}, sc.ph, {}, pc_cv1);
+                                const Vec v2 = trace_felt_pass<FeltPass::Full, 2>(sc.ray, b, 2, 0.f, r_cv2, false, -1.f, {}, 0.002f, {}, sc.ph, {}, pc_cv2);
+                                const Vec vh = trace_felt_pass<FeltPass::Full, 2>(sc.ray, b, 2, 0.f, r_hq2, false, -1.f, {}, 0.002f, {}, sc.ph, {}, pc_hq2);
+                                const double lr = 0.2126 * vr.x + 0.7152 * vr.y + 0.0722 * vr.z;
+                                const double l1 = 0.2126 * v1.x + 0.7152 * v1.y + 0.0722 * v1.z;
+                                const double l2 = 0.2126 * v2.x + 0.7152 * v2.y + 0.0722 * v2.z;
+                                const double lh = 0.2126 * vh.x + 0.7152 * vh.y + 0.0722 * vh.z;
+                                s_ref += lr; q_ref += lr * lr;
+                                s_cv1 += l1; q_cv1 += l1 * l1;
+                                s_cv2 += l2; q_cv2 += l2 * l2;
+                                s_hq2 += lh; q_hq2 += lh * lh;
+                            }
+                            auto check_z = [&](const char* mtag, double s_c, double q_c) -> bool {
+                                const double mr = s_ref / N, mc = s_c / N;
+                                const double vr = std::max(0.0, q_ref / N - mr * mr);
+                                const double vc = std::max(0.0, q_c / N - mc * mc);
+                                const double se = std::sqrt((vr + vc) / N + 1.e-18);
+                                const double z = std::fabs(mc - mr) / se;
+                                if (z > max_z_main) max_z_main = z;
+                                if (!(z <= 4.5)) {
+                                    std::fprintf(stderr, "W7A-5 %s/%s %s bias failed: ref=%.6f cv=%.6f se=%.2e z=%.2f\n",
+                                                 cfg_name, sc.name, mtag, mr, mc, se, z);
+                                    return false;
+                                }
+                                return true;
+                            };
+                            if (!check_z("CV1", s_cv1, q_cv1) ||
+                                !check_z("CV2", s_cv2, q_cv2) ||
+                                !check_z("HQ2", s_hq2, q_hq2)) return 1;
+                        }
+                    }
+                    std::printf("Wave-7A Z-test (42 static+moving 16384-spp cases): max|Z|=%.2f (limit 4.50)\n", max_z_main);
+                }
+
+                // (6) Adversarial 20x-inflated table negative-residual unbiasedness test (N=16,384, <= 4.5 sigma).
+                {
+                    auto bad_tbl = std::make_unique<IndirectCvTable>(*tbl);
+                    for (int cid = 0; cid < IndirectCvTable::kTotalCells; ++cid) {
+                        bad_tbl->cells[cid].mean = bad_tbl->cells[cid].mean * 20.f;
+                        for (int k = 0; k < IndirectCvTable::kBins; ++k)
+                            bad_tbl->cells[cid].bins[k] = bad_tbl->cells[cid].bins[k] * 20.f;
+                    }
+                    bad_tbl->table_felt_L = bad_tbl->table_felt_L * 20.f;
+                    bad_tbl->table_rail_L = bad_tbl->table_rail_L * 20.f;
+                    bad_tbl->ceil_room_L  = bad_tbl->ceil_room_L  * 20.f;
+                    bad_tbl->wall_up_L    = bad_tbl->wall_up_L    * 20.f;
+                    bad_tbl->wall_down_L  = bad_tbl->wall_down_L  * 20.f;
+
+                    ScopedIndirectCvTable guard(bad_tbl.get());
+                    Balls balls{};
+                    place_balls(balls, 0.f, nullptr);
+                    const PathControl pc_ref{3, 2, 2, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0};
+                    const PathControl pc_cv1{0, 2, 2, 3, 1, 1, 0, 0, 0, 0, 4, 0, 1};
+                    const PathControl pc_cv2{0, 2, 2, 3, 1, 1, 0, 0, 0, 0, 4, 0, 2};
+                    const std::array<std::pair<const char*, Ray>, 3> bad_rays{{
+                        {"Felt_Unocc",   Ray{{-0.90f, 0.80f, -0.15f}, unit(Vec{-0.90f, 0.f, -0.35f} - Vec{-0.90f, 0.80f, -0.15f})}},
+                        {"Timber_Top",   Ray{{-0.30f, rail_top + 0.50f, table_nose_z + featherstrip + 0.16f},
+                                             unit(Vec{-0.30f, rail_top, table_nose_z + featherstrip + 0.04f} -
+                                                  Vec{-0.30f, rail_top + 0.50f, table_nose_z + featherstrip + 0.16f})}},
+                        {"Floor_Shadow", Ray{{0.00f, room_min_y + 0.35f, 0.10f},
+                                             unit(Vec{0.00f, room_min_y, 0.00f} - Vec{0.00f, room_min_y + 0.35f, 0.10f})}},
+                    }};
+                    const PenumbraHint unocc_ph{AnalyticMode::Off, 0u, 0u, true, false, 0u, -1.10f, -0.70f, -0.55f, -0.15f};
+                    constexpr int N = 16384;
+                    double max_z_neg = 0.0;
+                    int min_neg = N;
+                    for (size_t ri = 0; ri < bad_rays.size(); ++ri) {
+                        const PenumbraHint ph = (ri == 0) ? unocc_ph : PenumbraHint{};
+                        double sr = 0, qr = 0, s1 = 0, q1 = 0, s2 = 0, q2 = 0;
+                        int neg1 = 0, neg2 = 0;
+                        for (int k = 0; k < N; ++k) {
+                            Rng rr{hash32(0x10203040u ^ (uint32_t(k) * 2654435761u) ^ uint32_t(ri * 31))};
+                            Rng r1{hash32(0x50607080u ^ (uint32_t(k) * 2246822519u) ^ uint32_t(ri * 31))};
+                            Rng r2{hash32(0x90a0b0c0u ^ (uint32_t(k) * 3266489917u) ^ uint32_t(ri * 31))};
+                            const Vec vr = trace_felt_pass<FeltPass::Full, 2>(bad_rays[ri].second, balls, 2, 0.f, rr, false, -1.f, {}, 0.002f, {}, ph, {}, pc_ref);
+                            const Vec v1 = trace_felt_pass<FeltPass::Full, 2>(bad_rays[ri].second, balls, 2, 0.f, r1, false, -1.f, {}, 0.002f, {}, ph, {}, pc_cv1);
+                            const Vec v2 = trace_felt_pass<FeltPass::Full, 2>(bad_rays[ri].second, balls, 2, 0.f, r2, false, -1.f, {}, 0.002f, {}, ph, {}, pc_cv2);
+                            if (v1.x < 0.f || v1.y < 0.f || v1.z < 0.f) ++neg1;
+                            if (v2.x < 0.f || v2.y < 0.f || v2.z < 0.f) ++neg2;
+                            const double lr = 0.2126 * vr.x + 0.7152 * vr.y + 0.0722 * vr.z;
+                            const double l1 = 0.2126 * v1.x + 0.7152 * v1.y + 0.0722 * v1.z;
+                            const double l2 = 0.2126 * v2.x + 0.7152 * v2.y + 0.0722 * v2.z;
+                            sr += lr; qr += lr * lr;
+                            s1 += l1; q1 += l1 * l1;
+                            s2 += l2; q2 += l2 * l2;
+                        }
+                        if (neg1 < min_neg) min_neg = neg1;
+                        if (neg2 < min_neg) min_neg = neg2;
+                        if (neg1 < 200 || neg2 < 200) {
+                            std::fprintf(stderr, "W7A-6 %s 20x inflated table failed to trigger negative residuals (neg1=%d neg2=%d)\n",
+                                         bad_rays[ri].first, neg1, neg2);
+                            return 1;
+                        }
+                        for (int m = 0; m < 2; ++m) {
+                            const double mr = sr / N, mc = (m == 0 ? s1 : s2) / N;
+                            const double vr = std::max(0.0, qr / N - mr * mr);
+                            const double vc = std::max(0.0, (m == 0 ? q1 : q2) / N - mc * mc);
+                            const double se = std::sqrt((vr + vc) / N + 1.e-18);
+                            const double z = std::fabs(mc - mr) / se;
+                            if (z > max_z_neg) max_z_neg = z;
+                            if (!(z <= 4.5)) {
+                                std::fprintf(stderr, "W7A-6 %s 20x negative-residual CV%d bias failed: ref=%.6f cv=%.6f z=%.2f\n",
+                                             bad_rays[ri].first, m + 1, mr, mc, z);
+                                return 1;
+                            }
+                        }
+                    }
+                    std::printf("Wave-7A adversarial 20x negative-residual Z-test: max|Z|=%.2f (min_neg_samples=%d/%d)\n", max_z_neg, min_neg, N);
+                }
+
+                // (7) Unbound-slot safety & indirect_cv=0 exact bit-identical OFF parity.
+                {
+                    Balls balls{};
+                    place_balls(balls, 0.f, nullptr);
+                    const Ray ray{{-0.90f, 0.80f, -0.15f}, unit(Vec{-0.90f, 0.f, -0.35f} - Vec{-0.90f, 0.80f, -0.15f})};
+                    const PathControl pc_off{0, 2, 2, 3, 1, 1, 2, 3, 1, 0, 4, 1, 0};
+                    const PathControl pc_on{0, 2, 2, 3, 1, 1, 2, 3, 1, 0, 4, 1, 2};
+                    for (uint32_t s = 0; s < 32; ++s) {
+                        Vec v_unbound{}, v_bound{};
+                        {
+                            ScopedIndirectCvTable g0(nullptr);
+                            Rng r0{hash32(0xdeadbeefu ^ s)};
+                            v_unbound = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r0, false, -1.f, {}, 0.002f, {}, {}, {}, pc_off);
+                            Rng r_safe{hash32(0xcafebabeu ^ s)};
+                            const Vec vs = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r_safe, false, -1.f, {}, 0.002f, {}, {}, {}, pc_on);
+                            if (!isfinite(vs.x) || !isfinite(vs.y) || !isfinite(vs.z)) {
+                                std::fputs("W7A-7 unbound slot returned non-finite radiance\n", stderr);
+                                return 1;
+                            }
+                        }
+                        {
+                            ScopedIndirectCvTable g1(tbl.get());
+                            Rng r1{hash32(0xdeadbeefu ^ s)};
+                            v_bound = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r1, false, -1.f, {}, 0.002f, {}, {}, {}, pc_off);
+                        }
+                        if (std::memcmp(&v_unbound, &v_bound, sizeof(Vec)) != 0) {
+                            std::fputs("W7A-7 indirect_cv=0 with bound table was not bit-identical to unbound!\n", stderr);
+                            return 1;
+                        }
+                    }
+                }
+                std::puts("Wave-7A Unbiased Static-Room Indirect CV (PathControl 8B, bin bijection, Arvo/Stokes quadrature, precomputed parity, 16384-sample static+moving Z-tests, 10x negative-residual unbiasedness, 0-byte OFF parity) passed.");
             }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");

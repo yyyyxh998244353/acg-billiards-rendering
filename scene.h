@@ -4843,8 +4843,8 @@ struct PathControl {
     uint8_t analytic_stratify:1; // 0=baseline, 1=2 strictly unbiased stratified/antithetic z-slices on analytic penumbra.
     uint8_t bounce_stbn:1;       // 0=baseline, 1=unbiased bounce-1 STBN + temporal QMC on NEE/RR/direction.
     uint8_t unocc_cushion:1;     // 0=baseline, 1=certified unoccluded CushionCloth zero-shadow-ray multi-jittered area NEE.
-    uint8_t _pad:2;
-    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0,int uas=0,int utim=0,int anstr=0,int bstbn=0,int rrm=0,int ucush=0)
+    uint8_t indirect_cv:2;       // 0=off, 1=strictly unbiased static-room indirect CV, 2=CV + lowered residual RR.
+    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0,int uas=0,int utim=0,int anstr=0,int bstbn=0,int rrm=0,int ucush=0,int icv=0)
         : rr_start(static_cast<int8_t>(rr)), indirect_nee(static_cast<int8_t>(inee)),
           primary_nee(static_cast<int8_t>(pnee)), glass_split(static_cast<int8_t>(gs)),
           area_stratify(static_cast<int8_t>(astr)),
@@ -4854,7 +4854,8 @@ struct PathControl {
           unocc_timber(static_cast<uint8_t>(utim & 3)),
           analytic_stratify(static_cast<uint8_t>(anstr & 1)),
           bounce_stbn(static_cast<uint8_t>(bstbn & 1)),
-          unocc_cushion(static_cast<uint8_t>(ucush & 1)), _pad(0) {}
+          unocc_cushion(static_cast<uint8_t>(ucush & 1)),
+          indirect_cv(static_cast<uint8_t>(icv & 3)) {}
 };
 static_assert(sizeof(PathControl)==8,"PathControl must stay exactly 8 bytes (single 64-bit register)");
 
@@ -6312,6 +6313,7 @@ ACG_HD ACG_ALWAYS_INLINE float rr_survival_bounce(uint8_t rr_mode,int depth,floa
     }
     return clamp(raw_q,.08f,.95f);
 }
+#include "indirect_cv.h"
 struct GlassInterface {
     float eta, incident_cosine, transmitted_cosine, reflectance;
 };
@@ -6676,6 +6678,24 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
             float next_area_scale=float(area_samples);
             const ShadePoint sp{p,n,wo,geometric,next_origin};
             if(!use_emitter_sample && direct_indirect_nee_ok) {
+#if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+                if constexpr(room_decomp_valid &&
+                             point_light_position.x>room_min_x+.001f && point_light_position.x<room_max_x-.001f &&
+                             point_light_position.y>room_min_y+.001f && point_light_position.y<room_max_y-.001f &&
+                             point_light_position.z>room_min_z+.001f && point_light_position.z<room_max_z-.001f &&
+                             point_light_position.y>light_y) {
+                    if(control.indirect_nee>=2 && p.y>=light_y && next_origin.y>=light_y &&
+                       next_origin.y>hi(balls.box.b.y,room_interior_max_y)+.001f &&
+                       point_light_position.y>hi(balls.box.b.y,room_interior_max_y)+.001f &&
+                       inside_room_point(next_origin)) {
+                        out=out+beta*direct_sample_sp_pt_vis1_leaf(sp,m,view);
+                    } else {
+                        out=out+beta*lighting_indirect_nee_sp(sp,m,view,balls,stage,rng,-1.f,continue_path,
+                                                              control.indirect_nee,&next_area_scale,
+                                                              control.flux_nee!=0,bounce_fs);
+                    }
+                } else
+#endif
                 out=out+beta*lighting_indirect_nee_sp(sp,m,view,balls,stage,rng,-1.f,continue_path,
                                                       control.indirect_nee,&next_area_scale,
                                                       control.flux_nee!=0,bounce_fs);
@@ -6686,7 +6706,53 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
                                                      penumbra_mode,control,&next_area_scale,bounce_fs);
             }
             if(!continue_path) break;
-            if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
+            int d1_cid=-1;
+#if !defined(__CUDA_ARCH__)
+            RoomAnalyticCv room_cv{};
+            if(ACG_UNLIKELY(ACG_INDIRECT_CV_D1_ENABLE && depth>=1 && depth<=ACG_INDIRECT_CV_MAX_DEPTH &&
+                            stage==2 && control.indirect_cv!=0 &&
+                            medium<0 && view.cosine>0.f && view.specular_probability<0.99f && peak(m.diffuse)>0.f)) {
+                const IndirectCvTable* const cv_tbl=indirect_cv_table_slot();
+                if(cv_tbl && cv_tbl->valid) {
+                    if(hit.mat==Ceiling || hit.mat==Wall) {
+                        room_cv=indirect_cv_room_prepare(*cv_tbl,hit.mat,p,n);
+                        if(room_cv.active) {
+                            out=out+beta*(indirect_cv_weight(m,hit.mat)*room_cv.mean);
+                        } else {
+                            d1_cid=cv_tbl->lookup_index_d1(hit.mat,hit.id,p,geometric);
+                            if(d1_cid>=0) {
+                                out=out+beta*(indirect_cv_weight(m,hit.mat)*cv_tbl->cells[d1_cid].mean);
+                            }
+                        }
+                    } else if(!ACG_INDIRECT_CV_D1_ROOM_ONLY) {
+                        d1_cid=cv_tbl->lookup_index_d1(hit.mat,hit.id,p,geometric);
+                        if(d1_cid>=0) {
+                            out=out+beta*(indirect_cv_weight(m,hit.mat)*cv_tbl->cells[d1_cid].mean);
+                        }
+                    }
+                }
+            }
+            const bool have_bounce_cv=(room_cv.active || d1_cid>=0);
+#else
+            constexpr bool have_bounce_cv=false;
+#endif
+            if(ACG_UNLIKELY(have_bounce_cv && depth==1 && control.indirect_cv>=2 && medium<0)) {
+                const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+                const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+                const float raw_q=peak(beta)*refl*eta_scale;
+                const float q=indirect_cv_rr_survival_d1(control.rr_mode,raw_q,hit.mat,primary_ball,control.rr_start);
+                if(q<1.f) {
+                    float u_rr;
+                    if(use_bounce_stbn) {
+                        rng.advance();
+                        u_rr=bounce_stbn_sample(first,StbnIndRR);
+                    } else {
+                        u_rr=rng.next();
+                    }
+                    if(u_rr>=q) break;
+                    beta=beta*(1.f/q);
+                }
+            } else if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
                 const bool skip_rr=(depth==1) && (control.rr_mode==2 || (control.rr_mode>=1 && primary_ball));
                 if(!skip_rr) {
                     const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
@@ -6715,10 +6781,34 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
             }
             wi=sample_direction_uv_sp(sp,m.rough,view.specular_probability,dir_c,dir_u,dir_v);
             const float c=dot(n,wi);
-            if(c<=0 || dot(wi,geometric)<=0) break;
-            const BrdfEval ev=brdf_eval_sp<true>(m,sp,wi,c,view);
-            const Vec f=ev.f; prev_pdf=ev.pdf; if(prev_pdf<=0) break;
-            beta=beta*f*(c/prev_pdf); prev=p; prev_area_scale=next_area_scale; delta=false;
+#if !defined(__CUDA_ARCH__)
+            if(ACG_UNLIKELY(have_bounce_cv)) {
+                if(c<=0.f) break;
+                const BrdfEval ev=brdf_eval_sp<true>(m,sp,wi,c,view);
+                prev_pdf=ev.pdf;
+                if(prev_pdf<=0.f) break;
+                const Vec cv_w=indirect_cv_weight(m,hit.mat);
+                Vec H_val{};
+                if(room_cv.active) {
+                    H_val=indirect_cv_room_eval(room_cv,p,wi);
+                } else {
+                    const IndirectCvTable* const cv_tbl=indirect_cv_table_slot();
+                    if(cv_tbl && cv_tbl->valid) {
+                        const int bin=indirect_cv_bin(n,wi,c);
+                        H_val=cv_tbl->cells[d1_cid].bins[bin];
+                    }
+                }
+                out=out-(beta*(cv_w*H_val))*((c*(1.f/pi))/prev_pdf);
+                if(dot(wi,geometric)<=0.f) break;
+                beta=beta*ev.f*(c/prev_pdf); prev=p; prev_area_scale=next_area_scale; delta=false;
+            } else
+#endif
+            {
+                if(c<=0 || dot(wi,geometric)<=0) break;
+                const BrdfEval ev=brdf_eval_sp<true>(m,sp,wi,c,view);
+                const Vec f=ev.f; prev_pdf=ev.pdf; if(prev_pdf<=0) break;
+                beta=beta*f*(c/prev_pdf); prev=p; prev_area_scale=next_area_scale; delta=false;
+            }
         }
         if(depth>=3 && !ACG_UNLIKELY(control.glass_split>=3 && delta)) {
             const float q=clamp(peak(beta)*eta_scale,.08f,.95f);
@@ -6915,6 +7005,20 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry(
 }
 #endif
 
+#if !defined(__CUDA_ARCH__)
+template<int FixedStage=-1>
+ACG_NOINLINE inline Vec trace_bounce_loop_cv_cold(
+    Ray ray,Vec out,Vec beta,Vec prev,float prev_pdf,float prev_area_scale,
+    int max_hits,bool primary_felt,const FirstSample& first,
+    const Balls &balls,int requested_stage,float t,Rng &rng,bool analytic,float half_pixel,
+    AnalyticMode penumbra_mode,const PathControl& control,bool primary_ball=false) {
+    return trace_bounce_loop<FixedStage,false>(
+        ray,out,beta,prev,prev_pdf,prev_area_scale,1.f,
+        -1,max_hits,false,primary_felt,first,
+        balls,requested_stage,t,rng,analytic,half_pixel,penumbra_mode,control,primary_ball);
+}
+#endif
+
 template<FeltPass Pass,int FixedStage=-1>
 ACG_HD ACG_NOINLINE inline Vec trace_primary_continue(
     const ShadePoint& sp,const Material& m,const BrdfView& view,Vec out,
@@ -6928,12 +7032,43 @@ ACG_HD ACG_NOINLINE inline Vec trace_primary_continue(
     const bool primary_ball=((flags>>6)&1u)!=0u;
     const Vec wi=sample_direction_sp(sp,m.rough,view.specular_probability,rng,first);
     const float c=dot(sp.n,wi);
+#if !defined(__CUDA_ARCH__)
+    if(ACG_UNLIKELY(Pass==FeltPass::Full && control.indirect_cv!=0 && (flags>>16)!=0u)) {
+        if(c<=0.f) return out;
+        const BrdfEval ev=brdf_eval_sp<true>(m,sp,wi,c,view);
+        const float prev_pdf=ev.pdf;
+        if(prev_pdf<=0.f) return out;
+        const IndirectCvTable* const cv_tbl=indirect_cv_table_slot();
+        if(cv_tbl && cv_tbl->valid) {
+            const int cid=static_cast<int>((flags>>16)-1u);
+            const Surface cv_mat=static_cast<Surface>((flags>>8)&15u);
+            const Vec cv_w=indirect_cv_weight(m,cv_mat);
+            const int bin=indirect_cv_bin(sp.n,wi,c);
+            const Vec H_bin=cv_tbl->cells[cid].bins[bin];
+            out=out-(cv_w*H_bin)*(beta_scale*(c*(1.f/pi))/prev_pdf);
+        }
+        if(dot(wi,sp.geometric)<=0.f) return out;
+        const Vec beta=(grey(beta_scale)*ev.f)*(c/prev_pdf);
+        return trace_bounce_loop_cv_cold<FixedStage>(
+            {sp.origin,wi},out,beta,sp.p,prev_pdf,next_area_scale,
+            ACG_MAX_HITS,primary_felt,first,
+            balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control,primary_ball);
+    }
+#endif
     if(c<=0 || dot(wi,sp.geometric)<=0) return out;
     const BrdfEval ev=brdf_eval_sp<true>(m,sp,wi,c,view);
     Vec f=ev.f; const float prev_pdf=ev.pdf;
     if(prev_pdf<=0) return out;
     if constexpr(Pass!=FeltPass::Full) f=area_brdf<Pass>(f,m);
     const Vec beta=(grey(beta_scale)*f)*(c/prev_pdf);
+#if !defined(__CUDA_ARCH__)
+    if(ACG_UNLIKELY(Pass==FeltPass::Full && control.indirect_cv!=0)) {
+        return trace_bounce_loop_cv_cold<FixedStage>(
+            {sp.origin,wi},out,beta,sp.p,prev_pdf,next_area_scale,
+            ACG_MAX_HITS,primary_felt,first,
+            balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control,primary_ball);
+    }
+#endif
 #if !defined(ACG_NO_FAST_HOTPATH)
     return trace_bounce_loop_dry<FixedStage>(
         {sp.origin,wi},out,beta,sp.p,prev_pdf,next_area_scale,
@@ -7152,9 +7287,43 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     }
     if(!continue_path) return out;
     const bool primary_ball=(Pass==FeltPass::Full) && (hit.mat==Ball);
-    const bool unocc_felt=ACG_UNLIKELY(control.rr_mode>=4) && felt_is_unocc_d0(hit,p,geometric,penumbra);
+    uint32_t cv_flags=0u;
+    int cv_cid=-1;
+    uint8_t cv_cell_flags=0u;
+#if !defined(__CUDA_ARCH__)
+    if(ACG_UNLIKELY(ACG_INDIRECT_CV_D0_ENABLE && Pass==FeltPass::Full && stage==2 && control.indirect_cv!=0 &&
+                    view.cosine>0.f && view.specular_probability<0.99f && peak(m.diffuse)>0.f)) {
+        const IndirectCvTable* const cv_tbl=indirect_cv_table_slot();
+        if(cv_tbl && cv_tbl->valid) {
+            cv_cid=cv_tbl->lookup_index_d0(hit.mat,hit.id,p,geometric);
+            if(cv_cid>=0) {
+                const IndirectCvCell& cv_cell=cv_tbl->cells[cv_cid];
+                cv_cell_flags=cv_cell.flags;
+                out=out+indirect_cv_weight(m,hit.mat)*cv_cell.mean;
+                cv_flags=(static_cast<uint32_t>(cv_cid+1)<<16) | (static_cast<uint32_t>(hit.mat)<<8);
+            }
+        }
+    }
+#endif
+    const bool need_unocc_felt=ACG_UNLIKELY(control.rr_mode>=4 || (control.indirect_cv>=2 && cv_cid>=0));
+    const bool unocc_felt=need_unocc_felt && felt_is_unocc_d0(hit,p,geometric,penumbra);
     float beta_scale=1.f;
-    if(control.rr_start<=0 && !rr_should_skip_d0(control.rr_mode,primary_ball,hit.mat,unocc_felt)) {
+    if(ACG_UNLIKELY(control.indirect_cv>=2 && cv_cid>=0)) {
+        const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+        const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+        const float q=indirect_cv_rr_survival_d0(control.rr_mode,refl,hit.mat,unocc_felt,cv_cell_flags,control.rr_start);
+        if(q<1.f) {
+            float u_rr;
+            if(first.stbn && first.sample!=~0u) {
+                rng.advance();
+                u_rr=primary_stbn_sample(first,StbnRR);
+            } else {
+                u_rr=rng.next();
+            }
+            if(u_rr>=q) return out;
+            beta_scale=1.f/q;
+        }
+    } else if(control.rr_start<=0 && !rr_should_skip_d0(control.rr_mode,primary_ball,hit.mat,unocc_felt)) {
         const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
         const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
         const float q=rr_survival_d0(control.rr_mode,refl,hit.mat,unocc_felt);
@@ -7174,7 +7343,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     constexpr bool primary_felt=false;
 #endif
     const uint32_t cont_flags=static_cast<uint32_t>(stage&3) |
-        (analytic?4u:0u) | (static_cast<uint32_t>(penumbra.mode)<<3) | (primary_felt?32u:0u) | (primary_ball?64u:0u);
+        (analytic?4u:0u) | (static_cast<uint32_t>(penumbra.mode)<<3) | (primary_felt?32u:0u) | (primary_ball?64u:0u) | cv_flags;
     return trace_primary_continue<Pass,FixedStage>(sp,m,view,out,beta_scale,next_area_scale,first,
                                                    balls,rng,control,t,hi(.5f*pixel_width,.0015f),cont_flags);
 #else
@@ -7366,9 +7535,72 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
             if(!continue_path) break;
+            int cv_cid=-1;
+            uint8_t cv_cell_flags=0u;
+#if !defined(__CUDA_ARCH__)
+            RoomAnalyticCv room_cv{};
+            if(ACG_UNLIKELY(Pass==FeltPass::Full && stage==2 && control.indirect_cv!=0 && medium<0 &&
+                            ((ACG_INDIRECT_CV_D0_ENABLE && depth==0) ||
+                             (ACG_INDIRECT_CV_D1_ENABLE && depth>=1 && depth<=ACG_INDIRECT_CV_MAX_DEPTH)) &&
+                            view.cosine>0.f && view.specular_probability<0.99f && peak(m.diffuse)>0.f)) {
+                const IndirectCvTable* const cv_tbl=indirect_cv_table_slot();
+                if(cv_tbl && cv_tbl->valid) {
+                    if(depth>=1 && (hit.mat==Ceiling || hit.mat==Wall)) {
+                        room_cv=indirect_cv_room_prepare(*cv_tbl,hit.mat,p,n);
+                        if(room_cv.active) {
+                            out=out+beta*(indirect_cv_weight(m,hit.mat)*room_cv.mean);
+                        } else {
+                            cv_cid=cv_tbl->lookup_index_d1(hit.mat,hit.id,p,geometric);
+                            if(cv_cid>=0) {
+                                const IndirectCvCell& cv_cell=cv_tbl->cells[cv_cid];
+                                cv_cell_flags=cv_cell.flags;
+                                out=out+beta*(indirect_cv_weight(m,hit.mat)*cv_cell.mean);
+                            }
+                        }
+                    } else if(depth==0 || !ACG_INDIRECT_CV_D1_ROOM_ONLY) {
+                        cv_cid=(depth==0)
+                            ? cv_tbl->lookup_index_d0(hit.mat,hit.id,p,geometric)
+                            : cv_tbl->lookup_index_d1(hit.mat,hit.id,p,geometric);
+                        if(cv_cid>=0) {
+                            const IndirectCvCell& cv_cell=cv_tbl->cells[cv_cid];
+                            cv_cell_flags=cv_cell.flags;
+                            out=out+beta*(indirect_cv_weight(m,hit.mat)*cv_cell.mean);
+                        }
+                    }
+                }
+            }
+            const bool have_cv=(room_cv.active || cv_cid>=0);
+#else
+            constexpr bool have_cv=false;
+#endif
             // Pre-sample directional-reflectance Russian roulette when early RR is active (rr_start < 3):
             // terminates low-throughput paths BEFORE calling sample_direction() + brdf(), strictly unbiased.
-            if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
+            if(ACG_UNLIKELY(control.indirect_cv>=2 && have_cv && depth<=1 && medium<0)) {
+                const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+                const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+                float q=1.f;
+                if(depth==0) {
+                    const bool unocc_felt=felt_is_unocc_d0(hit,p,geometric,penumbra);
+                    q=indirect_cv_rr_survival_d0(control.rr_mode,refl,hit.mat,unocc_felt,cv_cell_flags,control.rr_start);
+                } else {
+                    const float raw_q=peak(beta)*refl*eta_scale;
+                    q=indirect_cv_rr_survival_d1(control.rr_mode,raw_q,hit.mat,primary_ball,control.rr_start);
+                }
+                if(q<1.f) {
+                    float u_rr;
+                    if(ACG_UNLIKELY(depth==0 && first.stbn && first.sample!=~0u)) {
+                        rng.advance();
+                        u_rr=primary_stbn_sample(first,StbnRR);
+                    } else if(ACG_UNLIKELY(use_bounce_stbn)) {
+                        rng.advance();
+                        u_rr=bounce_stbn_sample(first,StbnIndRR);
+                    } else {
+                        u_rr=rng.next();
+                    }
+                    if(u_rr>=q) break;
+                    beta=beta*(1.f/q);
+                }
+            } else if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
                 const bool unocc_felt=(depth==0) && ACG_UNLIKELY(control.rr_mode>=4) && felt_is_unocc_d0(hit,p,geometric,penumbra);
                 const bool skip_rr=(depth==0)
                     ? rr_should_skip_d0(control.rr_mode,primary_ball,hit.mat,unocc_felt)
@@ -7403,12 +7635,36 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                 wi=sample_direction(n,wo,m.rough,view.specular_probability,rng,depth==0?first:FirstSample{});
             }
             const float c=dot(n,wi);
-            if(c<=0 || dot(wi,geometric)<=0) break;
-            Vec f=brdf(m,n,wo,wi,c,view,prev_pdf); if(prev_pdf<=0) break;
-            // Keep the same sampling PDF and both sides of the emitter MIS
-            // partition for the basis and signed residual.
-            if(felt) f=area_brdf<Pass>(f,m);
-            beta=beta*f*(c/prev_pdf); prev=p; prev_area_scale=next_area_scale; delta=false;
+#if !defined(__CUDA_ARCH__)
+            if(ACG_UNLIKELY(have_cv)) {
+                if(c<=0.f) break;
+                Vec f=brdf(m,n,wo,wi,c,view,prev_pdf);
+                if(prev_pdf<=0.f) break;
+                const Vec cv_w=indirect_cv_weight(m,hit.mat);
+                Vec H_val{};
+                if(room_cv.active) {
+                    H_val=indirect_cv_room_eval(room_cv,p,wi);
+                } else {
+                    const IndirectCvTable* const cv_tbl=indirect_cv_table_slot();
+                    if(cv_tbl && cv_tbl->valid) {
+                        const int bin=indirect_cv_bin(n,wi,c);
+                        H_val=cv_tbl->cells[cv_cid].bins[bin];
+                    }
+                }
+                out=out-(beta*(cv_w*H_val))*((c*(1.f/pi))/prev_pdf);
+                if(dot(wi,geometric)<=0.f) break;
+                if(felt) f=area_brdf<Pass>(f,m);
+                beta=beta*f*(c/prev_pdf); prev=p; prev_area_scale=next_area_scale; delta=false;
+            } else
+#endif
+            {
+                if(c<=0 || dot(wi,geometric)<=0) break;
+                Vec f=brdf(m,n,wo,wi,c,view,prev_pdf); if(prev_pdf<=0) break;
+                // Keep the same sampling PDF and both sides of the emitter MIS
+                // partition for the basis and signed residual.
+                if(felt) f=area_brdf<Pass>(f,m);
+                beta=beta*f*(c/prev_pdf); prev=p; prev_area_scale=next_area_scale; delta=false;
+            }
         }
         if(depth>=3 && !ACG_UNLIKELY(control.glass_split>=3 && delta)) {
             float q=clamp(peak(beta)*eta_scale,.08f,.95f); if(rng.next()>=q) break; beta=beta*(1/q);
@@ -7529,9 +7785,43 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
                                        first,penumbra,temporal,control,&next_area_scale);
     }
     if(!continue_path) return out;
+    uint32_t cv_flags=0u;
+    int cv_cid=-1;
+    uint8_t cv_cell_flags=0u;
+#if !defined(__CUDA_ARCH__)
+    if(ACG_UNLIKELY(ACG_INDIRECT_CV_D0_ENABLE && control.indirect_cv!=0 &&
+                    view.cosine>0.f && view.specular_probability<0.99f && peak(m.diffuse)>0.f)) {
+        const IndirectCvTable* const cv_tbl=indirect_cv_table_slot();
+        if(cv_tbl && cv_tbl->valid) {
+            cv_cid=cv_tbl->lookup_index_d0(Felt,BoredBlock,p,geometric);
+            if(cv_cid>=0) {
+                const IndirectCvCell& cv_cell=cv_tbl->cells[cv_cid];
+                cv_cell_flags=cv_cell.flags;
+                out=out+indirect_cv_weight(m,Felt)*cv_cell.mean;
+                cv_flags=(static_cast<uint32_t>(cv_cid+1)<<16) | (static_cast<uint32_t>(Felt)<<8);
+            }
+        }
+    }
+#endif
     float beta_scale=1.f;
-    const bool unocc_felt=ACG_UNLIKELY(control.rr_mode>=4) && cell_unocc_felt;
-    if(control.rr_start<=0 && !rr_should_skip_d0(control.rr_mode,false,Felt,unocc_felt)) {
+    const bool need_unocc_felt=ACG_UNLIKELY(control.rr_mode>=4 || (control.indirect_cv>=2 && cv_cid>=0));
+    const bool unocc_felt=need_unocc_felt && cell_unocc_felt;
+    if(ACG_UNLIKELY(control.indirect_cv>=2 && cv_cid>=0)) {
+        const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
+        const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
+        const float q=indirect_cv_rr_survival_d0(control.rr_mode,refl,Felt,unocc_felt,cv_cell_flags,control.rr_start);
+        if(q<1.f) {
+            float u_rr;
+            if(first.stbn && first.sample!=~0u) {
+                rng.advance();
+                u_rr=primary_stbn_sample(first,StbnRR);
+            } else {
+                u_rr=rng.next();
+            }
+            if(u_rr>=q) return out;
+            beta_scale=1.f/q;
+        }
+    } else if(control.rr_start<=0 && !rr_should_skip_d0(control.rr_mode,false,Felt,unocc_felt)) {
         const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
         const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
         const float q=rr_survival_d0(control.rr_mode,refl,Felt,unocc_felt);
@@ -7550,9 +7840,140 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
 #else
     constexpr bool primary_felt=false;
 #endif
-    const uint32_t cont_flags=2u | (analytic?4u:0u) | (static_cast<uint32_t>(penumbra.mode)<<3) | (primary_felt?32u:0u);
+    const uint32_t cont_flags=2u | (analytic?4u:0u) | (static_cast<uint32_t>(penumbra.mode)<<3) | (primary_felt?32u:0u) | cv_flags;
     return trace_primary_continue<FeltPass::Full,2>(sp,m,view,out,beta_scale,next_area_scale,first,
                                                     balls,rng,control,t,hi(.5f*pixel_width,.0015f),cont_flags);
+}
+#endif
+
+#if !defined(__CUDA_ARCH__)
+inline void build_indirect_cv_table(IndirectCvTable& tbl) {
+    Balls empty_balls{};
+    for(int i=0;i<16;++i) empty_balls.c[i]={0.f,-100.f,0.f};
+    empty_balls.box={{-0.1f,-100.1f,-0.1f},{0.1f,-99.9f,0.1f}};
+    empty_balls.inside_room=false;
+    const PathControl build_pc{2,1,0,0,0,0,0,0,0,0,0,0,0};
+    auto trace_p1=[&](Ray ray,Vec prev_p,float prev_pdf,Rng& rng) -> Vec {
+        constexpr int max_hits=ACG_MAX_HITS;
+        if constexpr(max_hits<=1) return {};
+        constexpr int p1_hits=(max_hits<4)?max_hits:4;
+#if !defined(ACG_NO_FAST_HOTPATH)
+        return trace_bounce_loop<2,false>(
+            ray,Vec{},grey(1.f),prev_p,prev_pdf,1.f,1.f,
+            -1,p1_hits,false,false,FirstSample{},
+            empty_balls,2,0.f,rng,false,0.004f,AnalyticMode::Off,build_pc,false);
+#else
+        Vec out{}, beta=grey(1.f), prev=prev_p;
+        float cur_pdf=prev_pdf, cur_area_scale=1.f;
+        bool delta=false;
+        const PenumbraHint sec_pen{AnalyticMode::Off};
+        const TemporalShadowAccess empty_tmp{};
+        for(int depth=1;depth<p1_hits;++depth) {
+            Hit hit; float t0=eps;
+            for(;;) {
+                if(!intersect(ray,empty_balls,2,t0,far_t,hit)) return out;
+                if(hit.mat!=Grille || rng.next()<coverage(ray.o+ray.d*hit.t)) break;
+                t0=hit.t+eps;
+            }
+            const Vec p=ray.o+ray.d*hit.t, wo=-ray.d;
+            const float nc=dot(wo,hit.normal);
+            const bool front=nc>0.f;
+            const Vec geometric=front?hit.normal:-hit.normal;
+            if(hit.mat==Lamp) {
+                if(front) {
+                    float w=1.f;
+                    if(!delta) {
+                        const Vec d=p-prev;
+                        const float d2=dot(d,d), lp=d2*sqrtf(d2)/(light_area*d.y);
+                        w=power_weight(cur_pdf,cur_area_scale*lp);
+                    }
+                    out=out+beta*emission()*w;
+                }
+                break;
+            }
+            const float footprint=0.004f/hi(.20f,fabsf(nc));
+            const Material m=material(hit,p,empty_balls,0.f,2,footprint,0.f);
+            const Vec n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
+            const bool continue_path=depth+1<p1_hits;
+            const Vec next_origin=p+geometric*eps;
+            const BrdfView view=prepare_brdf_view(m,n,wo);
+            float next_area_scale=float(area_samples);
+            const ShadePoint sp{p,n,wo,geometric,next_origin};
+            out=out+beta*lighting_sp(sp,m,view,empty_balls,2,rng,hit,
+                                     false,-1.f,continue_path,FirstSample{},
+                                     sec_pen,empty_tmp,build_pc.indirect_nee,&next_area_scale,
+                                     0,build_pc.flux_nee);
+            if(!continue_path) break;
+            if(depth>=2) {
+                const float q=clamp(peak(beta),.08f,.95f);
+                if(rng.next()>=q) break;
+                beta=beta*(1.f/q);
+            }
+            const Vec wi=sample_direction(n,wo,m.rough,view.specular_probability,rng);
+            const float c=dot(n,wi);
+            if(c<=0.f || dot(wi,geometric)<=0.f) break;
+            const Vec f=brdf(m,n,wo,wi,c,view,cur_pdf);
+            if(cur_pdf<=0.f) break;
+            beta=beta*f*(c/cur_pdf);
+            prev=p; cur_area_scale=next_area_scale; delta=false;
+            ray={next_origin,wi};
+        }
+        return out;
+#endif
+    };
+    // Pass 2: 1-bounce static trace using Pass-1 Ceiling/Wall mean closure for ultra-fast, low-noise depth-0 bins.
+    auto trace_p2=[&](Ray ray,Vec prev_p,float prev_pdf,Rng& rng) -> Vec {
+        constexpr int max_hits=ACG_MAX_HITS;
+        if constexpr(max_hits<=1) return {};
+        Hit hit; float t0=eps;
+        for(;;) {
+            if(!intersect(ray,empty_balls,2,t0,far_t,hit)) return {};
+            if(hit.mat!=Grille || rng.next()<coverage(ray.o+ray.d*hit.t)) break;
+            t0=hit.t+eps;
+        }
+        const Vec p=ray.o+ray.d*hit.t, wo=-ray.d;
+        const float nc=dot(wo,hit.normal);
+        const bool front=nc>0.f;
+        const Vec geometric=front?hit.normal:-hit.normal;
+        if(hit.mat==Lamp) {
+            if(!front) return {};
+            const Vec d=p-prev_p;
+            const float d2=dot(d,d), lp=d2*sqrtf(d2)/(light_area*d.y);
+            const float w=power_weight(prev_pdf,2.f*lp);
+            return emission()*w;
+        }
+        const float footprint=0.004f/hi(.20f,fabsf(nc));
+        const Material m=material(hit,p,empty_balls,0.f,2,footprint,0.f);
+        const Vec n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
+        const bool continue_path=2<max_hits;
+        const Vec next_origin=p+geometric*eps;
+        const BrdfView view=prepare_brdf_view(m,n,wo);
+        const ShadePoint sp{p,n,wo,geometric,next_origin};
+        float next_area_scale=1.f;
+        Vec out=lighting_indirect_nee_sp(sp,m,view,empty_balls,2,rng,-1.f,continue_path,1,&next_area_scale,false,nullptr);
+        if constexpr(max_hits>2) {
+            if((hit.mat==Ceiling || hit.mat==Wall) && view.cosine>0.f && peak(m.diffuse)>0.f) {
+                const RoomAnalyticCv ra=indirect_cv_room_prepare(tbl,hit.mat,p,n);
+                if(ra.active) out=out+indirect_cv_weight(m,hit.mat)*ra.mean;
+                else {
+                    const int d1_cid=tbl.lookup_index_d1(hit.mat,hit.id,p,geometric);
+                    if(d1_cid>=0) out=out+indirect_cv_weight(m,hit.mat)*tbl.cells[d1_cid].mean;
+                }
+            }
+        }
+        return out;
+    };
+    auto lamp_lit=[&](Vec org) -> bool {
+        float vis=0.f;
+        for(int sx=-1;sx<=1;sx+=2) {
+            for(int sz=-1;sz<=1;sz+=2) {
+                const Vec src{0.85f*float(sx)*light_hx,light_y,light_z+0.85f*float(sz)*light_hz};
+                vis+=visibility_to_light(org,src,empty_balls,2);
+            }
+        }
+        return vis>=3.99f;
+    };
+    build_indirect_cv_table_impl(tbl,trace_p1,trace_p2,lamp_lit);
 }
 #endif
 

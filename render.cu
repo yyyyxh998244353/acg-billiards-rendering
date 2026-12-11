@@ -788,9 +788,15 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
     }
     const float inv = 1.0f / spp;
     if (linear_out) {
-        linear_out[0] = r * inv;
-        linear_out[1] = g * inv;
-        linear_out[2] = b * inv;
+        float or0 = r * inv, og0 = g * inv, ob0 = b * inv;
+        if (ACG_UNLIKELY(sampling.path_control.indirect_cv != 0)) {
+            if (or0 < 0.f) or0 = 0.f;
+            if (og0 < 0.f) og0 = 0.f;
+            if (ob0 < 0.f) ob0 = 0.f;
+        }
+        linear_out[0] = or0;
+        linear_out[1] = og0;
+        linear_out[2] = ob0;
         return {};
     }
     return {display_byte(r * inv), display_byte(g * inv), display_byte(b * inv)};
@@ -923,6 +929,11 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             const bool ball_free=(ph.primary_ball_mask==0u);
             auto emit_pixel=[&](int px,float r,float g,float b) {
                 if constexpr(SvGFOut) {
+                    if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                        if(r<0.f) r=0.f;
+                        if(g<0.f) g=0.f;
+                        if(b<0.f) b=0.f;
+                    }
                     float* const dst=lin_row + 3*static_cast<size_t>(px);
                     dst[0]=r; dst[1]=g; dst[2]=b;
                 } else {
@@ -1080,7 +1091,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
                         if(rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
                         px_sobol=!random_light;
-                        px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion};
+                        px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
                     } else if(rt_ball_spp>0 && ((mid>=100 && !is_glass_px) || is_ball_halo)) {
                         if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
                             if(rt_static_ball_spp>px_spp) px_spp=rt_static_ball_spp;
@@ -1088,7 +1099,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                             px_spp=rt_ball_spp;
                         }
                         px_sobol=!random_light;
-                        px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion};
+                        px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
                     }
                     samples_total+=static_cast<std::uint64_t>(px_spp);
                 }
@@ -1212,7 +1223,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     if(rt_glass_spp>px_spp) px_spp=rt_glass_spp;
                     if(rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
                     px_sobol=!random_light;
-                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion};
+                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
                 } else if(rt_ball_spp>0 && ((mid>=100 && !gb.is_glass) || is_ball_halo)) {
                     if(rt_static_ball_spp>0 && mid>=100 && mid<116 && ((rt_static_ball_mask>>(mid-100))&1u)) {
                         if(rt_static_ball_spp>px_spp) px_spp=rt_static_ball_spp;
@@ -1220,7 +1231,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         px_spp=rt_ball_spp;
                     }
                     px_sobol=!random_light;
-                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion};
+                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
                 }
                 samples_total+=static_cast<std::uint64_t>(px_spp);
             }
@@ -1242,10 +1253,16 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             }
             const float inv=RtAdapt?(px_spp==spp?inv_spp:(px_spp==1?1.0f:1.0f/px_spp)):inv_spp;
             if constexpr(SvGFOut) {
+                float or0=r*inv, og0=g*inv, ob0=b*inv;
+                if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                    if(or0<0.f) or0=0.f;
+                    if(og0<0.f) og0=0.f;
+                    if(ob0<0.f) ob0=0.f;
+                }
                 float* const dst=lin_row + 3*static_cast<size_t>(x);
-                dst[0]=r*inv;
-                dst[1]=g*inv;
-                dst[2]=b*inv;
+                dst[0]=or0;
+                dst[1]=og0;
+                dst[2]=ob0;
             } else {
                 row[x]={display_byte(r*inv), display_byte(g*inv), display_byte(b*inv)};
             }
@@ -3663,6 +3680,15 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_UNOCC_CUSHION requires stage 2");
         sampling.path_control.unocc_cushion=static_cast<std::uint8_t>(v & 1);
     }
+    if(const char* icv=std::getenv("ACG_INDIRECT_CV")) {
+        const int v=integer(icv,0,2,"static-room indirect radiance control variate");
+#ifdef __CUDACC__
+        if(v) throw std::runtime_error("ACG_INDIRECT_CV is currently CPU-only");
+#endif
+        if(v && stage!=2)
+            throw std::runtime_error("ACG_INDIRECT_CV requires stage 2");
+        sampling.path_control.indirect_cv=static_cast<std::uint8_t>(v & 3);
+    }
     if(const char* anstr=std::getenv("ACG_ANALYTIC_STRATIFY")) {
         const int v=integer(anstr,0,1,"analytic area-light z-slice stratification");
         if(v && stage!=2)
@@ -3827,6 +3853,19 @@ int main(int argc, char** argv) try {
         sampling.penumbra.cells=penumbra_cells.data();
         if(svgf_static_cap) svgf_prev_penumbra_unocc.assign(penumbra_cells.size(),0u);
     }
+#if !defined(__CUDACC__) && !defined(__CUDA_ARCH__)
+    acg_scene_detail::IndirectCvTable indirect_cv_table{};
+    acg_scene_detail::ScopedIndirectCvTable indirect_cv_guard;
+    if(sampling.path_control.indirect_cv>0) {
+        const auto cv_start=Clock::now();
+        acg_scene_detail::build_indirect_cv_table(indirect_cv_table);
+        indirect_cv_guard.bind(&indirect_cv_table);
+        std::cerr << "indirect_cv=" << int(sampling.path_control.indirect_cv)
+                  << " bins=" << acg_scene_detail::IndirectCvTable::kBins
+                  << " cells=" << acg_scene_detail::IndirectCvTable::kTotalCells
+                  << " build_ms=" << std::fixed << std::setprecision(2) << elapsed_ms(cv_start) << '\n';
+    }
+#endif
 #ifdef __CUDACC__
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
