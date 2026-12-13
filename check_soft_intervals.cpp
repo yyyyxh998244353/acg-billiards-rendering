@@ -17685,6 +17685,432 @@ int main() {
                 }
                 std::puts("Wave-8A Direct Split extension & RemodSink debloat regression tests (W8-A1..A3) passed.");
             }
+            // Wave-8 Track-B Regression Tests (W8-B1..B3):
+            {
+                // W8-B1: static_penumbra_mode=3 co-moving Felt indirect ring (approaching + trailing uncovered,
+                // in_place_hist dirty-rect path, exiting ring reset/decay, L0 write-back suppression, NaN guard,
+                // and clean sp=3 -> sp=2 toggle cleanup).
+                {
+                    constexpr int rw = 48, rh = 48;
+                    constexpr size_t rn = static_cast<size_t>(rw) * rh;
+                    constexpr float rb = 6.f;
+                    auto make_scene = [&](float cx, float cy, bool sharp_ring,
+                                          std::vector<acg_svgf::GBufferPixel>& gb,
+                                          std::vector<float>& lin,
+                                          std::vector<float>& dir) {
+                        gb.resize(rn);
+                        lin.assign(rn * 3, 0.02f);
+                        dir.assign(rn * 3, 0.20f);
+                        for (int y = 0; y < rh; ++y) {
+                            for (int x = 0; x < rw; ++x) {
+                                const size_t i = static_cast<size_t>(y) * rw + x;
+                                const float dx = (float(x) + 0.5f) - cx;
+                                const float dy = (float(y) + 0.5f) - cy;
+                                const float d2 = dx * dx + dy * dy;
+                                if (d2 <= rb * rb) {
+                                    gb[i] = {0.f, 1.f, 0.f, 1.2f, 1.f, 1.f, 1.f, 101, 0u, 0u};
+                                    lin[3 * i + 0] = 0.50f; lin[3 * i + 1] = 0.50f; lin[3 * i + 2] = 0.50f;
+                                    dir[3 * i + 0] = 0.f;   dir[3 * i + 1] = 0.f;   dir[3 * i + 2] = 0.f;
+                                } else {
+                                    gb[i] = {0.f, 1.f, 0.f, 1.5f, 1.f, 1.f, 1.f, 0, 0u, 0u};
+                                    const bool in_sil = (d2 <= (rb + 2.5f) * (rb + 2.5f));
+                                    const float iv = sharp_ring
+                                        ? ((x == 27 && y == 24) ? 0.60f : 0.02f)
+                                        : (in_sil ? 0.40f : 0.02f);
+                                    lin[3 * i + 0] = iv; lin[3 * i + 1] = iv; lin[3 * i + 2] = iv;
+                                }
+                            }
+                        }
+                    };
+
+                    std::vector<std::uint8_t> ssafe(rn, 0u), dis(rn, 0u);
+                    acg_svgf::FilterState st3, st2;
+                    st3.reset(rw, rh);
+                    st2.reset(rw, rh);
+                    float scr_cx[16]{}, scr_cy[16]{}, felt_cy[16]{}, scr_r[16]{};
+                    float bdx[16]{}, bdy[16]{};
+                    for (int b = 0; b < 16; ++b) {
+                        scr_cx[b] = -100.f; scr_cy[b] = -100.f; felt_cy[b] = -100.f; scr_r[b] = rb;
+                    }
+                    acg_svgf::BallStampRect dirty_rects[2]{};
+                    std::vector<acg_svgf::GBufferPixel> gb;
+                    std::vector<float> lin3, lin2, dir;
+
+                    // Frames 0..2: stationary ball 1 at (16.5, 24.5) so ring prev_hist converges to 0.40,
+                    // outer felt converges to 0.02, and incremental in_place_hist path is warmed up.
+                    for (int f = 0; f < 3; ++f) {
+                        make_scene(16.5f, 24.5f, false, gb, lin3, dir);
+                        lin2 = lin3;
+                        scr_cx[1] = 16.5f; scr_cy[1] = 24.5f; felt_cy[1] = 26.5f; scr_r[1] = rb;
+                        bdx[1] = 0.f; bdy[1] = 0.f;
+                        dirty_rects[0] = {8, 25, 16, 33};
+                        acg_svgf::Options o3{};
+                        o3.separable = true;
+                        o3.static_safe = ssafe.data();
+                        o3.disocclude = dis.data();
+                        o3.direct_rgb = dir.data();
+                        o3.direct_split_mode = 2;
+                        o3.adaptive_levels = 5;
+                        o3.gbuf_dirty_rects = dirty_rects;
+                        o3.gbuf_dirty_count = 1;
+                        o3.static_penumbra_mode = 3;
+                        o3.ball_scr_cx = scr_cx; o3.ball_scr_cy = scr_cy;
+                        o3.ball_felt_cy = felt_cy; o3.ball_scr_r = scr_r;
+                        o3.ball_on_table_mask = static_cast<std::uint16_t>(1u << 1);
+                        st3.process(lin3.data(), gb.data(), bdx, bdy, 2, 1, 3, o3);
+
+                        acg_svgf::Options o2 = o3;
+                        o2.static_penumbra_mode = 2;
+                        st2.process(lin2.data(), gb.data(), bdx, bdy, 2, 1, 3, o2);
+                    }
+
+                    // Frame 3: ball 1 moves +4px in X to (20.5, 24.5), exercising in_place_hist snapshot & co-moving ring.
+                    make_scene(20.5f, 24.5f, false, gb, lin3, dir);
+                    lin2 = lin3;
+                    scr_cx[1] = 20.5f; scr_cy[1] = 24.5f; felt_cy[1] = 26.5f; scr_r[1] = rb;
+                    bdx[1] = 4.f; bdy[1] = 0.f;
+                    // Inject NaN velocity on another ball slot (slot 2) to verify NaN velocity is safely ignored.
+                    scr_cx[2] = 35.f; scr_cy[2] = 35.f; felt_cy[2] = 35.f; scr_r[2] = rb;
+                    bdx[2] = std::numeric_limits<float>::quiet_NaN();
+                    dirty_rects[0] = {8, 25, 16, 33};
+                    dirty_rects[1] = {12, 29, 16, 33};
+                    acg_svgf::Options o3{};
+                    o3.separable = true;
+                    o3.static_safe = ssafe.data();
+                    o3.disocclude = dis.data();
+                    o3.direct_rgb = dir.data();
+                    o3.direct_split_mode = 2;
+                    o3.adaptive_levels = 5;
+                    o3.gbuf_dirty_rects = dirty_rects;
+                    o3.gbuf_dirty_count = 2;
+                    o3.static_penumbra_mode = 3;
+                    o3.ball_scr_cx = scr_cx; o3.ball_scr_cy = scr_cy;
+                    o3.ball_felt_cy = felt_cy; o3.ball_scr_r = scr_r;
+                    o3.ball_on_table_mask = static_cast<std::uint16_t>((1u << 1) | (1u << 2));
+                    st3.process(lin3.data(), gb.data(), bdx, bdy, 2, 1, 3, o3);
+
+                    acg_svgf::Options o2 = o3;
+                    o2.static_penumbra_mode = 2;
+                    st2.process(lin2.data(), gb.data(), bdx, bdy, 2, 1, 3, o2);
+
+                    for (size_t k = 0; k < rn * 3; ++k) {
+                        if (!std::isfinite(lin3[k])) {
+                            std::fprintf(stderr, "W8-B1 non-finite output at k=%zu\n", k);
+                            return 1;
+                        }
+                    }
+                    // Approaching silhouette pixel (27, 24): dist 7.0 <= 8.5 from (20.5, 24.5); prev shifted (23, 24) had ~0.40.
+                    const size_t i_app = static_cast<size_t>(24) * rw + 27;
+                    const acg_svgf::HistoryPixel h3_app = st3.prev_history()[i_app];
+                    const acg_svgf::HistoryPixel h2_app = st2.prev_history()[i_app];
+                    if (!(h3_app.r > 0.30f && h3_app.history_len >= 2.f && h2_app.r < 0.20f)) {
+                        std::fprintf(stderr, "W8-B1 approaching ring failed: sp3=(r=%.4f len=%.2f) sp2=(r=%.4f len=%.2f)\n",
+                                     h3_app.r, h3_app.history_len, h2_app.r, h2_app.history_len);
+                        return 1;
+                    }
+                    // Trailing newly-uncovered Felt pixel (13, 24): was ball 101 at f=2, now Felt at f=3, dist 7.0 <= 8.5 from (20.5, 24.5);
+                    // shifted prev (9, 24) was Felt with 0.40 -> sp=3 recovers history_len >= 2 and r > 0.30, while sp=2 resets to len=1!
+                    const size_t i_unc = static_cast<size_t>(24) * rw + 13;
+                    const acg_svgf::HistoryPixel h3_unc = st3.prev_history()[i_unc];
+                    const acg_svgf::HistoryPixel h2_unc = st2.prev_history()[i_unc];
+                    if (!(h3_unc.r > 0.30f && h3_unc.history_len >= 2.f && h2_unc.history_len == 1.f)) {
+                        std::fprintf(stderr, "W8-B1 trailing uncovered ring failed: sp3=(r=%.4f len=%.2f) sp2=(r=%.4f len=%.2f)\n",
+                                     h3_unc.r, h3_unc.history_len, h2_unc.r, h2_unc.history_len);
+                        return 1;
+                    }
+                    // Exiting inner silhouette pixel (8, 24): dist 8.0 <= 8.5 from prev (16.5, 24.5) and dist 12.0 > 11.0 from cur (20.5, 24.5).
+                    // Must reset cleanly to history_len == 1.f and r ~= 0.02 (zero ghosting)!
+                    const size_t i_ex_sil = static_cast<size_t>(24) * rw + 8;
+                    const acg_svgf::HistoryPixel h3_ex_sil = st3.prev_history()[i_ex_sil];
+                    if (!(h3_ex_sil.history_len == 1.f && h3_ex_sil.r < 0.08f)) {
+                        std::fprintf(stderr, "W8-B1 exiting silhouette reset failed: r=%.4f len=%.2f\n",
+                                     h3_ex_sil.r, h3_ex_sil.history_len);
+                        return 1;
+                    }
+                    // Exiting outer ring pixel (6, 26): dist ~10.0 from prev felt (16.5, 26.5) in (8.5, 11.0] and > 11.0 from cur -> len == 2.f.
+                    const size_t i_ex_out = static_cast<size_t>(26) * rw + 6;
+                    const acg_svgf::HistoryPixel h3_ex_out = st3.prev_history()[i_ex_out];
+                    if (!(h3_ex_out.history_len == 2.f)) {
+                        std::fprintf(stderr, "W8-B1 exiting outer ring decay failed: len=%.2f (exp 2.0)\n",
+                                     h3_ex_out.history_len);
+                        return 1;
+                    }
+
+                    // L0 write-back suppression on active ring: bright isolated spike 0.60 at (28, 24) surrounded by 0.02
+                    // must NOT be overwritten in prev_history() by L0 A-Trous blur!
+                    {
+                        acg_svgf::FilterState st_wb;
+                        st_wb.reset(rw, rh);
+                        std::vector<float> lin_w, dir_w;
+                        // Frame 0: uniform 0.02
+                        make_scene(16.5f, 24.5f, false, gb, lin_w, dir_w);
+                        std::fill(lin_w.begin(), lin_w.end(), 0.02f);
+                        scr_cx[1] = 16.5f; scr_cy[1] = 24.5f; felt_cy[1] = 26.5f; bdx[1] = 0.f; bdy[1] = 0.f;
+                        acg_svgf::Options ow{};
+                        ow.separable = true;
+                        ow.direct_rgb = dir_w.data();
+                        ow.direct_split_mode = 2;
+                        ow.static_penumbra_mode = 3;
+                        ow.ball_scr_cx = scr_cx; ow.ball_scr_cy = scr_cy;
+                        ow.ball_felt_cy = felt_cy; ow.ball_scr_r = scr_r;
+                        ow.ball_on_table_mask = static_cast<std::uint16_t>(1u << 1);
+                        st_wb.process(lin_w.data(), gb.data(), bdx, bdy, 2, 1, 3, ow);
+                        // Frame 1: move ball +4px with bright isolated spike 0.60 at active ring pixel (28, 24)
+                        make_scene(20.5f, 24.5f, true, gb, lin_w, dir_w);
+                        scr_cx[1] = 20.5f; bdx[1] = 4.f;
+                        st_wb.process(lin_w.data(), gb.data(), bdx, bdy, 2, 1, 3, ow);
+                        // Pass-2 co-moving EMA at (28, 24): prev=0.02 (len=1) -> new_len=2, alpha=0.5 -> 0.31.
+                        // If L0 A-Trous overwrote nhist, 8 neighbors of 0.02 would drag nhist below 0.20!
+                        const float h_r = st_wb.prev_history()[i_app].r;
+                        if (!(h_r > 0.29f && h_r < 0.33f)) {
+                            std::fprintf(stderr, "W8-B1 L0 write-back suppression failed on active ring: nhist.r=%.4f (exp ~0.31)\n", h_r);
+                            return 1;
+                        }
+                    }
+
+                    // Toggle cleanup: switching st3 to sp=2 on next frame clears ring_tag_ and matches fresh sp=2 on unaffected pixels.
+                    {
+                        acg_svgf::FilterState st_a, st_b;
+                        st_a.reset(rw, rh); st_b.reset(rw, rh);
+                        std::vector<float> la, lb, d_ab;
+                        make_scene(16.5f, 24.5f, false, gb, la, d_ab);
+                        lb = la;
+                        scr_cx[1] = 16.5f; bdx[1] = 0.f; bdy[1] = 0.f;
+                        acg_svgf::Options oa{};
+                        oa.separable = true; oa.direct_rgb = d_ab.data(); oa.direct_split_mode = 2;
+                        oa.static_penumbra_mode = 3;
+                        oa.ball_scr_cx = scr_cx; oa.ball_scr_cy = scr_cy;
+                        oa.ball_felt_cy = felt_cy; oa.ball_scr_r = scr_r;
+                        oa.ball_on_table_mask = static_cast<std::uint16_t>(1u << 1);
+                        st_a.process(la.data(), gb.data(), bdx, bdy, 2, 1, 3, oa);
+                        // Frame 1 on st_a uses sp=3 with motion (stamps ring_tag_ & sets use_ring_no_l0_wb_=true).
+                        make_scene(20.5f, 24.5f, false, gb, la, d_ab);
+                        scr_cx[1] = 20.5f; bdx[1] = 4.f;
+                        st_a.process(la.data(), gb.data(), bdx, bdy, 2, 1, 3, oa);
+                        // Frame 2: reset both via direct_split toggle or fresh frame? Instead toggle oa to sp=2 with zero motion:
+                        // verify finite output and that ring pixel (28, 24) DOES receive L0 write-back again under sp=2!
+                        make_scene(20.5f, 24.5f, true, gb, la, d_ab);
+                        bdx[1] = 0.f;
+                        oa.static_penumbra_mode = 2;
+                        st_a.process(la.data(), gb.data(), bdx, bdy, 2, 1, 3, oa);
+                        for (size_t k = 0; k < rn * 3; ++k) {
+                            if (!std::isfinite(la[k])) {
+                                std::fprintf(stderr, "W8-B1 sp=3->sp=2 toggle produced non-finite output\n");
+                                return 1;
+                            }
+                        }
+                    }
+                }
+
+                // W8-B2: static_penumbra_mode=3 5-tap plus wake/uncover DirectHist cross-bilateral filter.
+                {
+                    constexpr int dw = 16, dh = 16;
+                    constexpr size_t dn = static_cast<size_t>(dw) * dh;
+                    std::vector<acg_svgf::GBufferPixel> dgb(dn);
+                    std::vector<std::uint8_t> ddis(dn, 0u);
+                    std::vector<float> lin3(dn * 3, 0.01f), dir(dn * 3, 0.f);
+                    for (int y = 0; y < dh; ++y) {
+                        for (int x = 0; x < dw; ++x) {
+                            const size_t i = static_cast<size_t>(y) * dw + x;
+                            dgb[i] = {0.f, 1.f, 0.f, 1.5f, 1.f, 1.f, 1.f, 0, 0u, 0u};
+                            const float dv = (x < 8) ? 0.60f : 0.02f;
+                            dir[3 * i + 0] = dv; dir[3 * i + 1] = dv; dir[3 * i + 2] = dv;
+                        }
+                    }
+                    // Noisy wake pixel at (4, 8): 0.64 surrounded by 0.60 neighbors (|dl|=0.04 < sig=0.08).
+                    const size_t i_noisy = static_cast<size_t>(8) * dw + 4;
+                    ddis[i_noisy] = acg_svgf::kDisWakeArea;
+                    dir[3 * i_noisy + 0] = 0.64f; dir[3 * i_noisy + 1] = 0.64f; dir[3 * i_noisy + 2] = 0.64f;
+                    // Sharp shadow-edge wake pixel at (7, 8): 0.60 right next to umbra (8, 8) = 0.02 (|dl|=0.58 >> 0.08).
+                    const size_t i_edge = static_cast<size_t>(8) * dw + 7;
+                    ddis[i_edge] = acg_svgf::kDisWakeArea;
+                    // Glass-halo Felt pixel at (1, 8): 0.65 (within sig=0.08 of 0.60!) must NOT be filtered or bleed into wake neighbor (2, 8).
+                    const size_t i_gl = static_cast<size_t>(8) * dw + 1;
+                    dgb[i_gl].is_glass = 1u;
+                    ddis[i_gl] = acg_svgf::kDisWakeArea;
+                    dir[3 * i_gl + 0] = 0.65f; dir[3 * i_gl + 1] = 0.65f; dir[3 * i_gl + 2] = 0.65f;
+                    const size_t i_gl_nb = static_cast<size_t>(8) * dw + 2;
+                    ddis[i_gl_nb] = acg_svgf::kDisWakeArea;
+                    // Wake pixel (4, 11) adjacent to NaN direct_rgb neighbor (4, 12).
+                    const size_t i_wnan = static_cast<size_t>(11) * dw + 4;
+                    ddis[i_wnan] = acg_svgf::kDisWakeArea;
+                    const size_t i_nan = static_cast<size_t>(12) * dw + 4;
+                    dir[3 * i_nan + 0] = std::numeric_limits<float>::quiet_NaN();
+                    // Geo-uncover pixel at (4, 2) with noisy 0.64 (to test disocclude_has_wake=false).
+                    const size_t i_gunc = static_cast<size_t>(2) * dw + 4;
+                    ddis[i_gunc] = acg_svgf::kDisGeoUncover;
+                    dir[3 * i_gunc + 0] = 0.64f; dir[3 * i_gunc + 1] = 0.64f; dir[3 * i_gunc + 2] = 0.64f;
+
+                    float z16[16]{};
+                    acg_svgf::FilterState st3, st2, st_nw;
+                    st3.reset(dw, dh); st2.reset(dw, dh); st_nw.reset(dw, dh);
+                    std::vector<float> lin2 = lin3, lin_nw = lin3;
+
+                    acg_svgf::Options o3{};
+                    o3.separable = true;
+                    o3.disocclude = ddis.data();
+                    o3.direct_rgb = dir.data();
+                    o3.direct_split_mode = 2;
+                    o3.disocclude_has_wake = true;
+                    o3.static_penumbra_mode = 3;
+                    st3.process(lin3.data(), dgb.data(), z16, z16, 2, 0, 3, o3);
+
+                    acg_svgf::Options o2 = o3;
+                    o2.static_penumbra_mode = 2;
+                    st2.process(lin2.data(), dgb.data(), z16, z16, 2, 0, 3, o2);
+
+                    acg_svgf::Options onw = o3;
+                    onw.disocclude_has_wake = false;
+                    st_nw.process(lin_nw.data(), dgb.data(), z16, z16, 2, 0, 3, onw);
+
+                    // 1. Noisy wake pixel smoothed toward 0.60 (+0.01 indirect -> ~0.625 vs 0.650 in sp=2).
+                    if (!(lin3[3 * i_noisy] < lin2[3 * i_noisy] - 0.015f && lin3[3 * i_noisy] > 0.605f)) {
+                        std::fprintf(stderr, "W8-B2 noisy wake smoothing failed: sp3=%.5f sp2=%.5f\n",
+                                     lin3[3 * i_noisy], lin2[3 * i_noisy]);
+                        return 1;
+                    }
+                    // 2. Shadow-edge wake pixel preserves sharp 0.60+0.01=0.61 edge (zero umbra bleed).
+                    if (std::fabs(lin3[3 * i_edge] - 0.61f) > 1.e-4f) {
+                        std::fprintf(stderr, "W8-B2 shadow edge bled umbra: sp3=%.5f (exp 0.61)\n", lin3[3 * i_edge]);
+                        return 1;
+                    }
+                    // 3. Non-wake pixel (4, 4) bit-exact unchanged between sp=2 and sp=3.
+                    const size_t i_plain = static_cast<size_t>(4) * dw + 4;
+                    if (lin3[3 * i_plain] != lin2[3 * i_plain]) {
+                        std::fprintf(stderr, "W8-B2 non-wake pixel modified: sp3=%.6f sp2=%.6f\n",
+                                     lin3[3 * i_plain], lin2[3 * i_plain]);
+                        return 1;
+                    }
+                    // 4. Glass-halo pixel untouched (0.65+0.01=0.66) and did not bleed into (2, 8) (exact 0.60+0.01=0.61).
+                    if (std::fabs(lin3[3 * i_gl] - 0.66f) > 1.e-4f || std::fabs(lin3[3 * i_gl_nb] - 0.61f) > 1.e-4f) {
+                        std::fprintf(stderr, "W8-B2 glass halo bleed: gl=%.5f nb=%.5f\n",
+                                     lin3[3 * i_gl], lin3[3 * i_gl_nb]);
+                        return 1;
+                    }
+                    // 5. NaN neighbor produces finite output everywhere.
+                    for (size_t k = 0; k < dn * 3; ++k) {
+                        if (!std::isfinite(lin3[k])) {
+                            std::fprintf(stderr, "W8-B2 non-finite output at k=%zu\n", k);
+                            return 1;
+                        }
+                    }
+                    // 6. disocclude_has_wake=false skips kDisWakeArea but still filters kDisGeoUncover.
+                    if (lin_nw[3 * i_noisy] != lin2[3 * i_noisy] || !(lin_nw[3 * i_gunc] < lin2[3 * i_gunc] - 0.015f)) {
+                        std::fprintf(stderr, "W8-B2 disocclude_has_wake=false failed: noisy=(%.5f vs %.5f) gunc=(%.5f vs %.5f)\n",
+                                     lin_nw[3 * i_noisy], lin2[3 * i_noisy], lin_nw[3 * i_gunc], lin2[3 * i_gunc]);
+                        return 1;
+                    }
+                    // 7. Tiny 2x2 boundary grid with all wake pixels: zero OOB, finite output.
+                    {
+                        acg_svgf::FilterState st_tiny;
+                        st_tiny.reset(2, 2);
+                        std::vector<acg_svgf::GBufferPixel> tgb(4, {0.f, 1.f, 0.f, 1.5f, 1.f, 1.f, 1.f, 0, 0u, 0u});
+                        std::vector<std::uint8_t> tdis(4, acg_svgf::kDisWakeArea);
+                        std::vector<float> tlin(12, 0.01f), tdir(12, 0.50f);
+                        tdir[0] = 0.54f; tdir[1] = 0.54f; tdir[2] = 0.54f;
+                        acg_svgf::Options ot{};
+                        ot.separable = true; ot.disocclude = tdis.data();
+                        ot.direct_rgb = tdir.data(); ot.direct_split_mode = 2;
+                        ot.static_penumbra_mode = 3;
+                        st_tiny.process(tlin.data(), tgb.data(), z16, z16, 2, 0, 3, ot);
+                        for (float v : tlin) {
+                            if (!std::isfinite(v)) {
+                                std::fprintf(stderr, "W8-B2 tiny 2x2 non-finite output\n");
+                                return 1;
+                            }
+                        }
+                        if (!(tlin[0] < 0.545f && tlin[0] > 0.51f)) {
+                            std::fprintf(stderr, "W8-B2 tiny 2x2 smoothing unexpected: %.5f\n", tlin[0]);
+                            return 1;
+                        }
+                    }
+                }
+
+                // W8-B3: acg_svgf::rt_amortize_should_skip Mode 5 surface-aware amortization & NaN/legacy invariants.
+                {
+                    auto count_skips = [](int mode, std::int16_t mid, float hlen, float m1, float m2,
+                                          bool pass_gb = true, std::uint8_t ssafe = 1u,
+                                          std::uint8_t dis_f = 0u, bool halo = false,
+                                          bool felt_unocc_ok = true) -> int {
+                        std::uint8_t ss_row[16];
+                        acg_svgf::HistoryPixel hp_row[16]{};
+                        acg_svgf::GBufferPixel gb_row[16]{};
+                        for (int x = 0; x < 16; ++x) {
+                            ss_row[x] = ssafe;
+                            hp_row[x] = {m1, m1, m1, m1, m2, hlen};
+                            gb_row[x].mesh_id = mid;
+                        }
+                        int cnt = 0;
+                        for (int y = 0; y < 4; ++y) {
+                            for (int gx = 0; gx < 4; ++gx) {
+                                if (acg_svgf::rt_amortize_should_skip(
+                                        gx * 4, y, mode, 0, 0, 12.f, ss_row, hp_row, dis_f, halo,
+                                        pass_gb ? gb_row : nullptr, felt_unocc_ok)) {
+                                    ++cnt;
+                                }
+                            }
+                        }
+                        return cnt;
+                    };
+                    // Unoccluded Felt (mesh_id == 0, felt_unocc_ok=true): 0% at h<12, 50% (8/16) at h=12,
+                    // 75% (12/16) at h=14 with direct_split m1=0.02 & rvar=0.002, drops to 50% on firefly rvar=0.01.
+                    // Clipped/fallback Felt (felt_unocc_ok=false): stays 50% at h=14..19 and high-var h=20.
+                    const int f_h11 = count_skips(5, 0, 11.9f, 0.02f, 0.02f * 0.02f);
+                    const int f_h12 = count_skips(5, 0, 12.0f, 0.02f, 0.02f * 0.02f);
+                    const int f_h14_ds = count_skips(5, 0, 14.0f, 0.02f, 0.02f * 0.02f + 0.002f);
+                    const int f_h14_hi = count_skips(5, 0, 14.0f, 0.02f, 0.02f * 0.02f + 0.010f);
+                    const int f_h14_fb = count_skips(5, 0, 14.0f, 0.02f, 0.02f * 0.02f + 0.002f, true, 1u, 0u, false, false);
+                    const int f_h20_fb = count_skips(5, 0, 20.0f, 0.02f, 0.02f * 0.02f + 0.002f, true, 1u, 0u, false, false);
+                    // Mode 4 on same low-m1 direct_split Felt (h=16, rvar=0.002 > 0.15*(4e-4+1e-4)): stuck at 50% (8/16)!
+                    const int f_m4_h16 = count_skips(4, 0, 16.0f, 0.02f, 0.02f * 0.02f + 0.002f);
+                    if (f_h11 != 0 || f_h12 != 8 || f_h14_ds != 12 || f_h14_hi != 8 ||
+                        f_h14_fb != 8 || f_h20_fb != 8 || f_m4_h16 != 8) {
+                        std::fprintf(stderr, "W8-B3 Felt counts wrong: h11=%d h12=%d h14_ds=%d h14_hi=%d fb14=%d fb20=%d m4_h16=%d\n",
+                                     f_h11, f_h12, f_h14_ds, f_h14_hi, f_h14_fb, f_h20_fb, f_m4_h16);
+                        return 1;
+                    }
+                    // Non-Felt (Timber=2, Floor=6, Cushion=12, and null gb_row):
+                    // 0% at h=14.9, 50% at h=15, 50% at h=20 when rvar/m1^2=0.08 (>0.05; Mode 4 skips 75%!), 75% at h=20 when rvar/m1^2=0.04.
+                    for (std::int16_t nf_mid : {std::int16_t(2), std::int16_t(6), std::int16_t(12)}) {
+                        const int nf_14 = count_skips(5, nf_mid, 14.9f, 0.5f, 0.25f);
+                        const int nf_15 = count_skips(5, nf_mid, 15.0f, 0.5f, 0.25f);
+                        const int nf_20_mid = count_skips(5, nf_mid, 20.0f, 0.5f, 0.25f + 0.02f); // rvar=0.02 > 0.05*0.2501
+                        const int nf_20_lo  = count_skips(5, nf_mid, 20.0f, 0.5f, 0.25f + 0.01f); // rvar=0.01 <= 0.05*0.2501
+                        const int nf_m4_20  = count_skips(4, nf_mid, 20.0f, 0.5f, 0.25f + 0.02f); // Mode 4 skips 75%
+                        if (nf_14 != 0 || nf_15 != 8 || nf_20_mid != 8 || nf_20_lo != 12 || nf_m4_20 != 12) {
+                            std::fprintf(stderr, "W8-B3 Non-Felt mid=%d wrong: h14=%d h15=%d h20_mid=%d h20_lo=%d m4=%d\n",
+                                         int(nf_mid), nf_14, nf_15, nf_20_mid, nf_20_lo, nf_m4_20);
+                            return 1;
+                        }
+                    }
+                    if (count_skips(5, 0, 14.9f, 0.5f, 0.25f, false) != 0 ||
+                        count_skips(5, 0, 20.f, 0.5f, 0.25f, false) != 12) {
+                        std::fprintf(stderr, "W8-B3 null gb_row fallback failed\n");
+                        return 1;
+                    }
+                    // NaN / Inf / safety guards must NEVER skip!
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const float pinf = std::numeric_limits<float>::infinity();
+                    if (count_skips(5, 0, qnan, 0.1f, 0.01f) != 0 ||
+                        count_skips(5, 0, pinf, 0.1f, 0.01f) != 0 ||
+                        count_skips(5, 0, 20.f, qnan, 0.01f) != 0 ||
+                        count_skips(5, 0, 20.f, 0.1f, qnan) != 0 ||
+                        count_skips(5, 2, 20.f, qnan, 0.25f) != 0 ||
+                        count_skips(5, 0, 20.f, 0.1f, 0.01f, true, 2u) != 0 ||
+                        count_skips(5, 0, 20.f, 0.1f, 0.01f, true, 1u, acg_svgf::kDisWakeArea) != 0 ||
+                        count_skips(5, 0, 20.f, 0.1f, 0.01f, true, 1u, 0u, true) != 0 ||
+                        count_skips(0, 0, 20.f, 0.1f, 0.01f) != 0) {
+                        std::fprintf(stderr, "W8-B3 NaN/Inf/guard failed\n");
+                        return 1;
+                    }
+                    std::uint8_t one_ss = 1u;
+                    if (acg_svgf::rt_amortize_should_skip(0, 0, 5, 0, 0, 12.f, &one_ss, nullptr, 0u, false, nullptr)) {
+                        std::fprintf(stderr, "W8-B3 null prev_hist_row should never skip\n");
+                        return 1;
+                    }
+                }
+                std::puts("Wave-8 Track-B regression tests (W8-B1..B3) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");

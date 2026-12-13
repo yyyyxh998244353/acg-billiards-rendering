@@ -875,30 +875,6 @@ static ACG_NOINLINE bool build_camera_slate4(
 }
 #endif
 
-inline bool rt_amortize_should_skip(
-    int x,int y,int rt_amortize_mode,int frame_parity,int amort_target4,float amort_hist_min,
-    const std::uint8_t* static_safe_row,const acg_svgf::HistoryPixel* prev_hist_row,
-    std::uint8_t dis_flg,bool is_ball_halo) {
-    if(!static_safe_row || dis_flg!=0u || is_ball_halo) return false;
-    if(rt_amortize_mode<=2) {
-        return (((x ^ y ^ frame_parity) & 1) == 0) &&
-               static_safe_row[x]==1u && prev_hist_row[x].history_len >= amort_hist_min;
-    }
-    if(rt_amortize_mode==3) {
-        return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0) &&
-               static_safe_row[x]==1u && prev_hist_row[x].history_len >= 12.f;
-    }
-    if(static_safe_row[x]!=1u) return false;
-    const acg_svgf::HistoryPixel& hp=prev_hist_row[x];
-    if(!(hp.history_len >= 12.f)) return false;
-    if(hp.history_len >= 16.f) {
-        const float rvar=hp.m2 - hp.m1 * hp.m1;
-        if(std::isfinite(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1 + 1.e-4f))
-            return (((x >> 2) + 2 * y) & 3) != amort_target4;
-    }
-    return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
-}
-
 struct RenderRowCtx {
     int w = 0, h = 0, stage = 2, spp = 1;
     float footprint = 0.f;
@@ -985,6 +961,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     // Mode 1: 50% checkerboard skip from history_len >= 12; Mode 2: delayed 50% skip from history_len >= 20.
     // Mode 3: warmup-free 50% 4x1 micro-tile skip (h>=12) + per-pixel rendered-count QMC.
     // Mode 4: adaptive 2-tier 4x1 micro-tile skip (75% at h>=16 & rel_var<=0.15, else 50% at h>=12) + per-pixel QMC.
+    // Mode 5: surface-aware 2-tier 4x1 micro-tile skip (Felt: 50% at h>=12, unocc Felt 75% at h>=14 & rvar<=0.15*m1^2+0.005;
+    //         Non-Felt Timber/Cushion/Floor: 50% at h>=15, 75% at h>=20 & rel_var<=0.05) + per-pixel QMC.
     const float amort_hist_min=(rt_amortize_mode == 2) ? 20.f : 12.f;
     (void)amort_hist_min;
     (void)amort_target4;
@@ -1130,8 +1108,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
                 const bool is_ball_halo=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
                 if constexpr(RtAdapt && SvGFOut) {
-                    if(rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
-                                               static_safe_row,prev_hist_row,dis_flg,is_ball_halo)) {
+                    if(acg_svgf::rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
+                                                         static_safe_row,prev_hist_row,dis_flg,is_ball_halo,gb_row,unocc_cell)) {
                         float* const dst=lin_row + 3*static_cast<size_t>(x);
                         dst[0]=-1.f; dst[1]=0.f; dst[2]=0.f;
                         continue;
@@ -1313,8 +1291,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
             const bool is_ball_halo=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
             if constexpr(RtAdapt && SvGFOut) {
-                if(rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
-                                           static_safe_row,prev_hist_row,dis_flg,is_ball_halo)) {
+                if(acg_svgf::rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
+                                                     static_safe_row,prev_hist_row,dis_flg,is_ball_halo,gb_row,unocc_cell)) {
                     float* const dst=lin_row + 3*static_cast<size_t>(x);
                     dst[0]=-1.f;
                     dst[1]=0.f;
@@ -3562,7 +3540,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF_STATIC_CAP requires ACG_SVGF=2");
     }
     if(const char* sp=std::getenv("ACG_SVGF_STATIC_PENUMBRA")) {
-        svgf_static_penumbra=integer(sp,0,2,"SVGF static penumbra clamp bypass");
+        svgf_static_penumbra=integer(sp,0,3,"SVGF static penumbra clamp bypass");
         if(svgf_static_penumbra && (svgf_mode!=2 || !svgf_static_cap))
             throw std::runtime_error("ACG_SVGF_STATIC_PENUMBRA requires ACG_SVGF=2 and ACG_SVGF_STATIC_CAP=1");
     }
@@ -3618,7 +3596,7 @@ int main(int argc, char** argv) try {
         }
     }
     if(const char* rtam=std::getenv("ACG_RT_AMORTIZE")) {
-        rt_amortize=integer(rtam,0,4,"real-time amortized static sampling");
+        rt_amortize=integer(rtam,0,5,"real-time amortized static sampling");
 #ifdef __CUDACC__
         if(rt_amortize) throw std::runtime_error("ACG_RT_AMORTIZE is currently CPU-only");
 #endif
@@ -5063,6 +5041,8 @@ int main(int argc, char** argv) try {
                 // Mode 3: warmup-free 50% 4x1 micro-tile checkerboard (h>=12) + per-pixel rendered-count QMC.
                 // Mode 4: adaptive 2-tier 50%/75% 4x1 micro-tile stagger (h>=16 & rel_var<=0.15 -> 75% bit-reversed
                 //         phase, else h>=12 -> 50% fallback) + per-pixel rendered-count QMC.
+                // Mode 5: surface-aware 2-tier 4x1 micro-tile stagger (unocc Felt: h>=12/14 & rvar<=0.15*m1^2+0.005;
+                //         clipped Felt: h>=12/20; Non-Felt: h>=15/20 & rel_var<=0.05) + per-pixel rendered-count QMC.
                 const int frame_parity = static_cast<int>((rt_amortize == 2 ? (frame >> 1) : frame) & 1u);
                 const int amort_target4 = static_cast<int>(((frame & 1u) << 1) | ((frame >> 1) & 1u));
                 std::uint16_t* const amort_qmc_base = amort_qmc_cnt.empty() ? nullptr : amort_qmc_cnt.data();
@@ -5462,6 +5442,33 @@ int main(int argc, char** argv) try {
             };
             if(svgf_ball_temporal) {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));
+            }
+            float svgf_scr_cx[16]{}, svgf_scr_cy[16]{}, svgf_felt_cy[16]{}, svgf_scr_r[16]{};
+            if(svgf_static_penumbra>=3) {
+                const float inv_fp=1.f/footprint;
+                const float half_w=0.5f*float(w);
+                const float half_h=0.5f*float(h);
+                std::uint16_t on_table_mask=0u;
+                for(int b=0;b<16;++b) {
+                    const Vec c=prepared[0].c[b];
+                    svgf_scr_cx[b]=c.x*inv_fp+half_w;
+                    const float cz_w=(stage==2)?acg_scene_detail::camera_screen_z(c):c.z;
+                    svgf_scr_cy[b]=cz_w*inv_fp+half_h;
+                    const float fz_w=(stage==2)?acg_scene_detail::camera_screen_z(Vec{c.x,0.f,c.z}):c.z;
+                    svgf_felt_cy[b]=fz_w*inv_fp+half_h;
+                    svgf_scr_r[b]=acg_scene_detail::ball_surface_radius(b,stage)*inv_fp;
+                    if(svgf_have_prev &&
+                       std::fabs(c.y-acg_scene_detail::radius)<=1.e-3f &&
+                       std::fabs(svgf_prev_balls.c[b].y-acg_scene_detail::radius)<=1.e-3f) {
+                        on_table_mask=static_cast<std::uint16_t>(on_table_mask | (1u<<b));
+                    }
+                }
+                sv_opts.static_penumbra_mode=svgf_static_penumbra;
+                sv_opts.ball_scr_cx=svgf_scr_cx;
+                sv_opts.ball_scr_cy=svgf_scr_cy;
+                sv_opts.ball_felt_cy=svgf_felt_cy;
+                sv_opts.ball_scr_r=svgf_scr_r;
+                sv_opts.ball_on_table_mask=on_table_mask;
             }
             static_assert(sizeof(RGB8) == 3 && alignof(RGB8) == 1, "P6 needs packed 1-byte aligned RGB triplets");
             // 8-wide L1D-hot row tonemap avoids NEON register spills inside run_v_row (faster than inline

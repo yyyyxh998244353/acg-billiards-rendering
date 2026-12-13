@@ -358,7 +358,69 @@ struct Options {
     bool disocclude_has_wake = true;   // false when opts.disocclude carries geometry-only flags (e.g. ACG_RT_DISOCCLUDE=1) without shadow-wake bits
     std::uint32_t direct_split_mask = (1u << 0) | (1u << 2) | (1u << 12); // static mesh_id mask (<31) split under mode 3|4 (default: Felt=0, Timber=2, CushionCloth=12)
     bool direct_split_timber_top_only = true; // when true under mode 3|4, split flat-top Timber (ny>0.99f) while keeping unstratified Timber_Side in SVGF
+    int static_penumbra_mode = 0;      // 0..2=legacy (0-byte exact), 3=+co-moving Felt indirect ring around moving balls & wake/uncover DirectHist 5-tap bilateral
+    const float* ball_scr_cx = nullptr;  // optional length-16 current ball screen-space X centers (pixels)
+    const float* ball_scr_cy = nullptr;  // optional length-16 current ball screen-space Y centers (pixels)
+    const float* ball_felt_cy = nullptr; // optional length-16 current ball felt-contact (y=0) screen-space Y centers (pixels)
+    const float* ball_scr_r = nullptr;   // optional length-16 current ball screen-space radii (pixels)
+    std::uint16_t ball_on_table_mask = 0xFFFFu; // bit b=1 iff ball b is on table (prev & curr y ~= R)
 };
+
+// Decide whether to amortize (skip path tracing and reuse previous converged SVGF history) at (x, y).
+// Modes 1..4 are 0-byte exact legacy policies; Mode 5 adds surface-aware 2-tier variance-gated thresholds:
+//   - Felt (mesh_id == 0): 50% skip at h>=12; unoccluded Felt (felt_unocc_ok) enables 75% at h>=14
+//     with additive floor 0.005 (triggers cleanly under direct_split), while clipped/fallback Felt
+//     keeps 50% unless h>=20 & rel_var<=0.05 (zero regression on Felt_Fallback_Static).
+//   - Non-Felt (Timber, Cushion, Floor): 50% skip delayed to h>=15, 75% tightened to h>=20 & rel_var<=0.05.
+inline bool rt_amortize_should_skip(
+    int x, int y, int rt_amortize_mode, int frame_parity, int amort_target4, float amort_hist_min,
+    const std::uint8_t* static_safe_row, const HistoryPixel* prev_hist_row,
+    std::uint8_t dis_flg, bool is_ball_halo,
+    const GBufferPixel* gb_row = nullptr, bool felt_unocc_ok = true) {
+    if (!static_safe_row || !prev_hist_row || dis_flg != 0u || is_ball_halo) return false;
+    if (rt_amortize_mode <= 0) return false;
+    if (rt_amortize_mode <= 2) {
+        return (((x ^ y ^ frame_parity) & 1) == 0) &&
+               static_safe_row[x] == 1u && prev_hist_row[x].history_len >= amort_hist_min;
+    }
+    if (rt_amortize_mode == 3) {
+        return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0) &&
+               static_safe_row[x] == 1u && prev_hist_row[x].history_len >= 12.f;
+    }
+    if (static_safe_row[x] != 1u) return false;
+    const HistoryPixel& hp = prev_hist_row[x];
+    if (rt_amortize_mode >= 5) {
+        if (!std::isfinite(hp.history_len) || !std::isfinite(hp.m1) || !std::isfinite(hp.m2)) return false;
+        const bool is_felt = (gb_row != nullptr && gb_row[x].mesh_id == 0);
+        if (is_felt) {
+            if (!(hp.history_len >= 12.f)) return false;
+            if (felt_unocc_ok && hp.history_len >= 14.f) {
+                const float rvar = hp.m2 - hp.m1 * hp.m1;
+                if (std::isfinite(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1) + 0.005f)
+                    return (((x >> 2) + 2 * y) & 3) != amort_target4;
+            } else if (!felt_unocc_ok && hp.history_len >= 20.f) {
+                const float rvar = hp.m2 - hp.m1 * hp.m1;
+                if (std::isfinite(rvar) && rvar <= 0.05f * (hp.m1 * hp.m1 + 1.e-4f))
+                    return (((x >> 2) + 2 * y) & 3) != amort_target4;
+            }
+            return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
+        }
+        if (!(hp.history_len >= 15.f)) return false;
+        if (hp.history_len >= 20.f) {
+            const float rvar = hp.m2 - hp.m1 * hp.m1;
+            if (std::isfinite(rvar) && rvar <= 0.05f * (hp.m1 * hp.m1 + 1.e-4f))
+                return (((x >> 2) + 2 * y) & 3) != amort_target4;
+        }
+        return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
+    }
+    if (!(hp.history_len >= 12.f)) return false;
+    if (hp.history_len >= 16.f) {
+        const float rvar = hp.m2 - hp.m1 * hp.m1;
+        if (std::isfinite(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1 + 1.e-4f))
+            return (((x >> 2) + 2 * y) & 3) != amort_target4;
+    }
+    return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
+}
 
 // Compute per-glass-ball temporal accumulation caps for slots 6 (clear) and 9 (amber).
 // `curr_c[16][3]` and `prev_c[16][3]` hold world-space ball centers in meters.
@@ -966,6 +1028,14 @@ public:
         prev_adaptive_lvl0_mask_ = 0u;
         direct_hist_.clear();
         prev_direct_split_key_ = 0u;
+        tmp_direct_hist_.clear();
+        ring_tag_.clear();
+        row_ring_x0_.clear();
+        row_ring_x1_.clear();
+        row_dw_min_.clear();
+        row_dw_max_.clear();
+        prev_ring_rect_count_ = 0;
+        use_ring_no_l0_wb_ = false;
         total_ball_px_ = 0;
         bad_norm_px_ = 0;
         mesh_has_ref_ = 0u;
@@ -1391,6 +1461,93 @@ private:
         int g_need_fb = 0;
         bool inc_fallback = false;
         bool in_place_hist = false;
+
+        // Static-penumbra mode 3: co-moving Felt indirect ring around moving balls + 5-tap wake/uncover DirectHist bilateral.
+        const bool use_ring = (opts.static_penumbra_mode >= 3) && has_prev_ &&
+                              (direct_rgb != nullptr) &&
+                              (opts.ball_scr_cx != nullptr) && (opts.ball_scr_cy != nullptr) &&
+                              (opts.ball_felt_cy != nullptr) && (opts.ball_scr_r != nullptr) &&
+                              (ball_dx != nullptr) && (ball_dy != nullptr);
+        const bool use_wake_dir_bilat = (opts.static_penumbra_mode >= 3) &&
+                                        (direct_rgb != nullptr) && (disocclude != nullptr);
+        const std::uint8_t dw_mask = opts.disocclude_has_wake
+            ? static_cast<std::uint8_t>(kDisWakeMask | kDisGeoUncover)
+            : kDisGeoUncover;
+        const std::uint32_t dw_mask4 = static_cast<std::uint32_t>(dw_mask) * 0x01010101u;
+        (void)dw_mask4;
+
+        struct MovingRingDesc {
+            float dx, dy;
+            float cx, cy_scr, cy_felt, pcx, pcy_scr, pcy_felt;
+            float rb, r_sil, r_out;
+            BallStampRect cur_rc, prev_rc;
+        };
+        MovingRingDesc mrings[16]{};
+        int n_mrings = 0;
+        if (use_ring && w > 0 && h > 0) {
+            for (int b = 0; b < 16; ++b) {
+                if (((opts.ball_on_table_mask >> b) & 1u) == 0u) continue;
+                const float bdx = ball_dx[b], bdy = ball_dy[b];
+                const float cx = opts.ball_scr_cx[b];
+                const float cy_s = opts.ball_scr_cy[b];
+                const float cy_f = opts.ball_felt_cy[b];
+                const float rb = opts.ball_scr_r[b];
+                if (!std::isfinite(bdx) || !std::isfinite(bdy) ||
+                    !std::isfinite(cx) || !std::isfinite(cy_s) ||
+                    !std::isfinite(cy_f) || !std::isfinite(rb) || !(rb > 0.f)) continue;
+                const float spd = std::hypotf(bdx, bdy);
+                if (!(spd > 0.15f)) continue;
+                const float r_sil = rb + 2.5f;
+                const float r_out = rb + 5.0f;
+                const float pcx = cx - bdx;
+                const float pcy_s = cy_s - bdy;
+                const float pcy_f = cy_f - bdy;
+                auto make_rc = [&](float ccx, float cys, float cyf, float pad) -> BallStampRect {
+                    const float ylo = std::min(cys - r_sil, cyf - r_out);
+                    const float yhi = std::max(cys + r_sil, cyf + r_out);
+                    const int x0 = std::max(0, int(std::floor(ccx - r_out - pad)));
+                    const int x1 = std::min(w - 1, int(std::ceil(ccx + r_out + pad)));
+                    const int y0 = std::max(0, int(std::floor(ylo - pad)));
+                    const int y1 = std::min(h - 1, int(std::ceil(yhi + pad)));
+                    return {x0, x1, y0, y1};
+                };
+                const BallStampRect crc = make_rc(cx, cy_s, cy_f, 1.f);
+                const BallStampRect prc = make_rc(pcx, pcy_s, pcy_f, 2.f);
+                if ((crc.x0 > crc.x1 || crc.y0 > crc.y1) &&
+                    (prc.x0 > prc.x1 || prc.y0 > prc.y1)) continue;
+                mrings[n_mrings++] = {bdx, bdy, cx, cy_s, cy_f, pcx, pcy_s, pcy_f, rb, r_sil, r_out, crc, prc};
+            }
+        }
+        const bool ring_active = (n_mrings > 0);
+        use_ring_no_l0_wb_ = ring_active;
+        if (ring_active) {
+            if (ring_tag_.size() != n) {
+                ring_tag_.assign(n, 0u);
+                row_ring_x0_.assign(static_cast<size_t>(h), w);
+                row_ring_x1_.assign(static_cast<size_t>(h), -1);
+                prev_ring_rect_count_ = 0;
+            }
+        } else if (prev_ring_rect_count_ > 0 && ring_tag_.size() == n) {
+            for (int r = 0; r < prev_ring_rect_count_; ++r) {
+                const BallStampRect& rc = prev_ring_rects_[r];
+                if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+                const size_t span = static_cast<size_t>(rc.x1 - rc.x0 + 1);
+                for (int ry = rc.y0; ry <= rc.y1; ++ry) {
+                    std::memset(ring_tag_.data() + static_cast<size_t>(ry) * w + rc.x0, 0, span);
+                    row_ring_x0_[static_cast<size_t>(ry)] = w;
+                    row_ring_x1_[static_cast<size_t>(ry)] = -1;
+                }
+            }
+            prev_ring_rect_count_ = 0;
+        }
+        if (use_wake_dir_bilat) {
+            if (tmp_direct_hist_.size() != n) tmp_direct_hist_.resize(n);
+            if (row_dw_min_.size() != static_cast<size_t>(h)) {
+                row_dw_min_.resize(static_cast<size_t>(h));
+                row_dw_max_.resize(static_cast<size_t>(h));
+            }
+        }
+        std::uint64_t dir_wake_cnt = 0;
 
 #if defined(_OPENMP) && !defined(__CUDACC__)
         #pragma omp parallel
@@ -1905,6 +2062,115 @@ private:
             //    temporal reprojection + moment accumulation (zero irrad_ DRAM round-trip, in-place prev_hist_!).
             //    Cross-row neighbor reads use read-only in_flags_ (Pass-1 bits 0x01/0x02/0x20/0x40), while
             //    owning row y exclusively mutates flags_[row_off + x] (strictly race-free standard C++17).
+            if (ring_active) {
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                #pragma omp single
+#endif
+                {
+                    if (in_place_hist) {
+                        for (int k = 0; k < n_mrings; ++k) {
+                            const BallStampRect& prc = mrings[k].prev_rc;
+                            if (prc.x0 > prc.x1 || prc.y0 > prc.y1) continue;
+                            const size_t span_bytes = static_cast<size_t>(prc.x1 - prc.x0 + 1) * sizeof(HistoryPixel);
+                            for (int ry = prc.y0; ry <= prc.y1; ++ry) {
+                                const size_t ro = static_cast<size_t>(ry) * w + prc.x0;
+                                std::memcpy(next_hist_.data() + ro, prev_hist_.data() + ro, span_bytes);
+                            }
+                        }
+                    }
+                    for (int r = 0; r < prev_ring_rect_count_; ++r) {
+                        const BallStampRect& rc = prev_ring_rects_[r];
+                        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+                        const size_t span = static_cast<size_t>(rc.x1 - rc.x0 + 1);
+                        for (int ry = rc.y0; ry <= rc.y1; ++ry) {
+                            std::memset(ring_tag_.data() + static_cast<size_t>(ry) * w + rc.x0, 0, span);
+                            row_ring_x0_[static_cast<size_t>(ry)] = w;
+                            row_ring_x1_[static_cast<size_t>(ry)] = -1;
+                        }
+                    }
+                    prev_ring_rect_count_ = 0;
+                    std::uint8_t* const rtag = ring_tag_.data();
+                    int* const rx0_arr = row_ring_x0_.data();
+                    int* const rx1_arr = row_ring_x1_.data();
+                    auto record_ring_rect = [&](const BallStampRect& rc) {
+                        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
+                        if (prev_ring_rect_count_ < 32) prev_ring_rects_[prev_ring_rect_count_++] = rc;
+                        for (int ry = rc.y0; ry <= rc.y1; ++ry) {
+                            if (rc.x0 < rx0_arr[ry]) rx0_arr[ry] = rc.x0;
+                            if (rc.x1 > rx1_arr[ry]) rx1_arr[ry] = rc.x1;
+                        }
+                    };
+                    for (int k = 0; k < n_mrings; ++k) {
+                        const MovingRingDesc& mr = mrings[k];
+                        const BallStampRect& prc = mr.prev_rc;
+                        if (prc.x0 > prc.x1 || prc.y0 > prc.y1) continue;
+                        record_ring_rect(prc);
+                        const float ro2 = mr.r_out * mr.r_out;
+                        const float rs2 = mr.r_sil * mr.r_sil;
+                        for (int ry = prc.y0; ry <= prc.y1; ++ry) {
+                            const float dys = (float(ry) + 0.5f) - mr.pcy_scr;
+                            const float dyf = (float(ry) + 0.5f) - mr.pcy_felt;
+                            const float dys2 = dys * dys;
+                            const float dyf2 = dyf * dyf;
+                            if (dys2 > rs2 && dyf2 > ro2) continue;
+                            const size_t ro = static_cast<size_t>(ry) * w;
+                            for (int rx = prc.x0; rx <= prc.x1; ++rx) {
+                                const float dx_p = (float(rx) + 0.5f) - mr.pcx;
+                                const float dx2 = dx_p * dx_p;
+                                if (dx2 + dys2 <= rs2) {
+                                    rtag[ro + static_cast<size_t>(rx)] |= 0xC0u;
+                                } else if (dx2 + dyf2 <= ro2) {
+                                    rtag[ro + static_cast<size_t>(rx)] |= 0x80u;
+                                }
+                            }
+                        }
+                    }
+                    for (int k = 0; k < n_mrings; ++k) {
+                        const MovingRingDesc& mr = mrings[k];
+                        const BallStampRect& crc = mr.cur_rc;
+                        if (crc.x0 > crc.x1 || crc.y0 > crc.y1) continue;
+                        record_ring_rect(crc);
+                        const float ro2 = mr.r_out * mr.r_out;
+                        const float rs2 = mr.r_sil * mr.r_sil;
+                        const std::uint8_t kcode = static_cast<std::uint8_t>(k + 1);
+                        for (int ry = crc.y0; ry <= crc.y1; ++ry) {
+                            const float dys = (float(ry) + 0.5f) - mr.cy_scr;
+                            const float dyf = (float(ry) + 0.5f) - mr.cy_felt;
+                            const float dys2 = dys * dys;
+                            const float dyf2 = dyf * dyf;
+                            if (dys2 > rs2 && dyf2 > ro2) continue;
+                            const size_t ro = static_cast<size_t>(ry) * w;
+                            for (int rx = crc.x0; rx <= crc.x1; ++rx) {
+                                const float dx_c = (float(rx) + 0.5f) - mr.cx;
+                                const float dx2 = dx_c * dx_c;
+                                const bool in_sil = (dx2 + dys2 <= rs2);
+                                const bool in_out = in_sil || (dx2 + dyf2 <= ro2);
+                                if (!in_out) continue;
+                                const size_t idx = ro + static_cast<size_t>(rx);
+                                const std::uint8_t prev_t = rtag[idx];
+                                const std::uint8_t prev_k = static_cast<std::uint8_t>(prev_t & 0x1Fu);
+                                bool take = (prev_k == 0u);
+                                if (!take) {
+                                    const bool prev_sil = ((prev_t & 0x20u) != 0u);
+                                    if (in_sil && !prev_sil) {
+                                        take = true;
+                                    } else if (in_sil == prev_sil) {
+                                        const MovingRingDesc& omr = mrings[prev_k - 1u];
+                                        const float odx = (float(rx) + 0.5f) - omr.cx;
+                                        const float ody = (float(ry) + 0.5f) - (in_sil ? omr.cy_scr : omr.cy_felt);
+                                        const float od2 = odx * odx + ody * ody;
+                                        const float nd2 = dx2 + (in_sil ? dys2 : dyf2);
+                                        take = (nd2 < od2);
+                                    }
+                                }
+                                if (take) {
+                                    rtag[idx] = static_cast<std::uint8_t>((prev_t & 0xC0u) | kcode | (in_sil ? 0x20u : 0u));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             const AtrousGeom* const geoms_all = geom_.data();
             auto is_direct_px = [&](size_t idx, std::int16_t m) -> bool {
                 if (!direct_rgb || m < 0 || m >= 31) return false;
@@ -2167,7 +2433,7 @@ private:
                 ++acc_cnt;
                 return true;
             };
-            std::uint64_t l_acc = 0, l_cl = 0, l_sh = 0;
+            std::uint64_t l_acc = 0, l_cl = 0, l_sh = 0, l_dw = 0;
 #if defined(_OPENMP) && !defined(__CUDACC__)
             #pragma omp for schedule(dynamic, 4) nowait
 #endif
@@ -2175,6 +2441,9 @@ private:
                 const bool inner_y = (y > 0 && y + 1 < h);
                 const size_t row_off = static_cast<size_t>(y) * w;
                 int p3_min = w, p3_max = -1;
+                const int rx0 = ring_active ? row_ring_x0_[static_cast<size_t>(y)] : w;
+                const int rx1 = ring_active ? row_ring_x1_[static_cast<size_t>(y)] : -1;
+                int dw_min = w, dw_max = -1;
 #ifdef ACG_SVGF_NEON
                 // Sliding 3-column running sums for uniform-3x3 variance clamp (computed on demand from L1/L2).
                 float32x4_t cs1_0 = vdupq_n_f32(0.f), cs1_1 = vdupq_n_f32(0.f), cs1_2 = vdupq_n_f32(0.f);
@@ -2297,6 +2566,11 @@ private:
                                                    (geoms_all[i + 2].ny > 0.99f) + (geoms_all[i + 3].ny > 0.99f);
                                 if (ny_cnt != 0 && ny_cnt != 4) can_vec_ss = false;
                             }
+                            if (can_vec_ss && ring_active && mid == 0 && x + 3 >= rx0 && x <= rx1) {
+                                std::uint32_t rt4;
+                                std::memcpy(&rt4, ring_tag_.data() + i, sizeof(rt4));
+                                if (rt4 != 0u) can_vec_ss = false;
+                            }
                             if (can_vec_ss) {
                                 float32x4_t pr4, pg4, pb4, pm1, pm2, plen;
                                 if (in_place_hist && (f4 & 0x40404040u) != 0u) {
@@ -2389,8 +2663,8 @@ private:
                                                 const float32x4_t dbv = vbslq_f32(vcltq_f32(vabsq_f32(drgb.val[2]), inf_v), vmaxnmq_f32(zero_v, drgb.val[2]), zero_v);
                                                 const float32x4x4_t pd = vld4q_f32(&dhist_all[i].r);
                                                 float32x4_t pd_len = pd.val[3];
+                                                std::uint32_t d4_r = 0u;
                                                 if (disocclude) {
-                                                    std::uint32_t d4_r;
                                                     std::memcpy(&d4_r, disocclude + i, sizeof(d4_r));
                                                     if ((d4_r & 0x0D0D0D0Du) != 0u) {
                                                         const uint8x8_t rm8 = vtst_u8(vreinterpret_u8_u32(vdup_n_u32(d4_r)),
@@ -2415,6 +2689,20 @@ private:
                                                 }
                                                 const float32x4x4_t dout = {{dor, dog, dob, dnl}};
                                                 vst4q_f32(&dhist_all[i].r, dout);
+                                                if (use_wake_dir_bilat && (d4_r & dw_mask4) != 0u) {
+                                                    alignas(16) std::uint32_t sm_arr[4];
+                                                    vst1q_u32(sm_arr, skip_m);
+                                                    for (int k = 0; k < 4; ++k) {
+                                                        if (sm_arr[k] == 0u &&
+                                                            ((disocclude[i + k] & dw_mask) != 0u) &&
+                                                            dhist_all[i + k].len <= 1.5f) {
+                                                            const int lx = x + k;
+                                                            if (lx < dw_min) dw_min = lx;
+                                                            if (lx > dw_max) dw_max = lx;
+                                                            ++l_dw;
+                                                        }
+                                                    }
+                                                }
                                             }
                                         } else if (do_full) {
                                             const float32x4x4_t dz = {{zero_v, zero_v, zero_v, zero_v}};
@@ -2526,7 +2814,13 @@ private:
                         const bool pb_dm = (direct_rgb != nullptr) && (mid < 31) &&
                                            (((direct_mid_mask >> mid) & 1u) != 0u) &&
                                            !(direct_timber_top_only && mid == 2 && !(g_ny[2] > 0.99f));
-                        if ((d4 & (pb_dm ? 0x0D0D0D0Du : 0x0C0C0C0Cu)) == 0u && s4 == 0u) {
+                        bool ring_ok_b = true;
+                        if (ring_active && mid == 0 && x + 3 >= rx0 && x <= rx1) {
+                            std::uint32_t rt4;
+                            std::memcpy(&rt4, ring_tag_.data() + i, sizeof(rt4));
+                            ring_ok_b = (rt4 == 0u);
+                        }
+                        if (ring_ok_b && (d4 & (pb_dm ? 0x0D0D0D0Du : 0x0C0C0C0Cu)) == 0u && s4 == 0u) {
                             std::uint32_t f4;
                             std::memcpy(&f4, flgs_r + i, sizeof(f4));
                             if ((f4 & 0x02020202u) == 0u) {
@@ -2858,6 +3152,8 @@ private:
                     HistoryPixel out{};
                     bool glass_halo_acc = false;
                     int glass_halo_gcap = 1;
+                    const std::uint8_t rtag_i = (ring_active && mid == 0 && !is_glass && x >= rx0 && x <= rx1)
+                        ? ring_tag_[i] : static_cast<std::uint8_t>(0u);
                     if (glass_temporal && is_glass) {
                         int gcap = 1;
                         if (mid == 106) gcap = glass_cap0;
@@ -3032,10 +3328,87 @@ private:
                             out.m1 = clum; out.m2 = clum * clum;
                             out.history_len = -1.f;
                         }
+                    } else if ((rtag_i & 0x1Fu) != 0u && !skip_amort) {
+                        const MovingRingDesc& mr = mrings[(rtag_i & 0x1Fu) - 1u];
+                        const bool is_sil = ((rtag_i & 0x20u) != 0u);
+                        const HistoryPixel* const snap_h = in_place_hist ? nhist_r : phist_all;
+                        const float px = float(x) - mr.dx;
+                        const float py = float(y) - mr.dy;
+                        const int x0 = int(std::floor(px));
+                        const int y0 = int(std::floor(py));
+                        const float fx = px - float(x0);
+                        const float fy = py - float(y0);
+                        const float ws[4] = {(1.f - fx) * (1.f - fy), fx * (1.f - fy),
+                                             (1.f - fx) * fy, fx * fy};
+                        const int ox[4] = {0, 1, 0, 1}, oy[4] = {0, 0, 1, 1};
+                        const float cur_r = is_sil
+                            ? std::hypotf((float(x) + 0.5f) - mr.cx, (float(y) + 0.5f) - mr.cy_scr)
+                            : 0.f;
+                        float rr = 0.f, rg = 0.f, rb = 0.f, rm1 = 0.f, rm2 = 0.f, rlen = 0.f, wsum = 0.f;
+                        const BallStampRect& prc = mr.prev_rc;
+                        if (prc.x0 <= prc.x1 && prc.y0 <= prc.y1) {
+                            for (int k = 0; k < 4; ++k) {
+                                const int sx = x0 + ox[k], sy = y0 + oy[k];
+                                if (sx < prc.x0 || sx > prc.x1 || sy < prc.y0 || sy > prc.y1) continue;
+                                const size_t si = static_cast<size_t>(sy) * w + static_cast<size_t>(sx);
+                                if (prev_mids[si] != 0) continue;
+                                const HistoryPixel& hp = snap_h[si];
+                                if (!(hp.history_len > 0.f)) continue;
+                                if (!std::isfinite(hp.r) || !std::isfinite(hp.g) || !std::isfinite(hp.b) ||
+                                    !std::isfinite(hp.m1) || !std::isfinite(hp.m2) || !std::isfinite(hp.history_len)) continue;
+                                float wk = ws[k];
+                                if (is_sil) {
+                                    const float pr_d = std::hypotf((float(sx) + 0.5f) - mr.pcx, (float(sy) + 0.5f) - mr.pcy_scr);
+                                    const float dr_r = cur_r - pr_d;
+                                    wk *= fast_exp_neg(dr_r * dr_r * 4.f);
+                                }
+                                rr += wk * hp.r;
+                                rg += wk * hp.g;
+                                rb += wk * hp.b;
+                                rm1 += wk * hp.m1;
+                                rm2 += wk * hp.m2;
+                                rlen += wk * hp.history_len;
+                                wsum += wk;
+                            }
+                        }
+                        if (wsum > 0.01f) {
+                            const float inv_w = 1.f / wsum;
+                            rr *= inv_w; rg *= inv_w; rb *= inv_w;
+                            rm1 *= inv_w; rm2 *= inv_w; rlen *= inv_w;
+                            constexpr float r_cap = 6.f;
+                            const float new_len = std::min(rlen + 1.f, r_cap);
+                            const float alpha = std::max(1.f / r_cap, 1.f / new_len);
+                            out.r = (1.f - alpha) * rr + alpha * cr;
+                            out.g = (1.f - alpha) * rg + alpha * cg;
+                            out.b = (1.f - alpha) * rb + alpha * cb;
+                            out.m1 = (1.f - alpha) * rm1 + alpha * clum;
+                            out.m2 = (1.f - alpha) * rm2 + alpha * clum * clum;
+                            out.history_len = new_len;
+                            ++l_acc;
+                        } else {
+                            out.r = cr; out.g = cg; out.b = cb;
+                            out.m1 = clum; out.m2 = clum * clum;
+                            out.history_len = 1.f;
+                        }
                     } else if (valid_hist) {
                         ++l_acc;
                         if (skip_amort) {
                             out = {pr, pg, pb, pm1, pm2, plen};
+                        } else if ((rtag_i & 0xC0u) != 0u) {
+                            const bool exit_sil = ((rtag_i & 0x40u) != 0u);
+                            if (exit_sil) {
+                                out.r = cr; out.g = cg; out.b = cb;
+                                out.m1 = clum; out.m2 = clum * clum;
+                                out.history_len = 1.f;
+                            } else {
+                                constexpr float alpha = 0.50f;
+                                out.r = (1.f - alpha) * pr + alpha * cr;
+                                out.g = (1.f - alpha) * pg + alpha * cg;
+                                out.b = (1.f - alpha) * pb + alpha * cb;
+                                out.m1 = (1.f - alpha) * pm1 + alpha * clum;
+                                out.m2 = (1.f - alpha) * pm2 + alpha * clum * clum;
+                                out.history_len = 2.f;
+                            }
                         } else if (static_safe && static_safe[i] && mid >= 0 && mid < 100 && !is_glass) {
                             const float new_len = std::min(plen + 1.f, s_hist_cap);
                             const float alpha = std::max(s_alpha_min, 1.f / new_len);
@@ -3244,6 +3617,11 @@ private:
                                         dh.b = (1.f - da) * dh.b + da * db;
                                         dh.len = dlen;
                                     }
+                                    if (use_wake_dir_bilat && ((dflg & dw_mask) != 0u) && dh.len <= 1.5f) {
+                                        if (x < dw_min) dw_min = x;
+                                        if (x > dw_max) dw_max = x;
+                                        ++l_dw;
+                                    }
                                 }
                             }
                         } else {
@@ -3256,7 +3634,7 @@ private:
                     const float ol_s = luma(out.r, out.g, out.b);
                     pack_col_scalar(&ping_col_base[i], out.r, out.g, out.b, ol_s);
                     float ovar_s = std::max(0.f, out.m2 - out.m1 * out.m1);
-                    if (valid_hist && static_safe && static_safe[i] && mid >= 0 && mid < 100 && !is_glass) {
+                    if (rtag_i == 0u && valid_hist && static_safe && static_safe[i] && mid >= 0 && mid < 100 && !is_glass) {
                         const float vscale = std::min(1.f, std::max(s_var_floor, 1.f / std::max(1.f, out.history_len)));
                         ovar_s *= vscale;
                     }
@@ -3281,6 +3659,7 @@ private:
                                 out.history_len >= 8.f && ovar_s <= 0.05f * lum2_eps) af |= 0x10u;
                             if (allow_adapt && adaptive_levels >= 2 && (((adaptive_lvl0_mask >> mid) & 1u) != 0u) &&
                                 out.history_len >= 12.f && (!disocclude || (disocclude[i] & kDisWakeMask) == 0u)) af |= 0x90u;
+                            if ((rtag_i & 0x1Fu) != 0u && out.history_len >= 1.f) af |= 0x10u;
                         }
                         if (af || (!do_full && (flg & 0x90u))) {
                             flags_[i] = static_cast<std::uint8_t>((flags_[i] & ~0x90u) | af);
@@ -3289,6 +3668,10 @@ private:
                 }
                 row_p3_min_[static_cast<size_t>(y)] = p3_min;
                 row_p3_max_[static_cast<size_t>(y)] = p3_max;
+                if (use_wake_dir_bilat) {
+                    row_dw_min_[static_cast<size_t>(y)] = dw_min;
+                    row_dw_max_[static_cast<size_t>(y)] = dw_max;
+                }
             }
             if (l_acc) {
 #if defined(_OPENMP) && !defined(__CUDACC__)
@@ -3308,9 +3691,85 @@ private:
 #endif
                 short_hist += l_sh;
             }
+            if (l_dw) {
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                #pragma omp atomic
+#endif
+                dir_wake_cnt += l_dw;
+            }
 #if defined(_OPENMP) && !defined(__CUDACC__)
             #pragma omp barrier
 #endif
+
+            // 2B. Wake/uncover 5-tap cross-bilateral filter on fresh DirectHist (len <= 1.5, sig = 0.08 linear luma).
+            if (use_wake_dir_bilat && dir_wake_cnt > 0) {
+                DirectHist* const tdhist = tmp_direct_hist_.data();
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                #pragma omp for schedule(dynamic, 4)
+#endif
+                for (int y = 0; y < h; ++y) {
+                    const int x_start = row_dw_min_[static_cast<size_t>(y)];
+                    const int x_end = row_dw_max_[static_cast<size_t>(y)];
+                    if (x_start > x_end) continue;
+                    const size_t row_off = static_cast<size_t>(y) * w;
+                    for (int x = x_start; x <= x_end; ++x) {
+                        const size_t i = row_off + static_cast<size_t>(x);
+                        const DirectHist c = dhist_all[i];
+                        if (mids_all[i] != 0 || (flgs_r[i] & 2u) ||
+                            ((disocclude[i] & dw_mask) == 0u) || !(c.len <= 1.5f) ||
+                            !std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) {
+                            tdhist[i] = c;
+                            continue;
+                        }
+                        const float cl = luma(c.r, c.g, c.b);
+                        if (!std::isfinite(cl)) {
+                            tdhist[i] = c;
+                            continue;
+                        }
+                        constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
+                        float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, sw = 0.5f;
+                        auto tap_dw = [&](int nx, int ny) {
+                            if (nx < 0 || nx >= w || ny < 0 || ny >= h) return;
+                            const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
+                            if (mids_all[ni] != 0 || (flgs_r[ni] & 2u)) return;
+                            const DirectHist& nb = dhist_all[ni];
+                            if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) return;
+                            const float nl = luma(nb.r, nb.g, nb.b);
+                            if (!std::isfinite(nl)) return;
+                            const float dl = nl - cl;
+                            const float expo = dl * dl * inv_2sig2;
+                            if (expo >= 16.f) return;
+                            const float wt = 0.25f * fast_exp_neg(expo);
+                            sr += wt * nb.r;
+                            sg += wt * nb.g;
+                            sb += wt * nb.b;
+                            sw += wt;
+                        };
+                        tap_dw(x - 1, y);
+                        tap_dw(x + 1, y);
+                        tap_dw(x, y - 1);
+                        tap_dw(x, y + 1);
+                        const float inv_w = 1.f / sw;
+                        tdhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
+                    }
+                }
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                #pragma omp for schedule(dynamic, 4)
+#endif
+                for (int y = 0; y < h; ++y) {
+                    const int x_start = row_dw_min_[static_cast<size_t>(y)];
+                    const int x_end = row_dw_max_[static_cast<size_t>(y)];
+                    if (x_start > x_end) continue;
+                    const size_t row_off = static_cast<size_t>(y) * w;
+                    for (int x = x_start; x <= x_end; ++x) {
+                        const size_t i = row_off + static_cast<size_t>(x);
+                        if (mids_all[i] == 0 && !(flgs_r[i] & 2u) &&
+                            ((disocclude[i] & dw_mask) != 0u) && dhist_all[i].len <= 1.5f) {
+                            dhist_all[i] = tdhist[i];
+                        }
+                    }
+                }
+            }
 
             // 3. Spatial 3x3 moment estimation for short history (history_len < 4, Schied 2017 Sec. 4.2).
             if (short_hist > 0) {
@@ -3429,7 +3888,7 @@ private:
                             const size_t idx = ro + static_cast<size_t>(x);
                             const std::int16_t m = mids_all[idx];
                             if (m >= 0 && m < 32 && !(flags_[idx] & 2u)) {
-                                if (static_safe[idx] == 0u) flags_[idx] |= 0x10u;
+                                if (static_safe[idx] == 0u || (ring_active && (ring_tag_[idx] & 0x1Fu) != 0u)) flags_[idx] |= 0x10u;
                                 else if (clear_other) flags_[idx] &= static_cast<std::uint8_t>(~0x10u);
                             } else if (clear_other) {
                                 flags_[idx] &= static_cast<std::uint8_t>(~0x10u);
@@ -3927,6 +4386,9 @@ private:
                 if ((glass_temporal && (flgs[idx] & 2u)) ||
                     (ball_temporal && mids[idx] >= 100 && !(flgs[idx] & 2u))) {
                     // Keep exact FP32 temporal EMA written in Pass 2 without FP16 round-trip.
+                } else if (use_ring_no_l0_wb_ && mids[idx] == 0 && !(flgs[idx] & 2u) &&
+                           (ring_tag_[idx] & 0x1Fu) != 0u) {
+                    // Keep Pass-2 co-moving indirect EMA on moving-ball Felt ring (no recursive L0 blur).
                 } else if (!static_safe || !static_safe[idx] || mids[idx] < 0 || mids[idx] >= 100 || (flgs[idx] & 2u)) {
                     nhist[idx].r = dr; nhist[idx].g = dg; nhist[idx].b = db;
                 }
@@ -3939,6 +4401,9 @@ private:
         for (int y = 0; y < h; ++y) {
             const size_t row_i = static_cast<size_t>(y) * w;
             const bool inner_y = (y >= step && y + step < h);
+            const int rx0_row = use_ring_no_l0_wb_ ? row_ring_x0_[static_cast<size_t>(y)] : w;
+            const int rx1_row = use_ring_no_l0_wb_ ? row_ring_x1_[static_cast<size_t>(y)] : -1;
+            (void)rx0_row; (void)rx1_row;
             for (int x = 0; x < w; ++x) {
                 const size_t i = row_i + x;
                 const std::int16_t mid = mids[i];
@@ -4206,15 +4671,21 @@ private:
                                              static_safe[i + 2] != 0u && static_safe[i + 3] != 0u);
                                     }
                                     if (!skip_all_hist) {
+                                        std::uint32_t rt4h = 0u;
+                                        if (use_ring_no_l0_wb_ && mid == 0 && x + 3 >= rx0_row && x <= rx1_row) {
+                                            std::memcpy(&rt4h, ring_tag_.data() + i, sizeof(rt4h));
+                                            rt4h &= 0x1F1F1F1Fu;
+                                        }
                                         alignas(16) float ar[4], ag[4], ab[4];
                                         vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
-                                        if (s4h == 0u) {
+                                        if (s4h == 0u && rt4h == 0u) {
                                             for (int k = 0; k < 4; ++k) {
                                                 nhist[i + k].r = ar[k]; nhist[i + k].g = ag[k]; nhist[i + k].b = ab[k];
                                             }
                                         } else {
                                             for (int k = 0; k < 4; ++k) {
-                                                if (!static_safe[i + k]) {
+                                                if ((!static_safe || !static_safe[i + k]) &&
+                                                    ((rt4h >> (k * 8)) & 0x1Fu) == 0u) {
                                                     nhist[i + k].r = ar[k]; nhist[i + k].g = ag[k]; nhist[i + k].b = ab[k];
                                                 }
                                             }
@@ -4688,6 +5159,9 @@ private:
                     if ((glass_temporal && (flgs[idx] & 2u)) ||
                         (ball_temporal && mids[idx] >= 100 && !(flgs[idx] & 2u))) {
                         // Keep exact FP32 temporal EMA written in Pass 2 without FP16 round-trip.
+                    } else if (use_ring_no_l0_wb_ && mids[idx] == 0 && !(flgs[idx] & 2u) &&
+                               (ring_tag_[idx] & 0x1Fu) != 0u) {
+                        // Keep Pass-2 co-moving indirect EMA on moving-ball Felt ring (no recursive L0 blur).
                     } else if (!static_safe || !static_safe[idx] || mids[idx] < 0 || mids[idx] >= 100 || (flgs[idx] & 2u)) {
                         nhist[idx].r = dr; nhist[idx].g = dg; nhist[idx].b = db;
                     }
@@ -4696,6 +5170,9 @@ private:
 
             const size_t row_i = static_cast<size_t>(y) * w;
             const bool inner_y = (y >= step && y + step < h);
+            const int rx0_row = use_ring_no_l0_wb_ ? row_ring_x0_[static_cast<size_t>(y)] : w;
+            const int rx1_row = use_ring_no_l0_wb_ ? row_ring_x1_[static_cast<size_t>(y)] : -1;
+            (void)rx0_row; (void)rx1_row;
             const ColT* const hc_mid = h_col_row(y);
             const float* const hv_mid = WriteVar ? h_var_row(y) : nullptr;
             const ColT* const hc_up = (Radius == 1 && y >= step) ? h_col_row(y - step) : nullptr;
@@ -4983,15 +5460,21 @@ private:
                                         skip_all_hist = ((s4h - 0x01010101u) & ~s4h & 0x80808080u) == 0u;
                                     }
                                     if (!skip_all_hist) {
+                                        std::uint32_t rt4h = 0u;
+                                        if (use_ring_no_l0_wb_ && mid == 0 && x + 3 >= rx0_row && x <= rx1_row) {
+                                            std::memcpy(&rt4h, ring_tag_.data() + i, sizeof(rt4h));
+                                            rt4h &= 0x1F1F1F1Fu;
+                                        }
                                         alignas(16) float ar[4], ag[4], ab[4];
                                         vst1q_f32(ar, dr); vst1q_f32(ag, dg); vst1q_f32(ab, db);
-                                        if (s4h == 0u) {
+                                        if (s4h == 0u && rt4h == 0u) {
                                             for (int k = 0; k < 4; ++k) {
                                                 nhist[i + k].r = ar[k]; nhist[i + k].g = ag[k]; nhist[i + k].b = ab[k];
                                             }
                                         } else {
                                             for (int k = 0; k < 4; ++k) {
-                                                if (!static_safe[i + k]) {
+                                                if ((!static_safe || !static_safe[i + k]) &&
+                                                    ((rt4h >> (k * 8)) & 0x1Fu) == 0u) {
                                                     nhist[i + k].r = ar[k]; nhist[i + k].g = ag[k]; nhist[i + k].b = ab[k];
                                                 }
                                             }
@@ -5165,6 +5648,13 @@ private:
     std::vector<HistoryPixel> prev_hist_, next_hist_;
     std::vector<DirectHist> direct_hist_;
     std::uint32_t prev_direct_split_key_ = 0u;
+    std::vector<DirectHist> tmp_direct_hist_;
+    std::vector<std::uint8_t> ring_tag_;
+    std::vector<int> row_ring_x0_, row_ring_x1_;
+    std::vector<int> row_dw_min_, row_dw_max_;
+    BallStampRect prev_ring_rects_[32]{};
+    int prev_ring_rect_count_ = 0;
+    bool use_ring_no_l0_wb_ = false;
     std::vector<Albedo32> albedo32_;
     std::vector<AtrousColor> ping_col_, pong_col_;
     std::vector<std::uint8_t> flags_;
