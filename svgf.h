@@ -353,9 +353,11 @@ struct Options {
     std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12); // mesh_id mask (0=Felt, 12=CushionCloth; mode 3 adds 2=Timber, mode 4 adds 6=Floor)
     std::uint32_t adaptive_lvl0_mask = (1u << 0);              // mesh_id mask (0=Felt)
     int ball_reproj = 0;     // 0=legacy stationary-only, 1=+motion-compensated opaque ball reprojection, 2=+slow glass ball reprojection, 3=+anti-bias neighbor-motion cap, glossy reflection clamp, rolling-lag cap & parallax-safe glass, 4=+medium-fast opaque (<=20px) dead-zone confidence rejection, reduced slow-glass lag & read-only moving-glass 3x3 micro-filter
-    const float* direct_rgb = nullptr; // optional Felt depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on mesh_id==0
-    int direct_split_mode = 0;         // 0=off, 1=L0-filtered indirect GI on Felt (keeps L1 skip), 2=full L0+L1 indirect GI on Felt
+    const float* direct_rgb = nullptr; // optional depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on split static surfaces (mesh_id==0 for mode 1|2, masked static 0<=mesh_id<31 for mode 3|4)
+    int direct_split_mode = 0;         // 0=off, 1=Felt L0 indirect (keeps L1 skip), 2=Felt full L0+L1 indirect, 3=certified table surfaces (Felt/Cushion/Timber_Top) full L0+L1 indirect, 4=+wake-safe L2 indirect pass (promotes levels==2 to 3, skipping lvl>=2 on static_safe==0u)
     bool disocclude_has_wake = true;   // false when opts.disocclude carries geometry-only flags (e.g. ACG_RT_DISOCCLUDE=1) without shadow-wake bits
+    std::uint32_t direct_split_mask = (1u << 0) | (1u << 2) | (1u << 12); // static mesh_id mask (<31) split under mode 3|4 (default: Felt=0, Timber=2, CushionCloth=12)
+    bool direct_split_timber_top_only = true; // when true under mode 3|4, split flat-top Timber (ny>0.99f) while keeping unstratified Timber_Side in SVGF
 };
 
 // Compute per-glass-ball temporal accumulation caps for slots 6 (clear) and 9 (amber).
@@ -838,18 +840,29 @@ using WorkingColor = AtrousColor;
 struct LinearRemodSink {
     static constexpr bool kUseRowBuf = false;
     float* linear_rgb;
+    const DirectHist* dhist = nullptr;
     inline void store1(size_t idx, int /*x*/, float* /*row_buf*/, float r, float g, float b) const {
+        if (dhist) {
+            const DirectHist& d = dhist[idx];
+            r += d.r; g += d.g; b += d.b;
+        }
         linear_rgb[3 * idx + 0] = r;
         linear_rgb[3 * idx + 1] = g;
         linear_rgb[3 * idx + 2] = b;
     }
 #ifdef ACG_SVGF_NEON
     inline void store4(size_t idx, int /*x*/, float* /*row_buf*/, float32x4_t r, float32x4_t g, float32x4_t b) const {
+        if (dhist) {
+            const float32x4x4_t d4 = vld4q_f32(&dhist[idx].r);
+            r = vaddq_f32(r, d4.val[0]);
+            g = vaddq_f32(g, d4.val[1]);
+            b = vaddq_f32(b, d4.val[2]);
+        }
         const float32x4x3_t out3 = {{r, g, b}};
         vst3q_f32(linear_rgb + 3 * idx, out3);
     }
 #endif
-    inline void flush_row(int /*y*/, int /*w*/, const float* /*row_buf*/) const {}
+    inline void flush_row(int /*y*/, int /*w*/, float* /*row_buf*/) const {}
 };
 
 template<typename TonemapFn>
@@ -864,8 +877,13 @@ struct Rgb8RemodSink {
     static constexpr bool kUseRowBuf = !kDirectNeon;
     std::uint8_t* out_rgb8;
     TonemapFn tonemap;
+    const DirectHist* dhist = nullptr;
     inline void store1(size_t idx, int x, float* row_buf, float r, float g, float b) const {
         if constexpr (kDirectNeon) {
+            if (dhist) {
+                const DirectHist& d = dhist[idx];
+                r += d.r; g += d.g; b += d.b;
+            }
             std::uint8_t* const dst = out_rgb8 + 3u * idx;
             dst[0] = tonemap(r);
             dst[1] = tonemap(g);
@@ -879,6 +897,12 @@ struct Rgb8RemodSink {
 #ifdef ACG_SVGF_NEON
     inline void store4(size_t idx, int x, float* row_buf, float32x4_t r, float32x4_t g, float32x4_t b) const {
         if constexpr (kDirectNeon) {
+            if (dhist) {
+                const float32x4x4_t d4 = vld4q_f32(&dhist[idx].r);
+                r = vaddq_f32(r, d4.val[0]);
+                g = vaddq_f32(g, d4.val[1]);
+                b = vaddq_f32(b, d4.val[2]);
+            }
             tonemap(r, g, b, out_rgb8 + 3u * idx);
         } else {
             const float32x4x3_t out3 = {{r, g, b}};
@@ -886,8 +910,28 @@ struct Rgb8RemodSink {
         }
     }
 #endif
-    inline void flush_row(int y, int w, const float* row_buf) const {
+    inline void flush_row(int y, int w, float* row_buf) const {
         if constexpr (kUseRowBuf) {
+            if (dhist) {
+                const DirectHist* const drow = dhist + static_cast<size_t>(y) * static_cast<size_t>(w);
+                int x = 0;
+#ifdef ACG_SVGF_NEON
+                for (; x + 3 < w; x += 4) {
+                    const float32x4x3_t c3 = vld3q_f32(row_buf + 3 * x);
+                    const float32x4x4_t d4 = vld4q_f32(&drow[x].r);
+                    const float32x4x3_t out3 = {{vaddq_f32(c3.val[0], d4.val[0]),
+                                                 vaddq_f32(c3.val[1], d4.val[1]),
+                                                 vaddq_f32(c3.val[2], d4.val[2])}};
+                    vst3q_f32(row_buf + 3 * x, out3);
+                }
+#endif
+                for (; x < w; ++x) {
+                    const DirectHist& d = drow[x];
+                    row_buf[3 * x + 0] += d.r;
+                    row_buf[3 * x + 1] += d.g;
+                    row_buf[3 * x + 2] += d.b;
+                }
+            }
             std::uint8_t* const dst = out_rgb8 + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
             const int n3 = w * 3;
             if constexpr (std::is_invocable_v<TonemapFn, const float*, std::uint8_t*, int>) {
@@ -898,26 +942,6 @@ struct Rgb8RemodSink {
                 }
             }
         }
-    }
-};
-
-template<typename BaseSink>
-struct DirectAddRemodSink {
-    static constexpr bool kUseRowBuf = BaseSink::kUseRowBuf;
-    BaseSink base;
-    const DirectHist* direct_hist;
-    inline void store1(size_t idx, int x, float* row_buf, float r, float g, float b) const {
-        const DirectHist& d = direct_hist[idx];
-        base.store1(idx, x, row_buf, r + d.r, g + d.g, b + d.b);
-    }
-#ifdef ACG_SVGF_NEON
-    inline void store4(size_t idx, int x, float* row_buf, float32x4_t r, float32x4_t g, float32x4_t b) const {
-        const float32x4x4_t d4 = vld4q_f32(&direct_hist[idx].r);
-        base.store4(idx, x, row_buf, vaddq_f32(r, d4.val[0]), vaddq_f32(g, d4.val[1]), vaddq_f32(b, d4.val[2]));
-    }
-#endif
-    inline void flush_row(int y, int w, const float* row_buf) const {
-        base.flush_row(y, w, row_buf);
     }
 };
 
@@ -941,7 +965,7 @@ public:
         prev_adaptive_lvl1_mask_ = 0u;
         prev_adaptive_lvl0_mask_ = 0u;
         direct_hist_.clear();
-        prev_direct_split_ = false;
+        prev_direct_split_key_ = 0u;
         total_ball_px_ = 0;
         bad_norm_px_ = 0;
         mesh_has_ref_ = 0u;
@@ -985,22 +1009,30 @@ public:
     // Optional `opts.static_safe` (length w*h): non-zero marks certified static unoccluded pixels
     // that bypass 3x3 variance clamping, raise history_cap to 64, lower alpha floor to
     // `opts.static_alpha_min`, and may carry negative `linear_rgb[3*i]` to hold `prev_hist_[i]`.
+    static inline std::uint32_t compute_direct_split_key(const Options& opts) noexcept {
+        if (!opts.direct_rgb) return 0u;
+        if (opts.direct_split_mode >= 3) {
+            const std::uint32_t m = opts.direct_split_mask & 0x7FFFFFFFu;
+            if (m == 0u) return 0u;
+            return m | ((opts.direct_split_timber_top_only && ((m & (1u << 2)) != 0u)) ? 0x80000000u : 0u);
+        }
+        return 1u;
+    }
+
     Stats process(float* linear_rgb, const GBufferPixel* gbuf,
                   const float ball_dx[16], const float ball_dy[16],
                   int mode, int levels = 4, int kernel_size = 5,
                   Options opts = {}) {
-        const LinearRemodSink sink{linear_rgb};
-        if (opts.direct_rgb) {
+        const std::uint32_t dkey = compute_direct_split_key(opts);
+        const DirectHist* dhist_ptr = nullptr;
+        if (dkey != 0u) {
             const size_t nn = static_cast<size_t>(w_) * static_cast<size_t>(h_);
-            if (direct_hist_.size() != nn || !prev_direct_split_) direct_hist_.assign(nn, DirectHist{});
-            const DirectAddRemodSink<LinearRemodSink> dsink{sink, direct_hist_.data()};
-#ifdef ACG_SVGF_HAS_FP16
-            if (opts.use_fp16) {
-                return process_impl<true>(linear_rgb, dsink, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
+            if (direct_hist_.size() != nn || prev_direct_split_key_ != dkey) {
+                direct_hist_.assign(nn, DirectHist{});
             }
-#endif
-            return process_impl<false>(linear_rgb, dsink, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
+            dhist_ptr = direct_hist_.data();
         }
+        const LinearRemodSink sink{linear_rgb, dhist_ptr};
 #ifdef ACG_SVGF_HAS_FP16
         if (opts.use_fp16) {
             return process_impl<true>(linear_rgb, sink, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
@@ -1015,18 +1047,16 @@ public:
                           const float ball_dx[16], const float ball_dy[16],
                           int mode, int levels = 4, int kernel_size = 5,
                           Options opts = {}) {
-        const Rgb8RemodSink<TonemapFn> sink{out_rgb8, tonemap};
-        if (opts.direct_rgb) {
+        const std::uint32_t dkey = compute_direct_split_key(opts);
+        const DirectHist* dhist_ptr = nullptr;
+        if (dkey != 0u) {
             const size_t nn = static_cast<size_t>(w_) * static_cast<size_t>(h_);
-            if (direct_hist_.size() != nn || !prev_direct_split_) direct_hist_.assign(nn, DirectHist{});
-            const DirectAddRemodSink<Rgb8RemodSink<TonemapFn>> dsink{sink, direct_hist_.data()};
-#ifdef ACG_SVGF_HAS_FP16
-            if (opts.use_fp16) {
-                return process_impl<true>(linear_rgb, dsink, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
+            if (direct_hist_.size() != nn || prev_direct_split_key_ != dkey) {
+                direct_hist_.assign(nn, DirectHist{});
             }
-#endif
-            return process_impl<false>(linear_rgb, dsink, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
+            dhist_ptr = direct_hist_.data();
         }
+        const Rgb8RemodSink<TonemapFn> sink{out_rgb8, tonemap, dhist_ptr};
 #ifdef ACG_SVGF_HAS_FP16
         if (opts.use_fp16) {
             return process_impl<true>(linear_rgb, sink, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
@@ -1090,12 +1120,22 @@ private:
         const std::uint8_t* const static_safe = opts.static_safe;
         const std::uint8_t* const disocclude = opts.disocclude;
         const bool dsplit_wake_ok = (disocclude != nullptr && opts.disocclude_has_wake);
-        const float* const direct_rgb = opts.direct_rgb;
+        const std::uint32_t direct_split_key = compute_direct_split_key(opts);
+        const float* const direct_rgb = (direct_split_key != 0u) ? opts.direct_rgb : nullptr;
         const int direct_split_mode = direct_rgb
-            ? ((opts.direct_split_mode >= 2) ? 2 : 1)
+            ? ((opts.direct_split_mode >= 4) ? 4
+               : ((opts.direct_split_mode == 3) ? 3
+                  : ((opts.direct_split_mode == 2) ? 2 : 1)))
             : 0;
+        const int direct_split_scope = (direct_split_mode >= 3) ? 2 : ((direct_split_mode >= 1) ? 1 : 0);
+        const std::uint32_t direct_mid_mask = direct_split_key & 0x7FFFFFFFu;
+        const bool direct_timber_top_only = (direct_split_scope >= 2) && opts.direct_split_timber_top_only;
+        if (direct_split_mode >= 4 && levels == 2) {
+            levels = 3;
+            stats.a_trous_levels = levels;
+        }
         DirectHist* const dhist_all = direct_rgb ? direct_hist_.data() : nullptr;
-        if (has_prev_ && ((direct_rgb != nullptr) != prev_direct_split_)) {
+        if (has_prev_ && (direct_split_key != prev_direct_split_key_)) {
             has_prev_ = false;
         }
         const float s_alpha_min = (std::isfinite(opts.static_alpha_min) &&
@@ -1144,7 +1184,10 @@ private:
             ? (opts.adaptive_lvl1_mask | (1u << 2) | (1u << 6))
             : ((adaptive_levels >= 3) ? (opts.adaptive_lvl1_mask | (1u << 2)) : opts.adaptive_lvl1_mask);
         std::uint32_t adaptive_lvl0_mask = opts.adaptive_lvl0_mask;
-        if (direct_split_mode >= 1) {
+        if (direct_split_mode >= 3) {
+            adaptive_lvl0_mask &= ~direct_mid_mask;
+            adaptive_lvl1_mask &= ~direct_mid_mask;
+        } else if (direct_split_mode >= 1) {
             adaptive_lvl0_mask &= ~1u;
             if (direct_split_mode >= 2) adaptive_lvl1_mask &= ~1u;
         }
@@ -1259,7 +1302,7 @@ private:
         bool full_refresh = (!valid_dirty_arg || !has_prev_ || full_refresh_countdown_ > 0 ||
                              ball_temporal != prev_ball_temporal_ ||
                              adaptive_levels != prev_adaptive_levels_ ||
-                             ((direct_rgb != nullptr) != prev_direct_split_) ||
+                             (direct_split_key != prev_direct_split_key_) ||
                              (adaptive_levels > 0 &&
                               (adaptive_lvl1_mask != prev_adaptive_lvl1_mask_ ||
                                adaptive_lvl0_mask != prev_adaptive_lvl0_mask_)));
@@ -1863,6 +1906,12 @@ private:
             //    Cross-row neighbor reads use read-only in_flags_ (Pass-1 bits 0x01/0x02/0x20/0x40), while
             //    owning row y exclusively mutates flags_[row_off + x] (strictly race-free standard C++17).
             const AtrousGeom* const geoms_all = geom_.data();
+            auto is_direct_px = [&](size_t idx, std::int16_t m) -> bool {
+                if (!direct_rgb || m < 0 || m >= 31) return false;
+                if (((direct_mid_mask >> m) & 1u) == 0u) return false;
+                if (direct_timber_top_only && m == 2) return geoms_all[idx].ny > 0.99f;
+                return true;
+            };
             const std::uint8_t* const flgs_r = flags_.data();
             const std::uint8_t* const in_flgs_r = in_flags_.data();
             const HistoryPixel* const phist_all = prev_hist_.data();
@@ -2243,6 +2292,11 @@ private:
                                 can_vec_ss = (mdiff == 0ull);
                                 use_flat_neon_fma = can_vec_ss;
                             }
+                            if (can_vec_ss && direct_timber_top_only && mid == 2) {
+                                const int ny_cnt = (geoms_all[i + 0].ny > 0.99f) + (geoms_all[i + 1].ny > 0.99f) +
+                                                   (geoms_all[i + 2].ny > 0.99f) + (geoms_all[i + 3].ny > 0.99f);
+                                if (ny_cnt != 0 && ny_cnt != 4) can_vec_ss = false;
+                            }
                             if (can_vec_ss) {
                                 float32x4_t pr4, pg4, pb4, pm1, pm2, plen;
                                 if (in_place_hist && (f4 & 0x40404040u) != 0u) {
@@ -2325,7 +2379,9 @@ private:
                                         one_v, vmaxnmq_f32(vdupq_n_f32(s_var_floor), vdivq_f32(one_v, vmaxnmq_f32(one_v, new_len))));
                                     ovar = vmulq_f32(ovar, vscale);
                                     if (direct_rgb) {
-                                        if (mid == 0) {
+                                        const bool pa_dm = (mid < 31) && (((direct_mid_mask >> mid) & 1u) != 0u) &&
+                                                           !(direct_timber_top_only && mid == 2 && !(geoms_all[i].ny > 0.99f));
+                                        if (pa_dm) {
                                             if (!all_skip) {
                                                 const float32x4x3_t drgb = vld3q_f32(direct_rgb + 3 * i);
                                                 const float32x4_t drv = vbslq_f32(vcltq_f32(vabsq_f32(drgb.val[0]), inf_v), vmaxnmq_f32(zero_v, drgb.val[0]), zero_v);
@@ -2467,7 +2523,10 @@ private:
                         if (disocclude) std::memcpy(&d4, disocclude + i, sizeof(d4));
                         std::uint32_t s4 = 0u;
                         if (static_safe) std::memcpy(&s4, static_safe + i, sizeof(s4));
-                        if ((d4 & ((direct_rgb && mid == 0) ? 0x0D0D0D0Du : 0x0C0C0C0Cu)) == 0u && s4 == 0u) {
+                        const bool pb_dm = (direct_rgb != nullptr) && (mid < 31) &&
+                                           (((direct_mid_mask >> mid) & 1u) != 0u) &&
+                                           !(direct_timber_top_only && mid == 2 && !(g_ny[2] > 0.99f));
+                        if ((d4 & (pb_dm ? 0x0D0D0D0Du : 0x0C0C0C0Cu)) == 0u && s4 == 0u) {
                             std::uint32_t f4;
                             std::memcpy(&f4, flgs_r + i, sizeof(f4));
                             if ((f4 & 0x02020202u) == 0u) {
@@ -2511,8 +2570,8 @@ private:
                                             std::memcpy(flags_.data() + i, &f4, sizeof(f4));
                                         }
                                         float32x4_t hcap = vdupq_n_f32(32.f);
-                                        if (direct_rgb && mid == 0) {
-                                            // Under Felt direct/indirect split, skip zero-inflated 3x3 clamp on indirect GI.
+                                        if (pb_dm) {
+                                            // Under direct/indirect split, skip zero-inflated 3x3 clamp on indirect GI.
                                             cur_ir_c4 = eval_irrad_4(i);
                                         } else {
                                             if (vec_win_x == x - 4) {
@@ -2579,15 +2638,17 @@ private:
                                         const float32x4_t ovar = vmaxnmq_f32(zero_v, vfmsq_f32(om2, om1, om1));
 
                                         if (direct_rgb) {
-                                            if (mid == 0) {
+                                            if (pb_dm) {
                                                 const float32x4_t inf_v = vdupq_n_f32(std::numeric_limits<float>::infinity());
                                                 const float32x4x3_t drgb = vld3q_f32(direct_rgb + 3 * i);
                                                 const float32x4_t drv = vbslq_f32(vcltq_f32(vabsq_f32(drgb.val[0]), inf_v), vmaxnmq_f32(zero_v, drgb.val[0]), zero_v);
                                                 const float32x4_t dgv = vbslq_f32(vcltq_f32(vabsq_f32(drgb.val[1]), inf_v), vmaxnmq_f32(zero_v, drgb.val[1]), zero_v);
                                                 const float32x4_t dbv = vbslq_f32(vcltq_f32(vabsq_f32(drgb.val[2]), inf_v), vmaxnmq_f32(zero_v, drgb.val[2]), zero_v);
                                                 const float32x4x4_t pd = vld4q_f32(&dhist_all[i].r);
-                                                const float dcap = dsplit_wake_ok ? s_hist_cap : 8.f;
-                                                const float da_flr = dsplit_wake_ok ? s_alpha_min : 0.20f;
+                                                // kDisWakeMask is Felt-only: on mid > 0 with s4 == 0u, never use s_hist_cap/s_alpha_min.
+                                                const bool allow_long_direct = (mid == 0) && dsplit_wake_ok;
+                                                const float dcap = allow_long_direct ? s_hist_cap : 8.f;
+                                                const float da_flr = allow_long_direct ? s_alpha_min : 0.20f;
                                                 const float32x4_t dnew_len = vminnmq_f32(vaddq_f32(pd.val[3], one_v), vdupq_n_f32(dcap));
                                                 const float32x4_t da = vmaxnmq_f32(vdupq_n_f32(da_flr), vdivq_f32(one_v, dnew_len));
                                                 const float32x4_t dinv_a = vsubq_f32(one_v, da);
@@ -2840,7 +2901,7 @@ private:
                                         out.history_len = -new_n;
                                         ++l_acc;
                                         glass_ok = true;
-                                        glass_halo_acc = (mid == 0);
+                                        glass_halo_acc = is_direct_px(i, mid);
                                     }
                                 }
                             }
@@ -2991,7 +3052,7 @@ private:
                             float gamma_hi = 1.5f;
                             const std::uint8_t dis_flg = disocclude ? disocclude[i] : 0u;
                             const bool wake_active = clamp_history && ((dis_flg & kDisWakeMask) != 0u);
-                            const bool split_felt_ind = (direct_rgb != nullptr && mid == 0);
+                            const bool split_felt_ind = is_direct_px(i, mid);
                             if (wake_active) {
                                 if (split_felt_ind) {
                                     // Direct shadow is already decoupled & reset; fast clamp-free decay tracks moving AO/caustics without zero-inflated clamp bias.
@@ -3143,7 +3204,7 @@ private:
                         if (x > p3_max) p3_max = x;
                     }
                     if (direct_rgb) {
-                        if (mid == 0) {
+                        if (is_direct_px(i, mid)) {
                             if (!(valid_hist && skip_amort)) {
                                 const float raw_dr = direct_rgb[3 * i + 0];
                                 const float raw_dg = direct_rgb[3 * i + 1];
@@ -3168,7 +3229,7 @@ private:
                                     const bool d_reset = !valid_hist || ((dflg & (kDisWakeMask | kDisGeoUncover)) != 0u);
                                     if (d_reset || !(dh.len > 0.f)) {
                                         dh = {dr, dg, db, 1.f};
-                                    } else if ((static_safe && static_safe[i] != 0u) || dsplit_wake_ok) {
+                                    } else if ((static_safe && static_safe[i] != 0u) || (mid == 0 && dsplit_wake_ok)) {
                                         const float dlen = std::min(dh.len + 1.f, s_hist_cap);
                                         const float da = std::max(s_alpha_min, 1.f / dlen);
                                         dh.r = (1.f - da) * dh.r + da * dr;
@@ -3357,14 +3418,36 @@ private:
 
             int step = 1;
             for (int lvl = 0; lvl < levels; ++lvl) {
+                if (lvl == 2 && direct_split_mode >= 4 && static_safe) {
+                    const bool clear_other = (adaptive_levels <= 0);
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                    #pragma omp for schedule(static)
+#endif
+                    for (int y = 0; y < h; ++y) {
+                        const size_t ro = static_cast<size_t>(y) * w;
+                        for (int x = 0; x < w; ++x) {
+                            const size_t idx = ro + static_cast<size_t>(x);
+                            const std::int16_t m = mids_all[idx];
+                            if (m >= 0 && m < 32 && !(flags_[idx] & 2u)) {
+                                if (static_safe[idx] == 0u) flags_[idx] |= 0x10u;
+                                else if (clear_other) flags_[idx] &= static_cast<std::uint8_t>(~0x10u);
+                            } else if (clear_other) {
+                                flags_[idx] &= static_cast<std::uint8_t>(~0x10u);
+                            }
+                        }
+                    }
+                }
                 // Single-bit skip_mask (0x80u implies 0x10u in Pass 2) so 4-wide (f4 & skip_mask4) == skip_mask4 is exact,
                 // and bits 0x10u/0x80u never collide with W3-A's 0x20u (sok) or 0x40u (dirty_hist_snap).
                 const std::uint8_t skip_mask =
-                    (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
+                    (lvl >= 2 && direct_split_mode >= 4 && static_safe != nullptr) ? static_cast<std::uint8_t>(0x10u)
+                    : (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
                     : (lvl == 0) ? ((adaptive_levels >= 2) ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u))
                                  : static_cast<std::uint8_t>(0x10u);
                 const int tighten_timber_l0 = (lvl == 0)
-                    ? ((adaptive_levels >= 5 && !direct_rgb) ? 2 : ((adaptive_levels >= 4) ? 1 : 0))
+                    ? ((direct_split_mode >= 3)
+                        ? ((((direct_mid_mask & (1u << 2)) == 0u) && adaptive_levels >= 4) ? 1 : 0)
+                        : ((adaptive_levels >= 5 && !direct_rgb) ? 2 : ((adaptive_levels >= 4) ? 1 : 0)))
                     : 0;
                 const int lvl_radius = compact_3x3 ? 1 : 2;
                 const int lvl_ring_rows = 2 * lvl_radius * step + 1;
@@ -3535,7 +3618,7 @@ private:
         prev_adaptive_levels_ = adaptive_levels;
         prev_adaptive_lvl1_mask_ = adaptive_lvl1_mask;
         prev_adaptive_lvl0_mask_ = adaptive_lvl0_mask;
-        prev_direct_split_ = (direct_rgb != nullptr);
+        prev_direct_split_key_ = direct_split_key;
         return stats;
     }
 
@@ -5081,7 +5164,7 @@ private:
     std::vector<std::int16_t> mesh_id_, prev_mesh_id_;
     std::vector<HistoryPixel> prev_hist_, next_hist_;
     std::vector<DirectHist> direct_hist_;
-    bool prev_direct_split_ = false;
+    std::uint32_t prev_direct_split_key_ = 0u;
     std::vector<Albedo32> albedo32_;
     std::vector<AtrousColor> ping_col_, pong_col_;
     std::vector<std::uint8_t> flags_;

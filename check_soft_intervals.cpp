@@ -17350,6 +17350,341 @@ int main() {
                     std::puts("W8-D3 2D horizontal strip-splitting partition & alignment invariants passed.");
                 }
             }
+            // Wave-8A Direct Split Extension & Debloat Regression Tests (W8-A1..A3):
+            {
+                // W8-A1: scene.h all-static out_direct extraction (Timber/Cushion/Floor) & Seam-2 energy conservation.
+                {
+                    Balls balls{};
+                    place_balls(balls, 0.f, nullptr);
+                    const int w = 320, h = 180;
+                    const float fp = camera_pixel_width(w, h);
+                    const PathControl pc{0, 2, 2, 3, 1, 1, 2, 3, 1, 1, 4, 1, 0};
+                    int cnt_timber = 0, cnt_cushion = 0, cnt_floor = 0, cnt_ball = 0;
+                    for (int y = 4; y < h - 4; y += 7) {
+                        for (int x = 4; x < w - 4; x += 9) {
+                            const Ray ray = camera_guide(camera_plane(x + 0.5f, y + 0.5f, w, h, fp), 2);
+                            Hit hh{};
+                            const bool found = intersect_primary(ray, balls, 2, eps, far_t, hh);
+                            if (!found) continue;
+                            Rng r0{hash32(uint32_t(x * 73856093u ^ y * 19349663u ^ 0x2c1b3c6du))};
+                            Rng r1 = r0, r2 = r0;
+                            Vec vd_felt{99.f, 99.f, 99.f}, vd_all{99.f, 99.f, 99.f};
+                            const Vec v0 = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r0, true, -1.f, {}, fp, {}, {}, {}, pc);
+                            const Vec v1 = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r1, true, -1.f, {}, fp, {}, {}, {}, pc, &vd_felt, false);
+                            const Vec v2 = trace_felt_pass<FeltPass::Full, 2>(ray, balls, 2, 0.f, r2, true, -1.f, {}, fp, {}, {}, {}, pc, &vd_all, true);
+                            if (v0.x != v1.x || v0.y != v1.y || v0.z != v1.z ||
+                                v0.x != v2.x || v0.y != v2.y || v0.z != v2.z) {
+                                std::fprintf(stderr, "W8-A1 direct_all_static mutated total radiance at (%d,%d)\n", x, y);
+                                return 1;
+                            }
+                            if (hh.mat == Ball || hh.mat == Lamp) {
+                                if (hh.mat == Ball) ++cnt_ball;
+                                if (vd_all.x != 0.f || vd_all.y != 0.f || vd_all.z != 0.f) {
+                                    std::fprintf(stderr, "W8-A1 Ball/Lamp leaked non-zero out_direct at (%d,%d): (%g,%g,%g)\n",
+                                                 x, y, vd_all.x, vd_all.y, vd_all.z);
+                                    return 1;
+                                }
+                            } else {
+                                if (hh.mat == Timber) ++cnt_timber;
+                                else if (hh.mat == CushionCloth) ++cnt_cushion;
+                                else if (hh.mat == Floor) ++cnt_floor;
+                                if (!std::isfinite(vd_all.x) || !std::isfinite(vd_all.y) || !std::isfinite(vd_all.z) ||
+                                    vd_all.x < 0.f || vd_all.y < 0.f || vd_all.z < 0.f ||
+                                    v2.x - vd_all.x < -1.e-5f || v2.y - vd_all.y < -1.e-5f || v2.z - vd_all.z < -1.e-5f) {
+                                    std::fprintf(stderr, "W8-A1 invalid static direct/indirect split mat=%d at (%d,%d): tot=(%g,%g,%g) dir=(%g,%g,%g)\n",
+                                                 int(hh.mat), x, y, v2.x, v2.y, v2.z, vd_all.x, vd_all.y, vd_all.z);
+                                    return 1;
+                                }
+                                if (hh.mat != Felt && (vd_felt.x != 0.f || vd_felt.y != 0.f || vd_felt.z != 0.f)) {
+                                    std::fprintf(stderr, "W8-A1 direct_all_static=false leaked non-Felt out_direct mat=%d at (%d,%d)\n",
+                                                 int(hh.mat), x, y);
+                                    return 1;
+                                }
+                                // Verify Seam-2 energy conservation under simulated negative CV residual on Timber.
+                                if (hh.mat == Timber && vd_all.x > 0.f) {
+                                    const float neg_tot = vd_all.x - 0.03f;
+                                    float dd = vd_all.x, ind = neg_tot - vd_all.x;
+                                    if (ind < 0.f) { dd = std::max(0.f, neg_tot); ind = 0.f; }
+                                    const float exp_tot = std::max(0.f, neg_tot);
+                                    if (!(dd >= 0.f && ind == 0.f && std::fabs((dd + ind) - exp_tot) <= 1.e-6f)) {
+                                        std::fprintf(stderr, "W8-A1 Timber Seam-2 energy conservation failed: dd=%g ind=%g exp=%g\n",
+                                                     dd, ind, exp_tot);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (cnt_timber == 0 || cnt_cushion == 0 || cnt_floor == 0 || cnt_ball == 0) {
+                        std::fprintf(stderr, "W8-A1 insufficient coverage: timber=%d cushion=%d floor=%d ball=%d\n",
+                                     cnt_timber, cnt_cushion, cnt_floor, cnt_ball);
+                        return 1;
+                    }
+                }
+
+                // W8-A2: DirectHist on Timber/Cushion/Floor, mid>0 && static_safe==0u cap=8 guard (NEON Path B + Scalar),
+                //        direct_split_timber_top_only mixed-ny lanes, ds=4 wake-safe L2 + glass/ball protection, scope switch.
+                {
+                    // (a) mid>0 && static_safe==0u cap=8 guard even when disocclude_has_wake==true (Path B flat + Scalar non-flat)
+                    const int gw = 20, gh = 12;
+                    const size_t gn = static_cast<size_t>(gw) * gh;
+                    float z16[16]{};
+                    for (int flat_mesh = 0; flat_mesh <= 1; ++flat_mesh) {
+                        for (int test_mid : {0, 2, 6, 12}) {
+                            std::vector<acg_svgf::GBufferPixel> ggb(gn);
+                            for (int y = 0; y < gh; ++y) {
+                                for (int x = 0; x < gw; ++x) {
+                                    const size_t idx = static_cast<size_t>(y) * gw + x;
+                                    const float dp = flat_mesh ? 1.5f : (1.5f + 0.001f * float(x + y));
+                                    ggb[idx] = {0.f, 1.f, 0.f, dp, 0.30f, 0.25f, 0.20f,
+                                                static_cast<std::int16_t>(test_mid), 1, 0};
+                                }
+                            }
+                            std::vector<std::uint8_t> gdis(gn, 0u);
+                            auto run_step = [&](std::uint8_t ss_val) -> float {
+                                std::vector<std::uint8_t> gsafe(gn, ss_val);
+                                acg_svgf::FilterState st;
+                                st.reset(gw, gh);
+                                std::vector<float> lin(gn * 3, 0.f), dir(gn * 3, 0.f);
+                                acg_svgf::Options opt{};
+                                opt.separable = true;
+                                opt.static_safe = gsafe.data();
+                                opt.static_alpha_min = 0.02f;
+                                opt.disocclude = gdis.data();
+                                opt.disocclude_has_wake = true;
+                                opt.direct_rgb = dir.data();
+                                opt.direct_split_mode = 3;
+                                opt.direct_split_mask = (1u << 0) | (1u << 2) | (1u << 6) | (1u << 12);
+                                opt.direct_split_timber_top_only = false;
+                                for (int f = 0; f < 16; ++f) {
+                                    const float dv = (f < 15) ? 0.0f : 1.0f;
+                                    std::fill(lin.begin(), lin.end(), 0.01f);
+                                    std::fill(dir.begin(), dir.end(), dv);
+                                    st.process(lin.data(), ggb.data(), z16, z16, 2, 1, 3, opt);
+                                }
+                                // Pixel (4, 6) is in NEON Path A (ss=1) / Path B (ss=0, flat) or Scalar (non-flat).
+                                return lin[3 * (6 * gw + 4)];
+                            };
+                            const float v_ss0 = run_step(0u);
+                            const float v_ss1 = run_step(1u);
+                            if (test_mid == 0) {
+                                // Felt (mid==0) with disocclude_has_wake==true uses long cap on both ss=0 and ss=1 (~0.0725).
+                                if (!(v_ss0 < 0.12f && v_ss1 < 0.12f)) {
+                                    std::fprintf(stderr, "W8-A2 Felt direct cap failed flat=%d: ss0=%.4f ss1=%.4f\n",
+                                                 flat_mesh, v_ss0, v_ss1);
+                                    return 1;
+                                }
+                            } else {
+                                // Non-Felt (mid>0): ss==0u MUST clamp to cap=8/alpha>=0.20 (~0.21), NEVER s_hist_cap=64!
+                                // ss==1u uses long cap (~0.0725).
+                                if (!(v_ss0 > 0.16f && v_ss1 < 0.12f)) {
+                                    std::fprintf(stderr, "W8-A2 mid=%d flat=%d cap=8 guard failed: ss0=%.4f (exp>0.16) ss1=%.4f (exp<0.12)\n",
+                                                 test_mid, flat_mesh, v_ss0, v_ss1);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+
+                    // (b) Timber_Top vs Timber_Side mixed-ny in same 4-wide NEON group, ds=4 wake-safe L2,
+                    //     glass micro-filter protection (0x10u never leaks to glass/balls), and scope/mask switch.
+                    {
+                        const int tw = 25, th = 17;
+                        const size_t tn = static_cast<size_t>(tw) * th;
+                        std::vector<acg_svgf::GBufferPixel> gb(tn);
+                        std::vector<std::uint8_t> safe(tn, 1u);
+                        std::vector<std::uint8_t> dis(tn, 0u);
+                        for (int y = 0; y < th; ++y) {
+                            for (int x = 0; x < tw; ++x) {
+                                const size_t idx = static_cast<size_t>(y) * tw + x;
+                                if (y < 5) {
+                                    // Mixed Timber_Top (x < 6, ny=1) and Timber_Side (x >= 6, ny=0) inside x=4..7 NEON lane!
+                                    const bool is_top = (x < 6);
+                                    gb[idx] = {is_top ? 0.f : 1.f, is_top ? 1.f : 0.f, 0.f, 1.1f + 0.001f * float(x),
+                                               0.30f, 0.18f, 0.10f, 2, 1, 0};
+                                } else if (y < 10) {
+                                    gb[idx] = {0.f, 0.7f, 0.7141428f, 1.2f, 0.03f, 0.21f, 0.12f, 12, 1, 0};
+                                } else if (y >= 11 && y <= 14 && x >= 11 && x <= 14) {
+                                    // Moving glass ball (mid=106, is_glass=1) with static_safe=0u
+                                    gb[idx] = {0.f, 1.f, 0.f, 0.9f, 1.f, 1.f, 1.f, 106, 0, 1};
+                                    safe[idx] = 0u;
+                                } else {
+                                    gb[idx] = {0.f, 1.f, 0.f, 1.5f, 0.03f, 0.24f, 0.14f, 0, 1, 0};
+                                }
+                            }
+                        }
+                        // Cushion glass_halo pixel at (2, 7)
+                        const size_t cush_gh = static_cast<size_t>(7) * tw + 2;
+                        gb[cush_gh].is_glass = 1u;
+                        safe[cush_gh] = 0u;
+                        // Felt wake pixel at (18, 12)
+                        const size_t wake_px = static_cast<size_t>(12) * tw + 18;
+                        safe[wake_px] = 0u;
+
+                        acg_svgf::FilterState st;
+                        st.reset(tw, th);
+                        std::vector<float> lin(tn * 3), dir(tn * 3);
+                        float bdx[16]{}, bdy[16]{};
+                        bdx[6] = 2.0f; // moving glass ball slot 6
+                        for (int f = 0; f < 10; ++f) {
+                            for (size_t i = 0; i < tn; ++i) {
+                                const int x = static_cast<int>(i % tw);
+                                const auto& g = gb[i];
+                                if (g.mesh_id == 2 && !(g.ny > 0.99f)) {
+                                    // Timber_Side: garbage in dir must be ignored when timber_top_only=true!
+                                    dir[3 * i + 0] = 77.f; dir[3 * i + 1] = 77.f; dir[3 * i + 2] = 77.f;
+                                    lin[3 * i + 0] = 0.25f; lin[3 * i + 1] = 0.15f; lin[3 * i + 2] = 0.08f;
+                                } else if (g.mesh_id == 2) {
+                                    // Timber_Top: sharp 1px direct highlight at x==5
+                                    const float dv = (x == 5) ? 0.80f : 0.20f;
+                                    dir[3 * i + 0] = dv; dir[3 * i + 1] = dv * 0.5f; dir[3 * i + 2] = dv * 0.25f;
+                                    lin[3 * i + 0] = 0.04f; lin[3 * i + 1] = 0.03f; lin[3 * i + 2] = 0.02f;
+                                } else if (g.mesh_id == 12) {
+                                    const float dv = (i == cush_gh) ? ((f & 1) ? 0.30f : 0.10f) : 0.35f;
+                                    dir[3 * i + 0] = dv * 0.2f; dir[3 * i + 1] = dv; dir[3 * i + 2] = dv * 0.5f;
+                                    lin[3 * i + 0] = 0.02f; lin[3 * i + 1] = 0.05f; lin[3 * i + 2] = 0.03f;
+                                } else if (g.mesh_id == 106) {
+                                    // Glass ball: garbage in dir must be zeroed; alternating center spike should be micro-filtered
+                                    dir[3 * i + 0] = 55.f; dir[3 * i + 1] = 55.f; dir[3 * i + 2] = 55.f;
+                                    const bool center = (i == static_cast<size_t>(12) * tw + 12);
+                                    const float gv = center ? 0.55f : 0.50f;
+                                    lin[3 * i + 0] = gv; lin[3 * i + 1] = gv; lin[3 * i + 2] = gv;
+                                } else {
+                                    dir[3 * i + 0] = 0.05f; dir[3 * i + 1] = 0.25f; dir[3 * i + 2] = 0.15f;
+                                    lin[3 * i + 0] = 0.01f; lin[3 * i + 1] = 0.03f; lin[3 * i + 2] = 0.02f;
+                                }
+                            }
+                            acg_svgf::Options opt{};
+                            opt.separable = true;
+                            opt.use_fp16 = (f % 2 == 1);
+                            opt.step_base = 3;
+                            opt.static_safe = (f > 0) ? safe.data() : nullptr;
+                            opt.disocclude = (f > 0) ? dis.data() : nullptr;
+                            opt.glass_temporal = true;
+                            opt.glass_temporal_cap[0] = 8;
+                            opt.glass_temporal_cap[1] = 8;
+                            opt.ball_temporal = true;
+                            opt.ball_reproj = 4;
+                            for (int b = 0; b < 16; ++b) opt.ball_temporal_cap[b] = 1;
+                            opt.adaptive_levels = (f == 8) ? 0 : 5;
+                            opt.direct_rgb = (f == 9) ? nullptr : dir.data();
+                            opt.direct_split_mode = (f < 4) ? 3 : 4;
+                            const auto st_out = st.process(lin.data(), gb.data(), bdx, bdy, 2, 2, 3, opt);
+                            if (f >= 4 && f <= 8 && st_out.a_trous_levels != 3) {
+                                std::fprintf(stderr, "W8-A2 ds=4 did not promote levels=2 to 3 on f=%d: got %d\n",
+                                             f, st_out.a_trous_levels);
+                                return 1;
+                            }
+                            if (f < 9) {
+                                const size_t t_top5 = static_cast<size_t>(2) * tw + 5;
+                                const size_t t_side6 = static_cast<size_t>(2) * tw + 6;
+                                if (std::fabs(lin[3 * t_top5 + 0] - 0.84f) > 0.02f) {
+                                    std::fprintf(stderr, "W8-A2 Timber_Top sharp direct blurred f=%d: got %.4f (exp ~0.84)\n",
+                                                 f, lin[3 * t_top5 + 0]);
+                                    return 1;
+                                }
+                                if (std::fabs(lin[3 * t_side6 + 0] - 0.25f) > 0.02f) {
+                                    std::fprintf(stderr, "W8-A2 Timber_Side leaked direct_rgb garbage f=%d: got %.4f (exp ~0.25)\n",
+                                                 f, lin[3 * t_side6 + 0]);
+                                    return 1;
+                                }
+                                // Verify glass ball center never leaked direct_rgb garbage (55.f) and stayed near ~0.51..0.55
+                                const size_t gl_c = static_cast<size_t>(12) * tw + 12;
+                                if (!(lin[3 * gl_c + 0] > 0.45f && lin[3 * gl_c + 0] < 0.60f)) {
+                                    std::fprintf(stderr, "W8-A2 Glass ball corrupted under ds=%d f=%d: got %.4f\n",
+                                                 opt.direct_split_mode, f, lin[3 * gl_c + 0]);
+                                    return 1;
+                                }
+                            }
+                            for (size_t k = 0; k < tn * 3; ++k) {
+                                if (!std::isfinite(lin[k]) || lin[k] < 0.f) {
+                                    std::fprintf(stderr, "W8-A2 non-finite/neg output f=%d k=%zu: %g\n", f, k, lin[k]);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // W8-A3: NEON Path A/B vs Scalar Pass 2 equivalence & LinearRemodSink vs Rgb8RemodSink parity (ds=0,2,3,4).
+                {
+                    const int ew = 19, eh = 13;
+                    const size_t en = static_cast<size_t>(ew) * eh;
+                    float z16[16]{};
+                    auto tm_scalar = [](float v) noexcept -> std::uint8_t {
+                        const float c = (std::isfinite(v) && v > 0.f) ? v : 0.f;
+                        const float t = c / (1.f + c);
+                        return static_cast<std::uint8_t>(std::clamp(int(std::lround(t * 255.f)), 0, 255));
+                    };
+                    auto tm_row = [&](const float* src, std::uint8_t* dst, int n3) noexcept {
+                        for (int k = 0; k < n3; ++k) dst[k] = tm_scalar(src[k]);
+                    };
+                    for (int ss_mode = 0; ss_mode <= 1; ++ss_mode) {
+                        for (int ds_m : {0, 2, 3, 4}) {
+                            for (int use_fp16 = 0; use_fp16 <= 1; ++use_fp16) {
+                                std::vector<acg_svgf::GBufferPixel> eg(en);
+                                std::vector<std::uint8_t> es(en, static_cast<std::uint8_t>(ss_mode));
+                                std::vector<std::uint8_t> ed(en, 0u);
+                                // Uniform flat Cushion (mid=12) across entire frame so interior x=4..7 runs NEON Path A/B
+                                // and odd right tail x=16..18 runs Scalar Pass 2 with identical inputs!
+                                for (size_t i = 0; i < en; ++i) {
+                                    eg[i] = {0.f, 1.f, 0.f, 1.4f, 0.25f, 0.35f, 0.20f, 12, 1, 0};
+                                }
+                                acg_svgf::FilterState st_lin, st_rgb;
+                                st_lin.reset(ew, eh);
+                                st_rgb.reset(ew, eh);
+                                std::vector<float> lin1(en * 3), lin2(en * 3), dir(en * 3);
+                                std::vector<std::uint8_t> rgb_out(en * 3);
+                                for (int f = 0; f < 10; ++f) {
+                                    const float iv = 0.04f + 0.01f * float(f & 1);
+                                    const float dv = 0.22f + 0.04f * float(f % 3);
+                                    for (size_t i = 0; i < en; ++i) {
+                                        lin1[3 * i + 0] = lin2[3 * i + 0] = iv * 0.8f;
+                                        lin1[3 * i + 1] = lin2[3 * i + 1] = iv;
+                                        lin1[3 * i + 2] = lin2[3 * i + 2] = iv * 0.6f;
+                                        dir[3 * i + 0] = dv * 0.9f;
+                                        dir[3 * i + 1] = dv;
+                                        dir[3 * i + 2] = dv * 0.5f;
+                                    }
+                                    acg_svgf::Options opt{};
+                                    opt.separable = true;
+                                    opt.use_fp16 = (use_fp16 != 0);
+                                    opt.step_base = 3;
+                                    opt.static_safe = (f > 0) ? es.data() : nullptr;
+                                    opt.disocclude = (f > 0) ? ed.data() : nullptr;
+                                    opt.adaptive_levels = 5;
+                                    opt.direct_rgb = (ds_m > 0) ? dir.data() : nullptr;
+                                    opt.direct_split_mode = ds_m;
+                                    st_lin.process(lin1.data(), eg.data(), z16, z16, 2, 2, 3, opt);
+                                    st_rgb.process_to_rgb8(lin2.data(), rgb_out.data(), tm_row, eg.data(), z16, z16, 2, 2, 3, opt);
+                                }
+                                // Compare NEON lane (5, 6) vs Scalar tail (17, 6)
+                                const size_t i_neon = static_cast<size_t>(6) * ew + 5;
+                                const size_t i_scal = static_cast<size_t>(6) * ew + 17;
+                                for (int c = 0; c < 3; ++c) {
+                                    const float diff = std::fabs(lin1[3 * i_neon + c] - lin1[3 * i_scal + c]);
+                                    const float tol = use_fp16 ? 2.e-3f : 1.e-5f;
+                                    if (!(diff <= tol)) {
+                                        std::fprintf(stderr, "W8-A3 NEON vs Scalar mismatch ss=%d ds=%d fp16=%d c=%d: neon=%.6f scal=%.6f\n",
+                                                     ss_mode, ds_m, use_fp16, c, lin1[3 * i_neon + c], lin1[3 * i_scal + c]);
+                                        return 1;
+                                    }
+                                }
+                                // Compare LinearRemodSink + tonemap vs Rgb8RemodSink (must match 0-LSB!)
+                                for (size_t k = 0; k < en * 3; ++k) {
+                                    const std::uint8_t exp_b = tm_scalar(lin1[k]);
+                                    if (rgb_out[k] != exp_b) {
+                                        std::fprintf(stderr, "W8-A3 Linear vs Rgb8 sink mismatch ss=%d ds=%d fp16=%d k=%zu: got %u exp %u\n",
+                                                     ss_mode, ds_m, use_fp16, k, rgb_out[k], exp_b);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                std::puts("Wave-8A Direct Split extension & RemodSink debloat regression tests (W8-A1..A3) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");

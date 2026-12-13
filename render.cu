@@ -666,7 +666,8 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
                                   std::uint64_t* temporal_misses=nullptr,
                                   std::uint64_t* temporal_stores=nullptr,
                                   float* linear_out=nullptr,
-                                  float* direct_out=nullptr) {
+                                  float* direct_out=nullptr,
+                                  bool direct_all_static=false) {
     // No dependency on launch order, stage, spp budget or time. Matching pixels
     // share the same prefix of random samples in all comparison renders.
     using namespace acg_scene_detail;
@@ -786,7 +787,7 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         Vec vd{};
         const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
             ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
-            sampling.path_control,direct_out?&vd:nullptr);
+            sampling.path_control,direct_out?&vd:nullptr,direct_all_static);
         r += v.x; g += v.y; b += v.z;
         if (direct_out) { dr += vd.x; dg += vd.y; db += vd.z; }
     }
@@ -923,6 +924,7 @@ struct RenderRowCtx {
     std::uint16_t* amort_qmc_base = nullptr;
     float* dir_base = nullptr;
     const std::uint16_t* rt_ball_spp_table = nullptr;
+    bool direct_all_static = false;
 };
 
 template<int FixedStage,bool SvGFOut,bool RtAdapt,bool SplitDirect=false>
@@ -930,6 +932,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     int y,int x_begin,int x_end,RowSeed seed,const RenderRowCtx& ctx) {
     using namespace acg_scene_detail;
     const int w=ctx.w, h=ctx.h, stage=ctx.stage, spp=ctx.spp;
+    const bool direct_all_static=SplitDirect ? ctx.direct_all_static : false;
     const float footprint=ctx.footprint;
     const Balls& b0=*ctx.b0;
     const Sampling& sampling=*ctx.sampling;
@@ -961,6 +964,12 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     constexpr std::int16_t svgf_mesh_timber = static_cast<std::int16_t>(1 + static_cast<int>(Timber));
     constexpr std::int16_t svgf_mesh_floor = static_cast<std::int16_t>(1 + static_cast<int>(Floor));
     constexpr std::int16_t svgf_mesh_cushion = static_cast<std::int16_t>(1 + static_cast<int>(CushionCloth));
+    auto is_direct_split_gb = [&](const acg_svgf::GBufferPixel& gb) -> bool {
+        if (!direct_all_static) return gb.mesh_id == svgf_mesh_felt;
+        return gb.mesh_id == svgf_mesh_felt || gb.mesh_id == svgf_mesh_cushion ||
+               (gb.mesh_id == svgf_mesh_timber && gb.ny > 0.99f);
+    };
+    (void)is_direct_split_gb;
     const bool has_pen=(sampling.penumbra.cells!=nullptr && sampling.penumbra.cell_px>0);
     const int pcell=has_pen?sampling.penumbra.cell_px:w;
     const uint16_t* const ball_tile_row=(sampling.ball_tiles.masks && y>=0 && (y>>3)<sampling.ball_tiles.gy)
@@ -1003,7 +1012,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 if constexpr(SvGFOut) {
                     float* const dst=lin_row + 3*static_cast<size_t>(px);
                     if constexpr(SplitDirect) {
-                        if(gb_row && gb_row[px].mesh_id==0) {
+                        if(gb_row && is_direct_split_gb(gb_row[px])) {
                             float* const ddst=dir_row + 3*static_cast<size_t>(px);
                             float dd0=dr, dd1=dg, dd2=db;
                             float in0=r - dr, in1=g - dg, in2=b - db;
@@ -1064,7 +1073,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         Vec vd{};
                         const Vec v=trace_felt_pass<FeltPass::Full,2>(
                             brays[k],b0,2,0.f,b1_rng[k],use_analytic,cv,{},footprint,b1_light[k],ph,
-                            empty_temporal,path_control,SplitDirect ? &vd : nullptr);
+                            empty_temporal,path_control,SplitDirect ? &vd : nullptr,direct_all_static);
                         emit_pixel(px,v.x,v.y,v.z,vd.x,vd.y,vd.z);
                     }
                 }
@@ -1105,10 +1114,10 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         Vec vd0{}, vd1{};
                         const Vec v0=trace_felt_pass<FeltPass::Full,2>(
                             brays[2*p],b0,2,0.f,b2_rng[2*p],use_analytic,cv,{},footprint,b2_light[2*p],ph,
-                            empty_temporal,path_control,SplitDirect ? &vd0 : nullptr);
+                            empty_temporal,path_control,SplitDirect ? &vd0 : nullptr,direct_all_static);
                         const Vec v1=trace_felt_pass<FeltPass::Full,2>(
                             brays[2*p+1],b0,2,0.f,b2_rng[2*p+1],use_analytic,cv,{},footprint,b2_light[2*p+1],ph,
-                            empty_temporal,path_control,SplitDirect ? &vd1 : nullptr);
+                            empty_temporal,path_control,SplitDirect ? &vd1 : nullptr,direct_all_static);
                         float r=0.f, g=0.f, b=0.f;
                         r+=v0.x; g+=v0.y; b+=v0.z;
                         r+=v1.x; g+=v1.y; b+=v1.z;
@@ -1247,7 +1256,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                             Vec vd{};
                             const Vec v=trace_felt_pass<FeltPass::Full,2>(
                                 rays[k],b0,2,0.f,rngs[k],use_analytic,cached,{},footprint,lights[k],ph,
-                                empty_temporal,px_pc,SplitDirect ? &vd : nullptr);
+                                empty_temporal,px_pc,SplitDirect ? &vd : nullptr,direct_all_static);
                             r+=v.x; g+=v.y; b+=v.z;
                             if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
                         }
@@ -1261,7 +1270,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     Vec vd{};
                     const Vec v=trace_felt_pass<FeltPass::Full,2>(
                         ray,b0,2,0.f,rng,use_analytic,cached,{},footprint,light,ph,
-                        empty_temporal,px_pc,SplitDirect ? &vd : nullptr);
+                        empty_temporal,px_pc,SplitDirect ? &vd : nullptr,direct_all_static);
                     r+=v.x; g+=v.y; b+=v.z;
                     if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
                 }
@@ -1276,7 +1285,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     Vec vd{};
                     const Vec v=trace_felt_pass<FeltPass::Full,2>(
                         r1,b0,2,0.f,b1_rng[k],use_analytic,cv,{},footprint,b1_light[k],ph,
-                        empty_temporal,path_control,SplitDirect ? &vd : nullptr);
+                        empty_temporal,path_control,SplitDirect ? &vd : nullptr,direct_all_static);
                     emit_pixel(px,v.x,v.y,v.z,vd.x,vd.y,vd.z);
                 }
             }
@@ -1287,11 +1296,11 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 Vec vd0{}, vd1{};
                 const Vec v0=trace_felt_pass<FeltPass::Full,2>(
                     r0,b0,2,0.f,b2_rng[0],use_analytic,cv,{},footprint,b2_light[0],ph,
-                    empty_temporal,path_control,SplitDirect ? &vd0 : nullptr);
+                    empty_temporal,path_control,SplitDirect ? &vd0 : nullptr,direct_all_static);
                 const Ray r1=camera(px,y,w,h,2,footprint,b2_rng[1],b2_light[1]);
                 const Vec v1=trace_felt_pass<FeltPass::Full,2>(
                     r1,b0,2,0.f,b2_rng[1],use_analytic,cv,{},footprint,b2_light[1],ph,
-                    empty_temporal,path_control,SplitDirect ? &vd1 : nullptr);
+                    empty_temporal,path_control,SplitDirect ? &vd1 : nullptr,direct_all_static);
                 float r=0.f, g=0.f, b=0.f;
                 r+=v0.x; g+=v0.y; b+=v0.z;
                 r+=v1.x; g+=v1.y; b+=v1.z;
@@ -1374,7 +1383,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 Vec vd{};
                 const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
                     ray,b0,stage,0.f,rng,use_analytic,cached,{},footprint,light,ph,
-                    empty_temporal,px_pc,SplitDirect ? &vd : nullptr);
+                    empty_temporal,px_pc,SplitDirect ? &vd : nullptr,direct_all_static);
                 r+=v.x; g+=v.y; b+=v.z;
                 if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
             }
@@ -1382,7 +1391,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             if constexpr(SvGFOut) {
                 float* const dst=lin_row + 3*static_cast<size_t>(x);
                 if constexpr(SplitDirect) {
-                    if(gb_row && gb_row[x].mesh_id==0) {
+                    if(gb_row && is_direct_split_gb(gb_row[x])) {
                         float* const ddst=dir_row + 3*static_cast<size_t>(x);
                         float dd0=dr*inv, dd1=dg*inv, dd2=db*inv;
                         float in0=(r - dr)*inv, in1=(g - dg)*inv, in2=(b - db)*inv;
@@ -3585,7 +3594,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF_ADAPTIVE_LEVELS requires ACG_SVGF=1|2");
     }
     if(const char* ds=std::getenv("ACG_SVGF_DIRECT_SPLIT")) {
-        svgf_direct_split=integer(ds,0,2,"SVGF direct/indirect split on Felt");
+        svgf_direct_split=integer(ds,0,4,"SVGF direct/indirect split");
 #ifdef __CUDACC__
         if(svgf_direct_split) throw std::runtime_error("ACG_SVGF_DIRECT_SPLIT is currently CPU-only");
 #endif
@@ -5082,6 +5091,7 @@ int main(int argc, char** argv) try {
                 rctx.amort_qmc_base = amort_qmc_base;
                 rctx.dir_base = svgf_direct_split ? svgf_direct.data() : nullptr;
                 rctx.rt_ball_spp_table = rt_ball_spp_table_ptr;
+                rctx.direct_all_static = (svgf_direct_split >= 3);
 #ifdef _OPENMP
                 // 2D LPT strip order launches heavy glass/ball strips first on Super cores; dynamic,1 eliminates tail stragglers.
                 #pragma omp parallel for schedule(dynamic, 1) reduction(+:rt_adapt_samples)
@@ -5125,6 +5135,7 @@ int main(int argc, char** argv) try {
             rctx.lin_base = svgf_mode ? svgf_linear.data() : nullptr;
             rctx.gb_base = (svgf_mode && svgf_direct_split) ? svgf_gbuf.data() : nullptr;
             rctx.dir_base = (svgf_mode && svgf_direct_split) ? svgf_direct.data() : nullptr;
+            rctx.direct_all_static = (svgf_direct_split >= 3);
         }
 #ifdef _OPENMP
         // 2D LPT strip order + dynamic,1 balances heavy ball/glass rows without chunking stragglers.
@@ -5177,7 +5188,14 @@ int main(int argc, char** argv) try {
             if (svgf_mode) {
                 float* const lin_row = svgf_linear.data() + 3 * offset;
                 float* const dir_row = svgf_direct_split ? (svgf_direct.data() + 3 * offset) : nullptr;
-                for (int x = x0; x < x1; ++x)
+                const bool direct_all_static = (svgf_direct_split >= 3);
+                constexpr std::int16_t kMeshTimber = static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Timber));
+                constexpr std::int16_t kMeshCushion = static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::CushionCloth));
+                for (int x = x0; x < x1; ++x) {
+                    const acg_svgf::GBufferPixel& cgb = svgf_gbuf[offset + static_cast<size_t>(x)];
+                    const bool split_px = direct_all_static
+                        ? (cgb.mesh_id == 0 || cgb.mesh_id == kMeshCushion || (cgb.mesh_id == kMeshTimber && cgb.ny > 0.99f))
+                        : (cgb.mesh_id == 0);
                     (void)render_pixel<single,specialized_stage>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
                                                                   shadows?shadows[x]:-1.f,sampling,
                                                                   tvis_base?(tvis_base+(offset+static_cast<size_t>(x))*temporal_pixel_stride):nullptr,
@@ -5186,8 +5204,10 @@ int main(int argc, char** argv) try {
                                                                   tstate_ptr?&t_misses:nullptr,
                                                                   tstate_ptr?&t_stores:nullptr,
                                                                   lin_row + 3 * static_cast<size_t>(x),
-                                                                  (dir_row && svgf_gbuf[offset + static_cast<size_t>(x)].mesh_id == 0)
-                                                                      ? (dir_row + 3 * static_cast<size_t>(x)) : nullptr);
+                                                                  (dir_row && split_px)
+                                                                      ? (dir_row + 3 * static_cast<size_t>(x)) : nullptr,
+                                                                  direct_all_static);
+                }
             } else {
                 for (int x = x0; x < x1; ++x)
                     row[x] = render_pixel<single,specialized_stage>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
@@ -5420,6 +5440,10 @@ int main(int argc, char** argv) try {
                     ? (1u << (1 + static_cast<int>(acg_scene_detail::Floor)))
                     : 0u);
             constexpr std::uint32_t kAdaptiveLvl0Mask = (1u << 0);
+            constexpr std::uint32_t kDirectSplitMask =
+                (1u << 0) |
+                (1u << (1 + static_cast<int>(acg_scene_detail::Timber))) |
+                (1u << (1 + static_cast<int>(acg_scene_detail::CushionCloth)));
             acg_svgf::Options sv_opts{
                 svgf_fp16!=0, svgf_separable!=0, svgf_step_base,
                 svgf_static_cap?svgf_static_safe.data():nullptr, svgf_static_alpha_min,
@@ -5432,7 +5456,9 @@ int main(int argc, char** argv) try {
                 svgf_ball_reproj,
                 svgf_direct_split ? svgf_direct.data() : nullptr,
                 svgf_direct_split,
-                rt_disocclude>=2
+                rt_disocclude>=2,
+                kDirectSplitMask,
+                true
             };
             if(svgf_ball_temporal) {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));

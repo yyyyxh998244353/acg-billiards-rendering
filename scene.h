@@ -7487,7 +7487,8 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                   FirstSample first={},const PenumbraHint& penumbra={},
                                   const TemporalShadowAccess& temporal={},
                                   const PathControl& control={},
-                                  Vec* out_direct=nullptr) {
+                                  Vec* out_direct=nullptr,
+                                  bool direct_all_static=false) {
     if(out_direct) *out_direct={};
     const int stage=FixedStage<0?requested_stage:FixedStage;
     constexpr int ordinary_max_hits=ACG_MAX_HITS;
@@ -7596,7 +7597,10 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                      analytic,vis,continue_path,first,
                                      penumbra,temporal,&next_area_scale,control);
     }
-    if(out_direct && Pass==FeltPass::Full && hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps)
+    if(out_direct && Pass==FeltPass::Full &&
+       (direct_all_static
+           ? (hit.mat!=Lamp && hit.mat!=Ball)
+           : (hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps)))
         *out_direct=out;
     if(!continue_path) return out;
     const bool primary_ball=(Pass==FeltPass::Full) && (hit.mat==Ball);
@@ -7843,7 +7847,10 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                          bounce_fs,
                                          depth==0?control.unocc_cushion:0);
             }
-            if(out_direct && depth==0 && Pass==FeltPass::Full && hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps)
+            if(out_direct && depth==0 && Pass==FeltPass::Full &&
+               (direct_all_static
+                   ? (hit.mat!=Lamp && hit.mat!=Ball)
+                   : (hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps)))
                 *out_direct=out;
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
