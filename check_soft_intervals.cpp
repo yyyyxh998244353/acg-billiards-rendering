@@ -20408,6 +20408,621 @@ int main() {
                             "W9-B2(PathControl 8B + horizon/NaN guards), W9-B3(4x2 & 4x4 Latin-hypercube).\n",
                             w9b1_max_z, w9b1_min_vr_felt, w9b1_min_vr_cush, w9b1_min_vr_tim);
             }
+            // Wave-9 Track C regressions (W9-C1..W9-C3):
+            //   W9-C1: Certified Floor table-umbra / unoccluded / 1D-clipZNeg oracle 0-leak verification
+            //          across ALL visible 720p Floor pixels + 100,000 random room Floor rays + PathControl packing.
+            //   W9-C2: ACG_UNOCC_FLOOR=1|2 MIS *out_nee_scale contract, variance drop, and 16,384-sample
+            //          unbiasedness Z-test (max|Z| <= 4.5) across Umbra, PenumbraMid, PenumbraSliver, and Unoccluded.
+            //   W9-C3: ACG_SVGF_STATIC_PENUMBRA=4 moving glass Felt-halo co-moving reprojection & cross-seam
+            //          continuity, tapered len<=2.5 + glass-halo wake DirectHist bilateral, stationary ball collar
+            //          L0/L1 tightening + L2 skip, 48-rect capacity stress, and odd-dim NaN/toggle safety.
+            {
+                auto require = [](bool cond, const char* msg) {
+                    if (!cond) {
+                        std::fprintf(stderr, "FAIL: %s\n", msg);
+                        std::exit(1);
+                    }
+                };
+                // W9-C1: Floor oracle contract, NaN/boundary safety, 720p exhaustive 0-leak, and 100k random Floor rays.
+                {
+                    require(sizeof(PathControl) == 8u, "W9-C1 sizeof(PathControl) must stay 8 bytes");
+                    require(floor_table_slab_cert_valid, "W9-C1 compile-time floor_table_slab_cert_valid failed");
+                    const PathControl def_pc{};
+                    require(def_pc.unocc_floor == 0 && def_pc.rr_mode == 0,
+                            "W9-C1 PathControl default unocc_floor/rr_mode must be 0");
+                    for (int rrm = 0; rrm <= 5; ++rrm) {
+                        for (int aacv = 0; aacv <= 2; ++aacv) {
+                            for (int ufl = 0; ufl <= 2; ++ufl) {
+                                const PathControl pc{1, 1, 2, 0, 1, 1, 2, 3, 1, 1, rrm, 1, 1, aacv, ufl};
+                                require(pc.rr_mode == rrm && pc.analytic_area_cv == aacv && pc.unocc_floor == ufl &&
+                                        pc.unocc_cushion == 1 && pc.indirect_cv == 1,
+                                        "W9-C1 PathControl rr_mode/unocc_floor bitfield packing mismatch");
+                            }
+                        }
+                    }
+
+                    Balls b_rack{};
+                    place_balls(b_rack, 0.f, nullptr);
+                    Balls b_disp{};
+                    float disp_pos[32]{};
+                    // Disperse balls along -Z/+Z rails to ensure ball positions never cause Floor oracle leaks.
+                    for (int b = 0; b < 16; ++b) {
+                        const float ang = float(b) * 0.39269908f;
+                        disp_pos[2 * b + 0] = std::cos(ang) * 1.10f;
+                        disp_pos[2 * b + 1] = std::sin(ang) * 0.58f;
+                    }
+                    place_balls(b_disp, 0.f, disp_pos);
+
+                    // NaN/Inf/stage/bounds safety.
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const float pinf = std::numeric_limits<float>::infinity();
+                    float qze = 0.f;
+                    require(!floor_seg_hits_solid_table({qnan, room_min_y + eps, 0.f}, {0.f, light_y, 0.f}),
+                            "W9-C1 NaN org must not claim solid table hit");
+                    require(!floor_seg_hits_solid_table({0.f, room_min_y + eps, 0.f}, {pinf, light_y, 0.f}),
+                            "W9-C1 Inf target must not claim solid table hit");
+                    require(!floor_point_light_umbra({qnan, room_min_y + eps, 0.f}),
+                            "W9-C1 NaN org must not claim point-light umbra");
+                    require(!floor_point_light_umbra({0.f, 0.0f, 0.f}),
+                            "W9-C1 non-floor y=0 must not claim floor point-light umbra");
+                    require(!floor_point_light_umbra({room_max_x + 0.1f, room_min_y + eps, 0.f}),
+                            "W9-C1 outside-room org must not claim floor point-light umbra");
+                    require(floor_lamp_classify({-1.2f, room_min_y + eps, 0.f}, b_rack, 1, qze) == 0,
+                            "W9-C1 stage != 2 must return 0");
+                    require(floor_lamp_classify({qnan, room_min_y + eps, 0.f}, b_rack, 2, qze) == 0,
+                            "W9-C1 NaN org must return 0");
+                    require(floor_lamp_classify({0.f, 0.0f, 0.f}, b_rack, 2, qze) == 0,
+                            "W9-C1 non-floor y=0 must return 0");
+
+                    // Exhaustive 0-leak audit across ALL visible 720p stage-2 Floor pixels (98,800 px).
+                    constexpr int W720 = 1280, H720 = 720;
+                    const float fp720 = camera_pixel_width(W720, H720);
+                    constexpr float lx0 = -light_hx, lx1 = light_hx;
+                    constexpr float lz0 = light_z - light_hz, lz1 = light_z + light_hz;
+                    uint64_t vis_floor = 0, cnt_umb = 0, cnt_unocc = 0, cnt_clip = 0, cnt_pt_umb = 0;
+                    for (int y = 0; y < H720; ++y) {
+                        for (int x = 0; x < W720; ++x) {
+                            const Ray ray = camera_guide(camera_plane(float(x) + 0.5f, float(y) + 0.5f, W720, H720, fp720), 2);
+                            Hit h{};
+                            if (!intersect_primary(ray, b_rack, 2, eps, far_t, h) || h.mat != Floor) continue;
+                            const Vec p = ray.o + ray.d * h.t;
+                            const Vec geom = dot(-ray.d, h.normal) > 0.f ? h.normal : -h.normal;
+                            if (!(geom.y > 0.999f)) continue;
+                            ++vis_floor;
+                            const Vec org = p + geom * eps;
+                            if (floor_point_light_umbra(org)) {
+                                ++cnt_pt_umb;
+                                require(!visibility_to_light(org, point_light_position, b_rack, 2),
+                                        "W9-C1 720p Floor point-light umbra leak (rack)");
+                                if ((vis_floor & 31u) == 0u) {
+                                    require(!visibility_to_light(org, point_light_position, b_disp, 2),
+                                            "W9-C1 720p Floor point-light umbra leak (dispersed)");
+                                }
+                            }
+                            float qz_edge = 0.f;
+                            const int st = floor_lamp_classify(org, b_rack, 2, qz_edge);
+                            if (st == 1) {
+                                ++cnt_umb;
+                                // Verify all 4 lamp corners + center are strictly occluded.
+                                const Vec pts[5] = {
+                                    {lx0, light_y, lz0}, {lx1, light_y, lz0},
+                                    {lx0, light_y, lz1}, {lx1, light_y, lz1},
+                                    {0.f, light_y, light_z}
+                                };
+                                for (const Vec& q : pts) {
+                                    require(!visibility_to_light(org, q, b_rack, 2),
+                                            "W9-C1 720p Floor lamp umbra leak");
+                                }
+                            } else if (st == 2) {
+                                ++cnt_unocc;
+                                const Vec pts[5] = {
+                                    {lx0, light_y, lz0}, {lx1, light_y, lz0},
+                                    {lx0, light_y, lz1}, {lx1, light_y, lz1},
+                                    {0.f, light_y, light_z}
+                                };
+                                for (const Vec& q : pts) {
+                                    require(visibility_to_light(org, q, b_rack, 2),
+                                            "W9-C1 720p Floor lamp unoccluded leak");
+                                }
+                            } else if (st == 3) {
+                                ++cnt_clip;
+                                require(std::isfinite(qz_edge) && qz_edge > lz0 + 1.e-3f && qz_edge < lz1 - 1.e-4f,
+                                        "W9-C1 720p Floor clipZNeg qz_edge out of bounds");
+                                const float z_vis = std::max(lz0, qz_edge - 0.5e-3f);
+                                const float z_occ = std::min(lz1, qz_edge + 0.5e-3f);
+                                const float xs[3] = {lx0, 0.f, lx1};
+                                for (float qx : xs) {
+                                    require(visibility_to_light(org, {qx, light_y, lz0}, b_rack, 2) &&
+                                            visibility_to_light(org, {qx, light_y, z_vis}, b_rack, 2),
+                                            "W9-C1 720p Floor clipZNeg visible-band leak");
+                                    require(!visibility_to_light(org, {qx, light_y, z_occ}, b_rack, 2) &&
+                                            !visibility_to_light(org, {qx, light_y, lz1}, b_rack, 2),
+                                            "W9-C1 720p Floor clipZNeg occluded-band leak");
+                                }
+                                if ((cnt_clip & 31u) == 0u) {
+                                    float qz_d = 0.f;
+                                    const int st_d = floor_lamp_classify(org, b_disp, 2, qz_d);
+                                    require(st_d == 3 && std::fabs(qz_d - qz_edge) < 1e-6f,
+                                            "W9-C1 clipZNeg should be pose-invariant on 720p Floor");
+                                    require(visibility_to_light(org, {0.f, light_y, z_vis}, b_disp, 2) &&
+                                            !visibility_to_light(org, {0.f, light_y, z_occ}, b_disp, 2),
+                                            "W9-C1 720p Floor clipZNeg dispersed-ball leak");
+                                }
+                            }
+                        }
+                    }
+                    require(vis_floor >= 98000 && cnt_umb >= 60000 && cnt_clip >= 38000 && cnt_pt_umb >= 75000,
+                            "W9-C1 720p Floor oracle coverage unexpectedly low");
+
+                    // 100,000 random Floor rays across the full room Floor (x in [-3.59,3.59], z in [-2.64,3.64]).
+                    uint64_t r_umb = 0, r_unocc = 0, r_clip = 0, r_pt = 0;
+                    Rng rng{0x9c1f100du};
+                    for (int i = 0; i < 100000; ++i) {
+                        const float fx = room_min_x + 0.01f + rng.next() * ((room_max_x - room_min_x) - 0.02f);
+                        const float fz = room_min_z + 0.01f + rng.next() * ((room_max_z - room_min_z) - 0.02f);
+                        const Vec org = {fx, room_min_y + eps, fz};
+                        const Balls& bcur = (i & 1) ? b_disp : b_rack;
+                        if (floor_point_light_umbra(org)) {
+                            ++r_pt;
+                            require(!visibility_to_light(org, point_light_position, bcur, 2),
+                                    "W9-C1 random Floor point-light umbra leak");
+                        }
+                        float qz_edge = 0.f;
+                        const int st = floor_lamp_classify(org, bcur, 2, qz_edge);
+                        const float qu = rng.next(), qv = rng.next();
+                        const Vec q = {lx0 + qu * (lx1 - lx0), light_y, lz0 + qv * (lz1 - lz0)};
+                        if (st == 1) {
+                            ++r_umb;
+                            require(!visibility_to_light(org, q, bcur, 2), "W9-C1 random Floor lamp umbra leak");
+                        } else if (st == 2) {
+                            ++r_unocc;
+                            require(visibility_to_light(org, q, bcur, 2), "W9-C1 random Floor lamp unoccluded leak");
+                        } else if (st == 3) {
+                            ++r_clip;
+                            if (q.z <= qz_edge - 1.e-3f) {
+                                require(visibility_to_light(org, q, bcur, 2),
+                                        "W9-C1 random Floor clipZNeg visible-band leak");
+                            } else if (q.z >= qz_edge + 1.e-3f) {
+                                require(!visibility_to_light(org, q, bcur, 2),
+                                        "W9-C1 random Floor clipZNeg occluded-band leak");
+                            }
+                        }
+                    }
+                    require(r_umb > 10000 && r_unocc > 50000 && r_clip > 2000 && r_pt > 20000,
+                            "W9-C1 random Floor oracle failed to exercise all classes");
+                }
+
+                // W9-C2: Floor MIS *out_nee_scale contract, variance reduction, and 16,384-sample unbiasedness (max|Z| <= 4.5).
+                {
+                    Balls b_mc{};
+                    place_balls(b_mc, 0.f, nullptr);
+                    const float fp_mc = camera_pixel_width(1280, 720);
+                    struct FloorProbe { Ray ray; int expect_st; int expect_pt_umb; const char* tag; };
+                    // Verified Floor probes covering Umbra (720p left), PenumbraMid (720p top),
+                    // PenumbraSliver (10% visible lamp band), and FarUnocc (V==1).
+                    const Vec sliv_o = {0.f, 0.50f, -1.80f};
+                    const Vec sliv_t = {0.f, room_min_y, -0.860f};
+                    const Vec far_o = {3.20f, 0.50f, 0.10f};
+                    const Vec far_t_p = {3.20f, room_min_y, 0.0f};
+                    const FloorProbe probes[4] = {
+                        {camera_guide(camera_plane(20.5f, 360.5f, 1280, 720, fp_mc), 2), 1, 1, "LeftUmbra"},
+                        {camera_guide(camera_plane(640.5f, 12.5f, 1280, 720, fp_mc), 2), 3, -1, "PenumbraMid"},
+                        {{sliv_o, unit(sliv_t - sliv_o)}, 3, -1, "PenumbraSliver"},
+                        {{far_o, unit(far_t_p - far_o)}, 2, 0, "FarUnocc"},
+                    };
+                    const FirstSample fs_m{0u, 0x9c205a7bu, false, 1, 640, 40, 7};
+                    double global_max_z = 0.0;
+                    for (int pi = 0; pi < 4; ++pi) {
+                        Hit h{};
+                        require(intersect_primary(probes[pi].ray, b_mc, 2, eps, far_t, h) && h.mat == Floor,
+                                "W9-C2 Floor probe did not hit Floor");
+                        const Vec p = probes[pi].ray.o + probes[pi].ray.d * h.t;
+                        const Vec wo = -probes[pi].ray.d;
+                        const bool front = dot(wo, h.normal) > 0.f;
+                        const Vec geom = front ? h.normal : -h.normal;
+                        const Material m = material(h, p, b_mc, 0.f, 2, fp_mc, 0.f);
+                        const Vec n = surface_relief_enabled ? relief_normal(geom, wo, m.gradient, front) : geom;
+                        const BrdfView vw = prepare_brdf_view(m, n, wo);
+                        const ShadePoint sp{p, n, wo, geom, p + geom * eps};
+                        float qze = 0.f;
+                        const int st = floor_lamp_classify(sp.origin, b_mc, 2, qze);
+                        require(st == probes[pi].expect_st, "W9-C2 Floor probe class mismatch");
+                        const bool pt_u = floor_point_light_umbra(sp.origin);
+                        if (probes[pi].expect_pt_umb >= 0) {
+                            require(int(pt_u) == probes[pi].expect_pt_umb,
+                                    "W9-C2 Floor probe point-light umbra mismatch");
+                        }
+                        if (pt_u) {
+                            require(!visibility_to_light(sp.origin, point_light_position, b_mc, 2),
+                                    "W9-C2 Floor probe point-light umbra leak");
+                        }
+
+                        // 0-flag isolation + MIS *out_nee_scale contract.
+                        float sc0 = -1.f;
+                        Rng r0{0x11112222u ^ uint32_t(pi)};
+                        (void)lighting_primary_nee_sp(sp, m, vw, b_mc, 2, r0, h, true, -1.f, true, fs_m,
+                                                      {AnalyticMode::Hybrid}, {}, &sc0, 2, 1, 1, 2, 3, 1, 1, 0, 0);
+                        require(std::fabs(sc0 - 1.f) < 1e-6f, "W9-C2 uflr=0 must keep out_nee_scale==1.0");
+
+                        if (st == 1) {
+                            float sc1 = -1.f, sc2 = -1.f;
+                            Rng r1{0x33334444u}, r2{0x55556666u};
+                            const Vec c1 = lighting_primary_nee_sp(sp, m, vw, b_mc, 2, r1, h, true, -1.f, true, fs_m,
+                                                                   {AnalyticMode::Hybrid}, {}, &sc1, 2, 1, 1, 2, 3, 1, 1, 0, 1);
+                            const Vec c2 = lighting_sp<FeltPass::Full>(sp, m, vw, b_mc, 2, r2, h, true, -1.f, true, fs_m,
+                                                                       {AnalyticMode::Hybrid}, {}, 0, &sc2, 1, 0, 2, 3, nullptr, 1, 0, 2);
+                            require(c1.x == 0.f && c1.y == 0.f && c1.z == 0.f && c2.x == 0.f && c2.y == 0.f && c2.z == 0.f &&
+                                    sc1 == 0.f && sc2 == 0.f,
+                                    "W9-C2 Floor umbra must return exact zero direct with out_nee_scale==0");
+                        } else if (st == 3) {
+                            const float frac = (qze - (light_z - light_hz)) / (2.f * light_hz);
+                            for (int ufl : {1, 2}) {
+                                for (int uas : {2, 4}) {
+                                    float sc_p = -1.f, sc_s = -1.f;
+                                    Rng rp{0x77778888u ^ uint32_t(ufl * 7 + uas)}, rs{0x88889999u ^ uint32_t(ufl * 7 + uas)};
+                                    (void)lighting_primary_nee_sp(sp, m, vw, b_mc, 2, rp, h, true, -1.f, true, fs_m,
+                                                                  {AnalyticMode::Hybrid}, {}, &sc_p, 2, 1, 1, uas, 3, 1, 1, 0, ufl);
+                                    (void)lighting_sp<FeltPass::Full>(sp, m, vw, b_mc, 2, rs, h, true, -1.f, true, fs_m,
+                                                                      {AnalyticMode::Hybrid}, {}, 0, &sc_s, 1, 0, uas, 3, nullptr, 1, 0, ufl);
+                                    const float exp_sc_p = float(ufl == 2 ? uas : 1) / frac;
+                                    const float exp_sc_s = float((ufl == 2 && uas >= 4) ? 4 : 2) / frac;
+                                    require(std::fabs(sc_p - exp_sc_p) <= 1e-4f * exp_sc_p &&
+                                            std::fabs(sc_s - exp_sc_s) <= 1e-4f * exp_sc_s,
+                                            "W9-C2 Floor clipZNeg out_nee_scale mismatch");
+                                }
+                            }
+                        } else if (st == 2) {
+                            for (int uas : {2, 4}) {
+                                float sc_p = -1.f;
+                                Rng rp{0xaaaa1111u ^ uint32_t(uas)};
+                                (void)lighting_primary_nee_sp(sp, m, vw, b_mc, 2, rp, h, true, -1.f, true, fs_m,
+                                                              {AnalyticMode::Hybrid}, {}, &sc_p, 2, 1, 1, uas, 3, 1, 1, 0, 2);
+                                require(std::fabs(sc_p - float(uas)) < 1e-5f,
+                                        "W9-C2 Floor unoccluded uflr=2 out_nee_scale mismatch");
+                            }
+                        }
+
+                        // Variance drop verification on PenumbraMid (pi == 1): uflr=2 must cut NEE variance > 10x.
+                        if (pi == 1) {
+                            double var_flr[2]{};
+                            for (int ufl_idx = 0; ufl_idx < 2; ++ufl_idx) {
+                                const int ufl = ufl_idx ? 2 : 0;
+                                double sm = 0.0, sq = 0.0;
+                                for (int i = 0; i < 4096; ++i) {
+                                    Rng rng{hash32(0x9c2a1b3du ^ uint32_t(i * 37 + ufl * 19))};
+                                    const FirstSample fs{0u, hash32(0x51c88647u ^ uint32_t(i)), false, 0};
+                                    const Vec c = lighting_primary_nee_sp(sp, m, vw, b_mc, 2, rng, h, true, -1.f, true, fs,
+                                                                          {AnalyticMode::Hybrid}, {}, nullptr, 2, 1, 1, 2, 3, 1, 1, 0, ufl);
+                                    const double lum = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+                                    sm += lum; sq += lum * lum;
+                                }
+                                const double mu = sm / 4096.0;
+                                var_flr[ufl_idx] = std::max(0.0, sq / 4096.0 - mu * mu);
+                            }
+                            require(var_flr[1] < 0.10 * var_flr[0],
+                                    "W9-C2 PenumbraMid uflr=2 NEE variance must drop > 10x");
+                        }
+
+                        // 16,384-sample full-path MC unbiasedness Z-test (max|Z| <= 4.5, including indirect + BSDF<->Lamp MIS).
+                        constexpr int N_flr = 16384;
+                        const struct { int pnee; int ufl; int uas; } cfgs[3] = {
+                            {2, 1, 2}, {2, 2, 2}, {0, 2, 2}
+                        };
+                        for (int ci = 0; ci < 3; ++ci) {
+                            const PathControl pc_ref{3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                            const PathControl pc_tst{cfgs[ci].pnee ? 1 : 3, cfgs[ci].pnee ? 1 : 0, cfgs[ci].pnee,
+                                                     0, 1, 1, cfgs[ci].uas, 3, 1, 0, 0, 1, 0, 0, cfgs[ci].ufl};
+                            double s0[3]{}, q0[3]{}, s1[3]{}, q1[3]{};
+                            for (int i = 0; i < N_flr; ++i) {
+                                Rng r_ref{hash32(0x4a2c6e81u ^ uint32_t(i * 23 + pi * 997 + ci * 89))};
+                                Rng r_tst{hash32(0x8b7d5f31u ^ uint32_t(i * 29 + pi * 1009 + ci * 97))};
+                                const FirstSample fs{uint32_t(i & 7), hash32(0x61414141u ^ uint32_t(i >> 3)), false, 0};
+                                const Vec c0 = trace_felt_pass<FeltPass::Full, 2>(probes[pi].ray, b_mc, 2, 0.f, r_ref, false, -1.f, {}, fp_mc, fs,
+                                                                                  {AnalyticMode::Off}, {}, pc_ref);
+                                const Vec c1 = trace_felt_pass<FeltPass::Full, 2>(probes[pi].ray, b_mc, 2, 0.f, r_tst, true, -1.f, {}, fp_mc, fs,
+                                                                                  {AnalyticMode::Hybrid}, {}, pc_tst);
+                                require(std::isfinite(c1.x) && std::isfinite(c1.y) && std::isfinite(c1.z) &&
+                                        c1.x >= 0.f && c1.y >= 0.f && c1.z >= 0.f,
+                                        "W9-C2 trace_felt_pass returned non-finite or negative radiance");
+                                const double a0[3] = {c0.x, c0.y, c0.z}, a1[3] = {c1.x, c1.y, c1.z};
+                                for (int k = 0; k < 3; ++k) {
+                                    s0[k] += a0[k]; q0[k] += a0[k] * a0[k];
+                                    s1[k] += a1[k]; q1[k] += a1[k] * a1[k];
+                                }
+                            }
+                            for (int k = 0; k < 3; ++k) {
+                                const double m0 = s0[k] / N_flr, m1 = s1[k] / N_flr;
+                                const double v0 = std::max(0.0, q0[k] / N_flr - m0 * m0);
+                                const double v1 = std::max(0.0, q1[k] / N_flr - m1 * m1);
+                                const double se = std::sqrt((v0 + v1) / N_flr + 1e-18);
+                                const double z = std::fabs(m1 - m0) / se;
+                                if (z > global_max_z) global_max_z = z;
+                                if (!(z <= 4.5)) {
+                                    std::fprintf(stderr, "W9-C2 MC unbiasedness Z fail probe=%s cfg=%d ch=%d: m0=%.6f m1=%.6f Z=%.2f\n",
+                                                 probes[pi].tag, ci, k, m0, m1, z);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                    require(global_max_z <= 4.5, "W9-C2 global max|Z| exceeded 4.5");
+                }
+
+                // W9-C3: ACG_SVGF_STATIC_PENUMBRA=4 parity, moving glass Felt-halo co-moving reproj + cross-seam,
+                //        tapered len<=2.5 + glass-halo wake DirectHist bilateral, stationary collar tightening & L2 skip,
+                //        and odd-dim / 48-rect / NaN / dynamic toggle safety.
+                {
+                    // (a) Frame-0 parity: sp=4 must equal sp=3 bit-for-bit on frame 0 (no prev frame).
+                    {
+                        const int sw = 23, sh = 17, sn = sw * sh;
+                        std::vector<acg_svgf::GBufferPixel> gbuf(static_cast<size_t>(sn));
+                        std::vector<std::uint8_t> ssafe(static_cast<size_t>(sn), 1u);
+                        std::vector<std::uint8_t> dis(static_cast<size_t>(sn), 0u);
+                        for (int y = 0; y < sh; ++y) {
+                            for (int x = 0; x < sw; ++x) {
+                                const size_t idx = static_cast<size_t>(y) * sw + x;
+                                const bool gh = (x == 10 && y == 8);
+                                gbuf[idx] = {0.f, 1.f, 0.f, 1.f, 0.25f, 0.55f, 0.25f, 0, 1u, gh ? uint8_t(1u) : uint8_t(0u)};
+                                if (x == 11 && y == 8) dis[idx] = acg_svgf::kDisWakeArea;
+                            }
+                        }
+                        std::vector<float> lin3(static_cast<size_t>(sn) * 3u, 0.12f), lin4 = lin3;
+                        std::vector<float> dir(static_cast<size_t>(sn) * 3u, 0.30f);
+                        float z16[16]{}, cx[16]{}, cy[16]{}, fcy[16]{}, br[16]{};
+                        cx[6] = 10.5f; cy[6] = 8.5f; fcy[6] = 8.5f; br[6] = 3.f;
+                        acg_svgf::Options o3{};
+                        o3.separable = true; o3.static_safe = ssafe.data(); o3.disocclude = dis.data();
+                        o3.glass_temporal = true; o3.glass_temporal_cap[0] = 1; o3.glass_temporal_cap[1] = 1;
+                        o3.direct_rgb = dir.data(); o3.direct_split_mode = 4; o3.adaptive_levels = 5;
+                        o3.static_penumbra_mode = 3; o3.disocclude_has_wake = true;
+                        o3.ball_scr_cx = cx; o3.ball_scr_cy = cy; o3.ball_felt_cy = fcy; o3.ball_scr_r = br;
+                        o3.ball_on_table_mask = (1u << 6);
+                        acg_svgf::Options o4 = o3; o4.static_penumbra_mode = 4;
+                        acg_svgf::FilterState fs3, fs4;
+                        fs3.reset(sw, sh); fs4.reset(sw, sh);
+                        fs3.process(lin3.data(), gbuf.data(), z16, z16, 2, 2, 3, o3);
+                        fs4.process(lin4.data(), gbuf.data(), z16, z16, 2, 2, 3, o4);
+                        require(lin3 == lin4, "W9-C3 frame-0 sp=4 must match sp=3 bit-for-bit");
+                    }
+
+                    // (b) Moving glass Felt-halo co-moving Karis reprojection (history_len < 0) + 3x3 anti-ghosting clamp + cross-seam.
+                    {
+                        const int sw = 32, sh = 32, sn = sw * sh;
+                        auto run_glass_halo = [&](int sp_mode, bool uniform_step, float& out_halo_r, float& out_seam_r) {
+                            acg_svgf::FilterState fst;
+                            fst.reset(sw, sh);
+                            std::vector<std::uint8_t> ssafe(static_cast<size_t>(sn), 0u);
+                            std::vector<std::uint8_t> dis(static_cast<size_t>(sn), 0u);
+                            for (int f = 0; f < 2; ++f) {
+                                const float bx = (f == 0) ? 14.5f : 16.5f;
+                                const float by = 16.5f;
+                                const float rb = 4.0f;
+                                std::vector<acg_svgf::GBufferPixel> gbuf(static_cast<size_t>(sn));
+                                std::vector<float> lin(static_cast<size_t>(sn) * 3u);
+                                std::vector<float> dir(static_cast<size_t>(sn) * 3u, 0.0f);
+                                for (int y = 0; y < sh; ++y) {
+                                    for (int x = 0; x < sw; ++x) {
+                                        const size_t idx = static_cast<size_t>(y) * sw + x;
+                                        const float r = std::hypotf((float(x) + 0.5f) - bx, (float(y) + 0.5f) - by);
+                                        const bool in_ball = (r < rb);
+                                        const bool in_halo = (!in_ball && r <= rb + 2.0f);
+                                        gbuf[idx] = {0.f, 1.f, 0.f, 1.f, 1.f, 1.f, 1.f,
+                                                     in_ball ? static_cast<std::int16_t>(106) : static_cast<std::int16_t>(0),
+                                                     1u, (in_ball || in_halo) ? uint8_t(1u) : uint8_t(0u)};
+                                        float val = 0.20f;
+                                        if (f == 1) {
+                                            if (uniform_step) val = 0.80f;
+                                            else val = (((x + y) & 1) == 0) ? 0.20f : 0.80f; // noisy 0.80 at (21,16)
+                                        }
+                                        lin[3 * idx + 0] = lin[3 * idx + 1] = lin[3 * idx + 2] = val;
+                                    }
+                                }
+                                float bdx[16]{}, bdy[16]{}, cx[16]{}, cy[16]{}, fcy[16]{}, br[16]{};
+                                bdx[6] = (f == 0) ? 0.f : 2.0f;
+                                cx[6] = bx; cy[6] = by; fcy[6] = by; br[6] = rb;
+                                acg_svgf::Options opts{};
+                                opts.separable = true;
+                                opts.static_safe = ssafe.data();
+                                opts.disocclude = dis.data();
+                                opts.glass_temporal = true;
+                                opts.glass_temporal_cap[0] = 1;
+                                opts.glass_temporal_cap[1] = 1;
+                                opts.direct_rgb = dir.data();
+                                opts.direct_split_mode = 4;
+                                opts.adaptive_levels = 5;
+                                opts.static_penumbra_mode = sp_mode;
+                                opts.disocclude_has_wake = true;
+                                opts.ball_scr_cx = cx; opts.ball_scr_cy = cy;
+                                opts.ball_felt_cy = fcy; opts.ball_scr_r = br;
+                                opts.ball_on_table_mask = (1u << 6);
+                                fst.process(lin.data(), gbuf.data(), bdx, bdy, 2, 0, 3, opts);
+                                if (f == 1) {
+                                    // Halo pixel at x=21, y=16 (r = 5.0 <= rb+2=6.0, is_glass=1, (21+16)&1==1 -> 0.80f).
+                                    out_halo_r = lin[(16u * sw + 21u) * 3u];
+                                    // Outer ring pixel at x=23, y=16 (r = 7.0 <= rb+5=9.0, is_glass=0).
+                                    out_seam_r = lin[(16u * sw + 23u) * 3u];
+                                }
+                            }
+                        };
+                        float h3 = 0.f, s3 = 0.f, h4 = 0.f, s4 = 0.f, h4_step = 0.f, s4_step = 0.f;
+                        run_glass_halo(3, false, h3, s3);
+                        run_glass_halo(4, false, h4, s4);
+                        run_glass_halo(4, true, h4_step, s4_step);
+                        require(std::isfinite(h4) && std::isfinite(s4) &&
+                                std::fabs(h3 - 0.80f) < 1e-4f && std::fabs(h4 - 0.50f) < 0.05f,
+                                "W9-C3 sp=4 moving glass Felt-halo must co-moving reproject noisy samples");
+                        require(std::isfinite(h4_step) && std::fabs(h4_step - 0.80f) < 1e-3f,
+                                "W9-C3 sp=4 moving glass Felt-halo 3x3 Karis clamp must prevent uniform-step ghosting");
+                    }
+
+                    // (c) Tapered len<=2.5 wake DirectHist bilateral (NEON Path B + Scalar parity) & glass-halo bilateral.
+                    {
+                        const int sw = 32, sh = 16, sn = sw * sh;
+                        auto run_wake_dir = [&](int sp_mode, float& out_f2_non_glass, float& out_f1_glass) {
+                            acg_svgf::FilterState fst;
+                            fst.reset(sw, sh);
+                            std::vector<acg_svgf::GBufferPixel> gbuf(static_cast<size_t>(sn));
+                            std::vector<std::uint8_t> ssafe(static_cast<size_t>(sn), 0u);
+                            std::vector<std::uint8_t> dis(static_cast<size_t>(sn), 0u);
+                            for (int i = 0; i < sn; ++i) {
+                                gbuf[static_cast<size_t>(i)] = {0.f, 1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 0, 1u, 0u};
+                            }
+                            const size_t p_ng = 8u * sw + 12u; // aligned 4-wide NEON Path B pixel on frame 2
+                            const size_t p_gl = 8u * sw + 22u; // glass halo Felt pixel
+                            gbuf[p_gl].is_glass = 1u;
+                            float z16[16]{};
+                            for (int f = 0; f < 3; ++f) {
+                                std::fill(dis.begin(), dis.end(), 0u);
+                                // On frame 1, disocclude p_ng so its DirectHist len resets to 1.0; on frame 2, dis=0 so len=2.0!
+                                if (f == 1) dis[p_ng] = acg_svgf::kDisWakeArea;
+                                std::vector<float> lin(static_cast<size_t>(sn) * 3u, 0.0f);
+                                std::vector<float> dir(static_cast<size_t>(sn) * 3u, 0.20f);
+                                if (f == 1) {
+                                    dir[p_ng * 3u + 0] = dir[p_ng * 3u + 1] = dir[p_ng * 3u + 2] = 0.24f;
+                                    dir[p_gl * 3u + 0] = dir[p_gl * 3u + 1] = dir[p_gl * 3u + 2] = 0.24f;
+                                } else if (f == 2) {
+                                    dir[p_ng * 3u + 0] = dir[p_ng * 3u + 1] = dir[p_ng * 3u + 2] = 0.26f;
+                                }
+                                acg_svgf::Options opts{};
+                                opts.separable = true;
+                                opts.static_safe = ssafe.data();
+                                opts.disocclude = dis.data();
+                                opts.glass_temporal = true;
+                                opts.glass_temporal_cap[0] = 1;
+                                opts.glass_temporal_cap[1] = 1;
+                                opts.direct_rgb = dir.data();
+                                opts.direct_split_mode = 4;
+                                opts.adaptive_levels = 5;
+                                opts.static_penumbra_mode = sp_mode;
+                                opts.disocclude_has_wake = true;
+                                fst.process(lin.data(), gbuf.data(), z16, z16, 2, 0, 3, opts);
+                                if (f == 1) out_f1_glass = lin[p_gl * 3u];
+                                if (f == 2) out_f2_non_glass = lin[p_ng * 3u];
+                            }
+                        };
+                        float ng3 = 0.f, gl3 = 0.f, ng4 = 0.f, gl4 = 0.f;
+                        run_wake_dir(3, ng3, gl3);
+                        run_wake_dir(4, ng4, gl4);
+                        require(std::isfinite(ng4) && std::isfinite(gl4) &&
+                                gl3 > 0.239f && gl4 < 0.225f &&
+                                ng4 < ng3 - 0.005f,
+                                "W9-C3 sp=4 must smooth both len<=2.5 post-wake and glass-halo DirectHist");
+                    }
+
+                    // (d) Stationary ball contact-AO collar L0/L1 tightening + L2 skip on both separable & non-separable paths.
+                    for (bool sep : {true, false}) {
+                        const int sw = 32, sh = 32, sn = sw * sh;
+                        auto run_collar = [&](int sp_mode) -> float {
+                            acg_svgf::FilterState fst;
+                            fst.reset(sw, sh);
+                            std::vector<acg_svgf::GBufferPixel> gbuf(static_cast<size_t>(sn));
+                            std::vector<std::uint8_t> ssafe(static_cast<size_t>(sn), 2u);
+                            std::vector<std::uint8_t> dis(static_cast<size_t>(sn), 0u);
+                            for (int i = 0; i < sn; ++i) {
+                                gbuf[static_cast<size_t>(i)] = {0.f, 1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 0, 1u, 0u};
+                            }
+                            float z16[16]{}, cx[16]{}, cy[16]{}, fcy[16]{}, br[16]{};
+                            cx[1] = 16.5f; cy[1] = 16.5f; fcy[1] = 16.5f; br[1] = 4.0f;
+                            std::vector<float> lin(static_cast<size_t>(sn) * 3u);
+                            for (int f = 0; f < 5; ++f) {
+                                std::vector<float> dir(static_cast<size_t>(sn) * 3u, 0.0f);
+                                for (int y = 0; y < sh; ++y) {
+                                    for (int x = 0; x < sw; ++x) {
+                                        const size_t idx = static_cast<size_t>(y) * sw + x;
+                                        const float r = std::hypotf((float(x) + 0.5f) - 16.5f, (float(y) + 0.5f) - 16.5f);
+                                        // Sharp contact-AO drop near ball + alternating variance so phi_l > 0.
+                                        const float base = (r <= 5.5f) ? 0.05f : 0.35f;
+                                        const float v = base + ((f & 1) ? 0.05f : -0.05f);
+                                        lin[3 * idx + 0] = lin[3 * idx + 1] = lin[3 * idx + 2] = v;
+                                    }
+                                }
+                                acg_svgf::Options opts{};
+                                opts.separable = sep;
+                                opts.static_safe = ssafe.data();
+                                opts.disocclude = dis.data();
+                                opts.direct_rgb = dir.data();
+                                opts.direct_split_mode = 4;
+                                opts.adaptive_levels = 5;
+                                opts.static_penumbra_mode = sp_mode;
+                                opts.disocclude_has_wake = true;
+                                opts.ball_scr_cx = cx; opts.ball_scr_cy = cy;
+                                opts.ball_felt_cy = fcy; opts.ball_scr_r = br;
+                                opts.ball_on_table_mask = (1u << 1);
+                                fst.process(lin.data(), gbuf.data(), z16, z16, 2, 2, 3, opts);
+                            }
+                            // Check bright collar rim pixel at r = 6.0 (x=22, y=16): tighter collar must bleed less dark AO!
+                            return lin[(16u * sw + 22u) * 3u];
+                        };
+                        const float v3 = run_collar(3);
+                        const float v4 = run_collar(4);
+                        require(std::isfinite(v4) && v4 > v3 + 1e-4f,
+                                "W9-C3 sp=4 stationary collar must tighten edge stopping and reduce dark AO bleed");
+                    }
+
+                    // (e) Odd-dim (23x17, 15x11, 191x107) + all-16-balls moving (48 ring rects <= 64) + NaN + sp 0/3/4 toggle.
+                    {
+                        acg_svgf::FilterState fst;
+                        const int dims[3][2] = {{23, 17}, {15, 11}, {191, 107}};
+                        for (int d = 0; d < 3; ++d) {
+                            const int sw = dims[d][0], sh = dims[d][1], sn = sw * sh;
+                            fst.reset(sw, sh);
+                            std::vector<acg_svgf::GBufferPixel> gbuf(static_cast<size_t>(sn));
+                            std::vector<std::uint8_t> ssafe(static_cast<size_t>(sn), 1u);
+                            std::vector<std::uint8_t> dis(static_cast<size_t>(sn), 0u);
+                            for (int y = 0; y < sh; ++y) {
+                                for (int x = 0; x < sw; ++x) {
+                                    const size_t idx = static_cast<size_t>(y) * sw + x;
+                                    const bool is_gh = ((x == sw / 2) && (y == sh / 2));
+                                    gbuf[idx] = {0.f, 1.f, 0.f, 1.f, 0.3f, 0.5f, 0.3f,
+                                                 (y < 2) ? static_cast<std::int16_t>(1 + static_cast<int>(Timber)) : static_cast<std::int16_t>(0),
+                                                 1u, is_gh ? uint8_t(1u) : uint8_t(0u)};
+                                    if (x == sw / 2 && y == sh / 2) {
+                                        dis[idx] = acg_svgf::kDisWakeArea;
+                                        ssafe[idx] = 0u;
+                                    }
+                                }
+                            }
+                            const int modes[4] = {4, 4, 0, 4};
+                            for (int f = 0; f < 4; ++f) {
+                                std::vector<float> lin(static_cast<size_t>(sn) * 3u, 0.10f);
+                                std::vector<float> dir(static_cast<size_t>(sn) * 3u, 0.25f);
+                                if (f == 1) {
+                                    const size_t mi = static_cast<size_t>(sh / 2) * sw + (sw / 2);
+                                    lin[mi * 3u] = std::numeric_limits<float>::quiet_NaN();
+                                    dir[mi * 3u] = std::numeric_limits<float>::infinity();
+                                }
+                                float bdx[16]{}, bdy[16]{}, cx[16]{}, cy[16]{}, fcy[16]{}, br[16]{};
+                                for (int b = 0; b < 16; ++b) {
+                                    bdx[b] = (b < 12) ? 2.5f : 0.f; // 12 fast moving (36 rects) + 4 stationary (4 rects)
+                                    bdy[b] = (b < 12) ? -0.5f : 0.f;
+                                    cx[b] = float((b * 11 + 5) % sw) + 0.5f;
+                                    cy[b] = float((b * 7 + 3) % sh) + 0.5f;
+                                    fcy[b] = cy[b] + 0.5f;
+                                    br[b] = 2.5f;
+                                }
+                                acg_svgf::Options opts{};
+                                opts.separable = (f != 3);
+                                opts.static_safe = ssafe.data();
+                                opts.disocclude = dis.data();
+                                opts.glass_temporal = true;
+                                opts.glass_temporal_cap[0] = 1;
+                                opts.glass_temporal_cap[1] = 1;
+                                opts.direct_rgb = dir.data();
+                                opts.direct_split_mode = (f == 2) ? 2 : 4;
+                                opts.adaptive_levels = (f == 2) ? 4 : 5;
+                                opts.static_penumbra_mode = modes[f];
+                                opts.disocclude_has_wake = true;
+                                opts.ball_scr_cx = cx; opts.ball_scr_cy = cy;
+                                opts.ball_felt_cy = fcy; opts.ball_scr_r = br;
+                                opts.ball_on_table_mask = 0xFFFFu;
+                                fst.process(lin.data(), gbuf.data(), bdx, bdy, 2, 2, 3, opts);
+                                for (float v : lin) require(std::isfinite(v), "W9-C3 odd-dim/toggle non-finite output");
+                            }
+                        }
+                    }
+                }
+                std::puts("Wave-9 Track C regressions (W9-C1..W9-C3) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");

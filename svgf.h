@@ -1185,6 +1185,7 @@ public:
         row_dw_max_.clear();
         prev_ring_rect_count_ = 0;
         use_ring_no_l0_wb_ = false;
+        ring_active_cur_ = false;
         total_ball_px_ = 0;
         bad_norm_px_ = 0;
         mesh_has_ref_ = 0u;
@@ -1623,6 +1624,10 @@ private:
         bool in_place_hist = false;
 
         // Static-penumbra mode 3: co-moving Felt indirect ring around moving balls + 5-tap wake/uncover DirectHist bilateral.
+        // Static-penumbra mode 4: adds moving-glass Felt-halo co-moving reprojection with cross-seam continuity,
+        // tapered len<=2.5 + glass-halo wake DirectHist bilateral, outer moving-ball indirect wake decay (rb+12px, alpha=0.35),
+        // and ball contact-AO collar L0/L1 2x edge tightening + stationary collar L2 skip.
+        const bool use_sp4 = (opts.static_penumbra_mode >= 4);
         const bool use_ring = (opts.static_penumbra_mode >= 3) && has_prev_ &&
                               (direct_rgb != nullptr) &&
                               (opts.ball_scr_cx != nullptr) && (opts.ball_scr_cy != nullptr) &&
@@ -1630,6 +1635,7 @@ private:
                               (ball_dx != nullptr) && (ball_dy != nullptr);
         const bool use_wake_dir_bilat = (opts.static_penumbra_mode >= 3) &&
                                         (direct_rgb != nullptr) && (disocclude != nullptr);
+        const bool use_wake_taper = use_sp4 && has_prev_;
         const std::uint8_t dw_mask = opts.disocclude_has_wake
             ? static_cast<std::uint8_t>(kDisWakeMask | kDisGeoUncover)
             : kDisGeoUncover;
@@ -1637,13 +1643,19 @@ private:
         (void)dw_mask4;
 
         struct MovingRingDesc {
-            float dx, dy;
+            float dx, dy, spd;
             float cx, cy_scr, cy_felt, pcx, pcy_scr, pcy_felt;
-            float rb, r_sil, r_out;
-            BallStampRect cur_rc, prev_rc;
+            float rb, r_sil, r_out, r_dec;
+            bool is_glass;
+            BallStampRect cur_rc, prev_rc, dec_rc;
+        };
+        struct StaticCollarDesc {
+            float cx, cy_scr, cy_felt, r_sil, r_out;
+            BallStampRect rc;
         };
         MovingRingDesc mrings[16]{};
-        int n_mrings = 0;
+        StaticCollarDesc srings[16]{};
+        int n_mrings = 0, n_srings = 0;
         if (use_ring && w > 0 && h > 0) {
             for (int b = 0; b < 16; ++b) {
                 if (((opts.ball_on_table_mask >> b) & 1u) == 0u) continue;
@@ -1656,30 +1668,50 @@ private:
                     !std::isfinite(cx) || !std::isfinite(cy_s) ||
                     !std::isfinite(cy_f) || !std::isfinite(rb) || !(rb > 0.f)) continue;
                 const float spd = std::hypotf(bdx, bdy);
-                if (!(spd > 0.15f)) continue;
+                if (!(spd > 0.15f)) {
+                    if (use_sp4) {
+                        const float r_sil = rb + 2.5f;
+                        const float r_out = rb + 3.5f;
+                        const float ylo = std::min(cy_s - r_sil, cy_f - r_out);
+                        const float yhi = std::max(cy_s + r_sil, cy_f + r_out);
+                        const BallStampRect rc = {
+                            std::max(0, int(std::floor(cx - r_out - 1.f))),
+                            std::min(w - 1, int(std::ceil(cx + r_out + 1.f))),
+                            std::max(0, int(std::floor(ylo - 1.f))),
+                            std::min(h - 1, int(std::ceil(yhi + 1.f)))
+                        };
+                        if (rc.x0 <= rc.x1 && rc.y0 <= rc.y1)
+                            srings[n_srings++] = {cx, cy_s, cy_f, r_sil, r_out, rc};
+                    }
+                    continue;
+                }
                 const float r_sil = rb + 2.5f;
                 const float r_out = rb + 5.0f;
+                const float r_dec = (use_sp4 && spd > 1.5f) ? (rb + 12.0f) : 0.f;
                 const float pcx = cx - bdx;
                 const float pcy_s = cy_s - bdy;
                 const float pcy_f = cy_f - bdy;
-                auto make_rc = [&](float ccx, float cys, float cyf, float pad) -> BallStampRect {
-                    const float ylo = std::min(cys - r_sil, cyf - r_out);
-                    const float yhi = std::max(cys + r_sil, cyf + r_out);
-                    const int x0 = std::max(0, int(std::floor(ccx - r_out - pad)));
-                    const int x1 = std::min(w - 1, int(std::ceil(ccx + r_out + pad)));
+                auto make_rc = [&](float ccx, float cys, float cyf, float rv, float pad) -> BallStampRect {
+                    const float ylo = std::min(cys - r_sil, cyf - rv);
+                    const float yhi = std::max(cys + r_sil, cyf + rv);
+                    const int x0 = std::max(0, int(std::floor(ccx - rv - pad)));
+                    const int x1 = std::min(w - 1, int(std::ceil(ccx + rv + pad)));
                     const int y0 = std::max(0, int(std::floor(ylo - pad)));
                     const int y1 = std::min(h - 1, int(std::ceil(yhi + pad)));
                     return {x0, x1, y0, y1};
                 };
-                const BallStampRect crc = make_rc(cx, cy_s, cy_f, 1.f);
-                const BallStampRect prc = make_rc(pcx, pcy_s, pcy_f, 2.f);
+                const BallStampRect crc = make_rc(cx, cy_s, cy_f, r_out, 1.f);
+                const BallStampRect prc = make_rc(pcx, pcy_s, pcy_f, r_out, 2.f);
+                const BallStampRect drc = (r_dec > 0.f) ? make_rc(pcx, pcy_s, pcy_f, r_dec, 1.f) : BallStampRect{1, 0, 1, 0};
                 if ((crc.x0 > crc.x1 || crc.y0 > crc.y1) &&
-                    (prc.x0 > prc.x1 || prc.y0 > prc.y1)) continue;
-                mrings[n_mrings++] = {bdx, bdy, cx, cy_s, cy_f, pcx, pcy_s, pcy_f, rb, r_sil, r_out, crc, prc};
+                    (prc.x0 > prc.x1 || prc.y0 > prc.y1) &&
+                    (drc.x0 > drc.x1 || drc.y0 > drc.y1)) continue;
+                mrings[n_mrings++] = {bdx, bdy, spd, cx, cy_s, cy_f, pcx, pcy_s, pcy_f, rb, r_sil, r_out, r_dec, (b == 6 || b == 9), crc, prc, drc};
             }
         }
-        const bool ring_active = (n_mrings > 0);
-        use_ring_no_l0_wb_ = ring_active;
+        const bool ring_active = (n_mrings > 0) || (n_srings > 0);
+        use_ring_no_l0_wb_ = (n_mrings > 0);
+        ring_active_cur_ = ring_active;
         if (ring_active) {
             if (ring_tag_.size() != n) {
                 ring_tag_.assign(n, 0u);
@@ -1748,14 +1780,51 @@ private:
             int* const rx1_arr = row_ring_x1_.data();
             auto record_ring_rect = [&](const BallStampRect& rc) {
                 if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
-                if (prev_ring_rect_count_ < 32) prev_ring_rects_[prev_ring_rect_count_++] = rc;
+                if (prev_ring_rect_count_ < 64) prev_ring_rects_[prev_ring_rect_count_++] = rc;
                 for (int ry = rc.y0; ry <= rc.y1; ++ry) {
                     if (rc.x0 < rx0_arr[ry]) rx0_arr[ry] = rc.x0;
                     if (rc.x1 > rx1_arr[ry]) rx1_arr[ry] = rc.x1;
                 }
             };
+            for (int s = 0; s < n_srings; ++s) {
+                const StaticCollarDesc& sr = srings[s];
+                record_ring_rect(sr.rc);
+                const float ro2 = sr.r_out * sr.r_out;
+                const float rs2 = sr.r_sil * sr.r_sil;
+                for (int ry = sr.rc.y0; ry <= sr.rc.y1; ++ry) {
+                    const float dys = (float(ry) + 0.5f) - sr.cy_scr;
+                    const float dyf = (float(ry) + 0.5f) - sr.cy_felt;
+                    const float dys2 = dys * dys;
+                    const float dyf2 = dyf * dyf;
+                    if (dys2 > rs2 && dyf2 > ro2) continue;
+                    const size_t ro = static_cast<size_t>(ry) * w;
+                    for (int rx = sr.rc.x0; rx <= sr.rc.x1; ++rx) {
+                        const float dx = (float(rx) + 0.5f) - sr.cx;
+                        const float dx2 = dx * dx;
+                        if (dx2 + dys2 <= rs2 || dx2 + dyf2 <= ro2) {
+                            rtag[ro + static_cast<size_t>(rx)] |= 0x20u;
+                        }
+                    }
+                }
+            }
             for (int k = 0; k < n_mrings; ++k) {
                 const MovingRingDesc& mr = mrings[k];
+                if (mr.r_dec > 0.f && mr.dec_rc.x0 <= mr.dec_rc.x1 && mr.dec_rc.y0 <= mr.dec_rc.y1) {
+                    record_ring_rect(mr.dec_rc);
+                    const float rd2 = mr.r_dec * mr.r_dec;
+                    for (int ry = mr.dec_rc.y0; ry <= mr.dec_rc.y1; ++ry) {
+                        const float dyf = (float(ry) + 0.5f) - mr.pcy_felt;
+                        const float dyf2 = dyf * dyf;
+                        if (dyf2 > rd2) continue;
+                        const size_t ro = static_cast<size_t>(ry) * w;
+                        for (int rx = mr.dec_rc.x0; rx <= mr.dec_rc.x1; ++rx) {
+                            const float dx_p = (float(rx) + 0.5f) - mr.pcx;
+                            if (dx_p * dx_p + dyf2 <= rd2) {
+                                rtag[ro + static_cast<size_t>(rx)] |= 0x80u;
+                            }
+                        }
+                    }
+                }
                 const BallStampRect& prc = mr.prev_rc;
                 if (prc.x0 > prc.x1 || prc.y0 > prc.y1) continue;
                 record_ring_rect(prc);
@@ -2756,7 +2825,7 @@ private:
                             if (can_vec_ss && ring_active && mid == 0 && x + 3 >= rx0 && x <= rx1) {
                                 std::uint32_t rt4;
                                 std::memcpy(&rt4, ring_tag_.data() + i, sizeof(rt4));
-                                if (rt4 != 0u) can_vec_ss = false;
+                                if ((rt4 & 0xDFDFDFDFu) != 0u) can_vec_ss = false;
                             }
                             if (can_vec_ss) {
                                 float32x4_t pr4, pg4, pb4, pm1, pm2, plen;
@@ -2878,14 +2947,16 @@ private:
                                                 }
                                                 const float32x4x4_t dout = {{dor, dog, dob, dnl}};
                                                 vst4q_f32(&dhist_all[i].r, dout);
-                                                if (use_wake_dir_bilat && mid == 0 && (d4_r & dw_mask4) != 0u) {
+                                                if (use_wake_dir_bilat && mid == 0 &&
+                                                    ((d4_r & dw_mask4) != 0u || (use_wake_taper && vminvq_f32(dnl) <= 2.5f))) {
                                                     alignas(16) std::uint32_t sm_arr[4];
                                                     vst1q_u32(sm_arr, skip_m);
+                                                    const float max_dlen = use_wake_taper ? 2.5f : 1.5f;
                                                     for (int k = 0; k < 4; ++k) {
                                                         const float dlen_k = dhist_all[i + k].len;
                                                         if (sm_arr[k] == 0u &&
-                                                            ((disocclude[i + k] & dw_mask) != 0u) &&
-                                                            dlen_k > 0.f && dlen_k <= 1.5f) {
+                                                            (use_wake_taper || ((disocclude[i + k] & dw_mask) != 0u)) &&
+                                                            dlen_k > 0.f && dlen_k <= max_dlen) {
                                                             const int lx = x + k;
                                                             if (lx < dw_min) dw_min = lx;
                                                             if (lx > dw_max) dw_max = lx;
@@ -2979,9 +3050,11 @@ private:
                                         if (mid < 32 && ring_active && x + 3 >= rx0 && x <= rx1) {
                                             std::uint32_t rt4;
                                             std::memcpy(&rt4, ring_tag_.data() + i, sizeof(rt4));
-                                            if ((rt4 & 0x1F1F1F1Fu) != 0u) {
+                                            const std::uint32_t rm4 = (use_sp4 && mid == 0) ? 0x3F3F3F3Fu : 0x1F1F1F1Fu;
+                                            if ((rt4 & rm4) != 0u) {
+                                                const std::uint8_t rmb = (use_sp4 && mid == 0) ? 0x3Fu : 0x1Fu;
                                                 for (int k = 0; k < 4; ++k) {
-                                                    if (((rt4 >> (k * 8)) & 0x1Fu) != 0u) l2_f4 |= (0x10u << (k * 8));
+                                                    if (((rt4 >> (k * 8)) & rmb) != 0u) l2_f4 |= (0x10u << (k * 8));
                                                 }
                                             }
                                         }
@@ -3022,7 +3095,7 @@ private:
                         if (ring_active && mid == 0 && x + 3 >= rx0 && x <= rx1) {
                             std::uint32_t rt4;
                             std::memcpy(&rt4, ring_tag_.data() + i, sizeof(rt4));
-                            ring_ok_b = (rt4 == 0u);
+                            ring_ok_b = ((rt4 & 0xDFDFDFDFu) == 0u);
                         }
                         if (ring_ok_b && (d4 & (pb_dm ? 0x0D0D0D0Du : 0x0C0C0C0Cu)) == 0u && s4 == 0u) {
                             std::uint32_t f4;
@@ -3157,6 +3230,18 @@ private:
                                                     dnew_len
                                                 }};
                                                 vst4q_f32(&dhist_all[i].r, dout);
+                                                if (use_wake_taper && use_wake_dir_bilat && mid == 0 &&
+                                                    vminvq_f32(dnew_len) <= 2.5f) {
+                                                    for (int k = 0; k < 4; ++k) {
+                                                        const float dlen_k = dhist_all[i + k].len;
+                                                        if (dlen_k > 0.f && dlen_k <= 2.5f) {
+                                                            const int lx = x + k;
+                                                            if (lx < dw_min) dw_min = lx;
+                                                            if (lx > dw_max) dw_max = lx;
+                                                            ++l_dw;
+                                                        }
+                                                    }
+                                                }
                                             } else if (do_full) {
                                                 const float32x4x4_t dz = {{zero_v, zero_v, zero_v, zero_v}};
                                                 vst4q_f32(&dhist_all[i].r, dz);
@@ -3360,9 +3445,125 @@ private:
                     HistoryPixel out{};
                     bool glass_halo_acc = false;
                     int glass_halo_gcap = 1;
-                    const std::uint8_t rtag_i = (ring_active && mid == 0 && !is_glass && x >= rx0 && x <= rx1)
+                    bool glass_halo_comov_ok = false;
+                    const std::uint8_t rtag_raw = (ring_active && mid == 0 && x >= rx0 && x <= rx1)
                         ? ring_tag_[i] : static_cast<std::uint8_t>(0u);
+                    const std::uint8_t rtag_i = !is_glass ? rtag_raw : static_cast<std::uint8_t>(0u);
                     if (glass_temporal && is_glass) {
+                        if (use_sp4 && has_prev_ && mid == 0 && (rtag_raw & 0x1Fu) != 0u) {
+                            const MovingRingDesc& mr = mrings[(rtag_raw & 0x1Fu) - 1u];
+                            if (mr.is_glass && mr.prev_rc.x0 <= mr.prev_rc.x1 && mr.prev_rc.y0 <= mr.prev_rc.y1) {
+                                const HistoryPixel* const snap_h = in_place_hist ? nhist_r : phist_all;
+                                const float px = float(x) - mr.dx;
+                                const float py = float(y) - mr.dy;
+                                const int x0 = int(std::floor(px));
+                                const int y0 = int(std::floor(py));
+                                const float fx = px - float(x0);
+                                const float fy = py - float(y0);
+                                const float ws[4] = {(1.f - fx) * (1.f - fy), fx * (1.f - fy),
+                                                     (1.f - fx) * fy, fx * fy};
+                                const int ox[4] = {0, 1, 0, 1}, oy[4] = {0, 0, 1, 1};
+                                const float cur_r = std::hypotf((float(x) + 0.5f) - mr.cx, (float(y) + 0.5f) - mr.cy_scr);
+                                float htr = 0.f, htg = 0.f, htb = 0.f, rlen = 0.f, wsum = 0.f;
+                                for (int k = 0; k < 4; ++k) {
+                                    const int sx = x0 + ox[k], sy = y0 + oy[k];
+                                    if (sx < mr.prev_rc.x0 || sx > mr.prev_rc.x1 || sy < mr.prev_rc.y0 || sy > mr.prev_rc.y1) continue;
+                                    const size_t si = static_cast<size_t>(sy) * w + static_cast<size_t>(sx);
+                                    if (prev_mids[si] != 0) continue;
+                                    const HistoryPixel& hp = snap_h[si];
+                                    if (hp.history_len == 0.f) continue;
+                                    if (!std::isfinite(hp.r) || !std::isfinite(hp.g) || !std::isfinite(hp.b) ||
+                                        !std::isfinite(hp.history_len)) continue;
+                                    const float pr_d = std::hypotf((float(sx) + 0.5f) - mr.pcx, (float(sy) + 0.5f) - mr.pcy_scr);
+                                    const float dr_r = cur_r - pr_d;
+                                    const float wk = ws[k] * fast_exp_neg(dr_r * dr_r * 4.f);
+                                    const float ts = 1.f / (1.f + std::max(0.f, luma(hp.r, hp.g, hp.b)));
+                                    htr += wk * (std::max(0.f, hp.r) * ts);
+                                    htg += wk * (std::max(0.f, hp.g) * ts);
+                                    htb += wk * (std::max(0.f, hp.b) * ts);
+                                    rlen += wk * std::max(1.f, std::fabs(hp.history_len));
+                                    wsum += wk;
+                                }
+                                if (wsum > 0.01f) {
+                                    const float inv_w = 1.f / wsum;
+                                    htr *= inv_w; htg *= inv_w; htb *= inv_w;
+                                    float gh_cap = (mr.spd <= 4.f) ? 6.f : 4.f;
+                                    // 3x3 Felt Karis-space variance clamp prevents moving caustic parallax ghosting
+                                    // and Jensen sRGB bias while preserving up to 6-frame variance reduction.
+                                    float sr = 0.f, sg = 0.f, sb = 0.f;
+                                    float s2r = 0.f, s2g = 0.f, s2b = 0.f, max_tlum = 0.f;
+                                    int cnt = 0;
+                                    const int y0_n = y > 0 ? y - 1 : 0;
+                                    const int y1_n = y + 1 < h ? y + 1 : h - 1;
+                                    const int x0_n = x > 0 ? x - 1 : 0;
+                                    const int x1_n = x + 1 < w ? x + 1 : w - 1;
+                                    for (int ny = y0_n; ny <= y1_n; ++ny) {
+                                        const size_t n_row = static_cast<size_t>(ny) * w;
+                                        for (int nx = x0_n; nx <= x1_n; ++nx) {
+                                            const size_t ni = n_row + static_cast<size_t>(nx);
+                                            if (mids_all[ni] != 0) continue;
+                                            const AtrousColor v = eval_irrad_pixel(ni, nx);
+                                            if (!std::isfinite(v.r) || !std::isfinite(v.g) ||
+                                                !std::isfinite(v.b) || !std::isfinite(v.lum)) continue;
+                                            const float vl = std::max(0.f, v.lum);
+                                            const float ts = 1.f / (1.f + vl);
+                                            const float tr = std::max(0.f, v.r) * ts;
+                                            const float tg = std::max(0.f, v.g) * ts;
+                                            const float tb = std::max(0.f, v.b) * ts;
+                                            sr += tr; sg += tg; sb += tb;
+                                            s2r += tr * tr; s2g += tg * tg; s2b += tb * tb;
+                                            const float tlum = vl * ts;
+                                            if (tlum > max_tlum) max_tlum = tlum;
+                                            ++cnt;
+                                        }
+                                    }
+                                    if (cnt >= 3) {
+                                        const float inv_c = 1.f / float(cnt);
+                                        const float mr_ = sr * inv_c, mg_ = sg * inv_c, mb_ = sb * inv_c;
+                                        const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr_ * mr_));
+                                        const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg_ * mg_));
+                                        const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb_ * mb_));
+                                        constexpr float kGhGamma = 1.5f;
+                                        const float lo_r = std::max(0.f, mr_ - kGhGamma * vr);
+                                        const float hi_r = std::max(lo_r, mr_ + kGhGamma * vr);
+                                        const float lo_g = std::max(0.f, mg_ - kGhGamma * vg);
+                                        const float hi_g = std::max(lo_g, mg_ + kGhGamma * vg);
+                                        const float lo_b = std::max(0.f, mb_ - kGhGamma * vb);
+                                        const float hi_b = std::max(lo_b, mb_ + kGhGamma * vb);
+                                        const float cr_ = std::min(std::max(htr, lo_r), hi_r);
+                                        const float cg_ = std::min(std::max(htg, lo_g), hi_g);
+                                        const float cb_ = std::min(std::max(htb, lo_b), hi_b);
+                                        if (cr_ != htr || cg_ != htg || cb_ != htb) {
+                                            htr = cr_; htg = cg_; htb = cb_;
+                                            const float kl = luma(htr, htg, htb);
+                                            const float kc = std::min(0.995f, max_tlum);
+                                            if (kl > kc && kl > 0.f) {
+                                                const float sc = kc / kl;
+                                                htr *= sc; htg *= sc; htb *= sc;
+                                            }
+                                            gh_cap = std::min(gh_cap, 2.f);
+                                            ++l_cl;
+                                        }
+                                    }
+                                    const float inv_k = 1.f / std::max(5e-3f, 1.f - luma(htr, htg, htb));
+                                    const float hr = htr * inv_k;
+                                    const float hg = htg * inv_k;
+                                    const float hb = htb * inv_k;
+                                    const float new_n = std::min(rlen * inv_w + 1.f, gh_cap);
+                                    const float alpha = std::max(1.f / gh_cap, 1.f / new_n);
+                                    out.r = (1.f - alpha) * hr + alpha * cr;
+                                    out.g = (1.f - alpha) * hg + alpha * cg;
+                                    out.b = (1.f - alpha) * hb + alpha * cb;
+                                    const float olum = luma(out.r, out.g, out.b);
+                                    out.m1 = olum;
+                                    out.m2 = olum * olum;
+                                    out.history_len = -new_n;
+                                    ++l_acc;
+                                    glass_halo_comov_ok = true;
+                                }
+                            }
+                        }
+                        if (!glass_halo_comov_ok) {
                         int gcap = 1;
                         if (mid == 106) gcap = glass_cap0;
                         else if (mid == 109) gcap = glass_cap1;
@@ -3414,6 +3615,7 @@ private:
                             out.r = cr; out.g = cg; out.b = cb;
                             out.m1 = clum; out.m2 = clum * clum;
                             out.history_len = -1.f;
+                        }
                         }
                     } else if (ball_temporal && is_ball_bypass) {
                         const int slot = mid - 100;
@@ -3561,7 +3763,8 @@ private:
                                 const size_t si = static_cast<size_t>(sy) * w + static_cast<size_t>(sx);
                                 if (prev_mids[si] != 0) continue;
                                 const HistoryPixel& hp = snap_h[si];
-                                if (!(hp.history_len > 0.f)) continue;
+                                const bool hp_ok = (use_sp4 && mr.is_glass) ? (hp.history_len != 0.f) : (hp.history_len > 0.f);
+                                if (!hp_ok) continue;
                                 if (!std::isfinite(hp.r) || !std::isfinite(hp.g) || !std::isfinite(hp.b) ||
                                     !std::isfinite(hp.m1) || !std::isfinite(hp.m2) || !std::isfinite(hp.history_len)) continue;
                                 float wk = ws[k];
@@ -3575,7 +3778,7 @@ private:
                                 rb += wk * hp.b;
                                 rm1 += wk * hp.m1;
                                 rm2 += wk * hp.m2;
-                                rlen += wk * hp.history_len;
+                                rlen += wk * std::fabs(hp.history_len);
                                 wsum += wk;
                             }
                         }
@@ -3609,7 +3812,7 @@ private:
                                 out.m1 = clum; out.m2 = clum * clum;
                                 out.history_len = 1.f;
                             } else {
-                                constexpr float alpha = 0.50f;
+                                const float alpha = use_sp4 ? 0.35f : 0.50f;
                                 out.r = (1.f - alpha) * pr + alpha * cr;
                                 out.g = (1.f - alpha) * pg + alpha * cg;
                                 out.b = (1.f - alpha) * pb + alpha * cb;
@@ -3806,6 +4009,11 @@ private:
                                     } else {
                                         dh = {dr, dg, db, 1.f};
                                     }
+                                    if (use_wake_taper && use_wake_dir_bilat && mid == 0 && dh.len > 0.f && dh.len <= 1.5f) {
+                                        if (x < dw_min) dw_min = x;
+                                        if (x > dw_max) dw_max = x;
+                                        ++l_dw;
+                                    }
                                 } else {
                                     const bool d_reset = !valid_hist || ((dflg & (kDisWakeMask | kDisGeoUncover)) != 0u);
                                     if (d_reset || !(dh.len > 0.f)) {
@@ -3825,8 +4033,10 @@ private:
                                         dh.b = (1.f - da) * dh.b + da * db;
                                         dh.len = dlen;
                                     }
-                                    if (use_wake_dir_bilat && mid == 0 && ((dflg & dw_mask) != 0u) &&
-                                        dh.len > 0.f && dh.len <= 1.5f) {
+                                    const bool dw_hit = use_wake_taper
+                                        ? (dh.len > 0.f && dh.len <= 2.5f)
+                                        : (((dflg & dw_mask) != 0u) && dh.len > 0.f && dh.len <= 1.5f);
+                                    if (use_wake_dir_bilat && mid == 0 && dw_hit) {
                                         if (x < dw_min) dw_min = x;
                                         if (x > dw_max) dw_max = x;
                                         ++l_dw;
@@ -3843,7 +4053,7 @@ private:
                     const float ol_s = luma(out.r, out.g, out.b);
                     pack_col_scalar(&ping_col_base[i], out.r, out.g, out.b, ol_s);
                     float ovar_s = std::max(0.f, out.m2 - out.m1 * out.m1);
-                    if (rtag_i == 0u && valid_hist && static_safe && static_safe[i] && mid >= 0 && mid < 100 && !is_glass) {
+                    if ((rtag_i & 0xDFu) == 0u && valid_hist && static_safe && static_safe[i] && mid >= 0 && mid < 100 && !is_glass) {
                         const float vscale = std::min(1.f, std::max(s_var_floor, 1.f / std::max(1.f, out.history_len)));
                         ovar_s *= vscale;
                     }
@@ -3878,7 +4088,8 @@ private:
                         std::uint8_t l2f = flags_[i];
                         if (mid >= 0 && mid < 32 && !is_glass) {
                             if (static_safe[i] == 0u ||
-                                (ring_active && x >= rx0 && x <= rx1 && (ring_tag_[i] & 0x1Fu) != 0u)) {
+                                (ring_active && x >= rx0 && x <= rx1 &&
+                                 ((ring_tag_[i] & 0x1Fu) != 0u || (use_sp4 && mid == 0 && (ring_tag_[i] & 0x20u) != 0u)))) {
                                 l2f |= 0x10u;
                             } else if (adaptive_levels <= 0) {
                                 l2f &= static_cast<std::uint8_t>(~0x10u);
@@ -3924,7 +4135,8 @@ private:
             #pragma omp barrier
 #endif
 
-            // 2B + 3. Fused single-loop Pass 2B (5-tap cross-bilateral on fresh wake DirectHist, len<=1.5)
+            // 2B + 3. Fused single-loop Pass 2B (5-tap cross-bilateral on fresh wake DirectHist:
+            //         sp=3 disoccluded len<=1.5; sp=4 tapered len<=2.5 + moving glass Felt halo len<=1.5, sig=0.08)
             //         and Pass 3 (3x3 spatial moment estimation for short history_len<4).
             //         Pass 2B reads immutable in_flgs_r (bit 1 = is_glass) & dhist_all and writes tmp_direct_hist_,
             //         while Pass 3 reads immutable hist_out_all and mutates flags_/ping_col_/ping_var_ — 100%
@@ -3947,55 +4159,100 @@ private:
                         if (x_start <= x_end) {
                             for (int x = x_start; x <= x_end; ++x) {
                                 const size_t i = row_off + static_cast<size_t>(x);
-                                if ((disocclude[i] & dw_mask) == 0u) {
+                                if (!use_wake_taper) {
+                                    if ((disocclude[i] & dw_mask) == 0u) {
 #ifdef ACG_SVGF_NEON
-                                    if (x + 15 <= x_end) {
-                                        const uint8x16_t d16 = vld1q_u8(disocclude + i);
-                                        if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_mask))) == 0u) {
-                                            x += 15;
-                                            continue;
+                                        if (x + 15 <= x_end) {
+                                            const uint8x16_t d16 = vld1q_u8(disocclude + i);
+                                            if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_mask))) == 0u) {
+                                                x += 15;
+                                                continue;
+                                            }
                                         }
-                                    }
 #endif
-                                    continue;
+                                        continue;
+                                    }
+                                    if (mids_all[i] != 0 || (in_flgs_r[i] & 2u)) continue;
+                                    const DirectHist c = dhist_all[i];
+                                    if (!(c.len > 0.f && c.len <= 1.5f)) continue;
+                                    if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) {
+                                        tdhist[i] = c;
+                                        continue;
+                                    }
+                                    const float cl = luma(c.r, c.g, c.b);
+                                    if (!std::isfinite(cl)) {
+                                        tdhist[i] = c;
+                                        continue;
+                                    }
+                                    constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
+                                    float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, sw = 0.5f;
+                                    auto tap_dw = [&](int nx, int ny) {
+                                        if (nx < 0 || nx >= w || ny < 0 || ny >= h) return;
+                                        const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
+                                        if (mids_all[ni] != 0 || ((in_flgs_r[ni] & 2u) && !use_sp4)) return;
+                                        const DirectHist& nb = dhist_all[ni];
+                                        if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) return;
+                                        const float nl = luma(nb.r, nb.g, nb.b);
+                                        if (!std::isfinite(nl)) return;
+                                        const float dl = nl - cl;
+                                        const float expo = dl * dl * inv_2sig2;
+                                        if (expo >= 16.f) return;
+                                        const float wt = 0.25f * fast_exp_neg(expo);
+                                        sr += wt * nb.r;
+                                        sg += wt * nb.g;
+                                        sb += wt * nb.b;
+                                        sw += wt;
+                                    };
+                                    tap_dw(x - 1, y);
+                                    tap_dw(x + 1, y);
+                                    tap_dw(x, y - 1);
+                                    tap_dw(x, y + 1);
+                                    const float inv_w = 1.f / sw;
+                                    tdhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
+                                } else {
+                                    if (mids_all[i] != 0) continue;
+                                    const DirectHist c = dhist_all[i];
+                                    const bool is_g = ((in_flgs_r[i] & 2u) != 0u);
+                                    const bool wake_elig = is_g
+                                        ? (c.len > 0.f && c.len <= 1.5f)
+                                        : (c.len > 0.f && c.len <= 2.5f);
+                                    if (!wake_elig) continue;
+                                    if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) {
+                                        tdhist[i] = c;
+                                        continue;
+                                    }
+                                    const float cl = luma(c.r, c.g, c.b);
+                                    if (!std::isfinite(cl)) {
+                                        tdhist[i] = c;
+                                        continue;
+                                    }
+                                    constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
+                                    const float nb_base_w = (c.len <= 1.5f) ? 0.25f : 0.10f;
+                                    float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, sw = 0.5f;
+                                    auto tap_dw = [&](int nx, int ny) {
+                                        if (nx < 0 || nx >= w || ny < 0 || ny >= h) return;
+                                        const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
+                                        if (mids_all[ni] != 0 || ((in_flgs_r[ni] & 2u) && !use_sp4)) return;
+                                        const DirectHist& nb = dhist_all[ni];
+                                        if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) return;
+                                        const float nl = luma(nb.r, nb.g, nb.b);
+                                        if (!std::isfinite(nl)) return;
+                                        const float dl = nl - cl;
+                                        const float expo = dl * dl * inv_2sig2;
+                                        if (expo >= 16.f) return;
+                                        const float wt = nb_base_w * fast_exp_neg(expo);
+                                        sr += wt * nb.r;
+                                        sg += wt * nb.g;
+                                        sb += wt * nb.b;
+                                        sw += wt;
+                                    };
+                                    tap_dw(x - 1, y);
+                                    tap_dw(x + 1, y);
+                                    tap_dw(x, y - 1);
+                                    tap_dw(x, y + 1);
+                                    const float inv_w = 1.f / sw;
+                                    tdhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
                                 }
-                                if (mids_all[i] != 0 || (in_flgs_r[i] & 2u)) continue;
-                                const DirectHist c = dhist_all[i];
-                                if (!(c.len > 0.f && c.len <= 1.5f)) continue;
-                                if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) {
-                                    tdhist[i] = c;
-                                    continue;
-                                }
-                                const float cl = luma(c.r, c.g, c.b);
-                                if (!std::isfinite(cl)) {
-                                    tdhist[i] = c;
-                                    continue;
-                                }
-                                constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
-                                float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, sw = 0.5f;
-                                auto tap_dw = [&](int nx, int ny) {
-                                    if (nx < 0 || nx >= w || ny < 0 || ny >= h) return;
-                                    const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
-                                    if (mids_all[ni] != 0 || (in_flgs_r[ni] & 2u)) return;
-                                    const DirectHist& nb = dhist_all[ni];
-                                    if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) return;
-                                    const float nl = luma(nb.r, nb.g, nb.b);
-                                    if (!std::isfinite(nl)) return;
-                                    const float dl = nl - cl;
-                                    const float expo = dl * dl * inv_2sig2;
-                                    if (expo >= 16.f) return;
-                                    const float wt = 0.25f * fast_exp_neg(expo);
-                                    sr += wt * nb.r;
-                                    sg += wt * nb.g;
-                                    sb += wt * nb.b;
-                                    sw += wt;
-                                };
-                                tap_dw(x - 1, y);
-                                tap_dw(x + 1, y);
-                                tap_dw(x, y - 1);
-                                tap_dw(x, y + 1);
-                                const float inv_w = 1.f / sw;
-                                tdhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
                             }
                         }
                     }
@@ -4097,21 +4354,32 @@ private:
                     const size_t row_off = static_cast<size_t>(y) * w;
                     for (int x = x_start; x <= x_end; ++x) {
                         const size_t i = row_off + static_cast<size_t>(x);
-                        if ((disocclude[i] & dw_mask) == 0u) {
+                        if (!use_wake_taper) {
+                            if ((disocclude[i] & dw_mask) == 0u) {
 #ifdef ACG_SVGF_NEON
-                            if (x + 15 <= x_end) {
-                                const uint8x16_t d16 = vld1q_u8(disocclude + i);
-                                if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_mask))) == 0u) {
-                                    x += 15;
-                                    continue;
+                                if (x + 15 <= x_end) {
+                                    const uint8x16_t d16 = vld1q_u8(disocclude + i);
+                                    if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_mask))) == 0u) {
+                                        x += 15;
+                                        continue;
+                                    }
                                 }
-                            }
 #endif
-                            continue;
-                        }
-                        if (mids_all[i] == 0 && !(in_flgs_r[i] & 2u) &&
-                            dhist_all[i].len > 0.f && dhist_all[i].len <= 1.5f) {
-                            dhist_all[i] = tdhist[i];
+                                continue;
+                            }
+                            if (mids_all[i] == 0 && !(in_flgs_r[i] & 2u) &&
+                                dhist_all[i].len > 0.f && dhist_all[i].len <= 1.5f) {
+                                dhist_all[i] = tdhist[i];
+                            }
+                        } else if (mids_all[i] == 0) {
+                            const bool is_g = ((in_flgs_r[i] & 2u) != 0u);
+                            const float clen = dhist_all[i].len;
+                            const bool wake_elig = is_g
+                                ? (clen > 0.f && clen <= 1.5f)
+                                : (clen > 0.f && clen <= 2.5f);
+                            if (wake_elig) {
+                                dhist_all[i] = tdhist[i];
+                            }
                         }
                     }
                 }
@@ -4141,11 +4409,12 @@ private:
                     : (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
                     : (lvl == 0) ? ((adaptive_levels >= 2) ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u))
                                  : static_cast<std::uint8_t>(0x10u);
-                const int tighten_timber_l0 = (lvl == 0)
+                const int base_tighten_l0 = (lvl == 0)
                     ? ((direct_split_mode >= 3)
                         ? ((((direct_mid_mask & (1u << 2)) == 0u) && adaptive_levels >= 4) ? 1 : 0)
                         : ((adaptive_levels >= 5 && !direct_rgb) ? 2 : ((adaptive_levels >= 4) ? 1 : 0)))
                     : 0;
+                const int tighten_timber_l0 = base_tighten_l0 | ((use_sp4 && ring_active && lvl <= 1) ? 4 : 0);
                 // All separable levels fuse smooth_var computation directly into the H pass
                 // (ring buffer for rad_step <= kMaxSepRingRadStep, or H pass of 2-pass global H->V otherwise),
                 // eliminating the separate full-frame smooth_var OMP pass & barrier.
@@ -4487,8 +4756,14 @@ private:
         const std::int16_t* const mids_all = mesh_id_.data();
         const std::uint8_t sv_skip_mask = static_cast<std::uint8_t>(skip_mask | 2u);
         const std::uint32_t skip_mask4 = static_cast<std::uint32_t>(skip_mask) * 0x01010101u;
+        const int timber_t = tighten_timber_l0 & 3;
+        const bool collar_t = ((tighten_timber_l0 & 4) != 0) && ring_active_cur_;
+        const int rx0_t = collar_t ? row_ring_x0_[static_cast<size_t>(y)] : w;
+        const int rx1_t = collar_t ? row_ring_x1_[static_cast<size_t>(y)] : -1;
+        const std::uint8_t* const rtag_all = collar_t ? ring_tag_.data() : nullptr;
         (void)sv_skip_mask;
         (void)skip_mask4;
+        (void)rtag_all;
 #ifdef ACG_SVGF_NEON
         const uint8x16_t sv_skip_m16 = vdupq_n_u8(sv_skip_mask);
         (void)sv_skip_m16;
@@ -4559,39 +4834,59 @@ private:
                                             (flgs_all[i + 2] & 1u) ? 1.4426950408889634f : 2.8853900817779268f,
                                             (flgs_all[i + 3] & 1u) ? 1.4426950408889634f : 2.8853900817779268f};
                             float32x4_t inv_l = vdivq_f32(phi_l2, sig4);
-                            if (tighten_timber_l0 && (f4 & 0x10101010u) != 0u) {
-                                std::uint64_t m4;
-                                std::memcpy(&m4, mids_all + i, sizeof(m4));
-                                if ((m4 == 0x0002000200020002ull || (tighten_timber_l0 >= 2 && m4 == 0ull)) &&
-                                    (f4 & 0x10101010u) == 0x10101010u) {
-                                    inv_l = vmulq_n_f32(inv_l, 2.0f);
-                                } else {
-                                    auto sc_px = [&](size_t idx) -> float {
-                                        if (!(flgs_all[idx] & 0x10u)) return 1.0f;
-                                        const std::int16_t m = mids_all[idx];
-                                        return (m == 2 || (tighten_timber_l0 >= 2 && m == 0)) ? 2.0f : 1.0f;
-                                    };
-                                    const float32x4_t scl = {sc_px(i + 0), sc_px(i + 1), sc_px(i + 2), sc_px(i + 3)};
-                                    inv_l = vmulq_f32(inv_l, scl);
+                            if (tighten_timber_l0) {
+                                const bool hit_timber_4 = (timber_t != 0) && ((f4 & 0x10101010u) != 0u);
+                                std::uint32_t rt4_t = 0u;
+                                if (collar_t && x + 3 >= rx0_t && x <= rx1_t) {
+                                    std::memcpy(&rt4_t, rtag_all + i, sizeof(rt4_t));
+                                    rt4_t &= 0x3F3F3F3Fu;
+                                }
+                                if (hit_timber_4 || rt4_t != 0u) {
+                                    std::uint64_t m4;
+                                    std::memcpy(&m4, mids_all + i, sizeof(m4));
+                                    if (!collar_t && (m4 == 0x0002000200020002ull || (timber_t >= 2 && m4 == 0ull)) &&
+                                        (f4 & 0x10101010u) == 0x10101010u) {
+                                        inv_l = vmulq_n_f32(inv_l, 2.0f);
+                                    } else {
+                                        auto sc_px = [&](size_t idx) -> float {
+                                            const std::int16_t m = mids_all[idx];
+                                            const bool ht = (timber_t != 0) && ((flgs_all[idx] & 0x10u) != 0u) &&
+                                                (m == 2 || (timber_t >= 2 && m == 0));
+                                            const bool hc = (rt4_t != 0u) && (m == 0) && ((rtag_all[idx] & 0x3Fu) != 0u);
+                                            return (ht || hc) ? 2.0f : 1.0f;
+                                        };
+                                        const float32x4_t scl = {sc_px(i + 0), sc_px(i + 1), sc_px(i + 2), sc_px(i + 3)};
+                                        inv_l = vmulq_f32(inv_l, scl);
+                                    }
                                 }
                             }
                             vst1q_f32(out_svar + x, inv_l);
                         } else {
                             float32x4_t out_v = res;
-                            if (tighten_timber_l0 && (f4 & 0x10101010u) != 0u) {
-                                std::uint64_t m4;
-                                std::memcpy(&m4, mids_all + i, sizeof(m4));
-                                if ((m4 == 0x0002000200020002ull || (tighten_timber_l0 >= 2 && m4 == 0ull)) &&
-                                    (f4 & 0x10101010u) == 0x10101010u) {
-                                    out_v = vmulq_n_f32(out_v, 0.25f);
-                                } else {
-                                    auto sc_px = [&](size_t idx) -> float {
-                                        if (!(flgs_all[idx] & 0x10u)) return 1.0f;
-                                        const std::int16_t m = mids_all[idx];
-                                        return (m == 2 || (tighten_timber_l0 >= 2 && m == 0)) ? 0.25f : 1.0f;
-                                    };
-                                    const float32x4_t scl = {sc_px(i + 0), sc_px(i + 1), sc_px(i + 2), sc_px(i + 3)};
-                                    out_v = vmulq_f32(out_v, scl);
+                            if (tighten_timber_l0) {
+                                const bool hit_timber_4 = (timber_t != 0) && ((f4 & 0x10101010u) != 0u);
+                                std::uint32_t rt4_t = 0u;
+                                if (collar_t && x + 3 >= rx0_t && x <= rx1_t) {
+                                    std::memcpy(&rt4_t, rtag_all + i, sizeof(rt4_t));
+                                    rt4_t &= 0x3F3F3F3Fu;
+                                }
+                                if (hit_timber_4 || rt4_t != 0u) {
+                                    std::uint64_t m4;
+                                    std::memcpy(&m4, mids_all + i, sizeof(m4));
+                                    if (!collar_t && (m4 == 0x0002000200020002ull || (timber_t >= 2 && m4 == 0ull)) &&
+                                        (f4 & 0x10101010u) == 0x10101010u) {
+                                        out_v = vmulq_n_f32(out_v, 0.25f);
+                                    } else {
+                                        auto sc_px = [&](size_t idx) -> float {
+                                            const std::int16_t m = mids_all[idx];
+                                            const bool ht = (timber_t != 0) && ((flgs_all[idx] & 0x10u) != 0u) &&
+                                                (m == 2 || (timber_t >= 2 && m == 0));
+                                            const bool hc = (rt4_t != 0u) && (m == 0) && ((rtag_all[idx] & 0x3Fu) != 0u);
+                                            return (ht || hc) ? 0.25f : 1.0f;
+                                        };
+                                        const float32x4_t scl = {sc_px(i + 0), sc_px(i + 1), sc_px(i + 2), sc_px(i + 3)};
+                                        out_v = vmulq_f32(out_v, scl);
+                                    }
                                 }
                             }
                             vst1q_f32(out_svar + x, out_v);
@@ -4611,9 +4906,15 @@ private:
                     ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
                        (4.0f * std::sqrt(std::max(0.f, sv_u)) + 1.e-4f))
                     : sv_u;
-                if (tighten_timber_l0 && (flg & 0x10u) &&
-                    (mids_all[i] == 2 || (tighten_timber_l0 >= 2 && mids_all[i] == 0))) {
-                    v_out *= Separable ? 2.0f : 0.25f;
+                if (tighten_timber_l0) {
+                    const std::int16_t m_t = mids_all[i];
+                    const bool ht = (timber_t != 0) && ((flg & 0x10u) != 0u) &&
+                        (m_t == 2 || (timber_t >= 2 && m_t == 0));
+                    const bool hc = collar_t && (m_t == 0) && x >= rx0_t && x <= rx1_t &&
+                        ((rtag_all[i] & 0x3Fu) != 0u);
+                    if (ht || hc) {
+                        v_out *= Separable ? 2.0f : 0.25f;
+                    }
                 }
                 out_svar[x] = v_out;
                 continue;
@@ -4641,9 +4942,14 @@ private:
                 ? (((flg & 1u) ? 1.4426950408889634f : 2.8853900817779268f) /
                    (4.0f * std::sqrt(std::max(0.f, sv_g)) + 1.e-4f))
                 : sv_g;
-            if (tighten_timber_l0 && (flg & 0x10u) &&
-                (mid == 2 || (tighten_timber_l0 >= 2 && mid == 0))) {
-                v_out *= Separable ? 2.0f : 0.25f;
+            if (tighten_timber_l0) {
+                const bool ht = (timber_t != 0) && ((flg & 0x10u) != 0u) &&
+                    (mid == 2 || (timber_t >= 2 && mid == 0));
+                const bool hc = collar_t && (mid == 0) && x >= rx0_t && x <= rx1_t &&
+                    ((rtag_all[i] & 0x3Fu) != 0u);
+                if (ht || hc) {
+                    v_out *= Separable ? 2.0f : 0.25f;
+                }
             }
             out_svar[x] = v_out;
         }
@@ -5997,9 +6303,10 @@ private:
     std::vector<std::uint8_t> ring_tag_;
     std::vector<int> row_ring_x0_, row_ring_x1_;
     std::vector<int> row_dw_min_, row_dw_max_;
-    BallStampRect prev_ring_rects_[32]{};
+    BallStampRect prev_ring_rects_[64]{};
     int prev_ring_rect_count_ = 0;
     bool use_ring_no_l0_wb_ = false;
+    bool ring_active_cur_ = false;
     std::vector<Albedo32> albedo32_;
     std::vector<AtrousColor> ping_col_, pong_col_;
     std::vector<std::uint8_t> flags_;
