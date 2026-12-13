@@ -19405,6 +19405,430 @@ int main() {
                     }
                 }
                 std::puts("Wave-8 Hardening regressions (W8-H1..W8-H4) passed.");
+
+                // W9-A1: S1 (rad_step > 4 2-pass global H->V with fused smooth_var across odd/tiny dims & intermediate/final levels)
+                //      + S2 (ds=4 l2_flags_ without mutating flags_ across frames, al=0 & al=5 & sp=3)
+                //      + S5-A (split ring_tag/ring_hist overlap) + S5-B (128B stride alignment).
+                {
+                    // Part 1: S1 rad_step > 4 (step=1,3,9 k=3 -> rad_step=9 final FuseRemod=true;
+                    //         and step=1,2,4,8 k=5 -> rad_step=8 intermediate + rad_step=16 final)
+                    //         across odd/tiny dims (191x107, 7x5, 1x1), fp16=false|true.
+                    const int s1_dims[3][2] = {{191, 107}, {7, 5}, {1, 1}};
+                    for (int d = 0; d < 3; ++d) {
+                        const int sw = s1_dims[d][0], sh = s1_dims[d][1], sn = sw * sh;
+                        for (int fp16_i = 0; fp16_i < 2; ++fp16_i) {
+                            for (int cfg = 0; cfg < 2; ++cfg) {
+                                const int lvls = (cfg == 0) ? 3 : 4;
+                                const int ksz  = (cfg == 0) ? 3 : 5;
+                                const int sb   = (cfg == 0) ? 3 : 2;
+                                acg_svgf::FilterState st;
+                                st.reset(sw, sh);
+                                std::vector<acg_svgf::GBufferPixel> gb(static_cast<size_t>(sn));
+                                std::vector<float> lin(static_cast<size_t>(sn) * 3u);
+                                for (int i = 0; i < sn; ++i) {
+                                    gb[static_cast<size_t>(i)] = {0.f, 1.f, 0.f, 1.f, 0.5f, 0.5f, 0.5f, 0, 1u, 0u};
+                                    lin[static_cast<size_t>(i) * 3u + 0u] = 0.35f;
+                                    lin[static_cast<size_t>(i) * 3u + 1u] = 0.55f;
+                                    lin[static_cast<size_t>(i) * 3u + 2u] = 0.75f;
+                                }
+                                acg_svgf::Options opt{};
+                                opt.separable = true;
+                                opt.use_fp16 = (fp16_i != 0);
+                                opt.step_base = sb;
+                                float z16[16]{};
+                                st.process(lin.data(), gb.data(), z16, z16, 2, lvls, ksz, opt);
+                                for (int i = 0; i < sn; ++i) {
+                                    const float r = lin[static_cast<size_t>(i) * 3u + 0u];
+                                    const float g = lin[static_cast<size_t>(i) * 3u + 1u];
+                                    const float b = lin[static_cast<size_t>(i) * 3u + 2u];
+                                    require(std::isfinite(r) && std::isfinite(g) && std::isfinite(b),
+                                            "W9-A1 S1 non-finite flat-plane output");
+                                    require(std::fabs(r - 0.35f) < 2.e-3f &&
+                                            std::fabs(g - 0.55f) < 2.e-3f &&
+                                            std::fabs(b - 0.75f) < 2.e-3f,
+                                            "W9-A1 S1 flat-plane preservation failed");
+                                }
+                            }
+                        }
+                    }
+                    // Verify step=9 H and V taps actually propagate energy on 191x107, and 1t==4t exact parity under OpenMP.
+                    {
+                        const int sw = 191, sh = 107, sn = sw * sh;
+                        std::vector<acg_svgf::GBufferPixel> gb(static_cast<size_t>(sn));
+                        std::vector<float> lin_base(static_cast<size_t>(sn) * 3u);
+                        for (int y = 0; y < sh; ++y) {
+                            for (int x = 0; x < sw; ++x) {
+                                const size_t i = static_cast<size_t>(y) * sw + x;
+                                const bool band = (x > 130);
+                                gb[i] = {0.f, 1.f, 0.f, band ? 1.5f : 1.0f, 0.4f, 0.6f, 0.5f,
+                                         band ? static_cast<std::int16_t>(2) : static_cast<std::int16_t>(0), 1u, 0u};
+                                const float base = 0.20f + 0.01f * float((x * 7 + y * 13) & 7);
+                                lin_base[i * 3u + 0u] = base;
+                                lin_base[i * 3u + 1u] = base * 0.8f;
+                                lin_base[i * 3u + 2u] = base * 1.1f;
+                            }
+                        }
+                        // Step=9 reach test (noisy checkerboard for non-zero SVGF variance + 3x3 bright patch at (50,50)):
+                        // Pass3+L0+L1 max reach is 1+1+1+3=6 < 9, so levels==2 cannot touch (50,59)/(59,50),
+                        // whereas levels==3 (rad_step=9 2-pass H->V) taps (50,50) directly along both H and V.
+                        {
+                            std::vector<float> bg(static_cast<size_t>(sn) * 3u);
+                            std::vector<acg_svgf::GBufferPixel> gbf(static_cast<size_t>(sn),
+                                {0.f, 1.f, 0.f, 1.f, 0.5f, 0.5f, 0.5f, 0, 1u, 0u});
+                            for (int y = 0; y < sh; ++y) {
+                                for (int x = 0; x < sw; ++x) {
+                                    const size_t i = static_cast<size_t>(y) * sw + x;
+                                    const float v = ((x ^ y) & 1) ? 0.28f : 0.12f;
+                                    bg[i * 3u + 0u] = bg[i * 3u + 1u] = bg[i * 3u + 2u] = v;
+                                }
+                            }
+                            std::vector<float> patch = bg;
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    const size_t c = static_cast<size_t>(50 + dy) * sw + (50 + dx);
+                                    patch[c * 3u + 0u] = patch[c * 3u + 1u] = patch[c * 3u + 2u] = 0.65f;
+                                }
+                            }
+                            acg_svgf::Options opt{};
+                            opt.separable = true;
+                            opt.use_fp16 = true;
+                            opt.step_base = 3;
+                            float z16[16]{};
+                            std::vector<float> out_l2 = patch, out_l3 = patch, out_bg3 = bg;
+                            acg_svgf::FilterState st_l2, st_l3, st_bg3;
+                            st_l2.reset(sw, sh); st_l3.reset(sw, sh); st_bg3.reset(sw, sh);
+                            st_l2.process(out_l2.data(), gbf.data(), z16, z16, 2, 2, 3, opt);
+                            st_l3.process(out_l3.data(), gbf.data(), z16, z16, 2, 3, 3, opt);
+                            st_bg3.process(out_bg3.data(), gbf.data(), z16, z16, 2, 3, 3, opt);
+                            const size_t h9 = static_cast<size_t>(50) * sw + 59;
+                            const size_t v9 = static_cast<size_t>(59) * sw + 50;
+                            require(out_l3[h9 * 3u] > out_bg3[h9 * 3u] + 0.005f &&
+                                    out_l3[v9 * 3u] > out_bg3[v9 * 3u] + 0.005f,
+                                    "W9-A1 S1 step=9 2-pass H->V must propagate energy along both H and V");
+                            require(std::fabs(out_l2[h9 * 3u] - 0.20f) < 0.05f,
+                                    "W9-A1 S1 L2 baseline sanity");
+                        }
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                        for (int cfg = 0; cfg < 2; ++cfg) {
+                            const int lvls = (cfg == 0) ? 3 : 4;
+                            const int ksz  = (cfg == 0) ? 3 : 5;
+                            const int sb   = (cfg == 0) ? 3 : 2;
+                            acg_svgf::Options opt{};
+                            opt.separable = true;
+                            opt.use_fp16 = (cfg == 0);
+                            opt.step_base = sb;
+                            float z16[16]{};
+                            std::vector<float> out1 = lin_base, out4 = lin_base;
+                            acg_svgf::FilterState st1, st4;
+                            st1.reset(sw, sh); st4.reset(sw, sh);
+                            const int prev_t = omp_get_max_threads();
+                            omp_set_num_threads(1);
+                            st1.process(out1.data(), gb.data(), z16, z16, 2, lvls, ksz, opt);
+                            omp_set_num_threads(4);
+                            st4.process(out4.data(), gb.data(), z16, z16, 2, lvls, ksz, opt);
+                            omp_set_num_threads(prev_t);
+                            require(std::memcmp(out1.data(), out4.data(), out1.size() * sizeof(float)) == 0,
+                                    "W9-A1 S1 1t vs 4t bit-exactness failed for rad_step > 4 2-pass H->V");
+                        }
+#endif
+                    }
+
+                    // Part 2: S2 ds=4 l2_flags_ (al=0, al=5, sp=3, sep=0|1, levels=3|4) + non-polluting flags_ across toggle ds=4->3.
+                    {
+                        const int sw = 43, sh = 31, sn = sw * sh;
+                        std::vector<acg_svgf::GBufferPixel> gb(static_cast<size_t>(sn),
+                            {0.f, 1.f, 0.f, 1.f, 0.4f, 0.6f, 0.4f, 0, 1u, 0u});
+                        std::vector<std::uint8_t> ssafe(static_cast<size_t>(sn), 1u);
+                        // Distance-9 targets from 3x3 bright patch at (10,15): (19,15) has static_safe=0 (L2 skipped),
+                        // (10,24) has static_safe=1 (L2 active). Checkerboard gives non-zero SVGF variance.
+                        ssafe[static_cast<size_t>(15) * sw + 19] = 0u;
+                        for (int sep_i = 0; sep_i < 2; ++sep_i) {
+                            std::vector<float> lin_bg(static_cast<size_t>(sn) * 3u);
+                            for (int y = 0; y < sh; ++y) {
+                                for (int x = 0; x < sw; ++x) {
+                                    const size_t i = static_cast<size_t>(y) * sw + x;
+                                    const float v = ((x ^ y) & 1) ? 0.28f : 0.12f;
+                                    lin_bg[i * 3u + 0u] = lin_bg[i * 3u + 1u] = lin_bg[i * 3u + 2u] = v;
+                                }
+                            }
+                            std::vector<float> lin_sp = lin_bg;
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    const size_t spk = static_cast<size_t>(15 + dy) * sw + (10 + dx);
+                                    lin_sp[spk * 3u + 0u] = lin_sp[spk * 3u + 1u] = lin_sp[spk * 3u + 2u] = 0.65f;
+                                }
+                            }
+                            std::vector<float> dir(static_cast<size_t>(sn) * 3u, 0.05f);
+                            acg_svgf::FilterState st_bg, st_sp;
+                            st_bg.reset(sw, sh); st_sp.reset(sw, sh);
+                            acg_svgf::Options opt{};
+                            opt.separable = (sep_i != 0);
+                            opt.use_fp16 = true;
+                            opt.step_base = 3;
+                            opt.static_safe = ssafe.data();
+                            opt.direct_rgb = dir.data();
+                            opt.direct_split_mode = 4;
+                            opt.adaptive_levels = 0;
+                            float z16[16]{};
+                            st_bg.process(lin_bg.data(), gb.data(), z16, z16, 2, 3, 3, opt);
+                            st_sp.process(lin_sp.data(), gb.data(), z16, z16, 2, 3, 3, opt);
+                            const size_t p_skip = static_cast<size_t>(15) * sw + 19;
+                            const size_t p_open = static_cast<size_t>(24) * sw + 10;
+                            require(lin_sp[p_skip * 3u] == lin_bg[p_skip * 3u],
+                                    "W9-A1 S2 ds=4 al=0 must skip L2 tap on static_safe==0 pixel");
+                            require(lin_sp[p_open * 3u] > lin_bg[p_open * 3u] + 0.005f,
+                                    "W9-A1 S2 ds=4 al=0 must still smooth static_safe==1 pixel at L2");
+                        }
+
+                        // Multi-frame incremental al=5 + sp=3 + ds=4 (moving ball ring) then toggle ds=4->3.
+                        std::vector<std::uint8_t> dis(static_cast<size_t>(sn), 0u);
+                        for (int x = 14; x <= 26; ++x) {
+                            ssafe[static_cast<size_t>(15) * sw + x] = 0u;
+                            dis[static_cast<size_t>(15) * sw + x] = acg_svgf::kDisWakeArea;
+                        }
+                        auto run_seq = [&](int nthreads) {
+                            acg_svgf::FilterState st;
+                            st.reset(sw, sh);
+                            std::vector<float> last_lin;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                            const int prev_t = omp_get_max_threads();
+                            omp_set_num_threads(nthreads);
+#else
+                            (void)nthreads;
+#endif
+                            for (int f = 0; f < 5; ++f) {
+                                std::vector<float> lin(static_cast<size_t>(sn) * 3u, 0.15f + 0.01f * float(f));
+                                std::vector<float> dir(static_cast<size_t>(sn) * 3u, 0.30f);
+                                for (int y = 0; y < sh; ++y) {
+                                    for (int x = 0; x < sw; ++x) {
+                                        const size_t i = static_cast<size_t>(y) * sw + x;
+                                        lin[i * 3u + 0u] += 0.02f * float((x + y + f) & 3);
+                                        dir[i * 3u + 1u] += 0.03f * float((x * 3 + y + f) & 3);
+                                    }
+                                }
+                                float bdx[16]{}, bdy[16]{}, cx[16]{}, cy[16]{}, fcy[16]{}, br[16]{};
+                                bdx[0] = 2.0f; bdy[0] = 0.5f;
+                                cx[0] = 16.f + 2.0f * float(f); cy[0] = 15.f + 0.5f * float(f);
+                                fcy[0] = cy[0] + 1.f; br[0] = 3.5f;
+                                acg_svgf::Options opt{};
+                                opt.separable = true;
+                                opt.use_fp16 = true;
+                                opt.step_base = 3;
+                                opt.static_safe = ssafe.data();
+                                opt.disocclude = dis.data();
+                                opt.direct_rgb = dir.data();
+                                opt.direct_split_mode = (f < 4) ? 4 : 3;
+                                opt.adaptive_levels = 5;
+                                opt.static_penumbra_mode = 3;
+                                opt.ball_scr_cx = cx; opt.ball_scr_cy = cy;
+                                opt.ball_felt_cy = fcy; opt.ball_scr_r = br;
+                                opt.ball_on_table_mask = 1u;
+                                st.process(lin.data(), gb.data(), bdx, bdy, 2, (f < 4) ? 3 : 2, 3, opt);
+                                for (float v : lin) require(std::isfinite(v), "W9-A1 S2/S5-A non-finite output");
+                                last_lin = std::move(lin);
+                            }
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                            omp_set_num_threads(prev_t);
+#endif
+                            return last_lin;
+                        };
+                        const std::vector<float> seq1 = run_seq(1);
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                        const std::vector<float> seq4 = run_seq(4);
+                        require(std::memcmp(seq1.data(), seq4.data(), seq1.size() * sizeof(float)) == 0,
+                                "W9-A1 S2/S5-A 1t vs 4t bit-exactness failed across incremental sp=3 + ds=4->3 toggle");
+#else
+                        (void)seq1;
+#endif
+                    }
+                }
+
+                // W9-A2: S3 (Fused Pass 2B + Pass 3 & nowait Pass 2B copyback across levels=0,1,2,3,
+                //        with short_hist>0 and short_hist==0, plus in_flgs_r glass boundary isolation)
+                //      + S4 (Fused DirectHist add in Rgb8RemodSink: row functor, scalar functor, direct NEON vs LinearRemodSink).
+                {
+                    // Part 1: S3 Pass 2B + Pass 3 concurrency, glass isolation, levels=0..3, short_hist>0 & ==0.
+                    {
+                        const int sw = 37, sh = 29, sn = sw * sh;
+                        std::vector<acg_svgf::GBufferPixel> gb(static_cast<size_t>(sn));
+                        std::vector<std::uint8_t> ssafe(static_cast<size_t>(sn), 1u);
+                        for (int y = 0; y < sh; ++y) {
+                            for (int x = 0; x < sw; ++x) {
+                                const size_t i = static_cast<size_t>(y) * sw + x;
+                                const bool is_gl = (x == 18 && y >= 10 && y <= 18);
+                                const bool is_tm = (y < 4);
+                                gb[i] = {0.f, 1.f, 0.f, 1.f, 0.4f, 0.5f, 0.4f,
+                                         is_tm ? static_cast<std::int16_t>(2) : static_cast<std::int16_t>(0),
+                                         is_gl ? static_cast<std::uint8_t>(0u) : static_cast<std::uint8_t>(1u),
+                                         is_gl ? static_cast<std::uint8_t>(1u) : static_cast<std::uint8_t>(0u)};
+                            }
+                        }
+                        auto run_s3 = [&](int lvls, int nthreads) {
+                            acg_svgf::FilterState st;
+                            st.reset(sw, sh);
+                            std::vector<float> res_short, res_conv;
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                            const int prev_t = omp_get_max_threads();
+                            omp_set_num_threads(nthreads);
+#else
+                            (void)nthreads;
+#endif
+                            for (int f = 0; f < 6; ++f) {
+                                std::vector<float> lin(static_cast<size_t>(sn) * 3u, 0.10f);
+                                std::vector<float> dir(static_cast<size_t>(sn) * 3u, 0.40f);
+                                std::vector<std::uint8_t> dis(static_cast<size_t>(sn), 0u);
+                                // Bright glass pixel at (18, 14) must NEVER bleed into Felt wake pixel (19, 14).
+                                const size_t gl_i = static_cast<size_t>(14) * sw + 18;
+                                dir[gl_i * 3u + 0u] = dir[gl_i * 3u + 1u] = dir[gl_i * 3u + 2u] = 50.0f;
+                                // On f==1 (short_hist>0) and f==5 (all pixels converged -> short_hist==0!),
+                                // trigger Pass 2B wake direct bilateral on a Felt strip including (19, 14) and (15, 14).
+                                if (f == 1 || f == 5) {
+                                    for (int x = 12; x <= 24; ++x) {
+                                        if (x == 18) continue;
+                                        const size_t i = static_cast<size_t>(14) * sw + x;
+                                        dis[i] = acg_svgf::kDisGeoUncover | acg_svgf::kDisWakeArea;
+                                        // Center spike at (15, 14) should be smoothed by Pass 2B neighbors (0.40 -> <0.47).
+                                        if (x == 15) {
+                                            dir[i * 3u + 0u] = 0.48f;
+                                            dir[i * 3u + 1u] = 0.48f;
+                                            dir[i * 3u + 2u] = 0.48f;
+                                        }
+                                    }
+                                }
+                                acg_svgf::Options opt{};
+                                opt.separable = true;
+                                opt.use_fp16 = true;
+                                opt.step_base = 3;
+                                opt.static_safe = ssafe.data();
+                                opt.disocclude = dis.data();
+                                opt.direct_rgb = dir.data();
+                                opt.direct_split_mode = 4;
+                                opt.adaptive_levels = 5;
+                                opt.static_penumbra_mode = 3;
+                                float z16[16]{};
+                                st.process(lin.data(), gb.data(), z16, z16, 2, lvls, 3, opt);
+                                for (float v : lin) require(std::isfinite(v), "W9-A2 S3 non-finite output");
+                                if (f == 1) res_short = lin;
+                                if (f == 5) res_conv  = lin;
+                            }
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                            omp_set_num_threads(prev_t);
+#endif
+                            return std::make_pair(res_short, res_conv);
+                        };
+                        for (int lvls : {0, 1, 2, 3}) {
+                            const auto [s1, c1] = run_s3(lvls, 1);
+                            const size_t adj_gl = static_cast<size_t>(14) * sw + 19;
+                            const size_t wake_c = static_cast<size_t>(14) * sw + 15;
+                            // Glass pixel (50.0) must not bleed into Felt wake pixel (19, 14) (expected ~0.50).
+                            require(s1[adj_gl * 3u] < 1.0f && c1[adj_gl * 3u] < 1.0f,
+                                    "W9-A2 S3 Pass 2B bled glass DirectHist across in_flgs_r boundary");
+                            // Wake center spike (0.10 + 0.48 = 0.58 unsmoothed) must be smoothed downward by Pass 2B even when short_hist==0!
+                            require(s1[wake_c * 3u] < 0.57f && c1[wake_c * 3u] < 0.57f,
+                                    "W9-A2 S3 Pass 2B did not smooth wake DirectHist (short_hist>0 or short_hist==0)");
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                            const auto [s4, c4] = run_s3(lvls, 4);
+                            require(std::memcmp(s1.data(), s4.data(), s1.size() * sizeof(float)) == 0 &&
+                                    std::memcmp(c1.data(), c4.data(), c1.size() * sizeof(float)) == 0,
+                                    "W9-A2 S3 1t vs 4t bit-exactness failed across levels=0..3");
+#endif
+                        }
+                    }
+
+                    // Part 2: S4 Fused DirectHist addition in Rgb8RemodSink (row-functor, scalar-functor, direct-NEON)
+                    //         == LinearRemodSink + external tonemap (exact 0-byte identity across levels=0,1,3, fp16=0|1, sep=0|1).
+                    {
+                        const int sw = 23, sh = 17, sn = sw * sh;
+                        std::vector<acg_svgf::GBufferPixel> gb(static_cast<size_t>(sn));
+                        std::vector<std::uint8_t> ssafe(static_cast<size_t>(sn), 1u);
+                        std::vector<float> lin0(static_cast<size_t>(sn) * 3u);
+                        std::vector<float> dir0(static_cast<size_t>(sn) * 3u);
+                        for (int y = 0; y < sh; ++y) {
+                            for (int x = 0; x < sw; ++x) {
+                                const size_t i = static_cast<size_t>(y) * sw + x;
+                                const bool is_ball = (x >= 17 && x <= 20 && y >= 11 && y <= 14);
+                                const bool is_gl   = (x == 19 && y == 12);
+                                const bool demod   = !is_gl && (((x + y) % 5) != 0);
+                                gb[i] = {0.f, 1.f, 0.f, is_ball ? 0.7f : 1.0f,
+                                         0.25f + 0.02f * float(x & 7),
+                                         0.35f + 0.02f * float(y & 7),
+                                         0.45f,
+                                         is_ball ? static_cast<std::int16_t>(101) : static_cast<std::int16_t>(0),
+                                         demod ? static_cast<std::uint8_t>(1u) : static_cast<std::uint8_t>(0u),
+                                         is_gl ? static_cast<std::uint8_t>(1u) : static_cast<std::uint8_t>(0u)};
+                                lin0[i * 3u + 0u] = 0.07f + 0.03f * float((x * 5 + y) % 11);
+                                lin0[i * 3u + 1u] = 0.11f + 0.02f * float((x + y * 3) % 13);
+                                lin0[i * 3u + 2u] = 0.05f + 0.04f * float((x * 2 + y * 7) % 9);
+                                dir0[i * 3u + 0u] = 0.13f + 0.03f * float((x + y * 2) % 7);
+                                dir0[i * 3u + 1u] = 0.19f + 0.02f * float((x * 3 + y) % 7);
+                                dir0[i * 3u + 2u] = 0.09f + 0.04f * float((x + y) % 7);
+                            }
+                        }
+                        auto scalar_tm = [](float v) -> std::uint8_t {
+                            const float c = std::clamp(std::isfinite(v) ? v : 0.f, 0.f, 1.f);
+                            return static_cast<std::uint8_t>(std::lround(c * 255.f));
+                        };
+                        auto row_tm = [&](const float* src, std::uint8_t* dst, int n3) {
+                            for (int k = 0; k < n3; ++k) dst[k] = scalar_tm(src[k]);
+                        };
+#ifdef ACG_SVGF_NEON
+                        struct DirectNeonTm {
+                            std::uint8_t operator()(float v) const {
+                                const float c = std::clamp(std::isfinite(v) ? v : 0.f, 0.f, 1.f);
+                                return static_cast<std::uint8_t>(std::lround(c * 255.f));
+                            }
+                            void operator()(float32x4_t r, float32x4_t g, float32x4_t b, std::uint8_t* dst) const {
+                                alignas(16) float rr[4], gg[4], bb[4];
+                                vst1q_f32(rr, r); vst1q_f32(gg, g); vst1q_f32(bb, b);
+                                for (int k = 0; k < 4; ++k) {
+                                    dst[3 * k + 0] = (*this)(rr[k]);
+                                    dst[3 * k + 1] = (*this)(gg[k]);
+                                    dst[3 * k + 2] = (*this)(bb[k]);
+                                }
+                            }
+                        };
+                        static_assert(acg_svgf::Rgb8RemodSink<DirectNeonTm>::kDirectNeon,
+                                      "W9-A2 S4 DirectNeonTm must activate kDirectNeon");
+#endif
+                        for (int lvls : {0, 1, 3}) {
+                            for (int fp16_i = 0; fp16_i < 2; ++fp16_i) {
+                                for (int sep_i = 0; sep_i < 2; ++sep_i) {
+                                    acg_svgf::Options opt{};
+                                    opt.separable = (sep_i != 0);
+                                    opt.use_fp16 = (fp16_i != 0);
+                                    opt.step_base = 3;
+                                    opt.static_safe = ssafe.data();
+                                    opt.direct_rgb = dir0.data();
+                                    opt.direct_split_mode = 4;
+                                    opt.ball_temporal = true;
+                                    opt.glass_temporal = true;
+                                    float z16[16]{};
+
+                                    std::vector<float> ref_lin = lin0;
+                                    std::vector<std::uint8_t> ref_rgb(static_cast<size_t>(sn) * 3u);
+                                    std::vector<std::uint8_t> row_rgb(static_cast<size_t>(sn) * 3u);
+                                    std::vector<std::uint8_t> scl_rgb(static_cast<size_t>(sn) * 3u);
+                                    acg_svgf::FilterState st_ref, st_row, st_scl;
+                                    st_ref.reset(sw, sh); st_row.reset(sw, sh); st_scl.reset(sw, sh);
+                                    st_ref.process(ref_lin.data(), gb.data(), z16, z16, 2, lvls, 3, opt);
+                                    for (size_t k = 0; k < ref_lin.size(); ++k) ref_rgb[k] = scalar_tm(ref_lin[k]);
+                                    st_row.process_to_rgb8(lin0.data(), row_rgb.data(), row_tm, gb.data(), z16, z16, 2, lvls, 3, opt);
+                                    st_scl.process_to_rgb8(lin0.data(), scl_rgb.data(), scalar_tm, gb.data(), z16, z16, 2, lvls, 3, opt);
+                                    require(row_rgb == ref_rgb, "W9-A2 S4 Rgb8RemodSink row_tm != LinearRemodSink");
+                                    require(scl_rgb == ref_rgb, "W9-A2 S4 Rgb8RemodSink scalar_tm != LinearRemodSink");
+#ifdef ACG_SVGF_NEON
+                                    std::vector<std::uint8_t> neon_rgb(static_cast<size_t>(sn) * 3u);
+                                    acg_svgf::FilterState st_neon;
+                                    st_neon.reset(sw, sh);
+                                    st_neon.process_to_rgb8(lin0.data(), neon_rgb.data(), DirectNeonTm{}, gb.data(), z16, z16, 2, lvls, 3, opt);
+                                    require(neon_rgb == ref_rgb, "W9-A2 S4 Rgb8RemodSink DirectNeonTm != LinearRemodSink");
+#endif
+                                }
+                            }
+                        }
+                    }
+                }
+                std::puts("Wave-9 Track A SVGF regressions (W9-A1..W9-A2) passed.");
             }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");

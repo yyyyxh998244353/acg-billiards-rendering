@@ -971,11 +971,11 @@ struct Rgb8RemodSink {
     TonemapFn tonemap;
     const DirectHist* dhist = nullptr;
     inline void store1(size_t idx, int x, float* row_buf, float r, float g, float b) const {
+        if (dhist) {
+            const DirectHist& d = dhist[idx];
+            r += d.r; g += d.g; b += d.b;
+        }
         if constexpr (kDirectNeon) {
-            if (dhist) {
-                const DirectHist& d = dhist[idx];
-                r += d.r; g += d.g; b += d.b;
-            }
             std::uint8_t* const dst = out_rgb8 + 3u * idx;
             dst[0] = tonemap(r);
             dst[1] = tonemap(g);
@@ -988,13 +988,13 @@ struct Rgb8RemodSink {
     }
 #ifdef ACG_SVGF_NEON
     inline void store4(size_t idx, int x, float* row_buf, float32x4_t r, float32x4_t g, float32x4_t b) const {
+        if (dhist) {
+            const float32x4x4_t d4 = vld4q_f32(&dhist[idx].r);
+            r = vaddq_f32(r, d4.val[0]);
+            g = vaddq_f32(g, d4.val[1]);
+            b = vaddq_f32(b, d4.val[2]);
+        }
         if constexpr (kDirectNeon) {
-            if (dhist) {
-                const float32x4x4_t d4 = vld4q_f32(&dhist[idx].r);
-                r = vaddq_f32(r, d4.val[0]);
-                g = vaddq_f32(g, d4.val[1]);
-                b = vaddq_f32(b, d4.val[2]);
-            }
             tonemap(r, g, b, out_rgb8 + 3u * idx);
         } else {
             const float32x4x3_t out3 = {{r, g, b}};
@@ -1004,26 +1004,6 @@ struct Rgb8RemodSink {
 #endif
     inline void flush_row(int y, int w, float* row_buf) const {
         if constexpr (kUseRowBuf) {
-            if (dhist) {
-                const DirectHist* const drow = dhist + static_cast<size_t>(y) * static_cast<size_t>(w);
-                int x = 0;
-#ifdef ACG_SVGF_NEON
-                for (; x + 3 < w; x += 4) {
-                    const float32x4x3_t c3 = vld3q_f32(row_buf + 3 * x);
-                    const float32x4x4_t d4 = vld4q_f32(&drow[x].r);
-                    const float32x4x3_t out3 = {{vaddq_f32(c3.val[0], d4.val[0]),
-                                                 vaddq_f32(c3.val[1], d4.val[1]),
-                                                 vaddq_f32(c3.val[2], d4.val[2])}};
-                    vst3q_f32(row_buf + 3 * x, out3);
-                }
-#endif
-                for (; x < w; ++x) {
-                    const DirectHist& d = drow[x];
-                    row_buf[3 * x + 0] += d.r;
-                    row_buf[3 * x + 1] += d.g;
-                    row_buf[3 * x + 2] += d.b;
-                }
-            }
             std::uint8_t* const dst = out_rgb8 + static_cast<size_t>(y) * static_cast<size_t>(w) * 3u;
             const int n3 = w * 3;
             if constexpr (std::is_invocable_v<TonemapFn, const float*, std::uint8_t*, int>) {
@@ -1089,6 +1069,7 @@ public:
         mesh_id_.resize(n);
         flags_.resize(n);
         in_flags_.resize(n);
+        l2_flags_.clear();
         next_hist_.resize(n);
         row_p3_min_.resize(static_cast<size_t>(h));
         row_p3_max_.resize(static_cast<size_t>(h));
@@ -1179,7 +1160,8 @@ public:
     }
 
 private:
-    static constexpr int kMaxSepRingRows = 33;
+    static constexpr int kMaxSepRingRadStep = 4;
+    static constexpr int kMaxSepRingRows = 2 * kMaxSepRingRadStep + 1;
 
     template<bool UseFp16>
     WorkingColor<UseFp16>* ping_col_ptr() {
@@ -1316,7 +1298,7 @@ private:
             int st = 1;
             for (int lvl = 0; lvl < levels; ++lvl) {
                 const int rr = 2 * radius * st + 1;
-                if (rr <= kMaxSepRingRows && rr > max_ring_rows) max_ring_rows = rr;
+                if (st * radius <= kMaxSepRingRadStep && rr <= kMaxSepRingRows && rr > max_ring_rows) max_ring_rows = rr;
                 st *= step_base;
             }
             if (max_ring_rows > 0) {
@@ -1324,10 +1306,11 @@ private:
 #if defined(_OPENMP) && !defined(__CUDACC__)
                 max_t = std::max(1, omp_get_max_threads());
 #endif
+                constexpr size_t kColAlign = 128u / sizeof(ColT);
                 sep_col_row_stride_ = (static_cast<size_t>(w) + 7u) & ~size_t(7u);
                 sep_var_row_stride_ = (static_cast<size_t>(w) + 15u) & ~size_t(15u);
-                sep_col_t_stride_ = static_cast<size_t>(max_ring_rows) * sep_col_row_stride_;
-                sep_var_t_stride_ = static_cast<size_t>(max_ring_rows) * sep_var_row_stride_;
+                sep_col_t_stride_ = ((static_cast<size_t>(max_ring_rows) * sep_col_row_stride_) + (kColAlign - 1u)) & ~(kColAlign - 1u);
+                sep_var_t_stride_ = ((static_cast<size_t>(max_ring_rows) * sep_var_row_stride_) + 31u) & ~size_t(31u);
                 sep_ring_threads_ = max_t;
                 const size_t need_col = static_cast<size_t>(max_t) * sep_col_t_stride_;
 #ifdef ACG_SVGF_HAS_FP16
@@ -1352,7 +1335,7 @@ private:
 #if defined(_OPENMP) && !defined(__CUDACC__)
             max_t = std::max(1, omp_get_max_threads());
 #endif
-            tonemap_row_stride_ = (static_cast<size_t>(w) * 3u + 15u) & ~size_t(15u);
+            tonemap_row_stride_ = (static_cast<size_t>(w) * 3u + 31u) & ~size_t(31u);
             tonemap_row_threads_ = max_t;
             const size_t need_tm = static_cast<size_t>(max_t) * tonemap_row_stride_;
             if (tonemap_row_buf_.size() < need_tm) tonemap_row_buf_.resize(need_tm);
@@ -1592,7 +1575,118 @@ private:
                 row_dw_max_.resize(static_cast<size_t>(h));
             }
         }
+        const bool write_l2_flags = (levels > 2 && direct_split_mode >= 4 && static_safe != nullptr);
+        if (write_l2_flags && l2_flags_.size() != n) {
+            l2_flags_.resize(n);
+        }
+        std::uint8_t* const l2_flgs_all = write_l2_flags ? l2_flags_.data() : nullptr;
         std::uint64_t dir_wake_cnt = 0;
+
+        auto snap_moving_ring_hist = [&]() {
+            if (!in_place_hist) return;
+            for (int k = 0; k < n_mrings; ++k) {
+                const BallStampRect& prc = mrings[k].prev_rc;
+                if (prc.x0 > prc.x1 || prc.y0 > prc.y1) continue;
+                const size_t span_bytes = static_cast<size_t>(prc.x1 - prc.x0 + 1) * sizeof(HistoryPixel);
+                for (int ry = prc.y0; ry <= prc.y1; ++ry) {
+                    const size_t ro = static_cast<size_t>(ry) * w + prc.x0;
+                    std::memcpy(next_hist_.data() + ro, prev_hist_.data() + ro, span_bytes);
+                }
+            }
+        };
+        auto stamp_moving_ring_tags = [&]() {
+            for (int r = 0; r < prev_ring_rect_count_; ++r) {
+                const BallStampRect& rc = prev_ring_rects_[r];
+                if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+                const size_t span = static_cast<size_t>(rc.x1 - rc.x0 + 1);
+                for (int ry = rc.y0; ry <= rc.y1; ++ry) {
+                    std::memset(ring_tag_.data() + static_cast<size_t>(ry) * w + rc.x0, 0, span);
+                    row_ring_x0_[static_cast<size_t>(ry)] = w;
+                    row_ring_x1_[static_cast<size_t>(ry)] = -1;
+                }
+            }
+            prev_ring_rect_count_ = 0;
+            std::uint8_t* const rtag = ring_tag_.data();
+            int* const rx0_arr = row_ring_x0_.data();
+            int* const rx1_arr = row_ring_x1_.data();
+            auto record_ring_rect = [&](const BallStampRect& rc) {
+                if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
+                if (prev_ring_rect_count_ < 32) prev_ring_rects_[prev_ring_rect_count_++] = rc;
+                for (int ry = rc.y0; ry <= rc.y1; ++ry) {
+                    if (rc.x0 < rx0_arr[ry]) rx0_arr[ry] = rc.x0;
+                    if (rc.x1 > rx1_arr[ry]) rx1_arr[ry] = rc.x1;
+                }
+            };
+            for (int k = 0; k < n_mrings; ++k) {
+                const MovingRingDesc& mr = mrings[k];
+                const BallStampRect& prc = mr.prev_rc;
+                if (prc.x0 > prc.x1 || prc.y0 > prc.y1) continue;
+                record_ring_rect(prc);
+                const float ro2 = mr.r_out * mr.r_out;
+                const float rs2 = mr.r_sil * mr.r_sil;
+                for (int ry = prc.y0; ry <= prc.y1; ++ry) {
+                    const float dys = (float(ry) + 0.5f) - mr.pcy_scr;
+                    const float dyf = (float(ry) + 0.5f) - mr.pcy_felt;
+                    const float dys2 = dys * dys;
+                    const float dyf2 = dyf * dyf;
+                    if (dys2 > rs2 && dyf2 > ro2) continue;
+                    const size_t ro = static_cast<size_t>(ry) * w;
+                    for (int rx = prc.x0; rx <= prc.x1; ++rx) {
+                        const float dx_p = (float(rx) + 0.5f) - mr.pcx;
+                        const float dx2 = dx_p * dx_p;
+                        if (dx2 + dys2 <= rs2) {
+                            rtag[ro + static_cast<size_t>(rx)] |= 0xC0u;
+                        } else if (dx2 + dyf2 <= ro2) {
+                            rtag[ro + static_cast<size_t>(rx)] |= 0x80u;
+                        }
+                    }
+                }
+            }
+            for (int k = 0; k < n_mrings; ++k) {
+                const MovingRingDesc& mr = mrings[k];
+                const BallStampRect& crc = mr.cur_rc;
+                if (crc.x0 > crc.x1 || crc.y0 > crc.y1) continue;
+                record_ring_rect(crc);
+                const float ro2 = mr.r_out * mr.r_out;
+                const float rs2 = mr.r_sil * mr.r_sil;
+                const std::uint8_t kcode = static_cast<std::uint8_t>(k + 1);
+                for (int ry = crc.y0; ry <= crc.y1; ++ry) {
+                    const float dys = (float(ry) + 0.5f) - mr.cy_scr;
+                    const float dyf = (float(ry) + 0.5f) - mr.cy_felt;
+                    const float dys2 = dys * dys;
+                    const float dyf2 = dyf * dyf;
+                    if (dys2 > rs2 && dyf2 > ro2) continue;
+                    const size_t ro = static_cast<size_t>(ry) * w;
+                    for (int rx = crc.x0; rx <= crc.x1; ++rx) {
+                        const float dx_c = (float(rx) + 0.5f) - mr.cx;
+                        const float dx2 = dx_c * dx_c;
+                        const bool in_sil = (dx2 + dys2 <= rs2);
+                        const bool in_out = in_sil || (dx2 + dyf2 <= ro2);
+                        if (!in_out) continue;
+                        const size_t idx = ro + static_cast<size_t>(rx);
+                        const std::uint8_t prev_t = rtag[idx];
+                        const std::uint8_t prev_k = static_cast<std::uint8_t>(prev_t & 0x1Fu);
+                        bool take = (prev_k == 0u);
+                        if (!take) {
+                            const bool prev_sil = ((prev_t & 0x20u) != 0u);
+                            if (in_sil && !prev_sil) {
+                                take = true;
+                            } else if (in_sil == prev_sil) {
+                                const MovingRingDesc& omr = mrings[prev_k - 1u];
+                                const float odx = (float(rx) + 0.5f) - omr.cx;
+                                const float ody = (float(ry) + 0.5f) - (in_sil ? omr.cy_scr : omr.cy_felt);
+                                const float od2 = odx * odx + ody * ody;
+                                const float nd2 = dx2 + (in_sil ? dys2 : dyf2);
+                                take = (nd2 < od2);
+                            }
+                        }
+                        if (take) {
+                            rtag[idx] = static_cast<std::uint8_t>((prev_t & 0xC0u) | kcode | (in_sil ? 0x20u : 0u));
+                        }
+                    }
+                }
+            }
+        };
 
 #if defined(_OPENMP) && !defined(__CUDACC__)
         #pragma omp parallel
@@ -1600,6 +1694,15 @@ private:
         {
             // 1A. Parallel incremental G-buffer update across ~2-4% dirty rects (U_geom, R_N, dilate1(R_N)).
             if (!full_refresh) {
+                if (ring_active) {
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                    #pragma omp single nowait
+#endif
+                    {
+                        // Overlap ring_tag_ clear+stamp with Pass 1A Loop 1 (100% memory-disjoint).
+                        stamp_moving_ring_tags();
+                    }
+                }
                 std::int64_t l_dmatch[32]{}, l_dmismatch[32]{};
                 std::int64_t l_dp_ball = 0, l_dc_ball = 0;
                 std::int64_t l_dp_bad = 0, l_dc_bad = 0;
@@ -1788,6 +1891,9 @@ private:
                         }
                         fast_reproj_mask = same_n;
                     }
+                    // Overlap moving-ball prev_hist_ snapshot with Pass 1A dilation loop
+                    // (100% memory-disjoint from grad_z_/flags_), eliminating a standalone #pragma omp single barrier.
+                    if (ring_active) snap_moving_ring_hist();
                 }
                 const AtrousGeom* const geoms_cur = geom_.data();
 #if defined(_OPENMP) && !defined(__CUDACC__)
@@ -1835,6 +1941,14 @@ private:
             //     No longer reads linear_rgb or writes irrad_ (demodulation is fused directly into Pass 2!).
             const bool do_full = full_refresh || inc_fallback;
             if (do_full) {
+                if (ring_active && full_refresh) {
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                    #pragma omp single nowait
+#endif
+                    {
+                        stamp_moving_ring_tags();
+                    }
+                }
                 std::uint32_t l_has_ref = 0u;
                 std::int64_t l_total[32]{}, l_match[32]{};
                 std::int64_t l_ball_px = 0, l_bad_px = 0;
@@ -2107,115 +2221,6 @@ private:
             //    temporal reprojection + moment accumulation (zero irrad_ DRAM round-trip, in-place prev_hist_!).
             //    Cross-row neighbor reads use read-only in_flags_ (Pass-1 bits 0x01/0x02/0x20/0x40), while
             //    owning row y exclusively mutates flags_[row_off + x] (strictly race-free standard C++17).
-            if (ring_active) {
-#if defined(_OPENMP) && !defined(__CUDACC__)
-                #pragma omp single
-#endif
-                {
-                    if (in_place_hist) {
-                        for (int k = 0; k < n_mrings; ++k) {
-                            const BallStampRect& prc = mrings[k].prev_rc;
-                            if (prc.x0 > prc.x1 || prc.y0 > prc.y1) continue;
-                            const size_t span_bytes = static_cast<size_t>(prc.x1 - prc.x0 + 1) * sizeof(HistoryPixel);
-                            for (int ry = prc.y0; ry <= prc.y1; ++ry) {
-                                const size_t ro = static_cast<size_t>(ry) * w + prc.x0;
-                                std::memcpy(next_hist_.data() + ro, prev_hist_.data() + ro, span_bytes);
-                            }
-                        }
-                    }
-                    for (int r = 0; r < prev_ring_rect_count_; ++r) {
-                        const BallStampRect& rc = prev_ring_rects_[r];
-                        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
-                        const size_t span = static_cast<size_t>(rc.x1 - rc.x0 + 1);
-                        for (int ry = rc.y0; ry <= rc.y1; ++ry) {
-                            std::memset(ring_tag_.data() + static_cast<size_t>(ry) * w + rc.x0, 0, span);
-                            row_ring_x0_[static_cast<size_t>(ry)] = w;
-                            row_ring_x1_[static_cast<size_t>(ry)] = -1;
-                        }
-                    }
-                    prev_ring_rect_count_ = 0;
-                    std::uint8_t* const rtag = ring_tag_.data();
-                    int* const rx0_arr = row_ring_x0_.data();
-                    int* const rx1_arr = row_ring_x1_.data();
-                    auto record_ring_rect = [&](const BallStampRect& rc) {
-                        if (rc.x0 > rc.x1 || rc.y0 > rc.y1) return;
-                        if (prev_ring_rect_count_ < 32) prev_ring_rects_[prev_ring_rect_count_++] = rc;
-                        for (int ry = rc.y0; ry <= rc.y1; ++ry) {
-                            if (rc.x0 < rx0_arr[ry]) rx0_arr[ry] = rc.x0;
-                            if (rc.x1 > rx1_arr[ry]) rx1_arr[ry] = rc.x1;
-                        }
-                    };
-                    for (int k = 0; k < n_mrings; ++k) {
-                        const MovingRingDesc& mr = mrings[k];
-                        const BallStampRect& prc = mr.prev_rc;
-                        if (prc.x0 > prc.x1 || prc.y0 > prc.y1) continue;
-                        record_ring_rect(prc);
-                        const float ro2 = mr.r_out * mr.r_out;
-                        const float rs2 = mr.r_sil * mr.r_sil;
-                        for (int ry = prc.y0; ry <= prc.y1; ++ry) {
-                            const float dys = (float(ry) + 0.5f) - mr.pcy_scr;
-                            const float dyf = (float(ry) + 0.5f) - mr.pcy_felt;
-                            const float dys2 = dys * dys;
-                            const float dyf2 = dyf * dyf;
-                            if (dys2 > rs2 && dyf2 > ro2) continue;
-                            const size_t ro = static_cast<size_t>(ry) * w;
-                            for (int rx = prc.x0; rx <= prc.x1; ++rx) {
-                                const float dx_p = (float(rx) + 0.5f) - mr.pcx;
-                                const float dx2 = dx_p * dx_p;
-                                if (dx2 + dys2 <= rs2) {
-                                    rtag[ro + static_cast<size_t>(rx)] |= 0xC0u;
-                                } else if (dx2 + dyf2 <= ro2) {
-                                    rtag[ro + static_cast<size_t>(rx)] |= 0x80u;
-                                }
-                            }
-                        }
-                    }
-                    for (int k = 0; k < n_mrings; ++k) {
-                        const MovingRingDesc& mr = mrings[k];
-                        const BallStampRect& crc = mr.cur_rc;
-                        if (crc.x0 > crc.x1 || crc.y0 > crc.y1) continue;
-                        record_ring_rect(crc);
-                        const float ro2 = mr.r_out * mr.r_out;
-                        const float rs2 = mr.r_sil * mr.r_sil;
-                        const std::uint8_t kcode = static_cast<std::uint8_t>(k + 1);
-                        for (int ry = crc.y0; ry <= crc.y1; ++ry) {
-                            const float dys = (float(ry) + 0.5f) - mr.cy_scr;
-                            const float dyf = (float(ry) + 0.5f) - mr.cy_felt;
-                            const float dys2 = dys * dys;
-                            const float dyf2 = dyf * dyf;
-                            if (dys2 > rs2 && dyf2 > ro2) continue;
-                            const size_t ro = static_cast<size_t>(ry) * w;
-                            for (int rx = crc.x0; rx <= crc.x1; ++rx) {
-                                const float dx_c = (float(rx) + 0.5f) - mr.cx;
-                                const float dx2 = dx_c * dx_c;
-                                const bool in_sil = (dx2 + dys2 <= rs2);
-                                const bool in_out = in_sil || (dx2 + dyf2 <= ro2);
-                                if (!in_out) continue;
-                                const size_t idx = ro + static_cast<size_t>(rx);
-                                const std::uint8_t prev_t = rtag[idx];
-                                const std::uint8_t prev_k = static_cast<std::uint8_t>(prev_t & 0x1Fu);
-                                bool take = (prev_k == 0u);
-                                if (!take) {
-                                    const bool prev_sil = ((prev_t & 0x20u) != 0u);
-                                    if (in_sil && !prev_sil) {
-                                        take = true;
-                                    } else if (in_sil == prev_sil) {
-                                        const MovingRingDesc& omr = mrings[prev_k - 1u];
-                                        const float odx = (float(rx) + 0.5f) - omr.cx;
-                                        const float ody = (float(ry) + 0.5f) - (in_sil ? omr.cy_scr : omr.cy_felt);
-                                        const float od2 = odx * odx + ody * ody;
-                                        const float nd2 = dx2 + (in_sil ? dys2 : dyf2);
-                                        take = (nd2 < od2);
-                                    }
-                                }
-                                if (take) {
-                                    rtag[idx] = static_cast<std::uint8_t>((prev_t & 0xC0u) | kcode | (in_sil ? 0x20u : 0u));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             const AtrousGeom* const geoms_all = geom_.data();
             auto is_direct_px = [&](size_t idx, std::int16_t m) -> bool {
                 if (!direct_rgb || m < 0 || m >= 31) return false;
@@ -2694,8 +2699,10 @@ private:
                                         ? vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(or4, 0.2126f), og4, 0.7152f), ob4, 0.0722f)
                                         : vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(og4, 0.7152f), or4, 0.2126f), ob4, 0.0722f);
                                     float32x4_t ovar = vmaxnmq_f32(zero_v, vfmsq_f32(om2, om1, om1));
-                                    const float32x4_t vscale = vminnmq_f32(
-                                        one_v, vmaxnmq_f32(vdupq_n_f32(s_var_floor), vdivq_f32(one_v, vmaxnmq_f32(one_v, new_len))));
+                                    const float32x4_t vscale =
+                                        (vminvq_u32(vcgeq_f32(vmulq_n_f32(new_len, s_var_floor), vdupq_n_f32(1.0001f))) != 0u)
+                                            ? vdupq_n_f32(std::min(1.f, s_var_floor))
+                                            : vminnmq_f32(one_v, vmaxnmq_f32(vdupq_n_f32(s_var_floor), vdivq_f32(one_v, vmaxnmq_f32(one_v, new_len))));
                                     ovar = vmulq_f32(ovar, vscale);
                                     if (direct_rgb) {
                                         const bool pa_dm = (mid < 31) && (((direct_mid_mask >> mid) & 1u) != 0u) &&
@@ -2829,6 +2836,19 @@ private:
                                                 std::memcpy(flags_.data() + i, &f4, sizeof(f4));
                                             }
                                         }
+                                    }
+                                    if (write_l2_flags) {
+                                        std::uint32_t l2_f4 = (adaptive_levels <= 0) ? (f4 & ~0x10101010u) : f4;
+                                        if (mid < 32 && ring_active && x + 3 >= rx0 && x <= rx1) {
+                                            std::uint32_t rt4;
+                                            std::memcpy(&rt4, ring_tag_.data() + i, sizeof(rt4));
+                                            if ((rt4 & 0x1F1F1F1Fu) != 0u) {
+                                                for (int k = 0; k < 4; ++k) {
+                                                    if (((rt4 >> (k * 8)) & 0x1Fu) != 0u) l2_f4 |= (0x10u << (k * 8));
+                                                }
+                                            }
+                                        }
+                                        std::memcpy(l2_flgs_all + i, &l2_f4, sizeof(l2_f4));
                                     }
                                     const uint32x4_t sh_m = vcltq_f32(new_len, vdupq_n_f32(4.f));
                                     if (vmaxvq_u32(sh_m) != 0u) {
@@ -3051,6 +3071,10 @@ private:
                                                     std::memcpy(flags_.data() + i, &f4, sizeof(f4));
                                                 }
                                             }
+                                        }
+                                        if (write_l2_flags) {
+                                            const std::uint32_t l2_f4 = f4 | 0x10101010u;
+                                            std::memcpy(l2_flgs_all + i, &l2_f4, sizeof(l2_f4));
                                         }
                                         const uint32x4_t sh_m = vcltq_f32(new_len, vdupq_n_f32(4.f));
                                         if (vmaxvq_u32(sh_m) != 0u) {
@@ -3713,6 +3737,20 @@ private:
                             flags_[i] = static_cast<std::uint8_t>((flags_[i] & ~0x90u) | af);
                         }
                     }
+                    if (write_l2_flags) {
+                        std::uint8_t l2f = flags_[i];
+                        if (mid >= 0 && mid < 32 && !is_glass) {
+                            if (static_safe[i] == 0u ||
+                                (ring_active && x >= rx0 && x <= rx1 && (ring_tag_[i] & 0x1Fu) != 0u)) {
+                                l2f |= 0x10u;
+                            } else if (adaptive_levels <= 0) {
+                                l2f &= static_cast<std::uint8_t>(~0x10u);
+                            }
+                        } else if (adaptive_levels <= 0) {
+                            l2f &= static_cast<std::uint8_t>(~0x10u);
+                        }
+                        l2_flgs_all[i] = l2f;
+                    }
                 }
                 row_p3_min_[static_cast<size_t>(y)] = p3_min;
                 row_p3_max_[static_cast<size_t>(y)] = p3_max;
@@ -3749,166 +3787,201 @@ private:
             #pragma omp barrier
 #endif
 
-            // 2B. Wake/uncover 5-tap cross-bilateral filter on fresh DirectHist (len <= 1.5, sig = 0.08 linear luma).
-            if (use_wake_dir_bilat && dir_wake_cnt > 0) {
-                DirectHist* const tdhist = tmp_direct_hist_.data();
-#if defined(_OPENMP) && !defined(__CUDACC__)
-                #pragma omp for schedule(dynamic, 4)
-#endif
-                for (int y = 0; y < h; ++y) {
-                    const int x_start = row_dw_min_[static_cast<size_t>(y)];
-                    const int x_end = row_dw_max_[static_cast<size_t>(y)];
-                    if (x_start > x_end) continue;
-                    const size_t row_off = static_cast<size_t>(y) * w;
-                    for (int x = x_start; x <= x_end; ++x) {
-                        const size_t i = row_off + static_cast<size_t>(x);
-                        const DirectHist c = dhist_all[i];
-                        if (mids_all[i] != 0 || (flgs_r[i] & 2u) ||
-                            ((disocclude[i] & dw_mask) == 0u) || !(c.len > 0.f && c.len <= 1.5f) ||
-                            !std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) {
-                            tdhist[i] = c;
-                            continue;
-                        }
-                        const float cl = luma(c.r, c.g, c.b);
-                        if (!std::isfinite(cl)) {
-                            tdhist[i] = c;
-                            continue;
-                        }
-                        constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
-                        float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, sw = 0.5f;
-                        auto tap_dw = [&](int nx, int ny) {
-                            if (nx < 0 || nx >= w || ny < 0 || ny >= h) return;
-                            const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
-                            if (mids_all[ni] != 0 || (flgs_r[ni] & 2u)) return;
-                            const DirectHist& nb = dhist_all[ni];
-                            if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) return;
-                            const float nl = luma(nb.r, nb.g, nb.b);
-                            if (!std::isfinite(nl)) return;
-                            const float dl = nl - cl;
-                            const float expo = dl * dl * inv_2sig2;
-                            if (expo >= 16.f) return;
-                            const float wt = 0.25f * fast_exp_neg(expo);
-                            sr += wt * nb.r;
-                            sg += wt * nb.g;
-                            sb += wt * nb.b;
-                            sw += wt;
-                        };
-                        tap_dw(x - 1, y);
-                        tap_dw(x + 1, y);
-                        tap_dw(x, y - 1);
-                        tap_dw(x, y + 1);
-                        const float inv_w = 1.f / sw;
-                        tdhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
-                    }
-                }
-#if defined(_OPENMP) && !defined(__CUDACC__)
-                #pragma omp for schedule(dynamic, 4)
-#endif
-                for (int y = 0; y < h; ++y) {
-                    const int x_start = row_dw_min_[static_cast<size_t>(y)];
-                    const int x_end = row_dw_max_[static_cast<size_t>(y)];
-                    if (x_start > x_end) continue;
-                    const size_t row_off = static_cast<size_t>(y) * w;
-                    for (int x = x_start; x <= x_end; ++x) {
-                        const size_t i = row_off + static_cast<size_t>(x);
-                        if (mids_all[i] == 0 && !(flgs_r[i] & 2u) &&
-                            ((disocclude[i] & dw_mask) != 0u) &&
-                            dhist_all[i].len > 0.f && dhist_all[i].len <= 1.5f) {
-                            dhist_all[i] = tdhist[i];
-                        }
-                    }
-                }
-            }
-
-            // 3. Spatial 3x3 moment estimation for short history (history_len < 4, Schied 2017 Sec. 4.2).
-            if (short_hist > 0) {
+            // 2B + 3. Fused single-loop Pass 2B (5-tap cross-bilateral on fresh wake DirectHist, len<=1.5)
+            //         and Pass 3 (3x3 spatial moment estimation for short history_len<4).
+            //         Pass 2B reads immutable in_flgs_r (bit 1 = is_glass) & dhist_all and writes tmp_direct_hist_,
+            //         while Pass 3 reads immutable hist_out_all and mutates flags_/ping_col_/ping_var_ — 100%
+            //         memory-disjoint, sharing ONE dynamic loop and ONE barrier instead of three.
+            //         Pass 2B Loop 2 (copyback tdhist -> dhist_all) runs `nowait` before L0 when levels >= 2
+            //         (L0 has FuseRemod==false so it never reads dhist_all, synchronizing at L0's end barrier).
+            const bool do_p2b = (use_wake_dir_bilat && dir_wake_cnt > 0);
+            const bool do_p3 = (short_hist > 0);
+            if (do_p2b || do_p3) {
+                DirectHist* const tdhist = do_p2b ? tmp_direct_hist_.data() : nullptr;
                 const HistoryPixel* const acc_all = hist_out_all;
 #if defined(_OPENMP) && !defined(__CUDACC__)
                 #pragma omp for schedule(dynamic, 4)
 #endif
                 for (int y = 0; y < h; ++y) {
-                    const int x_start = row_p3_min_[static_cast<size_t>(y)];
-                    const int x_end = row_p3_max_[static_cast<size_t>(y)];
+                    const size_t row_off = static_cast<size_t>(y) * w;
+                    if (do_p2b) {
+                        const int x_start = row_dw_min_[static_cast<size_t>(y)];
+                        const int x_end = row_dw_max_[static_cast<size_t>(y)];
+                        if (x_start <= x_end) {
+                            for (int x = x_start; x <= x_end; ++x) {
+                                const size_t i = row_off + static_cast<size_t>(x);
+                                if ((disocclude[i] & dw_mask) == 0u) {
+#ifdef ACG_SVGF_NEON
+                                    if (x + 15 <= x_end) {
+                                        const uint8x16_t d16 = vld1q_u8(disocclude + i);
+                                        if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_mask))) == 0u) {
+                                            x += 15;
+                                            continue;
+                                        }
+                                    }
+#endif
+                                    continue;
+                                }
+                                if (mids_all[i] != 0 || (in_flgs_r[i] & 2u)) continue;
+                                const DirectHist c = dhist_all[i];
+                                if (!(c.len > 0.f && c.len <= 1.5f)) continue;
+                                if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) {
+                                    tdhist[i] = c;
+                                    continue;
+                                }
+                                const float cl = luma(c.r, c.g, c.b);
+                                if (!std::isfinite(cl)) {
+                                    tdhist[i] = c;
+                                    continue;
+                                }
+                                constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
+                                float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, sw = 0.5f;
+                                auto tap_dw = [&](int nx, int ny) {
+                                    if (nx < 0 || nx >= w || ny < 0 || ny >= h) return;
+                                    const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
+                                    if (mids_all[ni] != 0 || (in_flgs_r[ni] & 2u)) return;
+                                    const DirectHist& nb = dhist_all[ni];
+                                    if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) return;
+                                    const float nl = luma(nb.r, nb.g, nb.b);
+                                    if (!std::isfinite(nl)) return;
+                                    const float dl = nl - cl;
+                                    const float expo = dl * dl * inv_2sig2;
+                                    if (expo >= 16.f) return;
+                                    const float wt = 0.25f * fast_exp_neg(expo);
+                                    sr += wt * nb.r;
+                                    sg += wt * nb.g;
+                                    sb += wt * nb.b;
+                                    sw += wt;
+                                };
+                                tap_dw(x - 1, y);
+                                tap_dw(x + 1, y);
+                                tap_dw(x, y - 1);
+                                tap_dw(x, y + 1);
+                                const float inv_w = 1.f / sw;
+                                tdhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
+                            }
+                        }
+                    }
+                    if (do_p3) {
+                        const int x_start = row_p3_min_[static_cast<size_t>(y)];
+                        const int x_end = row_p3_max_[static_cast<size_t>(y)];
+                        if (x_start <= x_end) {
+                            for (int x = x_start; x <= x_end; ++x) {
+                                const size_t i = row_off + x;
+                                const std::uint8_t flg = flags_[i];
+                                if (!(flg & 4u)) continue;
+                                flags_[i] = static_cast<std::uint8_t>(flg & ~4u);
+                                const HistoryPixel& cur = acc_all[i];
+                                const std::int16_t mid = mids_all[i];
+                                const bool is_flat = (mid >= 0 && mid < 32 && (((flat_mask >> mid) & 1u) != 0u));
+                                if (is_flat && (flg & 8u)) {
+                                    // Uniform 3x3 on certified flat plane: all 9 weights == 1.0f.
+#ifdef ACG_SVGF_NEON
+                                    const HistoryPixel* const r0 = acc_all + i - w;
+                                    const HistoryPixel* const r1 = acc_all + i;
+                                    const HistoryPixel* const r2 = acc_all + i + w;
+                                    const float32x4_t v0 = vld1q_f32(&r0[-1].r), v1 = vld1q_f32(&r0[0].r), v2 = vld1q_f32(&r0[1].r);
+                                    const float32x4_t v3 = vld1q_f32(&r1[-1].r), v4 = vld1q_f32(&r1[0].r), v5 = vld1q_f32(&r1[1].r);
+                                    const float32x4_t v6 = vld1q_f32(&r2[-1].r), v7 = vld1q_f32(&r2[0].r), v8 = vld1q_f32(&r2[1].r);
+                                    const float32x4_t rgb_sum = vaddq_f32(vaddq_f32(vaddq_f32(v0, v1), vaddq_f32(v2, v3)),
+                                                                          vaddq_f32(vaddq_f32(v4, v5), vaddq_f32(vaddq_f32(v6, v7), v8)));
+                                    constexpr float inv9 = 1.f / 9.f;
+                                    const float rr = vgetq_lane_f32(rgb_sum, 0) * inv9;
+                                    const float rg = vgetq_lane_f32(rgb_sum, 1) * inv9;
+                                    const float rb = vgetq_lane_f32(rgb_sum, 2) * inv9;
+                                    const float l0 = luma(r0[-1].r, r0[-1].g, r0[-1].b);
+                                    const float l1 = luma(r0[0].r, r0[0].g, r0[0].b);
+                                    const float l2 = luma(r0[1].r, r0[1].g, r0[1].b);
+                                    const float l3 = luma(r1[-1].r, r1[-1].g, r1[-1].b);
+                                    const float l4 = luma(r1[0].r, r1[0].g, r1[0].b);
+                                    const float l5 = luma(r1[1].r, r1[1].g, r1[1].b);
+                                    const float l6 = luma(r2[-1].r, r2[-1].g, r2[-1].b);
+                                    const float l7 = luma(r2[0].r, r2[0].g, r2[0].b);
+                                    const float l8 = luma(r2[1].r, r2[1].g, r2[1].b);
+                                    const float32x4_t la = {l0, l1, l2, l3}, lb = {l4, l5, l6, l7};
+                                    const float m1 = vaddvq_f32(vaddq_f32(la, lb)) + l8;
+                                    const float m2 = vaddvq_f32(vfmaq_f32(vmulq_f32(la, la), lb, lb)) + l8 * l8;
+                                    const float mean1 = m1 * inv9;
+                                    const float var = std::max(0.f, m2 * inv9 - mean1 * mean1);
+                                    ping_var_[i] = var * (4.f / std::max(1.f, cur.history_len));
+                                    pack_col_scalar(&ping_col_base[i], rr, rg, rb, luma(rr, rg, rb));
+                                    continue;
+#endif
+                                }
+                                const AtrousGeom& g = geom_[i];
+                                float wsum = 0.f, m1 = 0.f, m2 = 0.f;
+                                float sr = 0.f, sg = 0.f, sb = 0.f;
+                                const float inv_z_tol = 1.f / std::max(0.02f, 3.0f * grad_z_[i]);
+                                const int y0 = y > 0 ? y - 1 : 0;
+                                const int y1 = y + 1 < h ? y + 1 : h - 1;
+                                const int x0 = x > 0 ? x - 1 : 0;
+                                const int x1 = x + 1 < w ? x + 1 : w - 1;
+                                for (int ny = y0; ny <= y1; ++ny) {
+                                    const size_t n_row = static_cast<size_t>(ny) * w;
+                                    for (int nx = x0; nx <= x1; ++nx) {
+                                        const size_t ni = n_row + nx;
+                                        if (mids_all[ni] != mid) continue;
+                                        float w_ij = 1.f;
+                                        if (!is_flat) {
+                                            const AtrousGeom& ng = geom_[ni];
+                                            const float wz = fast_exp_neg(std::fabs(g.depth - ng.depth) * inv_z_tol);
+                                            const float wn = pow128(std::max(0.f, g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz));
+                                            w_ij = wz * wn;
+                                        }
+                                        const HistoryPixel& nh = acc_all[ni];
+                                        const float nl = luma(nh.r, nh.g, nh.b);
+                                        sr += w_ij * nh.r; sg += w_ij * nh.g; sb += w_ij * nh.b;
+                                        m1 += w_ij * nl; m2 += w_ij * nl * nl;
+                                        wsum += w_ij;
+                                    }
+                                }
+                                if (wsum > 1.e-5f) {
+                                    const float inv = 1.f / wsum;
+                                    const float mean1 = m1 * inv;
+                                    const float var = std::max(0.f, m2 * inv - mean1 * mean1);
+                                    ping_var_[i] = var * (4.f / std::max(1.f, cur.history_len));
+                                    const float rr = sr * inv, rg = sg * inv, rb = sb * inv;
+                                    pack_col_scalar(&ping_col_base[i], rr, rg, rb, luma(rr, rg, rb));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (do_p2b) {
+                const DirectHist* const tdhist = tmp_direct_hist_.data();
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                #pragma omp for schedule(dynamic, 4) nowait
+#endif
+                for (int y = 0; y < h; ++y) {
+                    const int x_start = row_dw_min_[static_cast<size_t>(y)];
+                    const int x_end = row_dw_max_[static_cast<size_t>(y)];
                     if (x_start > x_end) continue;
                     const size_t row_off = static_cast<size_t>(y) * w;
                     for (int x = x_start; x <= x_end; ++x) {
-                        const size_t i = row_off + x;
-                        const std::uint8_t flg = flags_[i];
-                        if (!(flg & 4u)) continue;
-                        flags_[i] = static_cast<std::uint8_t>(flg & ~4u);
-                        const HistoryPixel& cur = acc_all[i];
-                        const std::int16_t mid = mids_all[i];
-                        const bool is_flat = (mid >= 0 && mid < 32 && (((flat_mask >> mid) & 1u) != 0u));
-                        if (is_flat && (flg & 8u)) {
-                            // Uniform 3x3 on certified flat plane: all 9 weights == 1.0f.
+                        const size_t i = row_off + static_cast<size_t>(x);
+                        if ((disocclude[i] & dw_mask) == 0u) {
 #ifdef ACG_SVGF_NEON
-                            const HistoryPixel* const r0 = acc_all + i - w;
-                            const HistoryPixel* const r1 = acc_all + i;
-                            const HistoryPixel* const r2 = acc_all + i + w;
-                            const float32x4_t v0 = vld1q_f32(&r0[-1].r), v1 = vld1q_f32(&r0[0].r), v2 = vld1q_f32(&r0[1].r);
-                            const float32x4_t v3 = vld1q_f32(&r1[-1].r), v4 = vld1q_f32(&r1[0].r), v5 = vld1q_f32(&r1[1].r);
-                            const float32x4_t v6 = vld1q_f32(&r2[-1].r), v7 = vld1q_f32(&r2[0].r), v8 = vld1q_f32(&r2[1].r);
-                            const float32x4_t rgb_sum = vaddq_f32(vaddq_f32(vaddq_f32(v0, v1), vaddq_f32(v2, v3)),
-                                                                  vaddq_f32(vaddq_f32(v4, v5), vaddq_f32(vaddq_f32(v6, v7), v8)));
-                            constexpr float inv9 = 1.f / 9.f;
-                            const float rr = vgetq_lane_f32(rgb_sum, 0) * inv9;
-                            const float rg = vgetq_lane_f32(rgb_sum, 1) * inv9;
-                            const float rb = vgetq_lane_f32(rgb_sum, 2) * inv9;
-                            const float l0 = luma(r0[-1].r, r0[-1].g, r0[-1].b);
-                            const float l1 = luma(r0[0].r, r0[0].g, r0[0].b);
-                            const float l2 = luma(r0[1].r, r0[1].g, r0[1].b);
-                            const float l3 = luma(r1[-1].r, r1[-1].g, r1[-1].b);
-                            const float l4 = luma(r1[0].r, r1[0].g, r1[0].b);
-                            const float l5 = luma(r1[1].r, r1[1].g, r1[1].b);
-                            const float l6 = luma(r2[-1].r, r2[-1].g, r2[-1].b);
-                            const float l7 = luma(r2[0].r, r2[0].g, r2[0].b);
-                            const float l8 = luma(r2[1].r, r2[1].g, r2[1].b);
-                            const float32x4_t la = {l0, l1, l2, l3}, lb = {l4, l5, l6, l7};
-                            const float m1 = vaddvq_f32(vaddq_f32(la, lb)) + l8;
-                            const float m2 = vaddvq_f32(vfmaq_f32(vmulq_f32(la, la), lb, lb)) + l8 * l8;
-                            const float mean1 = m1 * inv9;
-                            const float var = std::max(0.f, m2 * inv9 - mean1 * mean1);
-                            ping_var_[i] = var * (4.f / std::max(1.f, cur.history_len));
-                            pack_col_scalar(&ping_col_base[i], rr, rg, rb, luma(rr, rg, rb));
-                            continue;
-#endif
-                        }
-                        const AtrousGeom& g = geom_[i];
-                        float wsum = 0.f, m1 = 0.f, m2 = 0.f;
-                        float sr = 0.f, sg = 0.f, sb = 0.f;
-                        const float inv_z_tol = 1.f / std::max(0.02f, 3.0f * grad_z_[i]);
-                        const int y0 = y > 0 ? y - 1 : 0;
-                        const int y1 = y + 1 < h ? y + 1 : h - 1;
-                        const int x0 = x > 0 ? x - 1 : 0;
-                        const int x1 = x + 1 < w ? x + 1 : w - 1;
-                        for (int ny = y0; ny <= y1; ++ny) {
-                            const size_t n_row = static_cast<size_t>(ny) * w;
-                            for (int nx = x0; nx <= x1; ++nx) {
-                                const size_t ni = n_row + nx;
-                                if (mids_all[ni] != mid) continue;
-                                float w_ij = 1.f;
-                                if (!is_flat) {
-                                    const AtrousGeom& ng = geom_[ni];
-                                    const float wz = fast_exp_neg(std::fabs(g.depth - ng.depth) * inv_z_tol);
-                                    const float wn = pow128(std::max(0.f, g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz));
-                                    w_ij = wz * wn;
+                            if (x + 15 <= x_end) {
+                                const uint8x16_t d16 = vld1q_u8(disocclude + i);
+                                if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_mask))) == 0u) {
+                                    x += 15;
+                                    continue;
                                 }
-                                const HistoryPixel& nh = acc_all[ni];
-                                const float nl = luma(nh.r, nh.g, nh.b);
-                                sr += w_ij * nh.r; sg += w_ij * nh.g; sb += w_ij * nh.b;
-                                m1 += w_ij * nl; m2 += w_ij * nl * nl;
-                                wsum += w_ij;
                             }
+#endif
+                            continue;
                         }
-                        if (wsum > 1.e-5f) {
-                            const float inv = 1.f / wsum;
-                            const float mean1 = m1 * inv;
-                            const float var = std::max(0.f, m2 * inv - mean1 * mean1);
-                            ping_var_[i] = var * (4.f / std::max(1.f, cur.history_len));
-                            const float rr = sr * inv, rg = sg * inv, rb = sb * inv;
-                            pack_col_scalar(&ping_col_base[i], rr, rg, rb, luma(rr, rg, rb));
+                        if (mids_all[i] == 0 && !(in_flgs_r[i] & 2u) &&
+                            dhist_all[i].len > 0.f && dhist_all[i].len <= 1.5f) {
+                            dhist_all[i] = tdhist[i];
                         }
                     }
+                }
+                if (levels <= 1) {
+#if defined(_OPENMP) && !defined(__CUDACC__)
+                    #pragma omp barrier
+#endif
                 }
             }
 
@@ -3918,37 +3991,16 @@ private:
             ColT* dst_col = pong_col_base;
             float* src_var = ping_var_.data();
             float* dst_var = pong_var_.data();
-#if defined(_OPENMP) && !defined(__CUDACC__)
-            const int cur_nthreads = omp_get_num_threads();
-#else
-            const int cur_nthreads = 1;
-#endif
 
             int step = 1;
             for (int lvl = 0; lvl < levels; ++lvl) {
-                if (lvl == 2 && direct_split_mode >= 4 && static_safe) {
-                    const bool clear_other = (adaptive_levels <= 0);
-#if defined(_OPENMP) && !defined(__CUDACC__)
-                    #pragma omp for schedule(static)
-#endif
-                    for (int y = 0; y < h; ++y) {
-                        const size_t ro = static_cast<size_t>(y) * w;
-                        for (int x = 0; x < w; ++x) {
-                            const size_t idx = ro + static_cast<size_t>(x);
-                            const std::int16_t m = mids_all[idx];
-                            if (m >= 0 && m < 32 && !(flags_[idx] & 2u)) {
-                                if (static_safe[idx] == 0u || (ring_active && (ring_tag_[idx] & 0x1Fu) != 0u)) flags_[idx] |= 0x10u;
-                                else if (clear_other) flags_[idx] &= static_cast<std::uint8_t>(~0x10u);
-                            } else if (clear_other) {
-                                flags_[idx] &= static_cast<std::uint8_t>(~0x10u);
-                            }
-                        }
-                    }
-                }
                 // Single-bit skip_mask (0x80u implies 0x10u in Pass 2) so 4-wide (f4 & skip_mask4) == skip_mask4 is exact,
                 // and bits 0x10u/0x80u never collide with W3-A's 0x20u (sok) or 0x40u (dirty_hist_snap).
+                // For ds=4 lvl>=2, l2_flags_ was populated inline in Pass 2 (eliminating the 921K rewrite pass + barrier
+                // and preserving flags_ unmodified across frames).
+                const std::uint8_t* const lvl_flgs = (lvl >= 2 && write_l2_flags) ? l2_flgs_all : flags_.data();
                 const std::uint8_t skip_mask =
-                    (lvl >= 2 && direct_split_mode >= 4 && static_safe != nullptr) ? static_cast<std::uint8_t>(0x10u)
+                    (lvl >= 2 && write_l2_flags) ? static_cast<std::uint8_t>(0x10u)
                     : (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
                     : (lvl == 0) ? ((adaptive_levels >= 2) ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u))
                                  : static_cast<std::uint8_t>(0x10u);
@@ -3957,12 +4009,10 @@ private:
                         ? ((((direct_mid_mask & (1u << 2)) == 0u) && adaptive_levels >= 4) ? 1 : 0)
                         : ((adaptive_levels >= 5 && !direct_rgb) ? 2 : ((adaptive_levels >= 4) ? 1 : 0)))
                     : 0;
-                const int lvl_radius = compact_3x3 ? 1 : 2;
-                const int lvl_ring_rows = 2 * lvl_radius * step + 1;
-                // When separable uses the per-thread L1D/L2 ring buffer, smooth_var is fused per-row
-                // into sep_ring_svar_ (eliminating the full-frame 3.7 MB smooth_var_ roundtrip + OMP barrier).
-                const bool lvl_fused_svar = separable && (lvl_ring_rows <= kMaxSepRingRows) &&
-                                            (cur_nthreads <= sep_ring_threads_) && (w > 0 && h > 0);
+                // All separable levels fuse smooth_var computation directly into the H pass
+                // (ring buffer for rad_step <= kMaxSepRingRadStep, or H pass of 2-pass global H->V otherwise),
+                // eliminating the separate full-frame smooth_var OMP pass & barrier.
+                const bool lvl_fused_svar = separable && (w > 0 && h > 0);
                 if (!lvl_fused_svar) {
                     auto run_smooth_var_loop = [&](auto sep_tag, auto has_skip_tag) {
                         constexpr bool kSep = decltype(sep_tag)::value;
@@ -3973,7 +4023,7 @@ private:
                         for (int y = 0; y < h; ++y) {
                             compute_smooth_var_row<kSep, kHasSkip>(
                                 y, src_var, smooth_var_.data() + static_cast<size_t>(y) * w,
-                                ball_temporal, skip_mask, tighten_timber_l0);
+                                ball_temporal, skip_mask, tighten_timber_l0, lvl_flgs);
                         }
                     };
                     if (separable) {
@@ -3994,36 +4044,36 @@ private:
                         if (compact_3x3) {
                             if (write_var) {
                                 swapped_to_dst = run_atrous_separable_omp<1, true, false, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0, lvl_flgs);
                             } else {
                                 swapped_to_dst = run_atrous_separable_omp<1, false, true, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0, lvl_flgs);
                             }
                         } else {
                             if (write_var) {
                                 swapped_to_dst = run_atrous_separable_omp<2, true, false, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0, lvl_flgs);
                             } else {
                                 swapped_to_dst = run_atrous_separable_omp<2, false, true, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, tighten_timber_l0, lvl_flgs);
                             }
                         }
                     } else {
                         if (compact_3x3) {
                             if (write_var) {
                                 run_atrous_level_omp<1, true, false, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, lvl_flgs);
                             } else {
                                 run_atrous_level_omp<1, false, true, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, lvl_flgs);
                             }
                         } else {
                             if (write_var) {
                                 run_atrous_level_omp<2, true, false, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, lvl_flgs);
                             } else {
                                 run_atrous_level_omp<2, false, true, UseFp16, kHasSkip>(
-                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask);
+                                    src_col, dst_col, src_var, dst_var, step, write_hist, flat_mask, sink, gbuf, static_safe, hist_out_all, glass_temporal, ball_temporal, skip_mask, lvl_flgs);
                             }
                         }
                     }
@@ -4289,13 +4339,14 @@ private:
     template<bool Separable, bool HasSkip>
     void compute_smooth_var_row(int y, const float* src_var, float* out_svar,
                                 bool ball_temporal, std::uint8_t skip_mask,
-                                int tighten_timber_l0 = 0) const {
+                                int tighten_timber_l0 = 0,
+                                const std::uint8_t* flgs_override = nullptr) const {
         static constexpr float g_var[3] = {1.f / 4.f, 1.f / 8.f, 1.f / 16.f};
         const int w = w_, h = h_;
         const int y0 = y > 0 ? y - 1 : 0;
         const int y1 = y + 1 < h ? y + 1 : h - 1;
         const size_t row_off = static_cast<size_t>(y) * w;
-        const std::uint8_t* const flgs_all = flags_.data();
+        const std::uint8_t* const flgs_all = flgs_override ? flgs_override : flags_.data();
         const std::int16_t* const mids_all = mesh_id_.data();
         const std::uint8_t sv_skip_mask = static_cast<std::uint8_t>(skip_mask | 2u);
         const std::uint32_t skip_mask4 = static_cast<std::uint32_t>(skip_mask) * 0x01010101u;
@@ -4470,7 +4521,8 @@ private:
                               HistoryPixel* nhist,
                               bool glass_temporal = false,
                               bool ball_temporal = false,
-                              std::uint8_t skip_mask = 0u) {
+                              std::uint8_t skip_mask = 0u,
+                              const std::uint8_t* flgs_override = nullptr) {
         static_assert(Radius == 1 || Radius == 2);
         constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
                                  Radius == 1 ? 0.25f : 1.f / 4.f,
@@ -4482,7 +4534,7 @@ private:
         const std::uint32_t skip_mask4 = static_cast<std::uint32_t>(skip_mask) * 0x01010101u;
         (void)skip_mask4;
         const std::int16_t* const mids = mesh_id_.data();
-        const std::uint8_t* const flgs = flags_.data();
+        const std::uint8_t* const flgs = flgs_override ? flgs_override : flags_.data();
         const AtrousGeom* const geoms = geom_.data();
         const float* const gzs = grad_z_.data();
         const float* const svars = smooth_var_.data();
@@ -4981,7 +5033,8 @@ private:
                                   bool glass_temporal = false,
                                   bool ball_temporal = false,
                                   std::uint8_t skip_mask = 0u,
-                                  int tighten_timber_l0 = 0) {
+                                  int tighten_timber_l0 = 0,
+                                  const std::uint8_t* flgs_override = nullptr) {
         static_assert(Radius == 1 || Radius == 2);
         using ColT = WorkingColor<UseFp16>;
         constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
@@ -4994,10 +5047,9 @@ private:
         const std::uint32_t skip_mask4 = static_cast<std::uint32_t>(skip_mask) * 0x01010101u;
         (void)skip_mask4;
         const std::int16_t* const mids = mesh_id_.data();
-        const std::uint8_t* const flgs = flags_.data();
+        const std::uint8_t* const flgs = flgs_override ? flgs_override : flags_.data();
         const AtrousGeom* const geoms = geom_.data();
         const float* const gzs = grad_z_.data();
-        const float* const svars = smooth_var_.data();
         const Albedo32* const alb32 = albedo32_.data();
         (void)alb32;
 #ifdef ACG_SVGF_HAS_FP16
@@ -5690,7 +5742,8 @@ private:
 
         const int rad_step = Radius * step;
         const int ring_rows = 2 * rad_step + 1;
-        const bool use_ring = (ring_rows <= kMaxSepRingRows) && (nthreads <= sep_ring_threads_) && (w > 0 && h > 0);
+        const bool use_ring = (rad_step <= kMaxSepRingRadStep) && (ring_rows <= kMaxSepRingRows) &&
+                              (nthreads <= sep_ring_threads_) && (w > 0 && h > 0);
         if (use_ring) {
             ColT* const ring_col = sep_ring_col_ptr<UseFp16>() + static_cast<size_t>(tid) * sep_col_t_stride_;
             float* const ring_var = WriteVar ? (sep_ring_var_.data() + static_cast<size_t>(tid) * sep_var_t_stride_) : nullptr;
@@ -5720,7 +5773,7 @@ private:
                     for (int hy = prime_lo; hy <= prime_hi; ++hy) {
                         const size_t slot = static_cast<size_t>(hy % ring_rows);
                         float* const sv_slot = ring_svar + slot * var_rs;
-                        compute_smooth_var_row<true, HasSkip>(hy, src_var, sv_slot, ball_temporal, skip_mask, tighten_timber_l0);
+                        compute_smooth_var_row<true, HasSkip>(hy, src_var, sv_slot, ball_temporal, skip_mask, tighten_timber_l0, flgs);
                         run_h_row(hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr, sv_slot);
                     }
                 }
@@ -5729,7 +5782,7 @@ private:
                     if (new_hy < h) {
                         const size_t slot = static_cast<size_t>(new_hy % ring_rows);
                         float* const sv_slot = ring_svar + slot * var_rs;
-                        compute_smooth_var_row<true, HasSkip>(new_hy, src_var, sv_slot, ball_temporal, skip_mask, tighten_timber_l0);
+                        compute_smooth_var_row<true, HasSkip>(new_hy, src_var, sv_slot, ball_temporal, skip_mask, tighten_timber_l0, flgs);
                         run_h_row(new_hy, ring_col + slot * col_rs, WriteVar ? (ring_var + slot * var_rs) : nullptr, sv_slot);
                     }
                     const float* const v_svar = ring_svar + static_cast<size_t>(y % ring_rows) * var_rs;
@@ -5745,13 +5798,17 @@ private:
             return true;
         }
 
-        // 2-pass global H -> V fallback for large steps (ring_rows > kMaxSepRingRows).
+        // 2-pass global H -> V for large steps (rad_step > kMaxSepRingRadStep or nthreads > sep_ring_threads_).
+        // Fuses compute_smooth_var_row directly into H pass (zero separate smooth_var barrier, zero strip priming).
+        float* const svars_mut = smooth_var_.data();
 #if defined(_OPENMP) && !defined(__CUDACC__)
-        #pragma omp for schedule(static)
+        #pragma omp for schedule(dynamic, 4)
 #endif
         for (int hy = 0; hy < h; ++hy) {
             const size_t off = static_cast<size_t>(hy) * w;
-            run_h_row(hy, dst_col + off, WriteVar ? (dst_var + off) : nullptr, svars + off);
+            float* const sv_row = svars_mut + off;
+            compute_smooth_var_row<true, HasSkip>(hy, src_var, sv_row, ball_temporal, skip_mask, tighten_timber_l0, flgs);
+            run_h_row(hy, dst_col + off, WriteVar ? (dst_var + off) : nullptr, sv_row);
         }
         auto h_col_global = [&](int ny) -> const ColT* {
             return dst_col + static_cast<size_t>(ny) * w;
@@ -5760,11 +5817,16 @@ private:
             return dst_var + static_cast<size_t>(ny) * w;
         };
 #if defined(_OPENMP) && !defined(__CUDACC__)
-        #pragma omp for schedule(static)
+        #pragma omp for schedule(dynamic, 4) nowait
 #endif
         for (int y = 0; y < h; ++y) {
-            run_v_row(y, h_col_global, h_var_global, svars + static_cast<size_t>(y) * w, src_col, src_var);
+            run_v_row(y, h_col_global, h_var_global, svars_mut + static_cast<size_t>(y) * w, src_col, src_var);
         }
+#if defined(_OPENMP) && !defined(__CUDACC__)
+        if constexpr (!FuseRemod) {
+            #pragma omp barrier
+        }
+#endif
         return false;
     }
 
@@ -5805,6 +5867,7 @@ private:
     std::vector<AtrousColor> ping_col_, pong_col_;
     std::vector<std::uint8_t> flags_;
     std::vector<std::uint8_t> in_flags_;
+    std::vector<std::uint8_t> l2_flags_;
     std::vector<float> grad_z_, ping_var_, pong_var_, smooth_var_;
     std::vector<int> row_p3_min_, row_p3_max_;
     std::vector<std::uint8_t> dirty_row_mark_;
