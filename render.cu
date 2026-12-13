@@ -805,6 +805,11 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
                 in1 = fmaxf(0.f, in1);
                 in2 = fmaxf(0.f, in2);
             }
+            if (ACG_UNLIKELY(sampling.path_control.analytic_area_cv != 0)) {
+                if (dd0 < 0.f) { in0 = fmaxf(0.f, in0 + dd0); dd0 = 0.f; }
+                if (dd1 < 0.f) { in1 = fmaxf(0.f, in1 + dd1); dd1 = 0.f; }
+                if (dd2 < 0.f) { in2 = fmaxf(0.f, in2 + dd2); dd2 = 0.f; }
+            }
             direct_out[0] = dd0;
             direct_out[1] = dd1;
             direct_out[2] = dd2;
@@ -813,7 +818,7 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
             linear_out[2] = in2;
         } else {
             float or0 = r * inv, og0 = g * inv, ob0 = b * inv;
-            if (ACG_UNLIKELY(sampling.path_control.indirect_cv != 0)) {
+            if (ACG_UNLIKELY(sampling.path_control.indirect_cv != 0 || sampling.path_control.analytic_area_cv != 0)) {
                 if (or0 < 0.f) or0 = 0.f;
                 if (og0 < 0.f) og0 = 0.f;
                 if (ob0 < 0.f) ob0 = 0.f;
@@ -956,6 +961,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     const bool use_analytic=(sampling.penumbra.mode!=AnalyticMode::Off);
     const PathControl path_control=sampling.path_control;
     const bool has_cv=(path_control.indirect_cv!=0);
+    const bool has_area_cv=(path_control.analytic_area_cv!=0);
+    (void)has_area_cv;
     const TemporalShadowAccess empty_temporal{};
     const float inv_spp=1.0f/spp;
     // Mode 1: 50% checkerboard skip from history_len >= 12; Mode 2: delayed 50% skip from history_len >= 20.
@@ -1003,10 +1010,15 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                                 in1=std::max(0.f, in1);
                                 in2=std::max(0.f, in2);
                             }
+                            if(ACG_UNLIKELY(has_area_cv)) {
+                                if(dd0<0.f) { in0=std::max(0.f, in0 + dd0); dd0=0.f; }
+                                if(dd1<0.f) { in1=std::max(0.f, in1 + dd1); dd1=0.f; }
+                                if(dd2<0.f) { in2=std::max(0.f, in2 + dd2); dd2=0.f; }
+                            }
                             ddst[0]=dd0; ddst[1]=dd1; ddst[2]=dd2;
                             dst[0]=in0; dst[1]=in1; dst[2]=in2;
                         } else {
-                            if(has_cv) {
+                            if(has_cv || has_area_cv) {
                                 r=std::max(0.f, r);
                                 g=std::max(0.f, g);
                                 b=std::max(0.f, b);
@@ -1014,7 +1026,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                             dst[0]=r; dst[1]=g; dst[2]=b;
                         }
                     } else {
-                        if(has_cv) {
+                        if(has_cv || has_area_cv) {
                             r=std::max(0.f, r);
                             g=std::max(0.f, g);
                             b=std::max(0.f, b);
@@ -1207,7 +1219,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         if(g_spp>px_spp) px_spp=g_spp;
                         if(!rt_ball_spp_table && rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
                         px_sobol=!random_light;
-                        px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
+                        px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0,path_control.analytic_area_cv};
                     } else if(rt_ball_spp>0 && ((mid>=100 && !is_glass_px) || is_ball_halo)) {
                         if(rt_ball_spp_table && mid>=100 && mid<116 && rt_ball_spp_table[mid-100]>0u) {
                             const int tbl=static_cast<int>(rt_ball_spp_table[mid-100]);
@@ -1218,7 +1230,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                             px_spp=rt_ball_spp;
                         }
                         px_sobol=!random_light;
-                        px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
+                        px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0,path_control.analytic_area_cv};
                     }
                     samples_total+=static_cast<std::uint64_t>(px_spp);
                 }
@@ -1375,7 +1387,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     if(g_spp>px_spp) px_spp=g_spp;
                     if(!rt_ball_spp_table && rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
                     px_sobol=!random_light;
-                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
+                    px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0,path_control.analytic_area_cv};
                 } else if(rt_ball_spp>0 && ((mid>=100 && !gb.is_glass) || is_ball_halo)) {
                     if(rt_ball_spp_table && mid>=100 && mid<116 && rt_ball_spp_table[mid-100]>0u) {
                         const int tbl=static_cast<int>(rt_ball_spp_table[mid-100]);
@@ -1386,7 +1398,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         px_spp=rt_ball_spp;
                     }
                     px_sobol=!random_light;
-                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0};
+                    px_pc=PathControl{std::max<int>(path_control.rr_start,1),0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0,path_control.analytic_area_cv};
                 }
                 samples_total+=static_cast<std::uint64_t>(px_spp);
             }
@@ -1426,11 +1438,16 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                             in1=std::max(0.f, in1);
                             in2=std::max(0.f, in2);
                         }
+                        if(ACG_UNLIKELY(has_area_cv)) {
+                            if(dd0<0.f) { in0=std::max(0.f, in0 + dd0); dd0=0.f; }
+                            if(dd1<0.f) { in1=std::max(0.f, in1 + dd1); dd1=0.f; }
+                            if(dd2<0.f) { in2=std::max(0.f, in2 + dd2); dd2=0.f; }
+                        }
                         ddst[0]=dd0; ddst[1]=dd1; ddst[2]=dd2;
                         dst[0]=in0; dst[1]=in1; dst[2]=in2;
                     } else {
                         float or0=r*inv, og0=g*inv, ob0=b*inv;
-                        if(ACG_UNLIKELY(has_cv)) {
+                        if(ACG_UNLIKELY(has_cv || has_area_cv)) {
                             if(or0<0.f) or0=0.f;
                             if(og0<0.f) og0=0.f;
                             if(ob0<0.f) ob0=0.f;
@@ -1439,7 +1456,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     }
                 } else {
                     float or0=r*inv, og0=g*inv, ob0=b*inv;
-                    if(ACG_UNLIKELY(has_cv)) {
+                    if(ACG_UNLIKELY(has_cv || has_area_cv)) {
                         if(or0<0.f) or0=0.f;
                         if(og0<0.f) og0=0.f;
                         if(ob0<0.f) ob0=0.f;
@@ -3828,16 +3845,22 @@ int main(int argc, char** argv) try {
         sampling.path_control.unocc_area_spp=static_cast<std::int8_t>(v);
     }
     if(const char* utim=std::getenv("ACG_UNOCC_TIMBER")) {
-        const int v=integer(utim,0,3,"unoccluded Timber rail-top area-light mode");
+        const int v=integer(utim,0,6,"unoccluded Timber rail-top area-light mode");
         if(v && stage!=2)
             throw std::runtime_error("ACG_UNOCC_TIMBER requires stage 2");
-        sampling.path_control.unocc_timber=static_cast<std::uint8_t>(v);
+        sampling.path_control.unocc_timber=static_cast<std::uint8_t>(v & 7);
     }
     if(const char* ucush=std::getenv("ACG_UNOCC_CUSHION")) {
-        const int v=integer(ucush,0,1,"unoccluded CushionCloth area-light mode");
+        const int v=integer(ucush,0,2,"unoccluded CushionCloth area-light mode");
         if(v && stage!=2)
             throw std::runtime_error("ACG_UNOCC_CUSHION requires stage 2");
-        sampling.path_control.unocc_cushion=static_cast<std::uint8_t>(v & 1);
+        sampling.path_control.unocc_cushion=static_cast<std::uint8_t>(v & 3);
+    }
+    if(const char* aacv=std::getenv("ACG_ANALYTIC_AREA_CV")) {
+        const int v=integer(aacv,0,2,"analytic Stokes area-light control variate");
+        if(v && stage!=2)
+            throw std::runtime_error("ACG_ANALYTIC_AREA_CV requires stage 2");
+        sampling.path_control.analytic_area_cv=static_cast<std::uint8_t>(v & 3);
     }
     if(const char* icv=std::getenv("ACG_INDIRECT_CV")) {
         const int v=integer(icv,0,2,"static-room indirect radiance control variate");

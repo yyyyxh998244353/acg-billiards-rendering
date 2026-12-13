@@ -20060,6 +20060,354 @@ int main() {
                 }
                 std::puts("Wave-9 Track-D regression tests (W9-D1..W9-D3) passed.");
             }
+            // Wave-9B Analytic Stokes Area-Light Control Variate + Multi-Jittered Timber/ScreenOnly tests (W9-B1..W9-B3):
+            {
+                auto require = [](bool cond, const char* msg) {
+                    if (!cond) {
+                        std::fprintf(stderr, "Wave-9B FAILED: %s\n", msg);
+                        std::exit(1);
+                    }
+                };
+                // W9-B2: PathControl 8B layout & full bitfield round-trip (zero bit-bleed) + NaN/horizon safety.
+                static_assert(sizeof(PathControl) == 8, "W9-B2 PathControl must remain 8 bytes");
+                for (int rrm : {0, 1, 4, 5}) {
+                    for (int utim = 0; utim <= 6; ++utim) {
+                        for (int aacv = 0; aacv <= 2; ++aacv) {
+                            for (int ucush = 0; ucush <= 2; ++ucush) {
+                                for (int icv = 0; icv <= 2; ++icv) {
+                                    const PathControl pc{2, 2, 2, 3, 1, 1, 4, utim, 1, 1, rrm, ucush, icv, aacv};
+                                    require(pc.rr_start == 2 && pc.indirect_nee == 2 && pc.primary_nee == 2 &&
+                                            pc.glass_split == 3 && pc.area_stratify == 1 && pc.flux_nee == 1 &&
+                                            pc.unocc_area_spp == 4 && pc.unocc_timber == utim &&
+                                            pc.analytic_stratify == 1 && pc.bounce_stbn == 1 &&
+                                            pc.rr_mode == rrm && pc.unocc_cushion == ucush &&
+                                            pc.indirect_cv == icv && pc.analytic_area_cv == aacv,
+                                            "W9-B2 PathControl bitfield round-trip mismatch");
+                                }
+                            }
+                        }
+                    }
+                }
+                // Horizon / NaN safety of eval_unocc_area_cv_coeff
+                {
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const Material m_felt{Vec{.03f, .24f, .14f}, grey(.022f), .78f, {}};
+                    Vec cd_e{}; float cv_F = 0.f;
+                    const ShadePoint sp_above{{0.f, light_y + 0.01f, light_z}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, light_y + 0.01f, light_z}};
+                    require(!eval_unocc_area_cv_coeff(sp_above, m_felt, prepare_brdf_view(m_felt, sp_above.n, sp_above.wo), cd_e, cv_F),
+                            "W9-B2 p.y >= light_y must reject CV");
+                    const ShadePoint sp_back{{0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, -0.2f, 0.98f}, {0.f, 1.f, 0.f}, {0.f, eps, 0.f}};
+                    require(!eval_unocc_area_cv_coeff(sp_back, m_felt, prepare_brdf_view(m_felt, sp_back.n, sp_back.wo), cd_e, cv_F),
+                            "W9-B2 view.cosine <= 0 must reject CV");
+                    const ShadePoint sp_horiz_n{{0.f, 0.f, light_z}, {1.f, 0.f, 0.f}, {1.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, eps, light_z}};
+                    require(!eval_unocc_area_cv_coeff(sp_horiz_n, m_felt, prepare_brdf_view(m_felt, sp_horiz_n.n, sp_horiz_n.wo), cd_e, cv_F),
+                            "W9-B2 horizon-crossing shading normal must reject CV");
+                    const ShadePoint sp_horiz_g{{0.f, 0.f, light_z}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, -1.f, 0.f}, {0.f, eps, light_z}};
+                    require(!eval_unocc_area_cv_coeff(sp_horiz_g, m_felt, prepare_brdf_view(m_felt, sp_horiz_g.n, sp_horiz_g.wo), cd_e, cv_F),
+                            "W9-B2 downward geometric normal must reject CV");
+                    const ShadePoint sp_nan{{qnan, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, eps, 0.f}};
+                    require(!eval_unocc_area_cv_coeff(sp_nan, m_felt, prepare_brdf_view(m_felt, sp_nan.n, sp_nan.wo), cd_e, cv_F),
+                            "W9-B2 NaN position must reject CV");
+                    const ShadePoint sp_ok{{0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, eps, 0.f}};
+                    const Material m_nanr{Vec{.03f, .24f, .14f}, grey(.022f), qnan, {}};
+                    require(eval_unocc_area_cv_coeff(sp_ok, m_nanr, prepare_brdf_view(m_felt, sp_ok.n, sp_ok.wo), cd_e, cv_F) &&
+                            std::isfinite(cd_e.x) && std::isfinite(cd_e.y) && std::isfinite(cd_e.z) && std::isfinite(cv_F),
+                            "W9-B2 NaN roughness must fall back to finite diffuse-only CV");
+                }
+
+                // W9-B3: Exact Latin-hypercube & uniform cell marginals for 4x2 (8) and 4x4 (16) grids.
+                {
+                    constexpr int kDraws = 65536;
+                    for (int n_grid : {8, 16}) {
+                        const int nx = 4, nz = (n_grid == 8) ? 2 : 4;
+                        double sum_u = 0.0, sum_v = 0.0;
+                        std::vector<int> cell_cnt(static_cast<size_t>(n_grid), 0);
+                        Rng grng{0x9b31cafeu ^ static_cast<uint32_t>(n_grid)};
+                        for (int d = 0; d < kDraws; ++d) {
+                            const uint32_t u24 = static_cast<uint32_t>(grng.next() * 0x1p24f) & 0xffffffu;
+                            const uint32_t v24 = static_cast<uint32_t>(grng.next() * 0x1p24f) & 0xffffffu;
+                            uint32_t sx_mask = 0u, sz_mask = 0u;
+                            if (n_grid == 8) {
+                                const uint32_t px = (u24 >> 21) & 1u, jx_a = u24 & 0x1fffffu, jx_b = 0x1fffffu - jx_a;
+                                const uint32_t pz = (v24 >> 21) & 3u, jz_a = v24 & 0x1fffffu, jz_b = 0x1fffffu - jz_a;
+                                for (uint32_t iz = 0u; iz < 2u; ++iz) {
+                                    for (uint32_t ix = 0u; ix < 4u; ++ix) {
+                                        const uint32_t flip = (ix ^ iz) & 1u;
+                                        const uint32_t u = ((ix * 2u + (iz ^ px)) << 21) | (flip ? jx_b : jx_a);
+                                        const uint32_t v = ((iz * 4u + (ix ^ pz)) << 21) | (flip ? jz_b : jz_a);
+                                        require((u >> 22) == ix && (v >> 23) == iz, "W9-B3 4x2 cell out of bounds");
+                                        sx_mask |= (1u << (u >> 21));
+                                        sz_mask |= (1u << (v >> 21));
+                                        cell_cnt[static_cast<size_t>(iz * 4u + ix)]++;
+                                        sum_u += double(u) * 0x1p-24;
+                                        sum_v += double(v) * 0x1p-24;
+                                    }
+                                }
+                            } else {
+                                const uint32_t px = (u24 >> 20) & 3u, jx_a = u24 & 0xfffffu, jx_b = 0xfffffu - jx_a;
+                                const uint32_t pz = (v24 >> 20) & 3u, jz_a = v24 & 0xfffffu, jz_b = 0xfffffu - jz_a;
+                                for (uint32_t iz = 0u; iz < 4u; ++iz) {
+                                    for (uint32_t ix = 0u; ix < 4u; ++ix) {
+                                        const uint32_t flip = (ix ^ iz) & 1u;
+                                        const uint32_t u = ((ix * 4u + (iz ^ px)) << 20) | (flip ? jx_b : jx_a);
+                                        const uint32_t v = ((iz * 4u + (ix ^ pz)) << 20) | (flip ? jz_b : jz_a);
+                                        require((u >> 22) == ix && (v >> 22) == iz, "W9-B3 4x4 cell out of bounds");
+                                        sx_mask |= (1u << (u >> 20));
+                                        sz_mask |= (1u << (v >> 20));
+                                        cell_cnt[static_cast<size_t>(iz * 4u + ix)]++;
+                                        sum_u += double(u) * 0x1p-24;
+                                        sum_v += double(v) * 0x1p-24;
+                                    }
+                                }
+                            }
+                            const uint32_t full_mask = (1u << n_grid) - 1u;
+                            require(sx_mask == full_mask && sz_mask == full_mask,
+                                    "W9-B3 Latin-hypercube 1D projection failed");
+                        }
+                        for (int c : cell_cnt) require(c == kDraws, "W9-B3 cell count mismatch");
+                        const double mu = sum_u / (double(kDraws) * n_grid);
+                        const double mv = sum_v / (double(kDraws) * n_grid);
+                        require(std::fabs(mu - 0.5) < 1e-3 && std::fabs(mv - 0.5) < 1e-3,
+                                "W9-B3 stratified mean drifted from 0.5");
+                        (void)nx; (void)nz;
+                    }
+                }
+
+                // W9-B1: 16,384-sample MC unbiasedness (max|Z| <= 4.5) + variance reduction proof across
+                // Felt (bump-mapped), Timber_Top (glossy + grain bump on Far/Near/Side rails), CushionCloth
+                // (tilted CushionX/CushionZ), ScreenOnly (4/8/16x), and end-to-end trace_felt_pass (cv=0/1/2)!
+                Balls b_w9b{};
+                place_balls(b_w9b, 0.45f, nullptr);
+                const int w9w = 1280, w9h = 720;
+                const float w9fp = camera_pixel_width(w9w, w9h);
+                struct W9BProbe { const char* name; int x; int y; Surface mat; bool is_screen; double min_vr; };
+                std::vector<W9BProbe> w9probes;
+                auto find_probe = [&](const char* name, int x0, int x1, int y0, int y1,
+                                      Surface want_mat, int want_tim_st, int want_id, double min_vr) {
+                    for (int y = y0; y <= y1; y += 3) {
+                        for (int x = x0; x <= x1; x += 5) {
+                            const Ray r = camera_guide(camera_plane(x + 0.5f, y + 0.5f, w9w, w9h, w9fp), 2);
+                            Hit hit{};
+                            if (!intersect_primary(r, b_w9b, 2, eps, far_t, hit) || hit.mat != want_mat) continue;
+                            if (want_id >= 0 && hit.id != want_id) continue;
+                            const Vec p = r.o + r.d * hit.t;
+                            const bool front = dot(r.d, hit.normal) < 0.f;
+                            const Vec geom = front ? hit.normal : -hit.normal;
+                            const Vec org = p + geom * eps;
+                            if (want_mat == Timber) {
+                                if (!(hit.normal.y > 0.99f && fabsf(p.y - rail_top) < 1e-3f)) continue;
+                                if (timber_top_lamp_status(p, org, b_w9b, 2) != want_tim_st) continue;
+                            } else if (want_mat == CushionCloth) {
+                                if (!cushion_lamp_unoccluded(p, org, geom, hit, b_w9b, 2)) continue;
+                            } else if (want_mat == Felt) {
+                                if (!(fabsf(p.y) < 1e-3f)) continue;
+                                // Verify unoccluded to all 4 lamp corners
+                                bool clear = true;
+                                constexpr float lx[2] = {-light_hx, light_hx};
+                                constexpr float lz[2] = {light_z - light_hz, light_z + light_hz};
+                                for (int ix = 0; ix < 2; ++ix)
+                                    for (int iz = 0; iz < 2; ++iz)
+                                        if (visibility_to_light(org, {lx[ix], light_y, lz[iz]}, b_w9b, 2) < 0.999f)
+                                            clear = false;
+                                if (!clear) continue;
+                            }
+                            w9probes.push_back({name, x, y, want_mat, want_tim_st == 2, min_vr});
+                            return;
+                        }
+                    }
+                    require(false, "W9-B1 failed to locate required surface probe");
+                };
+                find_probe("Felt_Center",    500, 750, 300, 420, Felt,         0, -1, 10.0);
+                find_probe("Felt_Corner",    250, 400, 200, 320, Felt,         0, -1, 10.0);
+                find_probe("Timber_Far",     200, 500,  15,  55, Timber,       1, -1,  1.0);
+                find_probe("Timber_Near",    400, 900, 620, 700, Timber,       1, -1,  3.0);
+                find_probe("Timber_Side",     20,  90, 220, 450, Timber,       1, -1,  3.0);
+                find_probe("Cushion_X",      250, 550,  65, 110, CushionCloth, 0, CushionX, 10.0);
+                find_probe("Cushion_Z",       75, 130, 200, 420, CushionCloth, 0, CushionZ, 10.0);
+                find_probe("Timber_Screen",  900, 1220, 15, 140, Timber,       2, -1,  1.0);
+
+                constexpr int kW9N = 16384;
+                double w9b1_max_z = 0.0;
+                double w9b1_min_vr_felt = 1e9, w9b1_min_vr_tim = 1e9, w9b1_min_vr_cush = 1e9;
+                for (size_t pi = 0; pi < w9probes.size(); ++pi) {
+                    const auto& pr = w9probes[pi];
+                    const Ray r = camera_guide(camera_plane(pr.x + 0.5f, pr.y + 0.5f, w9w, w9h, w9fp), 2);
+                    Hit hit{};
+                    require(intersect_primary(r, b_w9b, 2, eps, far_t, hit), "W9-B1 probe hit lost");
+                    const Vec p = r.o + r.d * hit.t;
+                    const Vec wo = -r.d;
+                    const bool front = dot(r.d, hit.normal) < 0.f;
+                    const Vec geom = front ? hit.normal : -hit.normal;
+                    const Vec org = p + geom * eps;
+                    const float foot = hi(0.5f * w9fp, 0.f) / hi(0.20f, fabsf(dot(r.d, hit.normal)));
+                    const Material m = material(hit, p, b_w9b, 0.45f, 2, foot, 0.f);
+                    const Vec n = relief_normal(geom, wo, m.gradient, front);
+                    const ShadePoint sp{p, n, wo, geom, org};
+                    const BrdfView view = prepare_brdf_view(m, n, wo);
+
+                    if (pr.is_screen) {
+                        // Compare ScreenOnly n=4 vs n=8 and n=16 (independent RNG streams)
+                        double m4[3]{}, v4[3]{}, m8[3]{}, v8[3]{}, m16[3]{}, v16[3]{};
+                        for (int s = 0; s < kW9N; ++s) {
+                            Rng r4{hash32(uint32_t(s * 1664525u + 1111u))};
+                            Rng r8{hash32(uint32_t(s * 1664525u + 2222u))};
+                            Rng r16{hash32(uint32_t(s * 1664525u + 3333u))};
+                            float sc4 = 0.f, sc8 = 0.f, sc16 = 0.f;
+                            const Vec e4  = eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, b_w9b, 2, r4,  true, FirstSample{}, &sc4,  4,  0);
+                            const Vec e8  = eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, b_w9b, 2, r8,  true, FirstSample{}, &sc8,  8,  0);
+                            const Vec e16 = eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, b_w9b, 2, r16, true, FirstSample{}, &sc16, 16, 0);
+                            require(sc4 == 4.f && sc8 == 8.f && sc16 == 16.f, "W9-B1 ScreenOnly nee_scale mismatch");
+                            const double a4[3] = {e4.x, e4.y, e4.z};
+                            const double a8[3] = {e8.x, e8.y, e8.z};
+                            const double a16[3] = {e16.x, e16.y, e16.z};
+                            for (int c = 0; c < 3; ++c) {
+                                m4[c] += a4[c]; v4[c] += a4[c]*a4[c];
+                                m8[c] += a8[c]; v8[c] += a8[c]*a8[c];
+                                m16[c] += a16[c]; v16[c] += a16[c]*a16[c];
+                            }
+                        }
+                        double tv4 = 0.0, tv8 = 0.0, tv16 = 0.0;
+                        for (int c = 0; c < 3; ++c) {
+                            const double mu4 = m4[c]/kW9N, mu8 = m8[c]/kW9N, mu16 = m16[c]/kW9N;
+                            const double var4 = std::max(1e-24, v4[c]/kW9N - mu4*mu4);
+                            const double var8 = std::max(1e-24, v8[c]/kW9N - mu8*mu8);
+                            const double var16 = std::max(1e-24, v16[c]/kW9N - mu16*mu16);
+                            tv4 += var4; tv8 += var8; tv16 += var16;
+                            // Note: n=4 vs n=8/16 have slightly different MIS weights (since nee_scale=4 vs 8 vs 16!),
+                            // so test ScreenOnly unbiasedness with compete=false below; here verify finite + monotonic variance drop!
+                        }
+                        require(tv16 < tv8 && tv8 < tv4, "W9-B1 ScreenOnly 16 < 8 < 4 variance drop failed");
+                        // Exact unbiasedness of ScreenOnly 4 vs 8 vs 16 with compete=false (same integrand!)
+                        double c4[3]{}, c42[3]{}, c8[3]{}, c82[3]{}, c16[3]{}, c162[3]{};
+                        for (int s = 0; s < kW9N; ++s) {
+                            Rng r4{hash32(uint32_t(s * 2246822519u + 4444u))};
+                            Rng r8{hash32(uint32_t(s * 2246822519u + 5555u))};
+                            Rng r16{hash32(uint32_t(s * 2246822519u + 6666u))};
+                            const Vec e4  = eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, b_w9b, 2, r4,  false, FirstSample{}, nullptr, 4,  0);
+                            const Vec e8  = eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, b_w9b, 2, r8,  false, FirstSample{}, nullptr, 8,  0);
+                            const Vec e16 = eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, b_w9b, 2, r16, false, FirstSample{}, nullptr, 16, 0);
+                            const double a4[3] = {e4.x, e4.y, e4.z}, a8[3] = {e8.x, e8.y, e8.z}, a16[3] = {e16.x, e16.y, e16.z};
+                            for (int c = 0; c < 3; ++c) {
+                                c4[c] += a4[c]; c42[c] += a4[c]*a4[c];
+                                c8[c] += a8[c]; c82[c] += a8[c]*a8[c];
+                                c16[c] += a16[c]; c162[c] += a16[c]*a16[c];
+                            }
+                        }
+                        for (int c = 0; c < 3; ++c) {
+                            const double mu4 = c4[c]/kW9N, mu8 = c8[c]/kW9N, mu16 = c16[c]/kW9N;
+                            const double vr4 = std::max(1e-24, c42[c]/kW9N - mu4*mu4);
+                            const double vr8 = std::max(1e-24, c82[c]/kW9N - mu8*mu8);
+                            const double vr16 = std::max(1e-24, c162[c]/kW9N - mu16*mu16);
+                            const double z8  = std::fabs(mu8 - mu4)  / std::sqrt((vr4 + vr8)  / kW9N);
+                            const double z16 = std::fabs(mu16 - mu4) / std::sqrt((vr4 + vr16) / kW9N);
+                            w9b1_max_z = std::max(w9b1_max_z, std::max(z8, z16));
+                            if (z8 > 4.5 || z16 > 4.5) {
+                                std::fprintf(stderr, "W9-B1 ScreenOnly unbiasedness failed ch=%d z8=%.2f z16=%.2f\n", c, z8, z16);
+                                return 1;
+                            }
+                        }
+                        continue;
+                    }
+
+                    const int ns_list[4] = {2, 4, (pr.mat == Timber ? 8 : 0), (pr.mat == Timber ? 16 : 0)};
+                    for (int n_area : ns_list) {
+                        if (n_area == 0) continue;
+                        double s0[3]{}, s02[3]{}, s1[3]{}, s12[3]{};
+                        for (int s = 0; s < kW9N; ++s) {
+                            Rng r0{hash32(uint32_t(s * 1664525u + pi * 977u + n_area * 31u + 17u))};
+                            Rng r1{hash32(uint32_t(s * 1664525u + pi * 977u + n_area * 31u + 8191u))};
+                            float sc0 = 0.f, sc1 = 0.f;
+                            const Vec e0 = eval_unocc_area_sp<FeltPass::Full, false>(sp, m, view, b_w9b, 2, r0, true, FirstSample{}, &sc0, n_area, 0);
+                            const Vec e1 = eval_unocc_area_sp<FeltPass::Full, false>(sp, m, view, b_w9b, 2, r1, true, FirstSample{}, &sc1, n_area, 1);
+                            require(sc0 == float(n_area) && sc1 == float(n_area), "W9-B1 nee_scale mismatch");
+                            require(std::isfinite(e1.x) && std::isfinite(e1.y) && std::isfinite(e1.z), "W9-B1 non-finite CV sample");
+                            const double a0[3] = {e0.x, e0.y, e0.z}, a1[3] = {e1.x, e1.y, e1.z};
+                            for (int c = 0; c < 3; ++c) {
+                                s0[c] += a0[c]; s02[c] += a0[c]*a0[c];
+                                s1[c] += a1[c]; s12[c] += a1[c]*a1[c];
+                            }
+                        }
+                        double tv0 = 0.0, tv1 = 0.0;
+                        for (int c = 0; c < 3; ++c) {
+                            const double m0 = s0[c]/kW9N, m1 = s1[c]/kW9N;
+                            const double v0 = std::max(1e-24, s02[c]/kW9N - m0*m0);
+                            const double v1 = std::max(1e-24, s12[c]/kW9N - m1*m1);
+                            tv0 += v0; tv1 += v1;
+                            const double z = std::fabs(m1 - m0) / std::sqrt((v0 + v1) / kW9N);
+                            w9b1_max_z = std::max(w9b1_max_z, z);
+                            if (z > 4.5) {
+                                std::fprintf(stderr, "W9-B1 unbiasedness failed %s n=%d ch=%d: m0=%.6f m1=%.6f Z=%.2f\n",
+                                             pr.name, n_area, c, m0, m1, z);
+                                return 1;
+                            }
+                        }
+                        const double vr = tv0 / std::max(1e-24, tv1);
+                        if (n_area == 2) {
+                            if (pr.mat == Felt) w9b1_min_vr_felt = std::min(w9b1_min_vr_felt, vr);
+                            else if (pr.mat == CushionCloth) w9b1_min_vr_cush = std::min(w9b1_min_vr_cush, vr);
+                            else if (pr.min_vr > 1.5) w9b1_min_vr_tim = std::min(w9b1_min_vr_tim, vr);
+                            if (vr < pr.min_vr) {
+                                std::fprintf(stderr, "W9-B1 variance reduction too low on %s n=%d: %.2fx < %.2fx\n",
+                                             pr.name, n_area, vr, pr.min_vr);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+
+                // End-to-end trace_felt_pass 16,384-sample unbiasedness test comparing cv=0 vs cv=1 vs cv=2
+                // and utim=3 vs utim=6 (full multi-bounce MIS conservation + deterministic fill point light!).
+                {
+                    const int cell_px = 8;
+                    const int gx = (w9w + cell_px - 1) / cell_px, gy = (w9h + cell_px - 1) / cell_px;
+                    std::vector<PenumbraCell> pcells(static_cast<size_t>(gx) * gy);
+                    init_penumbra_static(pcells.data(), w9w, w9h, cell_px, w9fp, soft_lamp, true);
+                    update_penumbra_balls(pcells.data(), gx, gy, b_w9b, soft_lamp, true, true, w9w, w9h, cell_px, w9fp);
+                    PenumbraGridView pview{pcells.data(), gx, gy, cell_px, AnalyticMode::Hybrid};
+
+                    const PathControl pc_base{0, 2, 2, 3, 1, 1, 2, 3, 1, 0, 4, 1, 0, 0};
+                    const PathControl pc_cv1 {0, 2, 2, 3, 1, 1, 2, 3, 1, 0, 4, 1, 0, 1};
+                    const PathControl pc_cv2 {0, 2, 2, 3, 1, 1, 2, 6, 1, 0, 4, 1, 0, 2};
+                    for (size_t pi : {size_t(0), size_t(2), size_t(4), size_t(5), size_t(7)}) {
+                        const auto& pr = w9probes[pi];
+                        const Ray ray = camera_guide(camera_plane(pr.x + 0.5f, pr.y + 0.5f, w9w, w9h, w9fp), 2);
+                        const PenumbraHint ph = lookup_penumbra_hint(pview, pr.x, pr.y);
+                        double sb[3]{}, sb2[3]{}, s1[3]{}, s12[3]{}, s2[3]{}, s22[3]{};
+                        for (int s = 0; s < kW9N; ++s) {
+                            Rng rb{hash32(uint32_t(s * 2654435761u + pi * 131u + 101u))};
+                            Rng r1{hash32(uint32_t(s * 2654435761u + pi * 131u + 202u))};
+                            Rng r2{hash32(uint32_t(s * 2654435761u + pi * 131u + 303u))};
+                            const Vec eb = trace_felt_pass<FeltPass::Full, 2>(ray, b_w9b, 2, 0.45f, rb, true, -1.f, {}, w9fp, FirstSample{}, ph, TemporalShadowAccess{}, pc_base);
+                            const Vec e1 = trace_felt_pass<FeltPass::Full, 2>(ray, b_w9b, 2, 0.45f, r1, true, -1.f, {}, w9fp, FirstSample{}, ph, TemporalShadowAccess{}, pc_cv1);
+                            const Vec e2 = trace_felt_pass<FeltPass::Full, 2>(ray, b_w9b, 2, 0.45f, r2, true, -1.f, {}, w9fp, FirstSample{}, ph, TemporalShadowAccess{}, pc_cv2);
+                            const double ab[3] = {eb.x, eb.y, eb.z}, a1[3] = {e1.x, e1.y, e1.z}, a2[3] = {e2.x, e2.y, e2.z};
+                            for (int c = 0; c < 3; ++c) {
+                                sb[c] += ab[c]; sb2[c] += ab[c]*ab[c];
+                                s1[c] += a1[c]; s12[c] += a1[c]*a1[c];
+                                s2[c] += a2[c]; s22[c] += a2[c]*a2[c];
+                            }
+                        }
+                        for (int c = 0; c < 3; ++c) {
+                            const double mb = sb[c]/kW9N, m1 = s1[c]/kW9N, m2 = s2[c]/kW9N;
+                            const double vb = std::max(1e-24, sb2[c]/kW9N - mb*mb);
+                            const double v1 = std::max(1e-24, s12[c]/kW9N - m1*m1);
+                            const double v2 = std::max(1e-24, s22[c]/kW9N - m2*m2);
+                            const double z1 = std::fabs(m1 - mb) / std::sqrt((vb + v1) / kW9N);
+                            const double z2 = std::fabs(m2 - mb) / std::sqrt((vb + v2) / kW9N);
+                            w9b1_max_z = std::max(w9b1_max_z, std::max(z1, z2));
+                            if (z1 > 4.5 || z2 > 4.5) {
+                                std::fprintf(stderr, "W9-B1 trace_felt_pass unbiasedness failed %s ch=%d: z1=%.2f z2=%.2f\n",
+                                             pr.name, c, z1, z2);
+                                return 1;
+                            }
+                        }
+                    }
+                }
+                std::printf("Wave-9B Analytic Stokes Area-Light CV & Multi-Jittered Timber/ScreenOnly passed: "
+                            "W9-B1(16384-sample max|Z|=%.2f, minVR: Felt=%.1fx Cushion=%.1fx Timber=%.1fx), "
+                            "W9-B2(PathControl 8B + horizon/NaN guards), W9-B3(4x2 & 4x4 Latin-hypercube).\n",
+                            w9b1_max_z, w9b1_min_vr_felt, w9b1_min_vr_cush, w9b1_min_vr_tim);
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
