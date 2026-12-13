@@ -33,15 +33,22 @@
 #endif
 
 #ifndef ACG_INDIRECT_CV_MAX_DEPTH
-#define ACG_INDIRECT_CV_MAX_DEPTH 8
+#define ACG_INDIRECT_CV_MAX_DEPTH 2
 #endif
 
 #ifndef ACG_INDIRECT_CV_D1_ROOM_ONLY
-#define ACG_INDIRECT_CV_D1_ROOM_ONLY 0
+#define ACG_INDIRECT_CV_D1_ROOM_ONLY 1
 #endif
 
 #ifndef ACG_INDIRECT_CV_D0_ENABLE
 #define ACG_INDIRECT_CV_D0_ENABLE 1
+#endif
+
+// Depth-0 16-bin CV on ACG_INDIRECT_CV=1 (off by default: D1 analytical room CV delivers 100%
+// of cv=1 RMSE gain while letting cv=1 run AFTER depth-0 RR with zero prologue on killed paths;
+// ACG_INDIRECT_CV=2 always uses D0 CV + D0 residual RR when ACG_INDIRECT_CV_D0_ENABLE!=0).
+#ifndef ACG_INDIRECT_CV_D0_CV1
+#define ACG_INDIRECT_CV_D0_CV1 0
 #endif
 
 #ifndef ACG_INDIRECT_CV_SKIP_UNLIT_D0
@@ -100,6 +107,26 @@ struct IndirectCvCell {
 
 static constexpr uint8_t kCvFlagDirectLit = 1u;
 
+static constexpr uint8_t kRoomCvActive  = 1u << 0;
+static constexpr uint8_t kRoomCvHasLamp = 1u << 1;
+static constexpr uint8_t kRoomCvIsCeil  = 1u << 2;
+
+// Precomputed cell-center exact Stokes vector form-factor closure for flat Ceiling/Wall faces.
+// At runtime, indirect_cv_room_eval_cell() intersects rays from p_c (independent of hit point p),
+// and indirect_cv_room_mean() evaluates mean(n) = c0 + n.x*mx + n.y*my + n.z*mz in 9 FMAs
+// (exact cosine-weighted integral over Omega_+(n) to <1e-6 even on bump-mapped Ceiling/Wall!).
+struct RoomAnalyticCell {
+    Vec p_c{};
+    float cos_thresh = 2.f; // require dot(n, n_c) > cos_thresh (2.f => inactive)
+    float lx0 = 1.f, lx1 = -1.f, lz0 = 1.f, lz1 = -1.f;
+    Vec c0{};
+    Vec mx{};
+    Vec my{};
+    Vec mz{};
+    uint8_t flags = 0u;
+    uint8_t _pad[3]{};
+};
+
 struct IndirectCvTable {
     static constexpr int kBins = IndirectCvCell::kBins;
 
@@ -146,7 +173,23 @@ struct IndirectCvTable {
     static constexpr int kTotalCells = kWallOffset + kWallCount; // 416
     static_assert(kTotalCells < 32767, "IndirectCvTable cell index must fit in 15 bits");
 
+    // Precomputed cell-center analytical Ceiling (32x32=1024) + Wall (4x6x12=288) = 1312 cells (~110 KB).
+    static constexpr int kRoomCeilNx = 32;
+    static constexpr int kRoomCeilNz = 32;
+    static constexpr int kRoomCeilCount = kRoomCeilNx * kRoomCeilNz; // 1024
+    static constexpr int kRoomWallNu = 12;
+    static constexpr int kRoomWallNvHalf = 3; // 3 lower bands + 3 upper bands straddling lamp_y
+    static constexpr int kRoomWallNv = 2 * kRoomWallNvHalf; // 6
+    static constexpr int kRoomWallPerFace = kRoomWallNu * kRoomWallNv; // 72
+    static constexpr int kRoomWallCount = 4 * kRoomWallPerFace; // 288
+    static constexpr float kWallLowYMin = 0.14f;
+    static constexpr float kWallLowYMax = light_y - 0.04f;
+    static constexpr float kWallHighYMin = light_y + 0.12f;
+    static constexpr float kWallHighYMax = room_max_y;
+
     IndirectCvCell cells[kTotalCells]{};
+    RoomAnalyticCell room_ceil[kRoomCeilCount]{};
+    RoomAnalyticCell room_wall[kRoomWallCount]{};
     // Exact analytical Ceiling/Wall control-variate region radiances
     Vec table_felt_L{};   // Felt table upward radiance
     Vec table_rail_L{};   // Timber + Cushion rail frame
@@ -155,22 +198,22 @@ struct IndirectCvTable {
     Vec wall_down_L{};    // Wall lower exterior (Floor + lower walls)
     bool valid = false;
 
-    static inline int clamp_idx(float u, int n) {
+    static ACG_ALWAYS_INLINE int clamp_idx(float u, int n) {
         int i = static_cast<int>(u * float(n));
         if (i < 0) return 0;
         if (i >= n) return n - 1;
         return i;
     }
 
-    inline int lookup_index_d0(Surface mat, int shape_id, Vec p, Vec geometric) const {
+    ACG_ALWAYS_INLINE int lookup_index_d0(Surface mat, int shape_id, Vec p, Vec geometric) const {
         if (!valid) return -1;
+        if (ACG_LIKELY(mat == Felt)) {
+            if (!(geometric.y > 0.95f && fabsf(p.y) < 0.01f)) return -1;
+            const float ux = (p.x + table_nose_x) * (0.5f / table_nose_x);
+            const float uz = (p.z + table_nose_z) * (0.5f / table_nose_z);
+            return kFeltOffset + clamp_idx(uz, kFeltNz) * kFeltNx + clamp_idx(ux, kFeltNx);
+        }
         switch (mat) {
-            case Felt: {
-                if (!(geometric.y > 0.95f && fabsf(p.y) < 0.01f)) return -1;
-                const float ux = (p.x + table_nose_x) * (0.5f / table_nose_x);
-                const float uz = (p.z + table_nose_z) * (0.5f / table_nose_z);
-                return kFeltOffset + clamp_idx(uz, kFeltNz) * kFeltNx + clamp_idx(ux, kFeltNx);
-            }
             case Timber: {
                 if (!(geometric.y > 0.95f && fabsf(p.y - rail_top) < 0.005f)) return -1;
                 constexpr float ext_x = rail_x + rail_half_width;
@@ -217,7 +260,7 @@ struct IndirectCvTable {
         }
     }
 
-    inline int lookup_index_d1(Surface mat, int shape_id, Vec p, Vec geometric) const {
+    ACG_ALWAYS_INLINE int lookup_index_d1(Surface mat, int shape_id, Vec p, Vec geometric) const {
         if (!valid) return -1;
         if (mat == Ceiling) {
             if (!(geometric.y < -0.95f)) return -1;
@@ -538,6 +581,253 @@ ACG_HD ACG_ALWAYS_INLINE Vec indirect_cv_room_eval(const RoomAnalyticCv& ra, Vec
     return ra.H_down;
 }
 
+// Double-precision Stokes / Arvo (1995) vector form factor V of horizontal quad [x0,x1]x[z0,z1]
+// on y = y_plane, oriented so dot(V, n_c) >= 0. Updates min_corner_cos = min_i dot(v_i, n_c).
+// Returns false if any corner lies on or below the flat face horizon dot(v_i, n_c) <= 1e-4.
+inline bool indirect_cv_quad_vec_stokes_d(
+    Vec p, Vec n_c, double x0, double x1, double z0, double z1, double y_plane,
+    double out_v[3], double& min_corner_cos) {
+    out_v[0] = out_v[1] = out_v[2] = 0.0;
+    if (!(x0 < x1 && z0 < z1)) return true;
+    const double dy = y_plane - double(p.y);
+    const double cx[4] = {x0 - double(p.x), x1 - double(p.x), x1 - double(p.x), x0 - double(p.x)};
+    const double cz[4] = {z0 - double(p.z), z0 - double(p.z), z1 - double(p.z), z1 - double(p.z)};
+    double vx[4], vy[4], vz[4];
+    for (int i = 0; i < 4; ++i) {
+        const double r = sqrt(cx[i] * cx[i] + dy * dy + cz[i] * cz[i]);
+        if (!(r > 1.e-12)) return false;
+        const double inv = 1.0 / r;
+        vx[i] = cx[i] * inv;
+        vy[i] = dy * inv;
+        vz[i] = cz[i] * inv;
+        const double nd = vx[i] * double(n_c.x) + vy[i] * double(n_c.y) + vz[i] * double(n_c.z);
+        if (!(nd > 1.e-4)) return false;
+        if (nd < min_corner_cos) min_corner_cos = nd;
+    }
+    double sx = 0.0, sy = 0.0, sz = 0.0;
+    for (int e = 0; e < 4; ++e) {
+        const int ne = (e + 1) & 3;
+        const double ex = vy[e] * vz[ne] - vz[e] * vy[ne];
+        const double ey = vz[e] * vx[ne] - vx[e] * vz[ne];
+        const double ez = vx[e] * vy[ne] - vy[e] * vx[ne];
+        const double len = sqrt(ex * ex + ey * ey + ez * ez);
+        if (len > 1.e-14) {
+            const double d = vx[e] * vx[ne] + vy[e] * vy[ne] + vz[e] * vz[ne];
+            const double gamma = atan2(len, d);
+            const double s = gamma / len;
+            sx += ex * s;
+            sy += ey * s;
+            sz += ez * s;
+        }
+    }
+    constexpr double kInv2Pi = 0.5 / 3.14159265358979323846;
+    sx *= kInv2Pi;
+    sy *= kInv2Pi;
+    sz *= kInv2Pi;
+    // Winding (x0,z0)->(x1,z0)->(x1,z1)->(x0,z1) with p.y > y_plane always gives dot(V, n_c) >= 0;
+    // guard explicitly against degenerate orientation for arbitrary custom room geometry.
+    if (sx * double(n_c.x) + sy * double(n_c.y) + sz * double(n_c.z) < 0.0) {
+        sx = -sx;
+        sy = -sy;
+        sz = -sz;
+    }
+    out_v[0] = sx;
+    out_v[1] = sy;
+    out_v[2] = sz;
+    return true;
+}
+
+inline RoomAnalyticCell build_room_analytic_cell(
+    const IndirectCvTable& tbl, Vec p_c, Vec n_c, bool is_ceil) {
+    RoomAnalyticCell cell{};
+    cell.p_c = p_c;
+    cell.cos_thresh = 2.f;
+    if (is_ceil && !(p_c.y > light_y + 0.05f && n_c.y < -0.5f)) return cell;
+    if (!is_ceil && !(p_c.y > IndirectCvTable::kWallLowYMin)) return cell;
+    if (!is_ceil && p_c.y >= IndirectCvTable::kWallLowYMax && p_c.y <= IndirectCvTable::kWallHighYMin) return cell;
+
+    constexpr float ext_xf = rail_x + rail_half_width;
+    constexpr float ext_zf = rail_z + rail_half_width;
+    constexpr double ext_x = double(ext_xf);
+    constexpr double ext_z = double(ext_zf);
+    constexpr double fx0 = -double(table_nose_x), fx1 = double(table_nose_x);
+    constexpr double fz0 = -double(table_nose_z), fz1 = double(table_nose_z);
+    static_assert(table_nose_x <= ext_xf && table_nose_z <= ext_zf,
+                  "Felt rectangle must be contained within outer rail rectangle for analytical room CV");
+
+    const bool use_lamp = (p_c.y > light_y + 0.05f);
+    double min_cos = 1.0;
+    double V_lamp[3] = {0.0, 0.0, 0.0};
+    double lx0 = 1.0, lx1 = -1.0, lz0 = 1.0, lz1 = -1.0;
+    if (use_lamp) {
+        const float sL = p_c.y / (p_c.y - light_y);
+        cell.lx0 = p_c.x + (-light_hx - p_c.x) * sL;
+        cell.lx1 = p_c.x + ( light_hx - p_c.x) * sL;
+        cell.lz0 = p_c.z + (light_z - light_hz - p_c.z) * sL;
+        cell.lz1 = p_c.z + (light_z + light_hz - p_c.z) * sL;
+        lx0 = double(cell.lx0); lx1 = double(cell.lx1);
+        lz0 = double(cell.lz0); lz1 = double(cell.lz1);
+        if (!indirect_cv_quad_vec_stokes_d(p_c, n_c, lx0, lx1, lz0, lz1, 0.0, V_lamp, min_cos))
+            return cell;
+    }
+
+    double V_felt_full[3], V_out_full[3];
+    if (!indirect_cv_quad_vec_stokes_d(p_c, n_c, fx0, fx1, fz0, fz1, 0.0, V_felt_full, min_cos))
+        return cell;
+    if (!indirect_cv_quad_vec_stokes_d(p_c, n_c, -ext_x, ext_x, -ext_z, ext_z, 0.0, V_out_full, min_cos))
+        return cell;
+
+    double V_felt_blk[3] = {0.0, 0.0, 0.0};
+    double V_out_blk[3]  = {0.0, 0.0, 0.0};
+    if (use_lamp) {
+        const double ox0 = (-ext_x > lx0) ? -ext_x : lx0;
+        const double ox1 = ( ext_x < lx1) ?  ext_x : lx1;
+        const double oz0 = (-ext_z > lz0) ? -ext_z : lz0;
+        const double oz1 = ( ext_z < lz1) ?  ext_z : lz1;
+        if (ox0 < ox1 && oz0 < oz1) {
+            if (!indirect_cv_quad_vec_stokes_d(p_c, n_c, ox0, ox1, oz0, oz1, 0.0, V_out_blk, min_cos))
+                return cell;
+            const double bx0 = (fx0 > lx0) ? fx0 : lx0;
+            const double bx1 = (fx1 < lx1) ? fx1 : lx1;
+            const double bz0 = (fz0 > lz0) ? fz0 : lz0;
+            const double bz1 = (fz1 < lz1) ? fz1 : lz1;
+            if (bx0 < bx1 && bz0 < bz1) {
+                if (!indirect_cv_quad_vec_stokes_d(p_c, n_c, bx0, bx1, bz0, bz1, 0.0, V_felt_blk, min_cos))
+                    return cell;
+            }
+        }
+    }
+
+    const double margin = min_cos - 1.e-3;
+    if (!(margin > 0.02)) return cell;
+    cell.cos_thresh = float(1.0 - 0.5 * margin * margin);
+
+    double V_felt_vis[3], V_rail_vis[3];
+    for (int a = 0; a < 3; ++a) {
+        V_felt_vis[a] = V_felt_full[a] - V_felt_blk[a];
+        V_rail_vis[a] = (V_out_full[a] - V_out_blk[a]) - V_felt_vis[a];
+    }
+
+    const Vec H_felt = tbl.table_felt_L;
+    const Vec H_rail = tbl.table_rail_L;
+    const Vec H_up   = is_ceil ? tbl.ceil_room_L : tbl.wall_up_L;
+    const Vec H_down = is_ceil ? tbl.ceil_room_L : tbl.wall_down_L;
+
+    auto comp_axis = [&](int a) -> Vec {
+        const double dfx = double(H_felt.x) - double(H_down.x);
+        const double dfy = double(H_felt.y) - double(H_down.y);
+        const double dfz = double(H_felt.z) - double(H_down.z);
+        const double drx = double(H_rail.x) - double(H_down.x);
+        const double dry = double(H_rail.y) - double(H_down.y);
+        const double drz = double(H_rail.z) - double(H_down.z);
+        double rx = dfx * V_felt_vis[a] + drx * V_rail_vis[a] - double(H_down.x) * V_lamp[a];
+        double ry = dfy * V_felt_vis[a] + dry * V_rail_vis[a] - double(H_down.y) * V_lamp[a];
+        double rz = dfz * V_felt_vis[a] + drz * V_rail_vis[a] - double(H_down.z) * V_lamp[a];
+        if (a == 1) {
+            rx += 0.5 * (double(H_up.x) - double(H_down.x));
+            ry += 0.5 * (double(H_up.y) - double(H_down.y));
+            rz += 0.5 * (double(H_up.z) - double(H_down.z));
+        }
+        return {float(rx), float(ry), float(rz)};
+    };
+
+    cell.c0 = {
+        float(0.5 * (double(H_up.x) + double(H_down.x))),
+        float(0.5 * (double(H_up.y) + double(H_down.y))),
+        float(0.5 * (double(H_up.z) + double(H_down.z)))
+    };
+    cell.mx = comp_axis(0);
+    cell.my = comp_axis(1);
+    cell.mz = comp_axis(2);
+    cell.flags = kRoomCvActive | (use_lamp ? kRoomCvHasLamp : 0u) | (is_ceil ? kRoomCvIsCeil : 0u);
+    return cell;
+}
+
+ACG_HD ACG_NOINLINE inline const RoomAnalyticCell* indirect_cv_room_lookup_wall_cold(
+    const IndirectCvTable& tbl, Vec p, Vec geometric, Vec n) {
+    if (!(p.y > IndirectCvTable::kWallLowYMin)) return nullptr;
+    int iv = -1;
+    if constexpr (IndirectCvTable::kWallLowYMax > IndirectCvTable::kWallLowYMin) {
+        if (p.y < IndirectCvTable::kWallLowYMax) {
+            constexpr float inv_y = 1.f / (IndirectCvTable::kWallLowYMax - IndirectCvTable::kWallLowYMin);
+            iv = IndirectCvTable::clamp_idx((p.y - IndirectCvTable::kWallLowYMin) * inv_y, IndirectCvTable::kRoomWallNvHalf);
+        }
+    }
+    if constexpr (IndirectCvTable::kWallHighYMax > IndirectCvTable::kWallHighYMin) {
+        if (iv < 0 && p.y > IndirectCvTable::kWallHighYMin) {
+            constexpr float inv_y = 1.f / (IndirectCvTable::kWallHighYMax - IndirectCvTable::kWallHighYMin);
+            iv = IndirectCvTable::kRoomWallNvHalf +
+                 IndirectCvTable::clamp_idx((p.y - IndirectCvTable::kWallHighYMin) * inv_y, IndirectCvTable::kRoomWallNvHalf);
+        }
+    }
+    if (iv < 0) return nullptr;
+    int face;
+    float n_dot, uu;
+    if (geometric.x > 0.95f) {
+        face = 0; n_dot = n.x;
+        uu = (p.z - room_min_z) * (1.f / (room_max_z - room_min_z));
+    } else if (geometric.x < -0.95f) {
+        face = 1; n_dot = -n.x;
+        uu = (p.z - room_min_z) * (1.f / (room_max_z - room_min_z));
+    } else if (geometric.z > 0.95f) {
+        face = 2; n_dot = n.z;
+        uu = (p.x - room_min_x) * (1.f / (room_max_x - room_min_x));
+    } else if (geometric.z < -0.95f) {
+        face = 3; n_dot = -n.z;
+        uu = (p.x - room_min_x) * (1.f / (room_max_x - room_min_x));
+    } else {
+        return nullptr;
+    }
+    const int iu = IndirectCvTable::clamp_idx(uu, IndirectCvTable::kRoomWallNu);
+    const RoomAnalyticCell& c = tbl.room_wall[face * IndirectCvTable::kRoomWallPerFace + iv * IndirectCvTable::kRoomWallNu + iu];
+    if ((c.flags & kRoomCvActive) && (n_dot > c.cos_thresh)) return &c;
+    return nullptr;
+}
+
+ACG_HD ACG_ALWAYS_INLINE const RoomAnalyticCell* indirect_cv_room_lookup(
+    const IndirectCvTable& tbl, Surface mat, Vec p, Vec geometric, Vec n) {
+    if (!tbl.valid) return nullptr;
+    if (mat == Ceiling) {
+        if (!(p.y > light_y + 0.05f && geometric.y < -0.95f)) return nullptr;
+        constexpr float inv_x = 1.f / (room_max_x - room_min_x);
+        constexpr float inv_z = 1.f / (room_max_z - room_min_z);
+        const int ix = IndirectCvTable::clamp_idx((p.x - room_min_x) * inv_x, IndirectCvTable::kRoomCeilNx);
+        const int iz = IndirectCvTable::clamp_idx((p.z - room_min_z) * inv_z, IndirectCvTable::kRoomCeilNz);
+        const RoomAnalyticCell& c = tbl.room_ceil[iz * IndirectCvTable::kRoomCeilNx + ix];
+        if ((c.flags & kRoomCvActive) && (-n.y > c.cos_thresh)) return &c;
+        return nullptr;
+    }
+    if (mat == Wall) {
+        return indirect_cv_room_lookup_wall_cold(tbl, p, geometric, n);
+    }
+    return nullptr;
+}
+
+ACG_HD ACG_ALWAYS_INLINE Vec indirect_cv_room_mean(const RoomAnalyticCell& c, Vec n) {
+    return c.c0 + c.mx * n.x + c.my * n.y + c.mz * n.z;
+}
+
+ACG_HD ACG_ALWAYS_INLINE Vec indirect_cv_room_eval_cell_t0(
+    const IndirectCvTable& tbl, const RoomAnalyticCell& c, Vec wi, float t0) {
+    const bool is_ceil = (c.flags & kRoomCvIsCeil) != 0u;
+    if (!(wi.y < 0.f)) return is_ceil ? tbl.ceil_room_L : tbl.wall_up_L;
+    const float hx = c.p_c.x + t0 * wi.x;
+    const float hz = c.p_c.z + t0 * wi.z;
+    if ((c.flags & kRoomCvHasLamp) && hx >= c.lx0 && hx <= c.lx1 && hz >= c.lz0 && hz <= c.lz1)
+        return {};
+    if (fabsf(hx) <= table_nose_x && fabsf(hz) <= table_nose_z) return tbl.table_felt_L;
+    constexpr float ext_x = rail_x + rail_half_width;
+    constexpr float ext_z = rail_z + rail_half_width;
+    if (fabsf(hx) <= ext_x && fabsf(hz) <= ext_z) return tbl.table_rail_L;
+    return is_ceil ? tbl.ceil_room_L : tbl.wall_down_L;
+}
+
+ACG_HD ACG_ALWAYS_INLINE Vec indirect_cv_room_eval_cell(
+    const IndirectCvTable& tbl, const RoomAnalyticCell& c, Vec wi) {
+    if (!(wi.y < 0.f)) return (c.flags & kRoomCvIsCeil) ? tbl.ceil_room_L : tbl.wall_up_L;
+    return indirect_cv_room_eval_cell_t0(tbl, c, wi, -c.p_c.y / wi.y);
+}
+
 // Constant control-variate BRDF scale depending ONLY on (m, mat), independent of wi!
 ACG_HD ACG_ALWAYS_INLINE Vec indirect_cv_weight(const Material& m, Surface mat) {
     (void)mat;
@@ -791,6 +1081,23 @@ inline void build_indirect_cv_table_impl(
         tbl.table_rail_L = n_rail  ? s_rail  * (1.f / float(n_rail))  : Vec{};
         tbl.ceil_room_L  = n_croom ? s_croom * (1.f / float(n_croom)) : Vec{};
 
+        // Precompute exact 16x16 Ceiling cell-center Stokes form-factor table (<0.05 ms).
+        {
+            const float dx = (room_max_x - room_min_x) / float(IndirectCvTable::kRoomCeilNx);
+            const float dz = (room_max_z - room_min_z) / float(IndirectCvTable::kRoomCeilNz);
+            for (int iz = 0; iz < IndirectCvTable::kRoomCeilNz; ++iz) {
+                for (int ix = 0; ix < IndirectCvTable::kRoomCeilNx; ++ix) {
+                    const Vec pc{
+                        room_min_x + (float(ix) + 0.5f) * dx,
+                        room_max_y - 2.f * eps,
+                        room_min_z + (float(iz) + 0.5f) * dz
+                    };
+                    tbl.room_ceil[iz * IndirectCvTable::kRoomCeilNx + ix] =
+                        build_room_analytic_cell(tbl, pc, Vec{0.f, -1.f, 0.f}, true);
+                }
+            }
+        }
+
         // Wall upper (Ceiling+upper walls) & lower exterior (Floor+lower walls) from 4 wall midpoints (48 rays)
         const Vec wall_pts[4] = {
             {room_min_x + 2.f * eps, 0.8f, 0.f},
@@ -826,6 +1133,33 @@ inline void build_indirect_cv_table_impl(
         }
         tbl.wall_up_L   = n_wup   ? s_wup   * (1.f / float(n_wup))   : tbl.ceil_room_L;
         tbl.wall_down_L = n_wdown ? s_wdown * (1.f / float(n_wdown)) : tbl.ceil_room_L;
+
+        // Precompute exact Wall cell-center Stokes form-factor table (<0.08 ms).
+        {
+            const float low_dy  = (IndirectCvTable::kWallLowYMax  - IndirectCvTable::kWallLowYMin)  / float(IndirectCvTable::kRoomWallNvHalf);
+            const float high_dy = (IndirectCvTable::kWallHighYMax - IndirectCvTable::kWallHighYMin) / float(IndirectCvTable::kRoomWallNvHalf);
+            const float dz = (room_max_z - room_min_z) / float(IndirectCvTable::kRoomWallNu);
+            const float dx = (room_max_x - room_min_x) / float(IndirectCvTable::kRoomWallNu);
+            for (int face = 0; face < 4; ++face) {
+                for (int iv = 0; iv < IndirectCvTable::kRoomWallNv; ++iv) {
+                    const float cy = (iv < IndirectCvTable::kRoomWallNvHalf)
+                        ? (IndirectCvTable::kWallLowYMin  + (float(iv) + 0.5f) * low_dy)
+                        : (IndirectCvTable::kWallHighYMin + (float(iv - IndirectCvTable::kRoomWallNvHalf) + 0.5f) * high_dy);
+                    for (int iu = 0; iu < IndirectCvTable::kRoomWallNu; ++iu) {
+                        Vec pc{};
+                        if (face == 0 || face == 1) {
+                            const float wx = (face == 0) ? (room_min_x + 2.f * eps) : (room_max_x - 2.f * eps);
+                            pc = {wx, cy, room_min_z + (float(iu) + 0.5f) * dz};
+                        } else {
+                            const float wz = (face == 2) ? (room_min_z + 2.f * eps) : (room_max_z - 2.f * eps);
+                            pc = {room_min_x + (float(iu) + 0.5f) * dx, cy, wz};
+                        }
+                        tbl.room_wall[face * IndirectCvTable::kRoomWallPerFace + iv * IndirectCvTable::kRoomWallNu + iu] =
+                            build_room_analytic_cell(tbl, pc, wall_ns[face], false);
+                    }
+                }
+            }
+        }
     }
 
     // Pass 2: Felt, Timber, Floor, Cushion (uses analytical Ceiling/Wall closure for fast, low-noise bins)

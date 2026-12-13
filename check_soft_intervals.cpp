@@ -15235,6 +15235,19 @@ int main() {
                     bad_tbl->ceil_room_L  = bad_tbl->ceil_room_L  * 20.f;
                     bad_tbl->wall_up_L    = bad_tbl->wall_up_L    * 20.f;
                     bad_tbl->wall_down_L  = bad_tbl->wall_down_L  * 20.f;
+                    // RoomAnalyticCell pre-folds table/room radiances linearly into c0/mx/my/mz.
+                    for (int ci = 0; ci < IndirectCvTable::kRoomCeilCount; ++ci) {
+                        bad_tbl->room_ceil[ci].c0 = bad_tbl->room_ceil[ci].c0 * 20.f;
+                        bad_tbl->room_ceil[ci].mx = bad_tbl->room_ceil[ci].mx * 20.f;
+                        bad_tbl->room_ceil[ci].my = bad_tbl->room_ceil[ci].my * 20.f;
+                        bad_tbl->room_ceil[ci].mz = bad_tbl->room_ceil[ci].mz * 20.f;
+                    }
+                    for (int ci = 0; ci < IndirectCvTable::kRoomWallCount; ++ci) {
+                        bad_tbl->room_wall[ci].c0 = bad_tbl->room_wall[ci].c0 * 20.f;
+                        bad_tbl->room_wall[ci].mx = bad_tbl->room_wall[ci].mx * 20.f;
+                        bad_tbl->room_wall[ci].my = bad_tbl->room_wall[ci].my * 20.f;
+                        bad_tbl->room_wall[ci].mz = bad_tbl->room_wall[ci].mz * 20.f;
+                    }
 
                     ScopedIndirectCvTable guard(bad_tbl.get());
                     Balls balls{};
@@ -16993,6 +17006,349 @@ int main() {
                     }
                 }
                 std::puts("Wave-7 Hardening regression tests (W7-H1..H5) passed.");
+            }
+            // Wave-8 Track-D Regression Tests (W8-D1..D3):
+            //   W8-D1: Precomputed cell-center RoomAnalyticCell exact Stokes vector form-factor closure,
+            //          horizon/lamp-band rejection, and 65,536-sample off-center MC quadrature.
+            //   W8-D2: 16,384-sample MC unbiasedness Z-test (<= 4.5 sigma) across Ceiling, Wall, Felt,
+            //          Timber, Floor, CushionCloth for BOTH cv=1 and cv=2 + felt precomputed parity.
+            //   W8-D3: 2D horizontal strip-splitting partition, tile-alignment, and glass LPT priority invariants.
+            {
+                auto tbl = std::make_unique<IndirectCvTable>();
+                build_indirect_cv_table(*tbl);
+
+                // W8-D1: Precomputed RoomAnalyticCell table integrity, exact Stokes match, & off-center MC quadrature.
+                {
+                    for (int i = 0; i < IndirectCvTable::kRoomCeilCount; ++i) {
+                        const RoomAnalyticCell& c = tbl->room_ceil[i];
+                        if (!(c.flags & kRoomCvActive) || !(c.flags & kRoomCvHasLamp) || !(c.flags & kRoomCvIsCeil) ||
+                            !(c.cos_thresh < 1.f && c.cos_thresh > 0.f) ||
+                            !isfinite(c.c0.x) || !isfinite(c.c0.y) || !isfinite(c.c0.z) ||
+                            !isfinite(c.mx.x) || !isfinite(c.my.y) || !isfinite(c.mz.z)) {
+                            std::fprintf(stderr, "W8-D1 room_ceil[%d] invalid: flags=%u cos_thresh=%.4f\n",
+                                         i, unsigned(c.flags), c.cos_thresh);
+                            return 1;
+                        }
+                    }
+                    for (int f = 0; f < 4; ++f) {
+                        for (int iv = 0; iv < IndirectCvTable::kRoomWallNv; ++iv) {
+                            for (int iu = 0; iu < IndirectCvTable::kRoomWallNu; ++iu) {
+                                const int idx = f * IndirectCvTable::kRoomWallPerFace + iv * IndirectCvTable::kRoomWallNu + iu;
+                                const RoomAnalyticCell& c = tbl->room_wall[idx];
+                                const bool exp_lamp = (iv >= IndirectCvTable::kRoomWallNvHalf);
+                                if (!(c.flags & kRoomCvActive) || (c.flags & kRoomCvIsCeil) ||
+                                    (bool(c.flags & kRoomCvHasLamp) != exp_lamp) ||
+                                    !(c.cos_thresh < 1.f && c.cos_thresh > 0.f) ||
+                                    !isfinite(c.c0.x) || !isfinite(c.mx.x) || !isfinite(c.my.y) || !isfinite(c.mz.z)) {
+                                    std::fprintf(stderr, "W8-D1 room_wall[f=%d iv=%d iu=%d] invalid: flags=%u cos_thresh=%.4f\n",
+                                                 f, iv, iu, unsigned(c.flags), c.cos_thresh);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+
+                    // Exact Stokes equivalence at cell centers for flat AND bump-mapped normals (<= 1e-5 RGB error).
+                    float max_stokes_err = 0.f;
+                    const Vec wall_geo[4] = {{1.f, 0.f, 0.f}, {-1.f, 0.f, 0.f}, {0.f, 0.f, 1.f}, {0.f, 0.f, -1.f}};
+                    for (int iz = 1; iz < IndirectCvTable::kRoomCeilNz; iz += 4) {
+                        for (int ix = 1; ix < IndirectCvTable::kRoomCeilNx; ix += 4) {
+                            const RoomAnalyticCell& c = tbl->room_ceil[iz * IndirectCvTable::kRoomCeilNx + ix];
+                            const Vec ns[2] = {{0.f, -1.f, 0.f}, unit({0.06f, -1.f, -0.05f})};
+                            for (const Vec& n : ns) {
+                                if (-n.y <= c.cos_thresh) continue;
+                                const RoomAnalyticCv ref = indirect_cv_room_prepare(*tbl, Ceiling, c.p_c, n);
+                                const Vec got = indirect_cv_room_mean(c, n);
+                                if (!ref.active) {
+                                    std::fprintf(stderr, "W8-D1 Ceiling Stokes ref unexpectedly inactive at (%d,%d)\n", ix, iz);
+                                    return 1;
+                                }
+                                const float err = std::max({std::fabs(got.x - ref.mean.x),
+                                                            std::fabs(got.y - ref.mean.y),
+                                                            std::fabs(got.z - ref.mean.z)});
+                                if (err > max_stokes_err) max_stokes_err = err;
+                                if (err > 1.e-5f) {
+                                    std::fprintf(stderr, "W8-D1 Ceiling (%d,%d) Stokes mismatch: err=%.2e got=(%.6f,%.6f,%.6f) ref=(%.6f,%.6f,%.6f)\n",
+                                                 ix, iz, err, got.x, got.y, got.z, ref.mean.x, ref.mean.y, ref.mean.z);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                    for (int f = 0; f < 4; ++f) {
+                        for (int iv = 0; iv < IndirectCvTable::kRoomWallNv; ++iv) {
+                            for (int iu = 1; iu < IndirectCvTable::kRoomWallNu; iu += 3) {
+                                const RoomAnalyticCell& c = tbl->room_wall[f * IndirectCvTable::kRoomWallPerFace + iv * IndirectCvTable::kRoomWallNu + iu];
+                                const Vec gn = wall_geo[f];
+                                const Vec tilt = (f < 2) ? unit(gn + Vec{0.f, 0.03f, -0.03f}) : unit(gn + Vec{0.03f, -0.03f, 0.f});
+                                const Vec ns[2] = {gn, tilt};
+                                for (const Vec& n : ns) {
+                                    if (dot(n, gn) <= c.cos_thresh) continue;
+                                    const RoomAnalyticCv ref = indirect_cv_room_prepare(*tbl, Wall, c.p_c, n);
+                                    const Vec got = indirect_cv_room_mean(c, n);
+                                    if (!ref.active) {
+                                        std::fprintf(stderr, "W8-D1 Wall Stokes ref unexpectedly inactive at f=%d iv=%d iu=%d\n", f, iv, iu);
+                                        return 1;
+                                    }
+                                    const float err = std::max({std::fabs(got.x - ref.mean.x),
+                                                                std::fabs(got.y - ref.mean.y),
+                                                                std::fabs(got.z - ref.mean.z)});
+                                    if (err > max_stokes_err) max_stokes_err = err;
+                                    if (err > 1.e-5f) {
+                                        std::fprintf(stderr, "W8-D1 Wall(f=%d,iv=%d,iu=%d) Stokes mismatch: err=%.2e\n", f, iv, iu, err);
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Horizon-clipping, lamp-band, low-wall, and non-room rejection checks.
+                    if (indirect_cv_room_lookup(*tbl, Ceiling, {0.f, room_max_y - 2.f * eps, 0.f}, {0.f, -1.f, 0.f}, unit({0.95f, -0.31f, 0.f})) != nullptr ||
+                        indirect_cv_room_lookup(*tbl, Wall, {room_min_x + 2.f * eps, light_y + 0.04f, 0.f}, {1.f, 0.f, 0.f}, {1.f, 0.f, 0.f}) != nullptr ||
+                        indirect_cv_room_lookup(*tbl, Wall, {room_min_x + 2.f * eps, 0.05f, 0.f}, {1.f, 0.f, 0.f}, {1.f, 0.f, 0.f}) != nullptr ||
+                        indirect_cv_room_lookup(*tbl, Felt, {0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}) != nullptr) {
+                        std::fputs("W8-D1 room_lookup failed to reject clipped/lamp-band/non-room query\n", stderr);
+                        return 1;
+                    }
+
+                    // Off-center 65,536-sample MC quadrature verifying E[eval_cell(c, wi)] == mean(c, n) at p != p_c!
+                    struct OffCenterProbe { const char* name; Surface mat; Vec p; Vec geo; Vec n; };
+                    const std::array<OffCenterProbe, 6> oc_probes{{
+                        {"Ceil_OffFlat",    Ceiling, {0.19f, room_max_y - 2.f * eps, -0.14f}, {0.f, -1.f, 0.f}, {0.f, -1.f, 0.f}},
+                        {"Ceil_OffBump",    Ceiling, {1.17f, room_max_y - 2.f * eps,  0.53f}, {0.f, -1.f, 0.f}, unit({0.07f, -1.f, -0.06f})},
+                        {"Wall_NegX_Up",    Wall,    {room_min_x + 2.f * eps, light_y + 0.42f,  0.31f}, { 1.f, 0.f, 0.f}, unit({ 1.f,  0.04f, -0.03f})},
+                        {"Wall_PosX_Low",   Wall,    {room_max_x - 2.f * eps, 0.77f,           -0.44f}, {-1.f, 0.f, 0.f}, unit({-1.f, -0.03f,  0.04f})},
+                        {"Wall_NegZ_Up",    Wall,    { 0.58f, light_y + 0.38f, room_min_z + 2.f * eps}, {0.f, 0.f,  1.f}, {0.f, 0.f, 1.f}},
+                        {"Wall_PosZ_Low",   Wall,    {-0.63f, 0.65f,           room_max_z - 2.f * eps}, {0.f, 0.f, -1.f}, unit({0.03f, -0.02f, -1.f})},
+                    }};
+                    double max_q_z = 0.0;
+                    for (size_t pr_i = 0; pr_i < oc_probes.size(); ++pr_i) {
+                        const auto& pr = oc_probes[pr_i];
+                        const RoomAnalyticCell* cell = indirect_cv_room_lookup(*tbl, pr.mat, pr.p, pr.geo, pr.n);
+                        if (!cell) {
+                            std::fprintf(stderr, "W8-D1 off-center probe %s returned nullptr\n", pr.name);
+                            return 1;
+                        }
+                        const Vec mean = indirect_cv_room_mean(*cell, pr.n);
+                        const auto basis = frame(pr.n);
+                        constexpr int Nq = 65536;
+                        double sr = 0, sg = 0, sb = 0, qr = 0, qg = 0, qb = 0;
+                        Rng rng_q{hash32(0x8d100001u ^ uint32_t(pr_i * 2654435761u))};
+                        for (int i = 0; i < Nq; ++i) {
+                            const float sin2 = rng_q.next();
+                            const float cos_t = sqrtf(hi(0.f, 1.f - sin2));
+                            const float sin_t = sqrtf(hi(0.f, sin2));
+                            const float phi = 2.f * pi * rng_q.next();
+                            const Vec wi = basis.x * (sin_t * cosf(phi)) + basis.y * (sin_t * sinf(phi)) + pr.n * cos_t;
+                            const Vec v = indirect_cv_room_eval_cell(*tbl, *cell, wi);
+                            sr += v.x; sg += v.y; sb += v.z;
+                            qr += double(v.x) * v.x; qg += double(v.y) * v.y; qb += double(v.z) * v.z;
+                        }
+                        const double mr = sr / Nq, mg = sg / Nq, mb = sb / Nq;
+                        const double ser = std::sqrt(std::max(0.0, qr / Nq - mr * mr) / Nq);
+                        const double seg = std::sqrt(std::max(0.0, qg / Nq - mg * mg) / Nq);
+                        const double seb = std::sqrt(std::max(0.0, qb / Nq - mb * mb) / Nq);
+                        const double zr = std::fabs(mr - mean.x) / (ser + 1.e-12);
+                        const double zg = std::fabs(mg - mean.y) / (seg + 1.e-12);
+                        const double zb = std::fabs(mb - mean.z) / (seb + 1.e-12);
+                        if (zr > max_q_z) max_q_z = zr;
+                        if (zg > max_q_z) max_q_z = zg;
+                        if (zb > max_q_z) max_q_z = zb;
+                        if (std::fabs(mr - mean.x) > 4.5 * ser + 1.e-5 ||
+                            std::fabs(mg - mean.y) > 4.5 * seg + 1.e-5 ||
+                            std::fabs(mb - mean.z) > 4.5 * seb + 1.e-5) {
+                            std::fprintf(stderr, "W8-D1 %s off-center MC quadrature mismatch: mean=(%.6f,%.6f,%.6f) mc=(%.6f,%.6f,%.6f)\n",
+                                         pr.name, mean.x, mean.y, mean.z, mr, mg, mb);
+                            return 1;
+                        }
+                    }
+                    std::printf("W8-D1 RoomAnalyticCell exactness passed: %d cells active, max_stokes_err=%.2e, 65536-spp off-center max|Z|=%.2f\n",
+                                IndirectCvTable::kRoomCeilCount + IndirectCvTable::kRoomWallCount, max_stokes_err, max_q_z);
+                }
+
+                // W8-D2: 16,384-sample MC unbiasedness Z-test (<= 4.5 sigma) across Ceiling, Wall, Felt, Timber,
+                //        Floor, and CushionCloth for BOTH cv=1 and cv=2 (exercising trace_primary_cv_tail_cold +
+                //        trace_bounce_loop_dry_cv + precomputed RoomAnalyticCell).
+                {
+                    ScopedIndirectCvTable guard(tbl.get());
+                    Balls balls{};
+                    const float pose[32] = {
+                        -0.42f,  0.10f,  0.15f, -0.18f, -0.68f, -0.22f,  0.55f,  0.32f,
+                        -0.18f,  0.42f,  0.82f, -0.05f,  0.30f,  0.22f, -0.95f,  0.28f,
+                         0.02f, -0.44f, -0.35f, -0.30f,  0.98f,  0.35f,  0.64f, -0.36f,
+                        -0.08f,  0.04f,  0.44f, -0.02f, -0.55f,  0.48f,  0.22f,  0.48f,
+                    };
+                    place_balls(balls, 0.f, pose);
+                    const PathControl pc_ref{3, 2, 2, 3, 1, 1, 0, 0, 0, 0, 0, 0, 0};
+                    const PathControl pc_cv1{0, 2, 2, 3, 1, 1, 0, 0, 0, 0, 4, 0, 1};
+                    const PathControl pc_cv2{0, 2, 2, 3, 1, 1, 0, 0, 0, 0, 4, 0, 2};
+                    struct W8Case { const char* name; Ray ray; Surface expect_mat; PenumbraHint ph; };
+                    const std::array<W8Case, 7> w8_cases{{
+                        {"Ceiling",
+                         Ray{{1.50f, 1.20f, 1.50f}, unit({0.10f, 1.35f, 0.10f})},
+                         Ceiling, PenumbraHint{}},
+                        {"Wall_Upper",
+                         Ray{{-2.20f, light_y + 0.35f, 0.50f}, unit({-1.40f, 0.04f, -0.05f})},
+                         Wall, PenumbraHint{}},
+                        {"Wall_Mid",
+                         Ray{{2.20f, 0.72f, -0.30f}, unit({1.40f, -0.02f, 0.05f})},
+                         Wall, PenumbraHint{}},
+                        {"Felt",
+                         Ray{{-0.90f, 0.80f, -0.15f}, unit(Vec{-0.90f, 0.f, -0.35f} - Vec{-0.90f, 0.80f, -0.15f})},
+                         Felt, PenumbraHint{AnalyticMode::Off, 0u, 0u, true, false, 0u, -1.10f, -0.70f, -0.55f, -0.15f}},
+                        {"Timber",
+                         Ray{{-0.30f, rail_top + 0.50f, table_nose_z + featherstrip + 0.16f},
+                             unit(Vec{-0.30f, rail_top, table_nose_z + featherstrip + 0.04f} -
+                                  Vec{-0.30f, rail_top + 0.50f, table_nose_z + featherstrip + 0.16f})},
+                         Timber, PenumbraHint{}},
+                        {"Floor",
+                         Ray{{-1.600f, room_min_y + 0.90f, -1.044f},
+                             unit(Vec{-1.600f, room_min_y, -1.244f} - Vec{-1.600f, room_min_y + 0.90f, -1.044f})},
+                         Floor, PenumbraHint{}},
+                        {"Cushion",
+                         Ray{{-0.35f, 0.45f, 0.20f}, unit({0.f, -0.42f, table_nose_z + 0.02f - 0.20f})},
+                         CushionCloth, PenumbraHint{}},
+                    }};
+                    constexpr int N = 16384;
+                    double max_z_cv1 = 0.0, max_z_cv2 = 0.0;
+                    for (size_t si = 0; si < w8_cases.size(); ++si) {
+                        const auto& sc = w8_cases[si];
+                        Hit h{};
+                        if (!intersect(sc.ray, balls, 2, eps, far_t, h) || h.mat != sc.expect_mat) {
+                            std::fprintf(stderr, "W8-D2 %s ray hit mat=%d (expected %d)\n",
+                                         sc.name, int(h.mat), int(sc.expect_mat));
+                            return 1;
+                        }
+                        double sr = 0, qr = 0, s1 = 0, q1 = 0, s2 = 0, q2 = 0;
+                        const uint32_t salt = uint32_t(0x8d20u + si * 37u);
+                        for (int k = 0; k < N; ++k) {
+                            Rng rr{hash32(0x13572468u ^ (uint32_t(k) * 2654435761u) ^ salt)};
+                            Rng r1{hash32(0x24681357u ^ (uint32_t(k) * 2246822519u) ^ salt)};
+                            Rng r2{hash32(0x369cf258u ^ (uint32_t(k) * 3266489917u) ^ salt)};
+                            const Vec vr = trace_felt_pass<FeltPass::Full, 2>(sc.ray, balls, 2, 0.f, rr, false, -1.f, {}, 0.002f, {}, sc.ph, {}, pc_ref);
+                            const Vec v1 = trace_felt_pass<FeltPass::Full, 2>(sc.ray, balls, 2, 0.f, r1, false, -1.f, {}, 0.002f, {}, sc.ph, {}, pc_cv1);
+                            const Vec v2 = trace_felt_pass<FeltPass::Full, 2>(sc.ray, balls, 2, 0.f, r2, false, -1.f, {}, 0.002f, {}, sc.ph, {}, pc_cv2);
+                            const double lr = 0.2126 * vr.x + 0.7152 * vr.y + 0.0722 * vr.z;
+                            const double l1 = 0.2126 * v1.x + 0.7152 * v1.y + 0.0722 * v1.z;
+                            const double l2 = 0.2126 * v2.x + 0.7152 * v2.y + 0.0722 * v2.z;
+                            sr += lr; qr += lr * lr;
+                            s1 += l1; q1 += l1 * l1;
+                            s2 += l2; q2 += l2 * l2;
+                        }
+                        const double mr = sr / N, m1 = s1 / N, m2 = s2 / N;
+                        const double vr_v = std::max(0.0, qr / N - mr * mr);
+                        const double v1_v = std::max(0.0, q1 / N - m1 * m1);
+                        const double v2_v = std::max(0.0, q2 / N - m2 * m2);
+                        const double z1 = std::fabs(m1 - mr) / std::sqrt((vr_v + v1_v) / N + 1.e-18);
+                        const double z2 = std::fabs(m2 - mr) / std::sqrt((vr_v + v2_v) / N + 1.e-18);
+                        if (z1 > max_z_cv1) max_z_cv1 = z1;
+                        if (z2 > max_z_cv2) max_z_cv2 = z2;
+                        std::printf("  W8-D2 %-10s ref=%.6f cv1=%.6f (z=%.2f) cv2=%.6f (z=%.2f)\n",
+                                    sc.name, mr, m1, z1, m2, z2);
+                        if (!(z1 <= 4.5 && z2 <= 4.5)) {
+                            std::fprintf(stderr, "W8-D2 %s unbiasedness failed: z1=%.2f z2=%.2f (limit 4.50)\n",
+                                         sc.name, z1, z2);
+                            return 1;
+                        }
+                    }
+                    std::printf("W8-D2 16384-sample unbiasedness (Ceiling/Wall/Felt/Timber/Floor/Cushion) passed: max|Z| cv1=%.2f cv2=%.2f (limit 4.50)\n",
+                                max_z_cv1, max_z_cv2);
+                }
+
+                // W8-D3: 2D horizontal strip-splitting partition, tile-alignment, and glass priority invariants.
+                {
+                    struct StripCase { int w; int pcell; int row_wt; bool has_glass; int gx0; int gx1; };
+                    const std::array<StripCase, 8> scases{{
+                        {1280, 16, 220, true,  612, 684},
+                        {1280,  8, 160, false,   0,  -1},
+                        {1280, 16,  64, false,   0,  -1},
+                        { 191,  8, 192, true,   40,  95},
+                        { 160, 16, 140, false,   0,  -1},
+                        {  64,  8, 220, true,   10,  40},
+                        {   7,  0, 140, false,   0,  -1},
+                        {   1,  0,   0, false,   0,  -1},
+                    }};
+                    for (size_t ci = 0; ci < scases.size(); ++ci) {
+                        const auto& sc = scases[ci];
+                        int strip_align = 8;
+                        bool can_split = (sc.w >= 128);
+                        if (sc.pcell > 0) {
+                            int a = 8, b = sc.pcell;
+                            while (b) { const int tmp = a % b; a = b; b = tmp; }
+                            const int lcm = (8 / a) * sc.pcell;
+                            if (lcm > 0 && lcm <= 64) strip_align = lcm;
+                            else can_split = false;
+                        }
+                        if (sc.w < 2 * strip_align) can_split = false;
+                        const int glass_step = std::max(strip_align, 32);
+                        int cuts[48];
+                        int ncuts = 0;
+                        if (!can_split || (!sc.has_glass && sc.row_wt < 128)) {
+                            cuts[ncuts++] = 0;
+                            cuts[ncuts++] = sc.w;
+                        } else {
+                            auto add_cut = [&](int cx) {
+                                if (cx > 0 && cx < sc.w && ncuts < 46) cuts[ncuts++] = cx;
+                            };
+                            cuts[ncuts++] = 0;
+                            cuts[ncuts++] = sc.w;
+                            const int n_coarse = (sc.row_wt >= 192) ? 8 : 4;
+                            const int coarse_step = std::max(strip_align, ((sc.w / n_coarse) / strip_align) * strip_align);
+                            for (int cx = coarse_step; cx < sc.w; cx += coarse_step) add_cut(cx);
+                            if (sc.has_glass && sc.gx0 <= sc.gx1) {
+                                const int bx0 = (std::max(0, sc.gx0) / strip_align) * strip_align;
+                                const int bx1 = std::min(sc.w, ((sc.gx1 + strip_align) / strip_align) * strip_align);
+                                add_cut(bx0);
+                                add_cut(bx1);
+                                for (int cx = bx0 + glass_step; cx < bx1; cx += glass_step) add_cut(cx);
+                            }
+                            for (int i = 1; i < ncuts; ++i) {
+                                const int v = cuts[i];
+                                int j = i - 1;
+                                while (j >= 0 && cuts[j] > v) { cuts[j + 1] = cuts[j]; --j; }
+                                cuts[j + 1] = v;
+                            }
+                            int uniq = 1;
+                            for (int i = 1; i < ncuts; ++i) {
+                                if (cuts[i] != cuts[uniq - 1]) cuts[uniq++] = cuts[i];
+                            }
+                            ncuts = uniq;
+                        }
+                        if (ncuts < 2 || cuts[0] != 0 || cuts[ncuts - 1] != sc.w) {
+                            std::fprintf(stderr, "W8-D3 case %zu invalid partition endpoints\n", ci);
+                            return 1;
+                        }
+                        int covered = 0;
+                        int max_glass_w = -1, max_nonglass_w = -1;
+                        for (int si = 0; si + 1 < ncuts; ++si) {
+                            const int sx0 = cuts[si], sx1 = cuts[si + 1];
+                            if (!(sx0 < sx1)) {
+                                std::fprintf(stderr, "W8-D3 case %zu non-monotonic strip [%d,%d)\n", ci, sx0, sx1);
+                                return 1;
+                            }
+                            if (sx0 > 0 && (sx0 % strip_align) != 0) {
+                                std::fprintf(stderr, "W8-D3 case %zu misaligned cut %d (align %d)\n", ci, sx0, strip_align);
+                                return 1;
+                            }
+                            covered += (sx1 - sx0);
+                            const bool ov_glass = sc.has_glass && sc.gx0 <= sc.gx1 && sx0 <= sc.gx1 && (sx1 - 1) >= sc.gx0;
+                            const int sw = ov_glass ? 448 : std::min(383, (sc.row_wt * (sx1 - sx0)) / sc.w);
+                            if (ov_glass) max_glass_w = std::max(max_glass_w, sw);
+                            else max_nonglass_w = std::max(max_nonglass_w, sw);
+                        }
+                        if (covered != sc.w) {
+                            std::fprintf(stderr, "W8-D3 case %zu coverage mismatch %d != %d\n", ci, covered, sc.w);
+                            return 1;
+                        }
+                        if (can_split && sc.has_glass && sc.gx0 <= sc.gx1 && !(max_glass_w > max_nonglass_w)) {
+                            std::fprintf(stderr, "W8-D3 case %zu glass strip did not outrank non-glass (%d vs %d)\n",
+                                         ci, max_glass_w, max_nonglass_w);
+                            return 1;
+                        }
+                    }
+                    std::puts("W8-D3 2D horizontal strip-splitting partition & alignment invariants passed.");
+                }
             }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");

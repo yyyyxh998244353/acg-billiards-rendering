@@ -898,19 +898,64 @@ inline bool rt_amortize_should_skip(
     return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
 }
 
-template<int FixedStage,int FixedAnalytic,bool SvGFOut,bool RtAdapt,bool SplitDirect=false>
+struct RenderRowCtx {
+    int w = 0, h = 0, stage = 2, spp = 1;
+    float footprint = 0.f;
+    const acg_scene_detail::Balls* b0 = nullptr;
+    const float* shadow_base = nullptr;
+    const Sampling* sampling = nullptr;
+    RGB8* pixels_base = nullptr;
+    float* lin_base = nullptr;
+    const acg_svgf::GBufferPixel* gb_base = nullptr;
+    int rt_adaptive = 0;
+    int rt_glass_spp = 0;
+    const std::uint8_t* static_safe_base = nullptr;
+    const acg_svgf::HistoryPixel* prev_hist_base = nullptr;
+    int frame_parity = 0;
+    const std::uint8_t* dis_base = nullptr;
+    int dis_uncover_spp = 0, dis_wake_spp = 0;
+    int rt_ball_spp = 0;
+    const std::uint8_t* ball_halo_base = nullptr;
+    int rt_static_ball_spp = 0;
+    std::uint16_t rt_static_ball_mask = 0u;
+    int rt_amortize_mode = 0;
+    int amort_target4 = 0;
+    std::uint16_t* amort_qmc_base = nullptr;
+    float* dir_base = nullptr;
+    const std::uint16_t* rt_ball_spp_table = nullptr;
+};
+
+template<int FixedStage,bool SvGFOut,bool RtAdapt,bool SplitDirect=false>
 static ACG_NOINLINE std::uint64_t render_row_fast(
-    int y,int w,int h,float footprint,int stage,int spp,
-    const Balls& b0,RowSeed seed,const float* shadows,const Sampling& sampling,
-    RGB8* row,float* lin_row,const acg_svgf::GBufferPixel* gb_row,int rt_adaptive,
-    int rt_glass_spp=0,const std::uint8_t* static_safe_row=nullptr,
-    const acg_svgf::HistoryPixel* prev_hist_row=nullptr,int frame_parity=0,
-    const std::uint8_t* dis_row=nullptr,int dis_uncover_spp=0,int dis_wake_spp=0,
-    int rt_ball_spp=0,const std::uint8_t* ball_halo_row=nullptr,
-    int rt_static_ball_spp=0,std::uint16_t rt_static_ball_mask=0u,
-    int rt_amortize_mode=0,int amort_target4=0,std::uint16_t* amort_qmc_row=nullptr,
-    float* dir_row=nullptr,const std::uint16_t* rt_ball_spp_table=nullptr) {
+    int y,int x_begin,int x_end,RowSeed seed,const RenderRowCtx& ctx) {
     using namespace acg_scene_detail;
+    const int w=ctx.w, h=ctx.h, stage=ctx.stage, spp=ctx.spp;
+    const float footprint=ctx.footprint;
+    const Balls& b0=*ctx.b0;
+    const Sampling& sampling=*ctx.sampling;
+    const size_t offset=static_cast<size_t>(y)*static_cast<size_t>(w);
+    const float* const shadows=ctx.shadow_base?(ctx.shadow_base+offset):nullptr;
+    RGB8* const row=SvGFOut?nullptr:(ctx.pixels_base+offset);
+    float* const lin_row=SvGFOut?(ctx.lin_base+3*offset):nullptr;
+    const acg_svgf::GBufferPixel* const gb_row=(SvGFOut && ctx.gb_base)?(ctx.gb_base+offset):nullptr;
+    float* const dir_row=(SvGFOut && SplitDirect && ctx.dir_base)?(ctx.dir_base+3*offset):nullptr;
+    const int rt_adaptive=RtAdapt?ctx.rt_adaptive:0;
+    const int rt_glass_spp=RtAdapt?ctx.rt_glass_spp:0;
+    const std::uint8_t* const static_safe_row=(RtAdapt && SvGFOut && ctx.static_safe_base)?(ctx.static_safe_base+offset):nullptr;
+    const acg_svgf::HistoryPixel* const prev_hist_row=(RtAdapt && SvGFOut && ctx.prev_hist_base)?(ctx.prev_hist_base+offset):nullptr;
+    const int frame_parity=RtAdapt?ctx.frame_parity:0;
+    const std::uint8_t* const dis_row=(RtAdapt && ctx.dis_base)?(ctx.dis_base+offset):nullptr;
+    const int dis_uncover_spp=RtAdapt?ctx.dis_uncover_spp:0;
+    const int dis_wake_spp=RtAdapt?ctx.dis_wake_spp:0;
+    const int rt_ball_spp=RtAdapt?ctx.rt_ball_spp:0;
+    const std::uint8_t* const ball_halo_row=(RtAdapt && ctx.ball_halo_base)?(ctx.ball_halo_base+offset):nullptr;
+    const int rt_static_ball_spp=RtAdapt?ctx.rt_static_ball_spp:0;
+    const std::uint16_t rt_static_ball_mask=RtAdapt?ctx.rt_static_ball_mask:0u;
+    const int rt_amortize_mode=RtAdapt?ctx.rt_amortize_mode:0;
+    const int amort_target4=RtAdapt?ctx.amort_target4:0;
+    std::uint16_t* const amort_qmc_row=(RtAdapt && SvGFOut && ctx.amort_qmc_base)?(ctx.amort_qmc_base+offset):nullptr;
+    const bool use_qmc_ovr=(RtAdapt && SvGFOut && amort_qmc_row!=nullptr);
+    const std::uint16_t* const rt_ball_spp_table=RtAdapt?ctx.rt_ball_spp_table:nullptr;
     // Match build_svgf_static_gbuffer(): Felt -> 0, Lamp -> 31, other static Surface -> 1 + int(mat).
     constexpr std::int16_t svgf_mesh_felt = 0;
     constexpr std::int16_t svgf_mesh_timber = static_cast<std::int16_t>(1 + static_cast<int>(Timber));
@@ -923,8 +968,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
         : nullptr;
     const bool sobol=sampling.primary_sobol;
     const bool random_light=sampling.random_light;
-    const bool use_analytic=(FixedAnalytic==0)?false:(sampling.penumbra.mode!=AnalyticMode::Off);
+    const bool use_analytic=(sampling.penumbra.mode!=AnalyticMode::Off);
     const PathControl path_control=sampling.path_control;
+    const bool has_cv=(path_control.indirect_cv!=0);
     const TemporalShadowAccess empty_temporal{};
     const float inv_spp=1.0f/spp;
     // Mode 1: 50% checkerboard skip from history_len >= 12; Mode 2: delayed 50% skip from history_len >= 20.
@@ -934,17 +980,18 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     (void)amort_hist_min;
     (void)amort_target4;
     (void)amort_qmc_row;
+    (void)use_qmc_ovr;
+    (void)dir_row;
+    (void)has_cv;
+    const int xb=(x_begin<0)?0:x_begin;
+    const int xe=(x_end<0 || x_end>w)?w:x_end;
     std::uint64_t samples_total=0;
     PenumbraHint ph{};
-    for(int x0=0;x0<w;) {
-        const int next_ball=ball_tile_row?((x0&~7)+8):w;
-        const int next_pen=has_pen?((x0/pcell)+1)*pcell:w;
-        const int x1=std::min(w,std::min(next_ball,next_pen));
-        if(has_pen) {
-            ph=lookup_penumbra_hint(sampling.penumbra,x0,y);
-            if constexpr(FixedAnalytic>0)
-                ph.mode=static_cast<AnalyticMode>(FixedAnalytic);
-        }
+    for(int x0=xb;x0<xe;) {
+        const int next_ball=ball_tile_row?((x0&~7)+8):xe;
+        const int next_pen=has_pen?((x0/pcell)+1)*pcell:xe;
+        const int x1=std::min(xe,std::min(next_ball,next_pen));
+        if(has_pen) ph=lookup_penumbra_hint(sampling.penumbra,x0,y);
         if(ball_tile_row) ph.primary_ball_mask=ball_tile_row[x0>>3];
         const bool unocc_cell=(RtAdapt && rt_adaptive>0)?(ph.certified_cell && !ph.clipped_cell && ph.blocker_mask==0 && ph.contact_mask==0):false;
         int x=x0;
@@ -960,7 +1007,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                             float* const ddst=dir_row + 3*static_cast<size_t>(px);
                             float dd0=dr, dd1=dg, dd2=db;
                             float in0=r - dr, in1=g - dg, in2=b - db;
-                            if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                            if(has_cv) {
                                 if(in0<0.f) { dd0=std::max(0.f, r); in0=0.f; }
                                 if(in1<0.f) { dd1=std::max(0.f, g); in1=0.f; }
                                 if(in2<0.f) { dd2=std::max(0.f, b); in2=0.f; }
@@ -972,18 +1019,18 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                             ddst[0]=dd0; ddst[1]=dd1; ddst[2]=dd2;
                             dst[0]=in0; dst[1]=in1; dst[2]=in2;
                         } else {
-                            if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
-                                if(r<0.f) r=0.f;
-                                if(g<0.f) g=0.f;
-                                if(b<0.f) b=0.f;
+                            if(has_cv) {
+                                r=std::max(0.f, r);
+                                g=std::max(0.f, g);
+                                b=std::max(0.f, b);
                             }
                             dst[0]=r; dst[1]=g; dst[2]=b;
                         }
                     } else {
-                        if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
-                            if(r<0.f) r=0.f;
-                            if(g<0.f) g=0.f;
-                            if(b<0.f) b=0.f;
+                        if(has_cv) {
+                            r=std::max(0.f, r);
+                            g=std::max(0.f, g);
+                            b=std::max(0.f, b);
                         }
                         dst[0]=r; dst[1]=g; dst[2]=b;
                     }
@@ -1081,14 +1128,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         continue;
                     }
                 }
-                bool use_qmc_ovr=false;
-                std::uint16_t px_qmc_f=sampling.stbn_frame;
-                if constexpr(RtAdapt && SvGFOut) {
-                    if(amort_qmc_row) {
-                        use_qmc_ovr=true;
-                        px_qmc_f=amort_qmc_row[x]++;
-                    }
-                }
+                const std::uint16_t px_qmc_f=use_qmc_ovr ? (amort_qmc_row[x]++) : sampling.stbn_frame;
                 int px_spp=spp;
                 bool glass_or_ball=false;
                 std::int16_t mid=0;
@@ -1273,14 +1313,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     continue;
                 }
             }
-            bool use_qmc_ovr=false;
-            std::uint16_t px_qmc_f=sampling.stbn_frame;
-            if constexpr(RtAdapt && SvGFOut) {
-                if(amort_qmc_row) {
-                    use_qmc_ovr=true;
-                    px_qmc_f=amort_qmc_row[x]++;
-                }
-            }
+            const std::uint16_t px_qmc_f=use_qmc_ovr ? (amort_qmc_row[x]++) : sampling.stbn_frame;
             int px_spp=spp;
             bool px_sobol=sobol;
             PathControl px_pc=path_control;
@@ -1353,7 +1386,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         float* const ddst=dir_row + 3*static_cast<size_t>(x);
                         float dd0=dr*inv, dd1=dg*inv, dd2=db*inv;
                         float in0=(r - dr)*inv, in1=(g - dg)*inv, in2=(b - db)*inv;
-                        if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                        if(ACG_UNLIKELY(has_cv)) {
                             if(in0<0.f) { dd0=std::max(0.f, r*inv); in0=0.f; }
                             if(in1<0.f) { dd1=std::max(0.f, g*inv); in1=0.f; }
                             if(in2<0.f) { dd2=std::max(0.f, b*inv); in2=0.f; }
@@ -1366,7 +1399,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         dst[0]=in0; dst[1]=in1; dst[2]=in2;
                     } else {
                         float or0=r*inv, og0=g*inv, ob0=b*inv;
-                        if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                        if(ACG_UNLIKELY(has_cv)) {
                             if(or0<0.f) or0=0.f;
                             if(og0<0.f) og0=0.f;
                             if(ob0<0.f) ob0=0.f;
@@ -1375,7 +1408,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     }
                 } else {
                     float or0=r*inv, og0=g*inv, ob0=b*inv;
-                    if(ACG_UNLIKELY(path_control.indirect_cv!=0)) {
+                    if(ACG_UNLIKELY(has_cv)) {
                         if(or0<0.f) or0=0.f;
                         if(og0<0.f) og0=0.f;
                         if(ob0<0.f) ob0=0.f;
@@ -3840,9 +3873,17 @@ int main(int argc, char** argv) try {
 #ifndef __CUDACC__
     GbufferCpuScratch svgf_gbuf_scratch{};
 #ifdef _OPENMP
-    std::vector<int> lpt_row_order(static_cast<size_t>(h));
+    struct RenderWorkItem { int y, x0, x1, weight; };
     std::vector<int> lpt_row_weight(static_cast<size_t>(h));
+    std::vector<int> lpt_row_bg(static_cast<size_t>(h));
+    std::vector<std::uint8_t> lpt_row_has_glass(static_cast<size_t>(h));
     std::vector<std::uint32_t> lpt_prev_row_us(static_cast<size_t>(h), 0u);
+    std::vector<RenderWorkItem> lpt_work_items;
+    std::vector<RenderWorkItem> lpt_work_sorted;
+    std::vector<std::uint32_t> lpt_item_us;
+    lpt_work_items.reserve(static_cast<size_t>(h) * 4);
+    lpt_work_sorted.reserve(static_cast<size_t>(h) * 4);
+    lpt_item_us.reserve(static_cast<size_t>(h) * 4);
     bool lpt_have_prev_cost = false;
 #endif
 #endif
@@ -3904,12 +3945,13 @@ int main(int argc, char** argv) try {
         if(svgf_static_cap) svgf_prev_penumbra_unocc.assign(penumbra_cells.size(),0u);
     }
 #if !defined(__CUDACC__) && !defined(__CUDA_ARCH__)
-    acg_scene_detail::IndirectCvTable indirect_cv_table{};
+    std::unique_ptr<acg_scene_detail::IndirectCvTable> indirect_cv_table;
     acg_scene_detail::ScopedIndirectCvTable indirect_cv_guard;
     if(sampling.path_control.indirect_cv>0) {
         const auto cv_start=Clock::now();
-        acg_scene_detail::build_indirect_cv_table(indirect_cv_table);
-        indirect_cv_guard.bind(&indirect_cv_table);
+        indirect_cv_table.reset(new acg_scene_detail::IndirectCvTable{});
+        acg_scene_detail::build_indirect_cv_table(*indirect_cv_table);
+        indirect_cv_guard.bind(indirect_cv_table.get());
         std::cerr << "indirect_cv=" << int(sampling.path_control.indirect_cv)
                   << " bins=" << acg_scene_detail::IndirectCvTable::kBins
                   << " cells=" << acg_scene_detail::IndirectCvTable::kTotalCells
@@ -4717,11 +4759,15 @@ int main(int argc, char** argv) try {
     const bool simple_budget = !sampling.adaptive_tile_spp && !sampling.felt_preview_feather &&
         !sampling.local_spp && !sampling.background_spp && !sampling.rail_sobol &&
         !sampling.glass_spp && !sampling.bed_spp && !sampling.rail_spp;
-    const int* lpt_order = nullptr;
 #ifdef _OPENMP
+    bool use_lpt_work = false;
     if (omp_get_max_threads() > 1 && h >= 32) {
         constexpr int kLptMaxBucket = 511;
         std::fill(lpt_row_weight.begin(), lpt_row_weight.end(), 0);
+        std::fill(lpt_row_bg.begin(), lpt_row_bg.end(), 0);
+        std::fill(lpt_row_has_glass.begin(), lpt_row_has_glass.end(), 0u);
+        int ball_w[16]{};
+        bool ball_is_glass[16]{};
         if (svgf_have_prev_ball_rects) {
             for (int b = 0; b < 16; ++b) {
                 const BallStampRect& rc = svgf_prev_ball_rects[b];
@@ -4729,19 +4775,22 @@ int main(int argc, char** argv) try {
                 const int y0 = std::max(0, rc.y0);
                 const int y1 = std::min(h - 1, rc.y1);
                 const bool is_g = acg_scene_detail::is_glass_ball(b);
-                int base_w = (stage == 2 && is_g) ? 32 : 8;
+                ball_is_glass[b] = (stage == 2 && is_g);
+                int base_w = ball_is_glass[b] ? 32 : 8;
                 if (rt_ball_spp_table_ptr) {
                     const int ref_spp = is_g ? rt_glass_spp : rt_ball_spp;
                     const int tbl_spp = static_cast<int>(rt_ball_spp_table_ptr[b]);
                     if (ref_spp > 0 && tbl_spp > 0)
                         base_w = std::max(2, (base_w * tbl_spp + (ref_spp >> 1)) / ref_spp);
                 }
+                ball_w[b] = base_w;
                 const int ym = (y0 + y1) >> 1;
                 const int half_h = std::max(1, (y1 - y0 + 1) >> 1);
                 for (int y = y0; y <= y1; ++y) {
                     const int dy = std::abs(y - ym);
                     const int bonus = (base_w * (half_h - dy)) / (2 * half_h);
                     lpt_row_weight[static_cast<size_t>(y)] += base_w + bonus;
+                    if (ball_is_glass[b]) lpt_row_has_glass[static_cast<size_t>(y)] = 1u;
                 }
             }
         } else if (sampling.ball_tiles.masks && sampling.ball_tiles.gx > 0 && sampling.ball_tiles.gy > 0) {
@@ -4766,7 +4815,10 @@ int main(int argc, char** argv) try {
                 const int add = glass_tiles * 16 + ball_tiles * 3;
                 const int y0 = ty << 3;
                 const int y1 = std::min(h, y0 + 8);
-                for (int y = y0; y < y1; ++y) lpt_row_weight[static_cast<size_t>(y)] += add;
+                for (int y = y0; y < y1; ++y) {
+                    lpt_row_weight[static_cast<size_t>(y)] += add;
+                    if (glass_tiles > 0) lpt_row_has_glass[static_cast<size_t>(y)] = 1u;
+                }
             }
         }
         if (rt_disocclude && !svgf_dis_dirty.overflow) {
@@ -4776,7 +4828,10 @@ int main(int argc, char** argv) try {
                 const int y0 = std::max(0, rc.y0);
                 const int y1 = std::min(h - 1, rc.y1);
                 const int add = std::max(2, (rc.x1 - rc.x0 + 1) >> 4);
-                for (int y = y0; y <= y1; ++y) lpt_row_weight[static_cast<size_t>(y)] += add;
+                for (int y = y0; y <= y1; ++y) {
+                    lpt_row_weight[static_cast<size_t>(y)] += add;
+                    lpt_row_bg[static_cast<size_t>(y)] += add;
+                }
             }
         }
         if (use_penumbra_grid && sampling.penumbra.cells && sampling.penumbra.cell_px > 0) {
@@ -4794,11 +4849,14 @@ int main(int argc, char** argv) try {
                 if (!add) continue;
                 const int y0 = cy * pcp;
                 const int y1 = std::min(h, y0 + pcp);
-                for (int y = y0; y < y1; ++y) lpt_row_weight[static_cast<size_t>(y)] += add;
+                for (int y = y0; y < y1; ++y) {
+                    lpt_row_weight[static_cast<size_t>(y)] += add;
+                    lpt_row_bg[static_cast<size_t>(y)] += add;
+                }
             }
         }
+        std::uint32_t max_us = 0u;
         if (lpt_have_prev_cost) {
-            std::uint32_t max_us = 0u;
             for (int y = 0; y < h; ++y) {
                 const std::uint32_t v = lpt_prev_row_us[static_cast<size_t>(y)];
                 if (v > max_us) max_us = v;
@@ -4819,35 +4877,167 @@ int main(int argc, char** argv) try {
                 }
             }
         }
-        int bucket_cnt[kLptMaxBucket + 1]{};
-        for (int y = 0; y < h; ++y) {
-            int wt = lpt_row_weight[static_cast<size_t>(y)];
-            if (wt < 0) wt = 0;
-            else if (wt > kLptMaxBucket) wt = kLptMaxBucket;
-            lpt_row_weight[static_cast<size_t>(y)] = wt;
-            ++bucket_cnt[wt];
+        // Align horizontal strip boundaries to lcm(8, penumbra.cell_px) so every strip
+        // matches exact unsplit [x0, x1) tile spans (strictly 0-byte identical).
+        int strip_align = 8;
+        bool can_split = (w >= 128) &&
+            (sampling.ball_tiles.masks != nullptr || (use_penumbra_grid && sampling.penumbra.cells != nullptr));
+        if (use_penumbra_grid && sampling.penumbra.cells && sampling.penumbra.cell_px > 0) {
+            const int pc = sampling.penumbra.cell_px;
+            int a = 8, b = pc;
+            while (b) { const int t = a % b; a = b; b = t; }
+            const int lcm = (8 / a) * pc;
+            if (lcm > 0 && lcm <= 64) strip_align = lcm;
+            else can_split = false;
         }
+        if (w < 2 * strip_align) can_split = false;
+        const int glass_step = std::max(strip_align, 32);
+        constexpr uint16_t kGlassMask =
+            static_cast<uint16_t>((1u << acg_scene_detail::glass_ball_slot) |
+                                  (1u << acg_scene_detail::amber_ball_slot));
+
+        lpt_work_items.clear();
+        for (int y = 0; y < h; ++y) {
+            int row_wt = lpt_row_weight[static_cast<size_t>(y)];
+            if (row_wt < 0) row_wt = 0;
+            else if (row_wt > kLptMaxBucket) row_wt = kLptMaxBucket;
+            const bool has_glass = (lpt_row_has_glass[static_cast<size_t>(y)] != 0u);
+            if (!can_split || (!has_glass && row_wt < 128)) {
+                lpt_work_items.push_back({y, 0, w, row_wt});
+                continue;
+            }
+            int cuts[48];
+            int ncuts = 0;
+            auto add_cut = [&](int cx) {
+                if (cx > 0 && cx < w && ncuts < 46) cuts[ncuts++] = cx;
+            };
+            cuts[ncuts++] = 0;
+            cuts[ncuts++] = w;
+            const int n_coarse = (row_wt >= 192) ? 8 : 4;
+            const int coarse_step = std::max(strip_align, ((w / n_coarse) / strip_align) * strip_align);
+            for (int cx = coarse_step; cx < w; cx += coarse_step) add_cut(cx);
+            if (has_glass && stage == 2) {
+                if (svgf_have_prev_ball_rects) {
+                    for (int b = 0; b < 16; ++b) {
+                        if (!ball_is_glass[b]) continue;
+                        const BallStampRect& rc = svgf_prev_ball_rects[b];
+                        if (rc.x0 > rc.x1 || y < rc.y0 || y > rc.y1) continue;
+                        const int ax0 = (std::max(0, rc.x0) / strip_align) * strip_align;
+                        const int ax1 = std::min(w, ((std::min(w - 1, rc.x1) / strip_align) + 1) * strip_align);
+                        for (int cx = ax0; cx <= ax1; cx += glass_step) add_cut(cx);
+                        add_cut(ax1);
+                    }
+                } else if (sampling.ball_tiles.masks && (y >> 3) < sampling.ball_tiles.gy) {
+                    const uint16_t* const trow =
+                        sampling.ball_tiles.masks + static_cast<size_t>(y >> 3) * static_cast<size_t>(sampling.ball_tiles.gx);
+                    for (int tx = 0; tx < sampling.ball_tiles.gx; ++tx) {
+                        if (!(trow[tx] & kGlassMask)) continue;
+                        const int gx0 = ((tx << 3) / strip_align) * strip_align;
+                        const int gx1 = std::min(w, gx0 + glass_step);
+                        add_cut(gx0);
+                        add_cut(gx1);
+                    }
+                }
+            }
+            // Insertion sort + deduplicate tiny cut array
+            for (int i = 1; i < ncuts; ++i) {
+                const int key = cuts[i];
+                int j = i - 1;
+                while (j >= 0 && cuts[j] > key) { cuts[j + 1] = cuts[j]; --j; }
+                cuts[j + 1] = key;
+            }
+            int ucuts = 1;
+            for (int i = 1; i < ncuts; ++i) {
+                if (cuts[i] != cuts[ucuts - 1]) cuts[ucuts++] = cuts[i];
+            }
+            const int bg_wt = std::min(32, lpt_row_bg[static_cast<size_t>(y)]);
+            const int meas_wt = (max_us > 0u)
+                ? static_cast<int>((static_cast<std::uint64_t>(lpt_prev_row_us[static_cast<size_t>(y)]) * 192u) / max_us)
+                : 0;
+            for (int i = 0; i + 1 < ucuts; ++i) {
+                const int sx0 = cuts[i], sx1 = cuts[i + 1];
+                const int sw_px = sx1 - sx0;
+                int sw = std::max(1, ((bg_wt + (meas_wt >> 1)) * sw_px + (w >> 1)) / w);
+                bool strip_hot = false;
+                if (svgf_have_prev_ball_rects) {
+                    for (int b = 0; b < 16; ++b) {
+                        const BallStampRect& rc = svgf_prev_ball_rects[b];
+                        if (rc.x0 > rc.x1 || y < rc.y0 || y > rc.y1) continue;
+                        const int ov0 = std::max(sx0, rc.x0);
+                        const int ov1 = std::min(sx1, rc.x1 + 1);
+                        if (ov1 <= ov0) continue;
+                        const int ov = ov1 - ov0;
+                        strip_hot = true;
+                        if (ball_is_glass[b]) {
+                            sw += std::min(384, std::max(128, (ball_w[b] * ov * 3) >> 1));
+                        } else {
+                            sw += std::min(256, std::max(24, (ball_w[b] * ov) >> 1));
+                        }
+                    }
+                } else if (sampling.ball_tiles.masks && (y >> 3) < sampling.ball_tiles.gy) {
+                    const uint16_t* const trow =
+                        sampling.ball_tiles.masks + static_cast<size_t>(y >> 3) * static_cast<size_t>(sampling.ball_tiles.gx);
+                    const int tx0 = sx0 >> 3;
+                    const int tx1 = std::min(sampling.ball_tiles.gx, (sx1 + 7) >> 3);
+                    int bt = 0, gt = 0;
+                    for (int tx = tx0; tx < tx1; ++tx) {
+                        const uint16_t m = trow[tx];
+                        if (m) {
+                            ++bt;
+                            if (stage == 2 && (m & kGlassMask)) ++gt;
+                        }
+                    }
+                    if (bt > 0) {
+                        strip_hot = true;
+                        sw += gt * 96 + bt * 16;
+                    }
+                }
+                if (rt_disocclude && !svgf_dis_dirty.overflow) {
+                    for (int k = 0; k < svgf_dis_dirty.count; ++k) {
+                        const BallStampRect& rc = svgf_dis_dirty.rects[k];
+                        if (rc.x0 > rc.x1 || y < rc.y0 || y > rc.y1) continue;
+                        const int ov0 = std::max(sx0, rc.x0);
+                        const int ov1 = std::min(sx1, rc.x1 + 1);
+                        if (ov1 > ov0) {
+                            strip_hot = true;
+                            sw += std::max(4, (ov1 - ov0) >> 2);
+                        }
+                    }
+                }
+                if (strip_hot && meas_wt > 0) sw += (meas_wt >> 1);
+                if (sw < 0) sw = 0;
+                else if (sw > kLptMaxBucket) sw = kLptMaxBucket;
+                lpt_work_items.push_back({y, sx0, sx1, sw});
+            }
+        }
+        int bucket_cnt[kLptMaxBucket + 1]{};
+        for (const RenderWorkItem& it : lpt_work_items) ++bucket_cnt[it.weight];
         int pos = 0;
         int bucket_off[kLptMaxBucket + 1];
         for (int b = kLptMaxBucket; b >= 0; --b) {
             bucket_off[b] = pos;
             pos += bucket_cnt[b];
         }
-        for (int y = 0; y < h; ++y) {
-            const int wt = lpt_row_weight[static_cast<size_t>(y)];
-            lpt_row_order[static_cast<size_t>(bucket_off[wt]++)] = y;
+        lpt_work_sorted.resize(lpt_work_items.size());
+        for (const RenderWorkItem& it : lpt_work_items) {
+            lpt_work_sorted[static_cast<size_t>(bucket_off[it.weight]++)] = it;
         }
-        lpt_order = lpt_row_order.data();
+        lpt_item_us.assign(lpt_work_sorted.size(), 0u);
+        use_lpt_work = true;
     }
 #endif
     std::uint64_t t_hits=0, t_misses=0, t_stores=0;
     std::uint64_t rt_adapt_samples=0;
-    const auto render_rows = [&](auto single_pose,auto fixed_stage,auto fixed_analytic) {
+    const auto render_rows = [&](auto single_pose,auto fixed_stage) {
         constexpr bool single = decltype(single_pose)::value;
         constexpr int specialized_stage=decltype(fixed_stage)::value;
-        constexpr int specialized_analytic=decltype(fixed_analytic)::value;
         std::uint8_t* const tvis_base=temporal_window>1?temporal_vis.data():nullptr;
         const acg_scene_detail::TemporalShadowState* const tstate_ptr=temporal_window>1?&temporal_state:nullptr;
+#ifdef _OPENMP
+        const int n_work = use_lpt_work ? static_cast<int>(lpt_work_sorted.size()) : h;
+#else
+        const int n_work = h;
+#endif
         if constexpr (single) {
             if (use_rt_adaptive && simple_budget && !tvis_base && svgf_mode) {
                 const auto& b0 = prepared[0];
@@ -4867,52 +5057,56 @@ int main(int argc, char** argv) try {
                 const int frame_parity = static_cast<int>((rt_amortize == 2 ? (frame >> 1) : frame) & 1u);
                 const int amort_target4 = static_cast<int>(((frame & 1u) << 1) | ((frame >> 1) & 1u));
                 std::uint16_t* const amort_qmc_base = amort_qmc_cnt.empty() ? nullptr : amort_qmc_cnt.data();
+                RenderRowCtx rctx{};
+                rctx.w = w; rctx.h = h; rctx.stage = stage; rctx.spp = spp;
+                rctx.footprint = footprint;
+                rctx.b0 = &b0;
+                rctx.shadow_base = shadow_cache;
+                rctx.sampling = &sampling;
+                rctx.lin_base = svgf_linear.data();
+                rctx.gb_base = svgf_gbuf.data();
+                rctx.rt_adaptive = rt_adaptive;
+                rctx.rt_glass_spp = rt_glass_spp;
+                rctx.static_safe_base = static_safe_base;
+                rctx.prev_hist_base = prev_hist_base;
+                rctx.frame_parity = frame_parity;
+                rctx.dis_base = dis_base;
+                rctx.dis_uncover_spp = dis_budget.uncover_spp;
+                rctx.dis_wake_spp = dis_budget.wake_spp;
+                rctx.rt_ball_spp = rt_ball_spp;
+                rctx.ball_halo_base = ball_halo_base;
+                rctx.rt_static_ball_spp = rt_static_ball_spp;
+                rctx.rt_static_ball_mask = rt_static_ball_mask;
+                rctx.rt_amortize_mode = rt_amortize;
+                rctx.amort_target4 = amort_target4;
+                rctx.amort_qmc_base = amort_qmc_base;
+                rctx.dir_base = svgf_direct_split ? svgf_direct.data() : nullptr;
+                rctx.rt_ball_spp_table = rt_ball_spp_table_ptr;
 #ifdef _OPENMP
-                // LPT row order launches heavy glass/ball/wake rows first; dynamic,1 eliminates tail stragglers.
+                // 2D LPT strip order launches heavy glass/ball strips first on Super cores; dynamic,1 eliminates tail stragglers.
                 #pragma omp parallel for schedule(dynamic, 1) reduction(+:rt_adapt_samples)
 #endif
-                for (int ri = 0; ri < h; ++ri) {
-                    const int y = lpt_order ? lpt_order[ri] : ri;
+                for (int wi = 0; wi < n_work; ++wi) {
 #ifdef _OPENMP
-                    const auto row_t0 = lpt_order ? Clock::now() : Clock::time_point{};
+                    const int y = use_lpt_work ? lpt_work_sorted[static_cast<size_t>(wi)].y : wi;
+                    const int x0 = use_lpt_work ? lpt_work_sorted[static_cast<size_t>(wi)].x0 : 0;
+                    const int x1 = use_lpt_work ? lpt_work_sorted[static_cast<size_t>(wi)].x1 : w;
+                    const auto row_t0 = use_lpt_work ? Clock::now() : Clock::time_point{};
+#else
+                    const int y = wi, x0 = 0, x1 = w;
 #endif
-                    const size_t offset = static_cast<size_t>(y) * w;
-                    const float* const shadows = shadow_cache?shadow_cache + offset:nullptr;
-                    const RowSeed seed = row_seed(y,frame_seed);
-                    float* const lin_row = svgf_linear.data() + 3 * offset;
+                    const RowSeed seed = row_seed(y, frame_seed);
                     if (svgf_direct_split) {
-                        rt_adapt_samples += render_row_fast<specialized_stage, specialized_analytic, true, true, true>(
-                            y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                            nullptr, lin_row, svgf_gbuf.data() + offset, rt_adaptive, rt_glass_spp,
-                            static_safe_base ? (static_safe_base + offset) : nullptr,
-                            prev_hist_base ? (prev_hist_base + offset) : nullptr,
-                            frame_parity,
-                            dis_base ? (dis_base + offset) : nullptr,
-                            dis_budget.uncover_spp, dis_budget.wake_spp,
-                            rt_ball_spp,
-                            ball_halo_base ? (ball_halo_base + offset) : nullptr,
-                            rt_static_ball_spp, rt_static_ball_mask, rt_amortize,
-                            amort_target4, amort_qmc_base ? (amort_qmc_base + offset) : nullptr,
-                            svgf_direct.data() + 3 * offset, rt_ball_spp_table_ptr);
+                        rt_adapt_samples += render_row_fast<specialized_stage, true, true, true>(
+                            y, x0, x1, seed, rctx);
                     } else {
-                        rt_adapt_samples += render_row_fast<specialized_stage, specialized_analytic, true, true, false>(
-                            y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                            nullptr, lin_row, svgf_gbuf.data() + offset, rt_adaptive, rt_glass_spp,
-                            static_safe_base ? (static_safe_base + offset) : nullptr,
-                            prev_hist_base ? (prev_hist_base + offset) : nullptr,
-                            frame_parity,
-                            dis_base ? (dis_base + offset) : nullptr,
-                            dis_budget.uncover_spp, dis_budget.wake_spp,
-                            rt_ball_spp,
-                            ball_halo_base ? (ball_halo_base + offset) : nullptr,
-                            rt_static_ball_spp, rt_static_ball_mask, rt_amortize,
-                            amort_target4, amort_qmc_base ? (amort_qmc_base + offset) : nullptr,
-                            nullptr, rt_ball_spp_table_ptr);
+                        rt_adapt_samples += render_row_fast<specialized_stage, true, true, false>(
+                            y, x0, x1, seed, rctx);
                     }
 #ifdef _OPENMP
-                    if (lpt_order) {
+                    if (use_lpt_work) {
                         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - row_t0).count();
-                        lpt_prev_row_us[static_cast<size_t>(y)] =
+                        lpt_item_us[static_cast<size_t>(wi)] =
                             static_cast<std::uint32_t>(us < 1 ? 1 : (us > 1000000 ? 1000000 : us));
                     }
 #endif
@@ -4920,14 +5114,30 @@ int main(int argc, char** argv) try {
                 return;
             }
         }
+        RenderRowCtx rctx{};
+        if constexpr (single) {
+            rctx.w = w; rctx.h = h; rctx.stage = stage; rctx.spp = spp;
+            rctx.footprint = footprint;
+            rctx.b0 = &prepared[0];
+            rctx.shadow_base = shadow_cache;
+            rctx.sampling = &sampling;
+            rctx.pixels_base = pixels;
+            rctx.lin_base = svgf_mode ? svgf_linear.data() : nullptr;
+            rctx.gb_base = (svgf_mode && svgf_direct_split) ? svgf_gbuf.data() : nullptr;
+            rctx.dir_base = (svgf_mode && svgf_direct_split) ? svgf_direct.data() : nullptr;
+        }
 #ifdef _OPENMP
-        // LPT row order + dynamic,1 balances heavy ball rows without chunking stragglers.
+        // 2D LPT strip order + dynamic,1 balances heavy ball/glass rows without chunking stragglers.
         #pragma omp parallel for schedule(dynamic, 1) reduction(+:t_hits,t_misses,t_stores)
 #endif
-        for (int ri = 0; ri < h; ++ri) {
-            const int y = lpt_order ? lpt_order[ri] : ri;
+        for (int wi = 0; wi < n_work; ++wi) {
 #ifdef _OPENMP
-            const auto row_t0 = lpt_order ? Clock::now() : Clock::time_point{};
+            const int y = use_lpt_work ? lpt_work_sorted[static_cast<size_t>(wi)].y : wi;
+            const int x0 = use_lpt_work ? lpt_work_sorted[static_cast<size_t>(wi)].x0 : 0;
+            const int x1 = use_lpt_work ? lpt_work_sorted[static_cast<size_t>(wi)].x1 : w;
+            const auto row_t0 = use_lpt_work ? Clock::now() : Clock::time_point{};
+#else
+            const int y = wi, x0 = 0, x1 = w;
 #endif
             const size_t offset = static_cast<size_t>(y) * w;
             RGB8* const row = pixels + offset;
@@ -4942,29 +5152,22 @@ int main(int argc, char** argv) try {
 #endif
             if constexpr (single) {
                 if (simple_budget && !tvis_base) {
-                    const auto& b0 = prepared[0];
                     if (svgf_mode) {
-                        float* const lin_row = svgf_linear.data() + 3 * offset;
                         if (svgf_direct_split) {
-                            (void)render_row_fast<specialized_stage, specialized_analytic, true, false, true>(
-                                y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                                nullptr, lin_row, svgf_gbuf.data() + offset, 0, 0,
-                                nullptr, nullptr, 0, nullptr, 0, 0, 0, nullptr, 0, 0u, 0,
-                                0, nullptr, svgf_direct.data() + 3 * offset);
+                            (void)render_row_fast<specialized_stage, true, false, true>(
+                                y, x0, x1, seed, rctx);
                         } else {
-                            (void)render_row_fast<specialized_stage, specialized_analytic, true, false, false>(
-                                y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                                nullptr, lin_row, nullptr, 0, 0);
+                            (void)render_row_fast<specialized_stage, true, false, false>(
+                                y, x0, x1, seed, rctx);
                         }
                     } else {
-                        (void)render_row_fast<specialized_stage, specialized_analytic, false, false>(
-                            y, w, h, footprint, stage, spp, b0, seed, shadows, sampling,
-                            row, nullptr, nullptr, 0, 0);
+                        (void)render_row_fast<specialized_stage, false, false, false>(
+                            y, x0, x1, seed, rctx);
                     }
 #ifdef _OPENMP
-                    if (lpt_order) {
+                    if (use_lpt_work) {
                         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - row_t0).count();
-                        lpt_prev_row_us[static_cast<size_t>(y)] =
+                        lpt_item_us[static_cast<size_t>(wi)] =
                             static_cast<std::uint32_t>(us < 1 ? 1 : (us > 1000000 ? 1000000 : us));
                     }
 #endif
@@ -4974,8 +5177,8 @@ int main(int argc, char** argv) try {
             if (svgf_mode) {
                 float* const lin_row = svgf_linear.data() + 3 * offset;
                 float* const dir_row = svgf_direct_split ? (svgf_direct.data() + 3 * offset) : nullptr;
-                for (int x = 0; x < w; ++x)
-                    (void)render_pixel<single,specialized_stage,specialized_analytic>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
+                for (int x = x0; x < x1; ++x)
+                    (void)render_pixel<single,specialized_stage>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
                                                                   shadows?shadows[x]:-1.f,sampling,
                                                                   tvis_base?(tvis_base+(offset+static_cast<size_t>(x))*temporal_pixel_stride):nullptr,
                                                                   tstate_ptr,
@@ -4986,8 +5189,8 @@ int main(int argc, char** argv) try {
                                                                   (dir_row && svgf_gbuf[offset + static_cast<size_t>(x)].mesh_id == 0)
                                                                       ? (dir_row + 3 * static_cast<size_t>(x)) : nullptr);
             } else {
-                for (int x = 0; x < w; ++x)
-                    row[x] = render_pixel<single,specialized_stage,specialized_analytic>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
+                for (int x = x0; x < x1; ++x)
+                    row[x] = render_pixel<single,specialized_stage>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
                                                                   shadows?shadows[x]:-1.f,sampling,
                                                                   tvis_base?(tvis_base+(offset+static_cast<size_t>(x))*temporal_pixel_stride):nullptr,
                                                                   tstate_ptr,
@@ -4997,32 +5200,29 @@ int main(int argc, char** argv) try {
                                                                   nullptr);
             }
 #ifdef _OPENMP
-            if (lpt_order) {
+            if (use_lpt_work) {
                 const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - row_t0).count();
-                lpt_prev_row_us[static_cast<size_t>(y)] =
+                lpt_item_us[static_cast<size_t>(wi)] =
                     static_cast<std::uint32_t>(us < 1 ? 1 : (us > 1000000 ? 1000000 : us));
             }
 #endif
         }
     };
     using DynamicStage=std::integral_constant<int,-1>;
-    auto dispatch_analytic = [&](auto single_pose,auto fixed_stage) {
-        switch(analytic_mode) {
-            case acg_scene_detail::AnalyticMode::Off:
-                render_rows(single_pose,fixed_stage,std::integral_constant<int,0>{}); break;
-            case acg_scene_detail::AnalyticMode::All:
-                render_rows(single_pose,fixed_stage,std::integral_constant<int,1>{}); break;
-            case acg_scene_detail::AnalyticMode::Penumbra:
-                render_rows(single_pose,fixed_stage,std::integral_constant<int,2>{}); break;
-            case acg_scene_detail::AnalyticMode::Hybrid:
-                render_rows(single_pose,fixed_stage,std::integral_constant<int,3>{}); break;
-        }
-    };
-    if(stage==2 && poses==1) dispatch_analytic(std::true_type{},std::integral_constant<int,2>{});
-    else if(poses==1) dispatch_analytic(std::true_type{},DynamicStage{});
-    else dispatch_analytic(std::false_type{},DynamicStage{});
+    if(stage==2 && poses==1) render_rows(std::true_type{},std::integral_constant<int,2>{});
+    else if(poses==1) render_rows(std::true_type{},DynamicStage{});
+    else render_rows(std::false_type{},DynamicStage{});
 #ifdef _OPENMP
-    if (lpt_order) lpt_have_prev_cost = true;
+    if (use_lpt_work) {
+        std::fill(lpt_prev_row_us.begin(), lpt_prev_row_us.end(), 0u);
+        for (size_t wi = 0; wi < lpt_work_sorted.size(); ++wi) {
+            const int y = lpt_work_sorted[wi].y;
+            const std::uint32_t add = lpt_item_us[wi];
+            std::uint32_t& slot = lpt_prev_row_us[static_cast<size_t>(y)];
+            slot = (slot + add > 1000000u) ? 1000000u : (slot + add);
+        }
+        lpt_have_prev_cost = true;
+    }
 #endif
     const double render_ms = elapsed_ms(render_start), d2h_ms = 0.0;
     if(temporal_window>1) {
