@@ -29,6 +29,18 @@
 #endif
 #endif
 
+#ifndef ACG_ALWAYS_INLINE
+#  if defined(__CUDACC__) || defined(__CUDA__)
+#    define ACG_ALWAYS_INLINE __forceinline__
+#  elif defined(__GNUC__) || defined(__clang__)
+#    define ACG_ALWAYS_INLINE __attribute__((always_inline)) inline
+#  elif defined(_MSC_VER)
+#    define ACG_ALWAYS_INLINE __forceinline
+#  else
+#    define ACG_ALWAYS_INLINE inline
+#  endif
+#endif
+
 namespace acg_svgf {
 
 struct GBufferPixel {
@@ -378,7 +390,7 @@ struct Options {
 //     with additive floor 0.005 (triggers cleanly under direct_split), while clipped/fallback Felt
 //     keeps 50% unless h>=20 & rel_var<=0.05 (zero regression on Felt_Fallback_Static).
 //   - Non-Felt (Timber, Cushion, Floor): 50% skip delayed to h>=15, 75% tightened to h>=20 & rel_var<=0.05.
-inline bool rt_amortize_should_skip(
+ACG_ALWAYS_INLINE bool rt_amortize_should_skip(
     int x, int y, int rt_amortize_mode, int frame_parity, int amort_target4, float amort_hist_min,
     const std::uint8_t* static_safe_row, const HistoryPixel* prev_hist_row,
     std::uint8_t dis_flg, bool is_ball_halo,
@@ -389,43 +401,146 @@ inline bool rt_amortize_should_skip(
         return (((x ^ y ^ frame_parity) & 1) == 0) &&
                static_safe_row[x] == 1u && prev_hist_row[x].history_len >= amort_hist_min;
     }
+    const bool pat2 = ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
     if (rt_amortize_mode == 3) {
-        return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0) &&
-               static_safe_row[x] == 1u && prev_hist_row[x].history_len >= 12.f;
+        return pat2 && static_safe_row[x] == 1u && prev_hist_row[x].history_len >= 12.f;
     }
+    const bool pat4 = ((((x >> 2) + 2 * y) & 3) != amort_target4);
+    if (!pat2 && !pat4) return false;
     if (static_safe_row[x] != 1u) return false;
     const HistoryPixel& hp = prev_hist_row[x];
     if (rt_amortize_mode >= 5) {
         if (!std::isfinite(hp.history_len) || !std::isfinite(hp.m1) || !std::isfinite(hp.m2)) return false;
+        if (pat2 && pat4 && hp.history_len >= 15.f) return true;
         const bool is_felt = (gb_row != nullptr && gb_row[x].mesh_id == 0);
         if (is_felt) {
             if (!(hp.history_len >= 12.f)) return false;
+            if (pat2 && pat4) return true;
             if (felt_unocc_ok && hp.history_len >= 14.f) {
                 const float rvar = hp.m2 - hp.m1 * hp.m1;
                 if (std::isfinite(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1) + 0.005f)
-                    return (((x >> 2) + 2 * y) & 3) != amort_target4;
+                    return pat4;
             } else if (!felt_unocc_ok && hp.history_len >= 20.f) {
                 const float rvar = hp.m2 - hp.m1 * hp.m1;
                 if (std::isfinite(rvar) && rvar <= 0.05f * (hp.m1 * hp.m1 + 1.e-4f))
-                    return (((x >> 2) + 2 * y) & 3) != amort_target4;
+                    return pat4;
             }
-            return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
+            return pat2;
         }
         if (!(hp.history_len >= 15.f)) return false;
         if (hp.history_len >= 20.f) {
             const float rvar = hp.m2 - hp.m1 * hp.m1;
             if (std::isfinite(rvar) && rvar <= 0.05f * (hp.m1 * hp.m1 + 1.e-4f))
-                return (((x >> 2) + 2 * y) & 3) != amort_target4;
+                return pat4;
         }
-        return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
+        return pat2;
     }
     if (!(hp.history_len >= 12.f)) return false;
+    if (pat2 && pat4) return true;
     if (hp.history_len >= 16.f) {
         const float rvar = hp.m2 - hp.m1 * hp.m1;
         if (std::isfinite(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1 + 1.e-4f))
-            return (((x >> 2) + 2 * y) & 3) != amort_target4;
+            return pat4;
     }
-    return ((((x >> 2) ^ y ^ frame_parity) & 1) == 0);
+    return pat2;
+}
+
+// Fast 4-pixel aligned micro-tile amortize classifier for (x & 3) == 0 && x + 3 < x1 under modes 3..5.
+// Because (x >> 2) is constant across [x, x+3], pattern checks and 4B static_safe/dis/halo loads decide
+// whole 4x1 tiles in one shot while remaining 100% bit-identical to 4 scalar rt_amortize_should_skip calls:
+//   +1 : all 4 pixels [x..x+3] skip
+//    0 : none of [x..x+3] can skip
+//   -1 : mixed / boundary / non-uniform -> fall back to scalar per-pixel check
+ACG_ALWAYS_INLINE int rt_amortize_tile4_state(
+    int x, int y, int rt_amortize_mode, int frame_parity, int amort_target4,
+    const std::uint8_t* static_safe_row, const HistoryPixel* prev_hist_row,
+    const std::uint8_t* dis_row, const std::uint8_t* ball_halo_row,
+    const GBufferPixel* gb_row = nullptr, bool felt_unocc_ok = true) {
+    if (!static_safe_row || !prev_hist_row || rt_amortize_mode < 3) return -1;
+    const int tx = x >> 2;
+    const bool pat2 = (((tx ^ y ^ frame_parity) & 1) == 0);
+    if (rt_amortize_mode == 3) {
+        if (!pat2) return 0;
+        std::uint32_t ss4 = 0u;
+        std::memcpy(&ss4, static_safe_row + x, 4);
+        if (ss4 != 0x01010101u) return -1;
+        if (dis_row) {
+            std::uint32_t dis4 = 0u;
+            std::memcpy(&dis4, dis_row + x, 4);
+            if (dis4 != 0u) return -1;
+        }
+        if (ball_halo_row) {
+            std::uint32_t halo4 = 0u;
+            std::memcpy(&halo4, ball_halo_row + x, 4);
+            if (halo4 != 0u) return -1;
+        }
+        const HistoryPixel* const hp = prev_hist_row + x;
+        return ((hp[0].history_len >= 12.f) && (hp[1].history_len >= 12.f) &&
+                (hp[2].history_len >= 12.f) && (hp[3].history_len >= 12.f)) ? 1 : -1;
+    }
+    const bool pat4 = (((tx + 2 * y) & 3) != amort_target4);
+    if (!pat2 && !pat4) return 0;
+    if (!pat4) return -1;
+    std::uint32_t ss4 = 0u;
+    std::memcpy(&ss4, static_safe_row + x, 4);
+    if (ss4 != 0x01010101u) return -1;
+    if (dis_row) {
+        std::uint32_t dis4 = 0u;
+        std::memcpy(&dis4, dis_row + x, 4);
+        if (dis4 != 0u) return -1;
+    }
+    if (ball_halo_row) {
+        std::uint32_t halo4 = 0u;
+        std::memcpy(&halo4, ball_halo_row + x, 4);
+        if (halo4 != 0u) return -1;
+    }
+    const HistoryPixel* const hp = prev_hist_row + x;
+    if (rt_amortize_mode >= 5) {
+        for (int k = 0; k < 4; ++k) {
+            if (!std::isfinite(hp[k].history_len) || !std::isfinite(hp[k].m1) || !std::isfinite(hp[k].m2))
+                return -1;
+        }
+        if (pat2) {
+            if (hp[0].history_len >= 15.f && hp[1].history_len >= 15.f &&
+                hp[2].history_len >= 15.f && hp[3].history_len >= 15.f)
+                return 1;
+            if (gb_row) {
+                for (int k = 0; k < 4; ++k) {
+                    const float hk = hp[k].history_len;
+                    if (hk >= 15.f) continue;
+                    if (!(hk >= 12.f && gb_row[x + k].mesh_id == 0)) return -1;
+                }
+                return 1;
+            }
+            return -1;
+        }
+        if (felt_unocc_ok && gb_row &&
+            gb_row[x].mesh_id == 0 && gb_row[x + 1].mesh_id == 0 &&
+            gb_row[x + 2].mesh_id == 0 && gb_row[x + 3].mesh_id == 0) {
+            for (int k = 0; k < 4; ++k) {
+                if (!(hp[k].history_len >= 14.f)) return -1;
+                const float rvar = hp[k].m2 - hp[k].m1 * hp[k].m1;
+                if (!(std::isfinite(rvar) && rvar <= 0.15f * (hp[k].m1 * hp[k].m1) + 0.005f)) return -1;
+            }
+            return 1;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (!(hp[k].history_len >= 20.f)) return -1;
+            const float rvar = hp[k].m2 - hp[k].m1 * hp[k].m1;
+            if (!(std::isfinite(rvar) && rvar <= 0.05f * (hp[k].m1 * hp[k].m1 + 1.e-4f))) return -1;
+        }
+        return 1;
+    }
+    if (pat2) {
+        return ((hp[0].history_len >= 12.f) && (hp[1].history_len >= 12.f) &&
+                (hp[2].history_len >= 12.f) && (hp[3].history_len >= 12.f)) ? 1 : -1;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (!(hp[k].history_len >= 16.f)) return -1;
+        const float rvar = hp[k].m2 - hp[k].m1 * hp[k].m1;
+        if (!(std::isfinite(rvar) && rvar <= 0.15f * (hp[k].m1 * hp[k].m1 + 1.e-4f))) return -1;
+    }
+    return 1;
 }
 
 // Compute per-glass-ball temporal accumulation caps for slots 6 (clear) and 9 (amber).
@@ -575,12 +690,20 @@ inline void compute_ball_temporal_caps(
 //   moving opaque: slow (<=6px, br>=1) -> slow_s, medium (6..12px) -> rt_ball_spp,
 //     reprojected medium-fast (12..20px) -> 1.25x, unreprojected very fast (>20px) -> 2.5x;
 //   glass slots: stationary -> rt_glass_spp, slow (<=6px) -> 1.5x, fast (>6px) -> 2x.
+// mode == 4 (material + cap + velocity Neyman reallocation):
+//   starts from mode 3, then scales opaque ball SPP by physical material class (ball_mat_class[b]):
+//     class 3 (smooth conductor, diffuse==0 & mean_rough<0.20) -> 1.50x (high specular variance)
+//     class 2 (rough conductor,  diffuse==0 & mean_rough>=0.20)-> 1.25x
+//     class 1 (glossy dielectric, diffuse>0 & mean_rough<0.40) -> 0.75x (floor min(cur, max(base_spp, sta_s)))
+//     class 0 (matte dielectric,  diffuse>0 & mean_rough>=0.40)-> 0.50x (floor min(cur, max(base_spp, 3)))
+//   (when ball_mat_class == nullptr or entry > 3, falls back cleanly to mode 3).
 inline void compute_rt_ball_spp_table(
     std::uint16_t out_spp[16], const float ball_dx[16], const float ball_dy[16],
     const int ball_cap[16], bool has_prev, int mode, int base_spp,
     int rt_ball_spp, int rt_static_ball_spp, int rt_glass_spp,
     bool ball_temporal, int ball_reproj,
-    std::uint16_t glass_ball_mask = static_cast<std::uint16_t>((1u << 6) | (1u << 9))) {
+    std::uint16_t glass_ball_mask = static_cast<std::uint16_t>((1u << 6) | (1u << 9)),
+    const std::uint8_t* ball_mat_class = nullptr) {
     const int b_base = std::max(1, base_spp);
     const int max_opq = (rt_ball_spp > 0) ? std::min(65535, std::max(rt_ball_spp, 64)) : 0;
     const int max_gl = (rt_glass_spp > 0) ? std::min(65535, std::max(rt_glass_spp, 256)) : 0;
@@ -633,6 +756,20 @@ inline void compute_rt_ball_spp_table(
                     else if (ball_temporal && ball_reproj >= 1) s_val = slow_s;
                 } else if (ball_temporal && ball_cap && has_prev && cap >= 12) {
                     s_val = sta_s;
+                }
+                if (mode >= 4 && ball_mat_class != nullptr) {
+                    const std::uint8_t mc = ball_mat_class[b];
+                    if (mc == 3u) {
+                        s_val = std::min(max_opq, (s_val * 3 + 1) / 2);
+                    } else if (mc == 2u) {
+                        s_val = std::min(max_opq, (s_val * 5 + 2) / 4);
+                    } else if (mc == 1u) {
+                        const int gfloor = std::min(s_val, std::max(b_base, sta_s));
+                        s_val = std::max(gfloor, (s_val * 3 + 2) / 4);
+                    } else if (mc == 0u) {
+                        const int mfloor = std::min(s_val, std::max(b_base, 3));
+                        s_val = std::max(mfloor, (s_val + 1) / 2);
+                    }
                 }
             } else if (ball_temporal && has_prev && cap >= 8) {
                 s_val = sta_s;

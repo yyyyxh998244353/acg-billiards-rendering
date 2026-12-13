@@ -663,9 +663,20 @@ ACG_HD ACG_ALWAYS_INLINE bool clears_table_cross(Vec origin,Vec inverse,float li
     if constexpr(!table_cross_clear) return clears_table_center(origin,inverse,limit);
     if(!(origin.y>=0 && inverse.y>0)) return false;
     const float below_rails=lo(limit,(pocket_top-origin.y)*inverse.y);
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+    const float32x2_t o2={origin.x,origin.z};
+    const float32x2_t iv2={inverse.x,inverse.z};
+    const float32x2_t hi2={clear_cross_x0,clear_cross_z0};
+    const float32x2_t lo2={-clear_cross_x0,-clear_cross_z0};
+    const float32x2_t bnd=vbsl_f32(vcgt_f32(iv2,vdup_n_f32(0.f)),hi2,lo2);
+    const float32x2_t tex=vmul_f32(vsub_f32(bnd,o2),iv2);
+    const uint32x2_t ok=vand_u32(vclt_f32(vabs_f32(o2),hi2),vcgt_f32(tex,vdup_n_f32(below_rails)));
+    if(vget_lane_u64(vreinterpret_u64_u32(ok),0)==~0ull) return true;
+#else
     if(inside_slab(origin.x,inverse.x,-clear_cross_x0,clear_cross_x0,below_rails) &&
        inside_slab(origin.z,inverse.z,-clear_cross_z0,clear_cross_z0,below_rails))
         return true;
+#endif
     const float ax=fabsf(origin.x);
     if(fabsf(origin.z)<clear_cross_z1 && ax>clear_cross_side_x && ax<clear_cross_corner_x) {
         if(!inside_slab(origin.z,inverse.z,-clear_cross_z1,clear_cross_z1,below_rails))
@@ -2884,13 +2895,117 @@ static constexpr bool room_table_below_lamp=!room_has_table || host_room_decomp.
 // Ultra-compact 0-stack-frame stage-2 bounce ray intersector (t1=far_t, interior=false,
 // skip_static=false, test_emitter=true, inv=invdir(r.d) -> |inv| <= 1e20 < 2^67).
 ACG_HD ACG_NOINLINE inline bool intersect_bounce_stage2(const Ray& r,const Balls& balls,float t0,Hit& h) {
-    const Vec inv=invdir(r.d);
+    const Vec ro=r.o, rd=r.d;
+    const Vec inv=invdir(rd);
     if constexpr(room_decomp_valid) {
         const RoomDecomposition& d=room_decomposition();
         const bool fast_ok=room_table_below_lamp && balls.inside_room && balls.box.b.y<room_stage2_upper_y &&
-                           (t0>0.f) && inside_room_point(r.o);
+                           (t0>0.f) && inside_room_point(ro);
         if(ACG_UNLIKELY(!fast_ok))
             return intersect_with_inverse_general<true>(r,inv,balls,2,t0,far_t,h,false,false,true);
+#if defined(ACG_PACKED_ROOM)
+        // Register-resident room/screen/lamp hit tracking eliminates mid-function stores to Hit& h
+        // and pointer-alias reloads of Ray& r while remaining 100% bit-identical to intersect_room_shell.
+        const float32x4_t iv={inv.x,inv.y,inv.z,0.f};
+        const float32x4_t rov={ro.x,ro.y,ro.z,0.f};
+        const float32x4_t bmin={room_min_x,room_min_y,room_min_z,0.f};
+        const float32x4_t bmax={room_max_x,room_max_y,room_max_z,0.f};
+        const float32x4_t bnd=vbslq_f32(vcgtq_f32(iv,vdupq_n_f32(0.f)),bmax,bmin);
+        const float32x4_t tv=vmulq_f32(vsubq_f32(bnd,rov),iv);
+        const float tx=vgetq_lane_f32(tv,0), ty=vgetq_lane_f32(tv,1), tz=vgetq_lane_f32(tv,2);
+        const bool y_lt=ty<tx;
+        const float txy=y_lt?ty:tx;
+        const float inv_xy=y_lt?inv.y:inv.x;
+        const int ax_xy=y_lt?1:0;
+        const bool z_lt=tz<txy;
+        const float best_t=z_lt?tz:txy;
+        const float best_inv=z_lt?inv.z:inv_xy;
+        const int best_axis=z_lt?2:ax_xy;
+        int best_face=(best_axis<<1)|(best_inv>0.f?1:0);
+        if(ACG_UNLIKELY((ty==tx) | (tz==txy))) {
+            const int fx=inv.x>0?1:0, fy=inv.y>0?3:2, fz=inv.z>0?5:4;
+            best_face=fx;
+            float bt=tx;
+            if(ty<bt || (ty==bt && d.face_rank[fy]<d.face_rank[best_face])) { bt=ty; best_face=fy; }
+            if(tz<bt || (tz==bt && d.face_rank[fz]<d.face_rank[best_face])) { best_face=fz; }
+        }
+        if(ACG_UNLIKELY(!(best_t>t0))) {
+            h.t=far_t;
+            return intersect_with_inverse_general<true>(r,inv,balls,2,t0,far_t,h,false,false,true);
+        }
+        float ht=far_t;
+        int hit_tag=-1;
+        if(ACG_LIKELY(best_t<far_t)) {
+            ht=best_t;
+            hit_tag=best_face;
+        }
+        if constexpr(room_has_screen) {
+            const Box sb=d.screen.box;
+            const float st=(sb.b.z-ro.z)*inv.z;
+            float32x2_t vxy;
+            {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+                vxy=vadd_f32(float32x2_t{ro.x,ro.y},vmul_f32(float32x2_t{rd.x,rd.y},vdup_n_f32(st)));
+            }
+            const uint32x2_t ok=vand_u32(vcge_f32(vxy,float32x2_t{sb.a.x,sb.a.y}),
+                                         vcle_f32(vxy,float32x2_t{sb.b.x,sb.b.y}));
+            if(ACG_UNLIKELY(vget_lane_u64(vreinterpret_u64_u32(ok),0)==~0ull)) {
+                if(st>t0 && st<ht && !(fabsf(rd.z)<1.e-12f)) {
+                    ht=st;
+                    hit_tag=6;
+                }
+            }
+        }
+        {
+            const float lt=emitter_hit(Ray{ro,rd},inv.y,t0,ht);
+            if(lt<ht) {
+                ht=lt;
+                hit_tag=7;
+            }
+        }
+        bool test_balls=!((ro.y>balls.box.b.y && rd.y>=0.f) || (ro.y<balls.box.a.y && rd.y<=0.f));
+        if(test_balls)
+            test_balls=overlaps_finite(balls.box,ro,inv,t0,ht);
+        bool test_table=false;
+        float analytic_slate_t=0.f;
+        if constexpr(room_has_table) {
+            if(!(inv.y>0 && (ro.y>=pocket_top || (ro.y>=0 && clears_table_cross(ro,inv,ht))))) {
+                test_table=overlaps_finite(d.table_box,ro,inv,t0,ht);
+                if(test_table && downward_hits_clear_slate(ro,inv,t0,ht,analytic_slate_t))
+                    test_table=false;
+            }
+        }
+        auto flush_hit=[&]() {
+            if(hit_tag<6) {
+                if(ACG_LIKELY(hit_tag>=0)) {
+                    const ShellFace& f=k_shell_faces[hit_tag];
+                    record(h,ht,{f.nx,f.ny,f.nz},static_cast<Surface>(f.mat),Block);
+                } else {
+                    h.t=far_t;
+                }
+            } else if(hit_tag==6) {
+                record(h,ht,{0,0,1},Grille);
+            } else {
+                record(h,ht,{0,-1,0},Lamp);
+            }
+        };
+        if(!test_balls && !test_table) {
+            if(analytic_slate_t>0.f) {
+                record(h,analytic_slate_t,{0,1,0},Felt,BoredBlock);
+                return true;
+            }
+            flush_hit();
+            return ht<far_t;
+        }
+        flush_hit();
+        if(test_balls && !test_table && analytic_slate_t==0.f)
+            return intersect_balls_only<true>(r,inv,balls,2,t0,far_t,h,true);
+        if(!test_balls && test_table)
+            return intersect_table_static<true>(room(),r,inv,2,t0,h,true,far_t,true);
+        return intersect_interior_objects<true>(r,inv,balls,2,t0,far_t,h,test_balls,test_table,true,analytic_slate_t);
+#else
         h.t=far_t;
         if(ACG_UNLIKELY(!intersect_room_shell<true>(r,inv,t0,h)))
             return intersect_with_inverse_general<true>(r,inv,balls,2,t0,far_t,h,false,false,true);
@@ -2900,24 +3015,15 @@ ACG_HD ACG_NOINLINE inline bool intersect_bounce_stage2(const Ray& r,const Balls
             const float t=emitter_hit(r,inv.y,t0,h.t);
             if(t<h.t) record(h,t,{0,-1,0},Lamp);
         }
-        bool test_balls=!((r.o.y>balls.box.b.y && r.d.y>=0.f) || (r.o.y<balls.box.a.y && r.d.y<=0.f));
-        if(test_balls) {
-#ifdef ACG_PACKED_ROOM
-            test_balls=overlaps_finite(balls.box,r.o,inv,t0,h.t);
-#else
+        bool test_balls=!((ro.y>balls.box.b.y && rd.y>=0.f) || (ro.y<balls.box.a.y && rd.y<=0.f));
+        if(test_balls)
             test_balls=overlaps(balls.box,r,inv,t0,h.t);
-#endif
-        }
         bool test_table=false;
         float analytic_slate_t=0.f;
         if constexpr(room_has_table) {
-            if(!(inv.y>0 && (r.o.y>=pocket_top || (r.o.y>=0 && clears_table_cross(r.o,inv,h.t))))) {
-#ifdef ACG_PACKED_ROOM
-                test_table=overlaps_finite(d.table_box,r.o,inv,t0,h.t);
-#else
+            if(!(inv.y>0 && (ro.y>=pocket_top || (ro.y>=0 && clears_table_cross(ro,inv,h.t))))) {
                 test_table=overlaps(d.table_box,r,inv,t0,h.t);
-#endif
-                if(test_table && downward_hits_clear_slate(r.o,inv,t0,h.t,analytic_slate_t))
+                if(test_table && downward_hits_clear_slate(ro,inv,t0,h.t,analytic_slate_t))
                     test_table=false;
             }
         }
@@ -2928,16 +3034,12 @@ ACG_HD ACG_NOINLINE inline bool intersect_bounce_stage2(const Ray& r,const Balls
             }
             return h.t<far_t;
         }
-#ifdef ACG_PACKED_ROOM
-        constexpr bool pr=true;
-#else
-        constexpr bool pr=false;
-#endif
         if(test_balls && !test_table && analytic_slate_t==0.f)
-            return intersect_balls_only<true>(r,inv,balls,2,t0,far_t,h,pr);
+            return intersect_balls_only<true>(r,inv,balls,2,t0,far_t,h,false);
         if(!test_balls && test_table)
-            return intersect_table_static<true>(room(),r,inv,2,t0,h,pr,far_t,true);
-        return intersect_interior_objects<true>(r,inv,balls,2,t0,far_t,h,test_balls,test_table,pr,analytic_slate_t);
+            return intersect_table_static<true>(room(),r,inv,2,t0,h,false,far_t,true);
+        return intersect_interior_objects<true>(r,inv,balls,2,t0,far_t,h,test_balls,test_table,false,analytic_slate_t);
+#endif
     }
     return intersect_with_inverse<true>(r,inv,balls,2,t0,far_t,h);
 }
@@ -6878,6 +6980,10 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry(
     const int stage=FixedStage<0?requested_stage:FixedStage;
     const bool direct_indirect_nee_ok=(control.indirect_nee>0 && stage==2 &&
         penumbra_mode!=AnalyticMode::All && !(penumbra_mode==AnalyticMode::Off && analytic));
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+    const float pt_vis1_min_y=hi(balls.box.b.y,room_interior_max_y)+.001f;
+    const bool pt_vis1_ready=(control.indirect_nee>=2 && point_light_position.y>pt_vis1_min_y);
+#endif
     for(int depth=1;depth<max_hits;++depth) {
         Hit hit;
 #if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_COUNT_TRAVERSAL)
@@ -6946,9 +7052,8 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry(
                          point_light_position.y>room_min_y+.001f && point_light_position.y<room_max_y-.001f &&
                          point_light_position.z>room_min_z+.001f && point_light_position.z<room_max_z-.001f &&
                          point_light_position.y>light_y) {
-                if(control.indirect_nee>=2 && p.y>=light_y && next_origin.y>=light_y &&
-                   next_origin.y>hi(balls.box.b.y,room_interior_max_y)+.001f &&
-                   point_light_position.y>hi(balls.box.b.y,room_interior_max_y)+.001f &&
+                if(pt_vis1_ready && p.y>=light_y && next_origin.y>=light_y &&
+                   next_origin.y>pt_vis1_min_y &&
                    inside_room_point(next_origin)) {
                     out=out+beta*direct_sample_sp_pt_vis1_leaf(sp,m,view);
                 } else {
@@ -7057,6 +7162,10 @@ ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry_cv(
         penumbra_mode!=AnalyticMode::All && !(penumbra_mode==AnalyticMode::Off && analytic));
     const bool cv_d1_ready=(ACG_INDIRECT_CV_D1_ENABLE && ACG_INDIRECT_CV_MAX_DEPTH>0 &&
         cv_tbl!=nullptr && cv_tbl->valid && stage==2);
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+    const float pt_vis1_min_y=hi(balls.box.b.y,room_interior_max_y)+.001f;
+    const bool pt_vis1_ready=(control.indirect_nee>=2 && point_light_position.y>pt_vis1_min_y);
+#endif
     for(int depth=1;depth<max_hits;++depth) {
         Hit hit;
 #if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_COUNT_TRAVERSAL)
@@ -7125,9 +7234,8 @@ ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry_cv(
                          point_light_position.y>room_min_y+.001f && point_light_position.y<room_max_y-.001f &&
                          point_light_position.z>room_min_z+.001f && point_light_position.z<room_max_z-.001f &&
                          point_light_position.y>light_y) {
-                if(control.indirect_nee>=2 && p.y>=light_y && next_origin.y>=light_y &&
-                   next_origin.y>hi(balls.box.b.y,room_interior_max_y)+.001f &&
-                   point_light_position.y>hi(balls.box.b.y,room_interior_max_y)+.001f &&
+                if(pt_vis1_ready && p.y>=light_y && next_origin.y>=light_y &&
+                   next_origin.y>pt_vis1_min_y &&
                    inside_room_point(next_origin)) {
                     out=out+beta*direct_sample_sp_pt_vis1_leaf(sp,m,view);
                 } else {
@@ -7150,19 +7258,27 @@ ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry_cv(
         int d1_cid=-1;
         const RoomAnalyticCell* room_cell=nullptr;
         const bool do_cv=cv_d1_ready && (depth<=ACG_INDIRECT_CV_MAX_DEPTH);
-        if(do_cv && view.cosine>0.f && view.specular_probability<0.99f && peak(m.diffuse)>0.f) {
+        if constexpr(kRoomOnlyFast) {
+            if(do_cv && (hit.mat==Ceiling || hit.mat==Wall) &&
+               view.cosine>0.f && view.specular_probability<0.99f && peak(m.diffuse)>0.f) {
+                room_cell=indirect_cv_room_lookup(*cv_tbl,hit.mat,p,geometric,n);
+                if(room_cell) {
+                    out=out+beta*(indirect_cv_weight(m,hit.mat)*indirect_cv_room_mean(*room_cell,n));
+                }
+            }
+        } else if(do_cv && view.cosine>0.f && view.specular_probability<0.99f && peak(m.diffuse)>0.f) {
             if(hit.mat==Ceiling || hit.mat==Wall) {
                 room_cell=indirect_cv_room_lookup(*cv_tbl,hit.mat,p,geometric,n);
                 if(room_cell) {
                     out=out+beta*(indirect_cv_weight(m,hit.mat)*indirect_cv_room_mean(*room_cell,n));
-                } else if constexpr(!kRoomOnlyFast) {
+                } else {
                     // Under AllowCv2, narrow Wall bands outside RoomAnalyticCell intentionally fall back to binned D1 CV.
                     d1_cid=indirect_cv_d1_lookup_cold(*cv_tbl,hit.mat,hit.id,p,geometric);
                     if(d1_cid>=0) {
                         out=out+beta*(indirect_cv_weight(m,hit.mat)*cv_tbl->cells[d1_cid].mean);
                     }
                 }
-            } else if constexpr(!kRoomOnlyFast && !ACG_INDIRECT_CV_D1_ROOM_ONLY) {
+            } else if constexpr(!ACG_INDIRECT_CV_D1_ROOM_ONLY) {
                 d1_cid=indirect_cv_d1_lookup_cold(*cv_tbl,hit.mat,hit.id,p,geometric);
                 if(d1_cid>=0) {
                     out=out+beta*(indirect_cv_weight(m,hit.mat)*cv_tbl->cells[d1_cid].mean);

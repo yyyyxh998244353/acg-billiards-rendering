@@ -1104,17 +1104,39 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 }
                 n2=0;
             };
+            int amort_noskip_end=x;
             for(;x<x1;++x) {
-                const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
-                const bool is_ball_halo=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
                 if constexpr(RtAdapt && SvGFOut) {
-                    if(acg_svgf::rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
-                                                         static_safe_row,prev_hist_row,dis_flg,is_ball_halo,gb_row,unocc_cell)) {
-                        float* const dst=lin_row + 3*static_cast<size_t>(x);
-                        dst[0]=-1.f; dst[1]=0.f; dst[2]=0.f;
-                        continue;
+                    if(x>=amort_noskip_end && rt_amortize_mode>0 && static_safe_row && prev_hist_row) {
+                        if(rt_amortize_mode>=3 && (x & 3)==0 && x+3<x1) {
+                            const int st4=acg_svgf::rt_amortize_tile4_state(
+                                x,y,rt_amortize_mode,frame_parity,amort_target4,
+                                static_safe_row,prev_hist_row,dis_row,ball_halo_row,gb_row,unocc_cell);
+                            if(st4>0) {
+                                float* const dst=lin_row + 3*static_cast<size_t>(x);
+                                dst[0]=-1.f; dst[1]=0.f; dst[2]=0.f;
+                                dst[3]=-1.f; dst[4]=0.f; dst[5]=0.f;
+                                dst[6]=-1.f; dst[7]=0.f; dst[8]=0.f;
+                                dst[9]=-1.f; dst[10]=0.f; dst[11]=0.f;
+                                x+=3;
+                                continue;
+                            }
+                            if(st4==0) amort_noskip_end=x+4;
+                        }
+                        if(x>=amort_noskip_end) {
+                            const std::uint8_t dis_flg_a=dis_row?dis_row[x]:0u;
+                            const bool halo_a=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
+                            if(acg_svgf::rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
+                                                                 static_safe_row,prev_hist_row,dis_flg_a,halo_a,gb_row,unocc_cell)) {
+                                float* const dst=lin_row + 3*static_cast<size_t>(x);
+                                dst[0]=-1.f; dst[1]=0.f; dst[2]=0.f;
+                                continue;
+                            }
+                        }
                     }
                 }
+                const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
+                const bool is_ball_halo=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
                 const std::uint16_t px_qmc_f=use_qmc_ovr ? (amort_qmc_row[x]++) : sampling.stbn_frame;
                 int px_spp=spp;
                 bool glass_or_ball=false;
@@ -1287,19 +1309,41 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
             }
         }
 #endif
+        int amort_noskip_end=x;
         for(;x<x1;++x) {
-            const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
-            const bool is_ball_halo=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
             if constexpr(RtAdapt && SvGFOut) {
-                if(acg_svgf::rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
-                                                     static_safe_row,prev_hist_row,dis_flg,is_ball_halo,gb_row,unocc_cell)) {
-                    float* const dst=lin_row + 3*static_cast<size_t>(x);
-                    dst[0]=-1.f;
-                    dst[1]=0.f;
-                    dst[2]=0.f;
-                    continue;
+                if(x>=amort_noskip_end && rt_amortize_mode>0 && static_safe_row && prev_hist_row) {
+                    if(rt_amortize_mode>=3 && (x & 3)==0 && x+3<x1) {
+                        const int st4=acg_svgf::rt_amortize_tile4_state(
+                            x,y,rt_amortize_mode,frame_parity,amort_target4,
+                            static_safe_row,prev_hist_row,dis_row,ball_halo_row,gb_row,unocc_cell);
+                        if(st4>0) {
+                            float* const dst=lin_row + 3*static_cast<size_t>(x);
+                            dst[0]=-1.f; dst[1]=0.f; dst[2]=0.f;
+                            dst[3]=-1.f; dst[4]=0.f; dst[5]=0.f;
+                            dst[6]=-1.f; dst[7]=0.f; dst[8]=0.f;
+                            dst[9]=-1.f; dst[10]=0.f; dst[11]=0.f;
+                            x+=3;
+                            continue;
+                        }
+                        if(st4==0) amort_noskip_end=x+4;
+                    }
+                    if(x>=amort_noskip_end) {
+                        const std::uint8_t dis_flg_a=dis_row?dis_row[x]:0u;
+                        const bool halo_a=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
+                        if(acg_svgf::rt_amortize_should_skip(x,y,rt_amortize_mode,frame_parity,amort_target4,amort_hist_min,
+                                                             static_safe_row,prev_hist_row,dis_flg_a,halo_a,gb_row,unocc_cell)) {
+                            float* const dst=lin_row + 3*static_cast<size_t>(x);
+                            dst[0]=-1.f;
+                            dst[1]=0.f;
+                            dst[2]=0.f;
+                            continue;
+                        }
+                    }
                 }
             }
+            const std::uint8_t dis_flg=dis_row?dis_row[x]:0u;
+            const bool is_ball_halo=(ball_halo_row!=nullptr && ball_halo_row[x]!=0u);
             const std::uint16_t px_qmc_f=use_qmc_ovr ? (amort_qmc_row[x]++) : sampling.stbn_frame;
             int px_spp=spp;
             bool px_sobol=sobol;
@@ -3693,7 +3737,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_RT_STATIC_BALL_SPP cannot exceed ACG_RT_BALL_SPP");
     }
     if(const char* rtba=std::getenv("ACG_RT_BALL_ADAPT")) {
-        rt_ball_adapt=integer(rtba,0,3,"real-time velocity-adaptive ball/glass spp reallocation");
+        rt_ball_adapt=integer(rtba,0,4,"real-time velocity-adaptive ball/glass spp reallocation");
 #ifdef __CUDACC__
         if(rt_ball_adapt>2) throw std::runtime_error("ACG_RT_BALL_ADAPT>2 is currently CPU-only");
 #endif
@@ -4263,6 +4307,39 @@ int main(int argc, char** argv) try {
             svgf_ball_dy[b]=((prepared[0].c[b].z-svgf_prev_balls.c[b].z)*acg_scene_detail::camera_cos)/footprint;
         }
     }
+    [[maybe_unused]] std::uint8_t svgf_ball_mat_class[16]{};
+    float svgf_ball_micro_scale[16]{};
+    bool have_ball_mat_class=false;
+    if(svgf_mode && ((rt_ball_adapt>=4 && svgf_have_prev) || (svgf_ball_temporal && svgf_ball_reproj>=5))) {
+        const float bfp=acg_scene_detail::lo(.30f,footprint/acg_scene_detail::radius);
+        constexpr Vec kProbeNormals[6]={
+            {1.f,0.f,0.f},{-1.f,0.f,0.f},{0.f,1.f,0.f},{0.f,-1.f,0.f},{0.f,0.f,1.f},{0.f,0.f,-1.f}
+        };
+        for(int b=0;b<16;++b) {
+            if(stage==2 && acg_scene_detail::is_glass_ball(b)) {
+                svgf_ball_mat_class[b]=255u;
+                svgf_ball_micro_scale[b]=-1.f;
+                continue;
+            }
+            acg_scene_detail::Hit bh{};
+            bh.mat=acg_scene_detail::Ball;
+            bh.id=b;
+            float rough_sum=0.f;
+            bool is_cond=true;
+            for(int k=0;k<6;++k) {
+                bh.normal=kProbeNormals[k];
+                const acg_scene_detail::Material bm=acg_scene_detail::material_ball(bh,prepared[0],time,stage,bfp);
+                if(acg_scene_detail::dot(bm.diffuse,bm.diffuse)>=1.e-4f) is_cond=false;
+                rough_sum+=bm.rough;
+            }
+            const float mean_rough=rough_sum*(1.f/6.f);
+            // Smooth conductors (<=0.20): class 3, micro 0.25; rough conductors: class 2, micro 0.80;
+            // glossy dielectrics (<0.40): class 1, micro 1.0; matte dielectrics (>=0.40): class 0, micro 1.0.
+            svgf_ball_mat_class[b]=static_cast<std::uint8_t>(is_cond ? (mean_rough<0.20f?3u:2u) : (mean_rough>=0.40f?0u:1u));
+            svgf_ball_micro_scale[b]=is_cond?(mean_rough<0.20f?0.25f:0.80f):1.f;
+        }
+        have_ball_mat_class=true;
+    }
 #ifdef __CUDACC__
     const int active_glass_halo = (rt_adaptive && rt_glass_spp > 0) ? rt_glass_halo : 0;
     const int active_ball_halo = (rt_adaptive && rt_ball_spp > 0) ? rt_ball_halo : 0;
@@ -4741,7 +4818,8 @@ int main(int argc, char** argv) try {
                 svgf_ball_temporal?pre_ball_cap:nullptr,
                 svgf_have_prev,rt_ball_adapt,spp,
                 rt_ball_spp,rt_static_ball_spp,rt_glass_spp,
-                svgf_ball_temporal!=0,svgf_ball_reproj,rt_glass_mask);
+                svgf_ball_temporal!=0,svgf_ball_reproj,rt_glass_mask,
+                have_ball_mat_class?svgf_ball_mat_class:nullptr);
             rt_ball_spp_table_ptr=rt_ball_spp_table_buf;
         }
     }
@@ -4831,6 +4909,12 @@ int main(int argc, char** argv) try {
         std::fill(lpt_row_has_glass.begin(), lpt_row_has_glass.end(), 0u);
         int ball_w[16]{};
         bool ball_is_glass[16]{};
+        bool ball_is_hot[16]{};
+        std::uint8_t ball_hot_tier[16]{};
+        constexpr uint16_t kGlassMask =
+            static_cast<uint16_t>((1u << acg_scene_detail::glass_ball_slot) |
+                                  (1u << acg_scene_detail::amber_ball_slot));
+        uint16_t hot_ball_mask = (stage == 2) ? kGlassMask : 0u;
         if (svgf_have_prev_ball_rects) {
             for (int b = 0; b < 16; ++b) {
                 const BallStampRect& rc = svgf_prev_ball_rects[b];
@@ -4839,48 +4923,73 @@ int main(int argc, char** argv) try {
                 const int y1 = std::min(h - 1, rc.y1);
                 const bool is_g = acg_scene_detail::is_glass_ball(b);
                 ball_is_glass[b] = (stage == 2 && is_g);
+                int eff_spp = spp;
+                if (rt_ball_spp_table_ptr && rt_ball_spp_table_ptr[b] > 0u) {
+                    eff_spp = static_cast<int>(rt_ball_spp_table_ptr[b]);
+                } else if (ball_is_glass[b] && rt_glass_spp > 0) {
+                    eff_spp = rt_glass_spp;
+                } else if (!is_g && rt_static_ball_spp > 0 && ((rt_static_ball_mask >> b) & 1u)) {
+                    eff_spp = rt_static_ball_spp;
+                } else if (!is_g && rt_ball_spp > 0) {
+                    eff_spp = rt_ball_spp;
+                }
                 int base_w = ball_is_glass[b] ? 32 : 8;
                 if (rt_ball_spp_table_ptr) {
                     const int ref_spp = is_g ? rt_glass_spp : rt_ball_spp;
                     const int tbl_spp = static_cast<int>(rt_ball_spp_table_ptr[b]);
-                    if (ref_spp > 0 && tbl_spp > 0)
+                    if (ref_spp > 0 && tbl_spp > 0) {
                         base_w = std::max(2, (base_w * tbl_spp + (ref_spp >> 1)) / ref_spp);
+                        if (!ball_is_glass[b] && tbl_spp > base_w) base_w = tbl_spp;
+                    }
+                } else if (!ball_is_glass[b] && eff_spp > 8) {
+                    base_w = eff_spp;
                 }
+                ball_is_hot[b] = ball_is_glass[b] || (stage == 2 && (eff_spp >= 16 || base_w >= 16));
+                ball_hot_tier[b] = (!ball_is_glass[b] && stage == 2)
+                    ? static_cast<std::uint8_t>(eff_spp >= 32 ? 2u : (eff_spp >= 24 ? 1u : 0u))
+                    : 0u;
+                if (ball_is_hot[b]) hot_ball_mask |= static_cast<uint16_t>(1u << b);
                 ball_w[b] = base_w;
                 const int ym = (y0 + y1) >> 1;
                 const int half_h = std::max(1, (y1 - y0 + 1) >> 1);
+                const std::uint8_t row_tag = ball_is_glass[b] ? 1u : (ball_is_hot[b] ? 2u : 0u);
                 for (int y = y0; y <= y1; ++y) {
                     const int dy = std::abs(y - ym);
                     const int bonus = (base_w * (half_h - dy)) / (2 * half_h);
                     lpt_row_weight[static_cast<size_t>(y)] += base_w + bonus;
-                    if (ball_is_glass[b]) lpt_row_has_glass[static_cast<size_t>(y)] = 1u;
+                    if (row_tag) lpt_row_has_glass[static_cast<size_t>(y)] |= row_tag;
                 }
             }
         } else if (sampling.ball_tiles.masks && sampling.ball_tiles.gx > 0 && sampling.ball_tiles.gy > 0) {
-            constexpr uint16_t kGlassMask =
-                static_cast<uint16_t>((1u << acg_scene_detail::glass_ball_slot) |
-                                      (1u << acg_scene_detail::amber_ball_slot));
+            if (stage == 2 && rt_ball_spp_table_ptr) {
+                for (int b = 0; b < 16; ++b) {
+                    if (rt_ball_spp_table_ptr[b] >= 16u) hot_ball_mask |= static_cast<uint16_t>(1u << b);
+                }
+            }
             for (int ty = 0; ty < sampling.ball_tiles.gy; ++ty) {
                 const uint16_t* const trow =
                     sampling.ball_tiles.masks + static_cast<size_t>(ty) * static_cast<size_t>(sampling.ball_tiles.gx);
                 uint16_t row_or = 0u;
                 int ball_tiles = 0;
                 int glass_tiles = 0;
+                int hot_opq_tiles = 0;
                 for (int tx = 0; tx < sampling.ball_tiles.gx; ++tx) {
                     const uint16_t m = trow[tx];
                     if (m) {
                         row_or |= m;
                         ++ball_tiles;
                         if (stage == 2 && (m & kGlassMask)) ++glass_tiles;
+                        else if (stage == 2 && (m & hot_ball_mask)) ++hot_opq_tiles;
                     }
                 }
                 if (!row_or) continue;
-                const int add = glass_tiles * 16 + ball_tiles * 3;
+                const int add = glass_tiles * 16 + hot_opq_tiles * 8 + ball_tiles * 3;
                 const int y0 = ty << 3;
                 const int y1 = std::min(h, y0 + 8);
+                const std::uint8_t row_tag = static_cast<std::uint8_t>((glass_tiles > 0 ? 1u : 0u) | (hot_opq_tiles > 0 ? 2u : 0u));
                 for (int y = y0; y < y1; ++y) {
                     lpt_row_weight[static_cast<size_t>(y)] += add;
-                    if (glass_tiles > 0) lpt_row_has_glass[static_cast<size_t>(y)] = 1u;
+                    if (row_tag) lpt_row_has_glass[static_cast<size_t>(y)] |= row_tag;
                 }
             }
         }
@@ -4955,48 +5064,54 @@ int main(int argc, char** argv) try {
         }
         if (w < 2 * strip_align) can_split = false;
         const int glass_step = ((std::max(strip_align, 32) + strip_align - 1) / strip_align) * strip_align;
-        constexpr uint16_t kGlassMask =
-            static_cast<uint16_t>((1u << acg_scene_detail::glass_ball_slot) |
-                                  (1u << acg_scene_detail::amber_ball_slot));
+        const int hot_step = glass_step;
+        const int ultra_step = ((std::max(strip_align, 16) + strip_align - 1) / strip_align) * strip_align;
 
         lpt_work_items.clear();
         for (int y = 0; y < h; ++y) {
             int row_wt = lpt_row_weight[static_cast<size_t>(y)];
             if (row_wt < 0) row_wt = 0;
             else if (row_wt > kLptMaxBucket) row_wt = kLptMaxBucket;
-            const bool has_glass = (lpt_row_has_glass[static_cast<size_t>(y)] != 0u);
-            if (!can_split || (!has_glass && row_wt < 128)) {
+            const std::uint8_t hot_flags = lpt_row_has_glass[static_cast<size_t>(y)];
+            const bool has_glass = (hot_flags & 1u) != 0u;
+            const bool has_hot = (hot_flags != 0u);
+            if (!can_split || (!has_hot && row_wt < 128)) {
                 lpt_work_items.push_back({y, 0, w, row_wt});
                 continue;
             }
-            int cuts[48];
+            int cuts[64];
             int ncuts = 0;
             auto add_cut = [&](int cx) {
-                if (cx > 0 && cx < w && ncuts < 46) cuts[ncuts++] = cx;
+                if (cx > 0 && cx < w && ncuts < 62) cuts[ncuts++] = cx;
             };
             cuts[ncuts++] = 0;
             cuts[ncuts++] = w;
-            const int n_coarse = (row_wt >= 192) ? 8 : 4;
+            const int n_coarse = (row_wt >= 192) ? 8 : ((has_glass || row_wt >= 128) ? 4 : 2);
             const int coarse_step = std::max(strip_align, ((w / n_coarse) / strip_align) * strip_align);
             for (int cx = coarse_step; cx < w; cx += coarse_step) add_cut(cx);
-            if (has_glass && stage == 2) {
+            if (has_hot && stage == 2) {
                 if (svgf_have_prev_ball_rects) {
                     for (int b = 0; b < 16; ++b) {
-                        if (!ball_is_glass[b]) continue;
+                        if (!ball_is_hot[b]) continue;
                         const BallStampRect& rc = svgf_prev_ball_rects[b];
                         if (rc.x0 > rc.x1 || y < rc.y0 || y > rc.y1) continue;
                         const int ax0 = (std::max(0, rc.x0) / strip_align) * strip_align;
                         const int ax1 = std::min(w, ((std::min(w - 1, rc.x1) / strip_align) + 1) * strip_align);
-                        for (int cx = ax0; cx <= ax1; cx += glass_step) add_cut(cx);
+                        const int step = ball_is_glass[b] ? glass_step
+                            : (ball_hot_tier[b] >= 2u ? strip_align
+                               : (ball_hot_tier[b] == 1u ? ultra_step : hot_step));
+                        for (int cx = ax0; cx <= ax1; cx += step) add_cut(cx);
                         add_cut(ax1);
                     }
                 } else if (sampling.ball_tiles.masks && (y >> 3) < sampling.ball_tiles.gy) {
                     const uint16_t* const trow =
                         sampling.ball_tiles.masks + static_cast<size_t>(y >> 3) * static_cast<size_t>(sampling.ball_tiles.gx);
                     for (int tx = 0; tx < sampling.ball_tiles.gx; ++tx) {
-                        if (!(trow[tx] & kGlassMask)) continue;
+                        const uint16_t m = trow[tx];
+                        if (!(m & hot_ball_mask)) continue;
+                        const int step = (m & kGlassMask) ? glass_step : hot_step;
                         const int gx0 = ((tx << 3) / strip_align) * strip_align;
-                        const int gx1 = std::min(w, gx0 + glass_step);
+                        const int gx1 = std::min(w, gx0 + step);
                         add_cut(gx0);
                         add_cut(gx1);
                     }
@@ -5033,6 +5148,8 @@ int main(int argc, char** argv) try {
                         strip_hot = true;
                         if (ball_is_glass[b]) {
                             sw += std::min(384, std::max(128, (ball_w[b] * ov * 3) >> 1));
+                        } else if (ball_is_hot[b]) {
+                            sw += std::min(320, std::max(96, (ball_w[b] * ov * 3) >> 2));
                         } else {
                             sw += std::min(256, std::max(24, (ball_w[b] * ov) >> 1));
                         }
@@ -5526,31 +5643,8 @@ int main(int argc, char** argv) try {
             };
             if(svgf_ball_temporal) {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));
-                if(svgf_ball_reproj>=5) {
-                    const float bfp=acg_scene_detail::lo(.30f,footprint/acg_scene_detail::radius);
-                    constexpr Vec kProbeNormals[6]={
-                        {1.f,0.f,0.f},{-1.f,0.f,0.f},{0.f,1.f,0.f},{0.f,-1.f,0.f},{0.f,0.f,1.f},{0.f,0.f,-1.f}
-                    };
-                    for(int b=0;b<16;++b) {
-                        if(stage==2 && acg_scene_detail::is_glass_ball(b)) {
-                            sv_opts.ball_micro_scale[b]=-1.f;
-                            continue;
-                        }
-                        acg_scene_detail::Hit bh{};
-                        bh.mat=acg_scene_detail::Ball;
-                        bh.id=b;
-                        float rough_sum=0.f;
-                        bool is_cond=true;
-                        for(int k=0;k<6;++k) {
-                            bh.normal=kProbeNormals[k];
-                            const acg_scene_detail::Material bm=acg_scene_detail::material_ball(bh,prepared[0],time,stage,bfp);
-                            if(acg_scene_detail::dot(bm.diffuse,bm.diffuse)>=1.e-4f) is_cond=false;
-                            rough_sum+=bm.rough;
-                        }
-                        const float mean_rough=rough_sum*(1.f/6.f);
-                        // Smooth conductors (copper/chrome <= 0.165) use 0.25x; rough conductors (al/steel/brass >= 0.24) use 0.80x.
-                        sv_opts.ball_micro_scale[b]=is_cond?(mean_rough<0.20f?0.25f:0.80f):1.f;
-                    }
+                if(svgf_ball_reproj>=5 && have_ball_mat_class) {
+                    std::memcpy(sv_opts.ball_micro_scale,svgf_ball_micro_scale,sizeof(svgf_ball_micro_scale));
                 }
             }
             float svgf_scr_cx[16]{}, svgf_scr_cy[16]{}, svgf_felt_cy[16]{}, svgf_scr_r[16]{};

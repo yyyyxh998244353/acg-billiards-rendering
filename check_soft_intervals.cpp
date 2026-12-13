@@ -19829,6 +19829,236 @@ int main() {
                     }
                 }
                 std::puts("Wave-9 Track A SVGF regressions (W9-A1..W9-A2) passed.");
+
+                // Wave-9 Track-D regressions (W9-D1..W9-D3):
+                // W9-D1: rt_amortize_tile4_state exact 4-wide parity vs scalar rt_amortize_should_skip across modes 0..5,
+                //        patterns, mixed surfaces, dis/halo/static_safe masks, nullptr gb_row, and NaN/Inf/overflow inputs.
+                {
+                    constexpr int kW = 24;
+                    acg_svgf::HistoryPixel hist[kW]{};
+                    acg_svgf::GBufferPixel gbuf[kW]{};
+                    std::uint8_t ssafe[kW]{}, dis[kW]{}, halo[kW]{};
+                    int hit_pos = 0, hit_zero = 0, hit_mix = 0;
+                    const float qnan = std::numeric_limits<float>::quiet_NaN();
+                    const float pinf = std::numeric_limits<float>::infinity();
+                    auto check_tile_case = [&](int mode, int y, int fpar, int t4, bool unocc, const acg_svgf::GBufferPixel* gbp) {
+                        const float hmin = (mode == 2) ? 20.f : 12.f;
+                        for (int x = 0; x + 3 < kW; x += 4) {
+                            const int st4 = acg_svgf::rt_amortize_tile4_state(
+                                x, y, mode, fpar, t4, ssafe, hist, dis, halo, gbp, unocc);
+                            bool sc[4];
+                            for (int k = 0; k < 4; ++k) {
+                                sc[k] = acg_svgf::rt_amortize_should_skip(
+                                    x + k, y, mode, fpar, t4, hmin, ssafe, hist, dis[x + k], halo[x + k] != 0u, gbp, unocc);
+                            }
+                            if (st4 > 0) {
+                                ++hit_pos;
+                                require(sc[0] && sc[1] && sc[2] && sc[3],
+                                        "W9-D1 tile4 returned +1 when a scalar pixel would not skip");
+                            } else if (st4 == 0) {
+                                ++hit_zero;
+                                require(!sc[0] && !sc[1] && !sc[2] && !sc[3],
+                                        "W9-D1 tile4 returned 0 when a scalar pixel would skip");
+                            } else {
+                                ++hit_mix;
+                            }
+                        }
+                    };
+                    // Case A: uniform converged Felt + non-Felt tiles across all modes/parities/targets.
+                    for (int i = 0; i < kW; ++i) {
+                        ssafe[i] = 1u; dis[i] = 0u; halo[i] = 0u;
+                        gbuf[i] = {0.f, 1.f, 0.f, 2.f, 0.3f, 0.5f, 0.3f, static_cast<std::int16_t>(i < 12 ? 0 : 2), 1u, 0u};
+                        hist[i] = {0.2f, 0.3f, 0.2f, 0.25f, 0.25f * 0.25f + 0.0005f, (i < 8) ? 14.5f : 22.f};
+                    }
+                    // Inject mixed/edge tiles in last 8 pixels: static_safe==2, dis!=0, halo!=0, NaN, overflow m1*m1
+                    ssafe[16] = 2u;
+                    dis[20] = 1u;
+                    for (int mode = 0; mode <= 5; ++mode) {
+                        for (int y = 0; y < 4; ++y) {
+                            for (int fp = 0; fp <= 1; ++fp) {
+                                for (int t4 = 0; t4 < 4; ++t4) {
+                                    check_tile_case(mode, y, fp, t4, true, gbuf);
+                                    check_tile_case(mode, y, fp, t4, false, gbuf);
+                                    check_tile_case(mode, y, fp, t4, true, nullptr);
+                                }
+                            }
+                        }
+                    }
+                    // Case B: NaN, +Inf, -Inf, huge m1 (m1*m1 -> +Inf), mixed Felt+Timber, halo byte
+                    for (int i = 0; i < kW; ++i) {
+                        ssafe[i] = 1u; dis[i] = 0u; halo[i] = 0u;
+                        gbuf[i] = {0.f, 1.f, 0.f, 2.f, 0.3f, 0.5f, 0.3f, 0, 1u, 0u};
+                        hist[i] = {0.2f, 0.3f, 0.2f, 0.25f, 0.25f * 0.25f + 0.001f, 22.f};
+                    }
+                    hist[1].history_len = qnan;
+                    hist[5].m1 = pinf;
+                    hist[9].m2 = -pinf;
+                    hist[13].m1 = 1.e20f; hist[13].m2 = 0.f; // rvar = -Inf
+                    gbuf[18].mesh_id = 2; hist[18].history_len = 13.f; // mixed Felt(h=22) + Timber(h=13)
+                    halo[22] = 1u;
+                    for (int mode : {3, 4, 5}) {
+                        for (int y = 0; y < 2; ++y) {
+                            for (int fp = 0; fp <= 1; ++fp) {
+                                for (int t4 = 0; t4 < 4; ++t4) {
+                                    check_tile_case(mode, y, fp, t4, true, gbuf);
+                                    check_tile_case(mode, y, fp, t4, false, gbuf);
+                                }
+                            }
+                        }
+                    }
+                    require(hit_pos > 0 && hit_zero > 0 && hit_mix > 0,
+                            "W9-D1 expected all three tile4 fast-path states (+1, 0, -1) to exercise");
+                }
+
+                // W9-D2: Generalized 2D strip LPT ultra_step/hot_step alignment + intersect_bounce_stage2 /
+                //        clears_table_cross exact bit-level parity vs reference general intersector.
+                {
+                    for (int pc : {3, 4, 6, 8, 12, 16, 24, 32, 48, 64}) {
+                        int a = 8, b = pc;
+                        while (b) { const int t = a % b; a = b; b = t; }
+                        const int sa = (8 / a) * pc;
+                        if (sa <= 64) {
+                            const int hs = ((std::max(sa, 32) + sa - 1) / sa) * sa;
+                            const int us = ((std::max(sa, 16) + sa - 1) / sa) * sa;
+                            require(hs >= 32 && hs >= sa && (hs % sa) == 0 &&
+                                    us >= 16 && us >= sa && (us % sa) == 0,
+                                    "W9-D2 hot_step / ultra_step must be exact multiples of strip_align");
+                        }
+                    }
+                    using namespace acg_scene_detail;
+                    Balls b_test{};
+                    place_balls(b_test, 0.f, nullptr);
+                    Rng brng{0x9d2b5a17u};
+                    const Vec origins[8] = {
+                        {0.15f, eps, -0.10f},          // Felt center
+                        {1.15f, eps, 0.55f},           // Felt near pocket/corner
+                        {0.0f, pocket_top + eps, 0.68f}, // Timber top
+                        {0.50f, 1.50f, -0.30f},        // Mid-room above lamp
+                        {-0.60f, room_max_y - eps, 0.20f}, // Ceiling
+                        {room_min_x + eps, 0.80f, -0.40f}, // Wall
+                        {0.30f, room_min_y + eps, 1.20f},  // Floor
+                        {b_test.c[3].x, b_test.c[3].y + radius + eps, b_test.c[3].z} // Ball top
+                    };
+                    for (int oi = 0; oi < 8; ++oi) {
+                        for (int k = 0; k < 64; ++k) {
+                            const float z = 2.f * brng.next() - 1.f;
+                            const float phi = 6.2831853f * brng.next();
+                            const float rxy = std::sqrt(std::max(0.f, 1.f - z * z));
+                            Vec d = unit(Vec{rxy * std::cos(phi), z, rxy * std::sin(phi)});
+                            if (k == 0) d = unit(Vec{0.f, 1.f, 0.f});
+                            if (k == 1) d = unit(Vec{0.f, -1.f, 0.f});
+                            if (k == 2) d = unit(Vec{0.f, 0.2f, -1.f}); // toward screen
+                            const Ray ray{origins[oi], d};
+                            const Vec inv = invdir(d);
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+                            Hit h_fast{}, h_ref{};
+                            const bool ok_fast = intersect_bounce_stage2(ray, b_test, eps, h_fast);
+                            const bool ok_ref = intersect_with_inverse_general<true>(ray, inv, b_test, 2, eps, far_t, h_ref, false, false, true);
+                            require(ok_fast == ok_ref, "W9-D2 intersect_bounce_stage2 hit mismatch");
+                            if (ok_ref) {
+                                require(h_fast.t == h_ref.t && h_fast.mat == h_ref.mat && h_fast.id == h_ref.id &&
+                                        h_fast.normal.x == h_ref.normal.x && h_fast.normal.y == h_ref.normal.y &&
+                                        h_fast.normal.z == h_ref.normal.z,
+                                        "W9-D2 intersect_bounce_stage2 exact bit parity mismatch");
+                            }
+#endif
+                            // Verify clears_table_cross matches scalar inside_slab formula identically.
+                            const bool fast_c = clears_table_cross(origins[oi], inv, 4.f);
+                            bool ref_c = false;
+                            if (origins[oi].y >= 0.f && inv.y > 0.f) {
+                                const float br = lo(4.f, (pocket_top - origins[oi].y) * inv.y);
+                                if (inside_slab(origins[oi].x, inv.x, -clear_cross_x0, clear_cross_x0, br) &&
+                                    inside_slab(origins[oi].z, inv.z, -clear_cross_z0, clear_cross_z0, br)) {
+                                    ref_c = true;
+                                } else {
+                                    const float ax = std::fabs(origins[oi].x);
+                                    if (std::fabs(origins[oi].z) < clear_cross_z1 && ax > clear_cross_side_x && ax < clear_cross_corner_x &&
+                                        inside_slab(origins[oi].z, inv.z, -clear_cross_z1, clear_cross_z1, br)) {
+                                        ref_c = origins[oi].x > 0.f
+                                            ? inside_slab(origins[oi].x, inv.x, clear_cross_side_x, clear_cross_corner_x, br)
+                                            : inside_slab(origins[oi].x, inv.x, -clear_cross_corner_x, -clear_cross_side_x, br);
+                                    }
+                                }
+                            }
+                            require(fast_c == ref_c, "W9-D2 clears_table_cross NEON vs scalar mismatch");
+                        }
+                    }
+                }
+
+                // W9-D3: compute_rt_ball_spp_table mode 4 (Neyman material + cap + velocity reallocation),
+                //        nullptr/OOB fallback to mode 3, low-SPP floor & NaN guards, and 6-axis material classification.
+                {
+                    float bdx[16]{}, bdy[16]{};
+                    int bcap[16]{};
+                    for (int b = 0; b < 16; ++b) bcap[b] = 1;
+                    // Test all 4 classes across velocities:
+                    //  slot 0: matte diel (mc=0), medium 9px -> ba3=8 -> ba4=max(3,4)=4
+                    //  slot 1: glossy diel (mc=1), med-fast 15px -> ba3=10 -> ba4=8
+                    //  slot 2: smooth cond (mc=3), very fast 25px -> ba3=20 -> ba4=30 (RR4), 30->45 (HQ)
+                    //  slot 3: rough cond (mc=2), static cap=4 -> ba3=8 -> ba4=10
+                    //  slot 4: matte diel (mc=0), static cap=16 -> ba3=4 -> ba4=3
+                    //  slot 6: clear glass (mc=255), slow 1px -> untouched (12 in RR4)
+                    //  slot 9: amber glass (mc=255), fast 30px -> untouched (16 in RR4)
+                    //  slot 10: OOB class (mc=7) -> falls back to ba3=8
+                    //  slot 11: NaN velocity, smooth cond (mc=3) -> ba3=8 -> ba4=12
+                    bdx[0] = 9.f;
+                    bdx[1] = 15.f;
+                    bdx[2] = 25.f;
+                    bcap[3] = 4;
+                    bcap[4] = 16;
+                    bdx[6] = 1.f;
+                    bdx[9] = 30.f;
+                    bdx[10] = 9.f;
+                    bdx[11] = std::numeric_limits<float>::quiet_NaN();
+                    std::uint8_t mc[16];
+                    for (int b = 0; b < 16; ++b) mc[b] = 1u;
+                    mc[0] = 0u; mc[1] = 1u; mc[2] = 3u; mc[3] = 2u; mc[4] = 0u;
+                    mc[6] = 255u; mc[9] = 255u; mc[10] = 7u; mc[11] = 3u;
+                    const std::uint16_t gmask = static_cast<std::uint16_t>((1u << 6) | (1u << 9));
+                    std::uint16_t t3[16]{}, t4[16]{}, t4_null[16]{}, t4_hq[16]{}, t4_lo[16]{};
+                    acg_svgf::compute_rt_ball_spp_table(t3, bdx, bdy, bcap, true, 3, 2, 8, 4, 8, true, 5, gmask);
+                    acg_svgf::compute_rt_ball_spp_table(t4, bdx, bdy, bcap, true, 4, 2, 8, 4, 8, true, 5, gmask, mc);
+                    acg_svgf::compute_rt_ball_spp_table(t4_null, bdx, bdy, bcap, true, 4, 2, 8, 4, 8, true, 5, gmask, nullptr);
+                    acg_svgf::compute_rt_ball_spp_table(t4_hq, bdx, bdy, bcap, true, 4, 2, 12, 4, 16, true, 5, gmask, mc);
+                    acg_svgf::compute_rt_ball_spp_table(t4_lo, bdx, bdy, bcap, true, 4, 1, 2, 2, 4, true, 5, gmask, mc);
+                    for (int b = 0; b < 16; ++b)
+                        require(t4_null[b] == t3[b], "W9-D3 mode 4 with nullptr ball_mat_class must match mode 3");
+                    require(t4[0] == 4u && t4[1] == 8u && t4[2] == 30u && t4[3] == 10u && t4[4] == 3u &&
+                            t4[6] == 12u && t4[9] == 16u && t4[10] == t3[10] && t4[11] == 12u,
+                            "W9-D3 mode 4 RR4 Neyman SPP table mismatch");
+                    require(t4_hq[2] == 45u && t4_hq[3] == 15u && t4_hq[0] == 6u && t4_hq[4] == 3u &&
+                            t4_hq[6] == 24u && t4_hq[9] == 32u,
+                            "W9-D3 mode 4 HQ Neyman SPP table mismatch");
+                    require(t4_lo[0] == 2u && t4_lo[4] == 2u && t4_lo[2] >= 2u,
+                            "W9-D3 mode 4 low-SPP floor guard mismatch");
+                    // Verify 6-axis physical classification on stage-2 rack balls (copper/chrome=3, steel/al/brass=2, matte=0, glossy=1).
+                    using namespace acg_scene_detail;
+                    Balls br{};
+                    float bpos[32]{};
+                    for (int i = 0; i < 16; ++i) { bpos[2 * i] = -0.5f + 0.07f * float(i); bpos[2 * i + 1] = 0.f; }
+                    place_balls(br, 0.f, bpos);
+                    constexpr Vec kP6[6] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+                    auto classify = [&](int slot) -> int {
+                        if (is_glass_ball(slot)) return 255;
+                        Hit bh{}; bh.mat = Ball; bh.id = slot;
+                        float rsum = 0.f; bool is_c = true;
+                        for (int k = 0; k < 6; ++k) {
+                            bh.normal = kP6[k];
+                            const Material bm = material_ball(bh, br, 0.f, 2, 0.08f);
+                            if (dot(bm.diffuse, bm.diffuse) >= 1.e-4f) is_c = false;
+                            rsum += bm.rough;
+                        }
+                        const float mr = rsum * (1.f / 6.f);
+                        return is_c ? (mr < 0.20f ? 3 : 2) : (mr >= 0.40f ? 0 : 1);
+                    };
+                    require(classify(2) == 3 && classify(15) == 3 &&
+                            classify(3) == 2 && classify(10) == 2 && classify(11) == 2 &&
+                            classify(1) == 0 && classify(4) == 0 && classify(7) == 0 && classify(13) == 0 &&
+                            classify(0) == 1 && classify(5) == 1 && classify(8) == 1 && classify(12) == 1 && classify(14) == 1 &&
+                            classify(6) == 255 && classify(9) == 255,
+                            "W9-D3 6-axis ball physical material classification mismatch");
+                }
+                std::puts("Wave-9 Track-D regression tests (W9-D1..W9-D3) passed.");
             }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
