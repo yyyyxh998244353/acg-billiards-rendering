@@ -21145,8 +21145,9 @@ int main() {
                                              br, tbl[0], tbl[1], tbl[2], tbl[3], tbl[4], tbl[5], tbl[7], tbl[8], tbl[10], tbl[11], tbl[6], tbl[9]);
                                 return 1;
                             }
-                            // Verify gpu_rt_adaptive_budget matches CPU render_row_fast formula on every slot & surface!
-                            const PathControl base_pc{2, 1, 1, 2, 1, 1, 2, 2, 1, 1, 3, 1, 0};
+                            // Verify gpu_rt_adaptive_budget matches CPU render_row_fast formula on every slot & surface
+                            // including Wave-9B analytic_area_cv and Wave-9C unocc_floor propagation (full PathControl parity)!
+                            const PathControl base_pc{2, 1, 1, 2, 1, 1, 2, 2, 1, 1, 3, 1, 0, 2, 2};
                             const std::int16_t test_mids[] = {0, 2, 6, 12, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111};
                             for (std::int16_t mid : test_mids) {
                                 for (int is_gl : {0, 1}) {
@@ -21176,7 +21177,8 @@ int main() {
                                                 c_sob = true;
                                                 c_pc = PathControl{3, 0, 0, base_pc.glass_split, base_pc.area_stratify, 0,
                                                                    base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify,
-                                                                   base_pc.bounce_stbn, base_pc.rr_mode, base_pc.unocc_cushion, 0};
+                                                                   base_pc.bounce_stbn, base_pc.rr_mode, base_pc.unocc_cushion, 0,
+                                                                   base_pc.analytic_area_cv, base_pc.unocc_floor};
                                             } else if ((mid >= 100 && !is_gl) || halo != 0) {
                                                 if (mid >= 100 && mid < 116 && tbl[mid - 100] > 0u) {
                                                     if (static_cast<int>(tbl[mid - 100]) > c_spp) c_spp = static_cast<int>(tbl[mid - 100]);
@@ -21186,13 +21188,15 @@ int main() {
                                                 c_sob = true;
                                                 c_pc = PathControl{2, 0, 0, base_pc.glass_split, base_pc.area_stratify, 0,
                                                                    base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify,
-                                                                   base_pc.bounce_stbn, base_pc.rr_mode, base_pc.unocc_cushion, 0};
+                                                                   base_pc.bounce_stbn, base_pc.rr_mode, base_pc.unocc_cushion, 0,
+                                                                   base_pc.analytic_area_cv, base_pc.unocc_floor};
                                             }
-                                            if (g_spp != c_spp || g_sob != c_sob || g_pc.rr_start != c_pc.rr_start ||
-                                                g_pc.indirect_nee != c_pc.indirect_nee || g_pc.primary_nee != c_pc.primary_nee) {
-                                                std::fprintf(stderr, "W9-E4A budget parity mismatch br=%d mid=%d gl=%d halo=%d dis=0x%x: gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
-                                                             br, mid, is_gl, halo, dflg, g_spp, int(g_sob), int(g_pc.rr_start),
-                                                             c_spp, int(c_sob), int(c_pc.rr_start));
+                                            if (g_spp != c_spp || g_sob != c_sob ||
+                                                std::memcmp(&g_pc, &c_pc, sizeof(PathControl)) != 0) {
+                                                std::fprintf(stderr, "W9-E4A budget parity mismatch br=%d mid=%d gl=%d halo=%d dis=0x%x: gpu=(%d,%d,rr=%d,aacv=%u,uflr=%u) cpu=(%d,%d,rr=%d,aacv=%u,uflr=%u)\n",
+                                                             br, mid, is_gl, halo, dflg,
+                                                             g_spp, int(g_sob), int(g_pc.rr_start), unsigned(g_pc.analytic_area_cv), unsigned(g_pc.unocc_floor),
+                                                             c_spp, int(c_sob), int(c_pc.rr_start), unsigned(c_pc.analytic_area_cv), unsigned(c_pc.unocc_floor));
                                                 return 1;
                                             }
                                         }
@@ -22029,6 +22033,70 @@ int main() {
                             sizeof(acg_svgf_cuda::CudaSvgfParams),
                             sizeof(acg_svgf_cuda::GpuMovingRings));
 #endif
+                // Wave-9 Hardening Regression Tests (W9-H1..H3):
+                {
+                    // W9-H1: sp=4 moving glass-halo Karis NaN-injection immunity (never locks NaN into -new_n history).
+                    constexpr int hw = 32, hh = 24;
+                    constexpr size_t hn = static_cast<size_t>(hw) * hh;
+                    acg_svgf::FilterState st_nan;
+                    st_nan.reset(hw, hh);
+                    std::vector<acg_svgf::GBufferPixel> gbh(hn);
+                    std::vector<float> linh(hn * 3, 0.25f), dirh(hn * 3, 0.1f);
+                    std::vector<std::uint8_t> ssh(hn, 0u);
+                    for (size_t i = 0; i < hn; ++i) {
+                        gbh[i] = {0.f, 1.f, 0.f, 2.0f, 0.5f, 0.5f, 0.5f, 0, 1u, 1u};
+                    }
+                    float bdx[16]{}, bdy[16]{}, bcx[16]{}, bcy[16]{}, bfcy[16]{}, br[16]{};
+                    bdx[6] = 2.0f; bdy[6] = 0.0f; bcx[6] = 16.f; bcy[6] = 12.f; bfcy[6] = 12.f; br[6] = 4.f;
+                    acg_svgf::Options opt{};
+                    opt.separable = true;
+                    opt.use_fp16 = false;
+                    opt.glass_temporal = true;
+                    opt.glass_temporal_cap[0] = 6; opt.glass_temporal_cap[1] = 6;
+                    opt.static_safe = ssh.data();
+                    opt.direct_rgb = dirh.data();
+                    opt.direct_split_mode = 4;
+                    opt.static_penumbra_mode = 4;
+                    opt.ball_scr_cx = bcx; opt.ball_scr_cy = bcy; opt.ball_felt_cy = bfcy; opt.ball_scr_r = br;
+                    opt.ball_on_table_mask = static_cast<std::uint16_t>(1u << 6);
+                    st_nan.process(linh.data(), gbh.data(), bdx, bdy, 2, 3, 3, opt);
+                    // Inject NaN into a moving glass-halo pixel on frame 2, then finite value on frame 3.
+                    std::fill(linh.begin(), linh.end(), 0.25f);
+                    const size_t nan_idx = 12u * hw + 16u;
+                    linh[3 * nan_idx + 0] = std::numeric_limits<float>::quiet_NaN();
+                    bcx[6] = 18.f;
+                    st_nan.process(linh.data(), gbh.data(), bdx, bdy, 2, 3, 3, opt);
+                    const acg_svgf::HistoryPixel* ph2 = st_nan.prev_history();
+                    if (!ph2 || !std::isfinite(ph2[nan_idx].r) || !std::isfinite(ph2[nan_idx].g) || !std::isfinite(ph2[nan_idx].b)) {
+                        std::fprintf(stderr, "W9-H1 failed: NaN leaked into sp=4 glass-halo history (r=%.4f len=%.2f)\n",
+                                     ph2 ? ph2[nan_idx].r : -99.f, ph2 ? ph2[nan_idx].history_len : -99.f);
+                        return 1;
+                    }
+                    // W9-H2: eval_unocc_area_cv_coeff non-finite BrdfView guard + Floor bevel certification static_assert.
+                    static_assert(acg_scene_detail::floor_table_slab_cert_valid, "Tightened Floor certification must pass");
+                    static_assert(acg_scene_detail::floor_rail_outer_top == acg_scene_detail::rail_top - acg_scene_detail::rail_outer_bevel,
+                                  "floor_rail_outer_top must remain bound to rail_outer_bevel");
+                    acg_scene_detail::ShadePoint sp_h{{0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 1.f, 0.f}, {0.f, 1.e-3f, 0.f}};
+                    acg_scene_detail::Material m_h{{0.1f, 0.3f, 0.15f}, {0.04f, 0.04f, 0.04f}, 0.8f, {}};
+                    acg_scene_detail::BrdfView bv_bad = acg_scene_detail::prepare_brdf_view(m_h, sp_h.n, sp_h.wo);
+                    bv_bad.pdf_view_factor = std::numeric_limits<float>::infinity();
+                    Vec cd_out{}; float f_out = 0.f;
+                    if (acg_scene_detail::eval_unocc_area_cv_coeff(sp_h, m_h, bv_bad, cd_out, f_out)) {
+                        std::fprintf(stderr, "W9-H2 failed: eval_unocc_area_cv_coeff accepted Inf pdf_view_factor\n");
+                        return 1;
+                    }
+                    // W9-H3: resize shrink + extreme finite ball coordinates clamp safety (no OOB/UB).
+                    bcx[6] = 1.e20f; bcy[6] = -1.e20f; bfcy[6] = -1.e20f;
+                    st_nan.process(linh.data(), gbh.data(), bdx, bdy, 2, 3, 3, opt);
+                    st_nan.reset(16, 12);
+                    std::vector<acg_svgf::GBufferPixel> gbs(16 * 12, {0.f, 1.f, 0.f, 2.f, 0.5f, 0.5f, 0.5f, 0, 1u, 0u});
+                    std::vector<float> lins(16 * 12 * 3, 0.2f), dirs(16 * 12 * 3, 0.1f);
+                    std::vector<std::uint8_t> sss(16 * 12, 1u);
+                    bcx[6] = 8.f; bcy[6] = 6.f; bfcy[6] = 6.f; br[6] = 2.f;
+                    opt.static_safe = sss.data(); opt.direct_rgb = dirs.data();
+                    st_nan.process(lins.data(), gbs.data(), bdx, bdy, 2, 3, 3, opt);
+                    std::puts("Wave-9H audit hardening regressions passed (W9-H1 glass-halo Karis NaN, W9-H2 CV finite & Floor cert, W9-H3 resize/coord bounds).");
+                }
             }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");

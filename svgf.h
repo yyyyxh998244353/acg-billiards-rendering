@@ -1668,6 +1668,9 @@ private:
                     !std::isfinite(cx) || !std::isfinite(cy_s) ||
                     !std::isfinite(cy_f) || !std::isfinite(rb) || !(rb > 0.f)) continue;
                 const float spd = std::hypotf(bdx, bdy);
+                auto clamp_f = [](float v) -> float {
+                    return (v < -1.e6f) ? -1.e6f : ((v > 1.e6f) ? 1.e6f : v);
+                };
                 if (!(spd > 0.15f)) {
                     if (use_sp4) {
                         const float r_sil = rb + 2.5f;
@@ -1675,10 +1678,10 @@ private:
                         const float ylo = std::min(cy_s - r_sil, cy_f - r_out);
                         const float yhi = std::max(cy_s + r_sil, cy_f + r_out);
                         const BallStampRect rc = {
-                            std::max(0, int(std::floor(cx - r_out - 1.f))),
-                            std::min(w - 1, int(std::ceil(cx + r_out + 1.f))),
-                            std::max(0, int(std::floor(ylo - 1.f))),
-                            std::min(h - 1, int(std::ceil(yhi + 1.f)))
+                            std::max(0, int(std::floor(clamp_f(cx - r_out - 1.f)))),
+                            std::min(w - 1, int(std::ceil(clamp_f(cx + r_out + 1.f)))),
+                            std::max(0, int(std::floor(clamp_f(ylo - 1.f)))),
+                            std::min(h - 1, int(std::ceil(clamp_f(yhi + 1.f))))
                         };
                         if (rc.x0 <= rc.x1 && rc.y0 <= rc.y1)
                             srings[n_srings++] = {cx, cy_s, cy_f, r_sil, r_out, rc};
@@ -1694,10 +1697,10 @@ private:
                 auto make_rc = [&](float ccx, float cys, float cyf, float rv, float pad) -> BallStampRect {
                     const float ylo = std::min(cys - r_sil, cyf - rv);
                     const float yhi = std::max(cys + r_sil, cyf + rv);
-                    const int x0 = std::max(0, int(std::floor(ccx - rv - pad)));
-                    const int x1 = std::min(w - 1, int(std::ceil(ccx + rv + pad)));
-                    const int y0 = std::max(0, int(std::floor(ylo - pad)));
-                    const int y1 = std::min(h - 1, int(std::ceil(yhi + pad)));
+                    const int x0 = std::max(0, int(std::floor(clamp_f(ccx - rv - pad))));
+                    const int x1 = std::min(w - 1, int(std::ceil(clamp_f(ccx + rv + pad))));
+                    const int y0 = std::max(0, int(std::floor(clamp_f(ylo - pad))));
+                    const int y1 = std::min(h - 1, int(std::ceil(clamp_f(yhi + pad))));
                     return {x0, x1, y0, y1};
                 };
                 const BallStampRect crc = make_rc(cx, cy_s, cy_f, r_out, 1.f);
@@ -1767,9 +1770,12 @@ private:
             for (int r = 0; r < prev_ring_rect_count_; ++r) {
                 const BallStampRect& rc = prev_ring_rects_[r];
                 if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
-                const size_t span = static_cast<size_t>(rc.x1 - rc.x0 + 1);
-                for (int ry = rc.y0; ry <= rc.y1; ++ry) {
-                    std::memset(ring_tag_.data() + static_cast<size_t>(ry) * w + rc.x0, 0, span);
+                const int x0 = std::max(0, rc.x0), x1 = std::min(w - 1, rc.x1);
+                const int y0 = std::max(0, rc.y0), y1 = std::min(h - 1, rc.y1);
+                if (x0 > x1 || y0 > y1) continue;
+                const size_t span = static_cast<size_t>(x1 - x0 + 1);
+                for (int ry = y0; ry <= y1; ++ry) {
+                    std::memset(ring_tag_.data() + static_cast<size_t>(ry) * w + x0, 0, span);
                     row_ring_x0_[static_cast<size_t>(ry)] = w;
                     row_ring_x1_[static_cast<size_t>(ry)] = -1;
                 }
@@ -3545,21 +3551,29 @@ private:
                                             ++l_cl;
                                         }
                                     }
-                                    const float inv_k = 1.f / std::max(5e-3f, 1.f - luma(htr, htg, htb));
+                                    const float kl_out = luma(htr, htg, htb);
+                                    const float inv_k = 1.f / std::max(5e-3f, 1.f - kl_out);
                                     const float hr = htr * inv_k;
                                     const float hg = htg * inv_k;
                                     const float hb = htb * inv_k;
                                     const float new_n = std::min(rlen * inv_w + 1.f, gh_cap);
                                     const float alpha = std::max(1.f / gh_cap, 1.f / new_n);
-                                    out.r = (1.f - alpha) * hr + alpha * cr;
-                                    out.g = (1.f - alpha) * hg + alpha * cg;
-                                    out.b = (1.f - alpha) * hb + alpha * cb;
-                                    const float olum = luma(out.r, out.g, out.b);
-                                    out.m1 = olum;
-                                    out.m2 = olum * olum;
-                                    out.history_len = -new_n;
-                                    ++l_acc;
-                                    glass_halo_comov_ok = true;
+                                    const float nr = (1.f - alpha) * hr + alpha * cr;
+                                    const float ng = (1.f - alpha) * hg + alpha * cg;
+                                    const float nb = (1.f - alpha) * hb + alpha * cb;
+                                    const float olum = luma(nr, ng, nb);
+                                    if (std::isfinite(kl_out) && std::isfinite(hr) && std::isfinite(hg) && std::isfinite(hb) &&
+                                        std::isfinite(nr) && std::isfinite(ng) && std::isfinite(nb) && std::isfinite(olum) &&
+                                        std::isfinite(new_n) && new_n > 0.f) {
+                                        out.r = nr;
+                                        out.g = ng;
+                                        out.b = nb;
+                                        out.m1 = olum;
+                                        out.m2 = olum * olum;
+                                        out.history_len = -new_n;
+                                        ++l_acc;
+                                        glass_halo_comov_ok = true;
+                                    }
                                 }
                             }
                         }

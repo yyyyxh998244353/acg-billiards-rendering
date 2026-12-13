@@ -397,6 +397,8 @@ constexpr std::uint32_t kGpuDirectSplitMaskDefault =
     (1u << 0) |
     (1u << (1 + static_cast<int>(acg_scene_detail::Timber))) |
     (1u << (1 + static_cast<int>(acg_scene_detail::CushionCloth)));
+static_assert(1 + static_cast<int>(acg_scene_detail::Timber) == 2,
+              "Timber mesh_id must remain 2 for direct_split_timber_top_only");
 
 ACG_HD constexpr std::uint32_t gpu_adaptive_lvl1_mask(
     int adaptive_levels,
@@ -509,13 +511,16 @@ inline GpuMovingRings build_gpu_moving_rings(
         const float pcx = cx - bdx;
         const float pcy_s = cy_s - bdy;
         const float pcy_f = cy_f - bdy;
+        auto clamp_f = [](float v) -> float {
+            return (v < -1.e6f) ? -1.e6f : ((v > 1.e6f) ? 1.e6f : v);
+        };
         auto make_rc = [&](float ccx, float cys, float cyf, float pad) -> acg_svgf::BallStampRect {
             const float ylo = (cys - r_sil < cyf - r_out) ? (cys - r_sil) : (cyf - r_out);
             const float yhi = (cys + r_sil > cyf + r_out) ? (cys + r_sil) : (cyf + r_out);
-            const int x0_raw = static_cast<int>(std::floor(ccx - r_out - pad));
-            const int x1_raw = static_cast<int>(std::ceil(ccx + r_out + pad));
-            const int y0_raw = static_cast<int>(std::floor(ylo - pad));
-            const int y1_raw = static_cast<int>(std::ceil(yhi + pad));
+            const int x0_raw = static_cast<int>(std::floor(clamp_f(ccx - r_out - pad)));
+            const int x1_raw = static_cast<int>(std::ceil(clamp_f(ccx + r_out + pad)));
+            const int y0_raw = static_cast<int>(std::floor(clamp_f(ylo - pad)));
+            const int y1_raw = static_cast<int>(std::ceil(clamp_f(yhi + pad)));
             const int x0 = (x0_raw > 0) ? x0_raw : 0;
             const int x1 = (x1_raw < w - 1) ? x1_raw : (w - 1);
             const int y0 = (y0_raw > 0) ? y0_raw : 0;
@@ -1218,7 +1223,7 @@ ACG_HD inline void gpu_rt_adaptive_budget(
         px_pc = PathControl{3, 0, 0, base_pc.glass_split, base_pc.area_stratify, 0,
                             base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify,
                             base_pc.bounce_stbn, base_pc.rr_mode, base_pc.unocc_cushion,
-                            base_pc.indirect_cv ? 1 : 0};
+                            base_pc.indirect_cv ? 1 : 0, base_pc.analytic_area_cv, base_pc.unocc_floor};
     } else if (rt_ball_spp > 0 && ((mid >= 100 && !gb.is_glass) || is_ball_halo)) {
         if (rt_ball_spp_table && mid >= 100 && mid < 116 && rt_ball_spp_table[mid - 100] > 0u) {
             const int tbl = static_cast<int>(rt_ball_spp_table[mid - 100]);
@@ -1233,7 +1238,7 @@ ACG_HD inline void gpu_rt_adaptive_budget(
         px_pc = PathControl{rr, 0, 0, base_pc.glass_split, base_pc.area_stratify, 0,
                             base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify,
                             base_pc.bounce_stbn, base_pc.rr_mode, base_pc.unocc_cushion,
-                            base_pc.indirect_cv ? 1 : 0};
+                            base_pc.indirect_cv ? 1 : 0, base_pc.analytic_area_cv, base_pc.unocc_floor};
     }
     out_spp = px_spp;
     out_sobol = px_sobol;

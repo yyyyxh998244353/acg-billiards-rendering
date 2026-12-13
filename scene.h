@@ -336,7 +336,7 @@ struct StaticScene {
 constexpr float table_nose_x=1.270f,table_nose_z=.635f;
 // 9 ft Gold Crown envelope: the gap between the two nose lines is unchanged.
 constexpr float rail_top=.04445f,rail_width=.186f,cushion_width=.052f,featherstrip=.050f;
-constexpr float rail_bottom=-.115f;
+constexpr float rail_bottom=-.115f,rail_outer_bevel=.009f;
 constexpr float rail_half_width=(rail_width-featherstrip)*.5f;
 constexpr float rail_x=table_nose_x+featherstrip+rail_half_width;
 constexpr float rail_z=table_nose_z+featherstrip+rail_half_width;
@@ -1321,7 +1321,7 @@ ACG_HD inline bool clip_table_part(Span& s,ACG_RAY_REF ray,const Prim& part,floa
             const float ao=along_x?ro.x:ro.z, ad=along_x?ray.d.x:ray.d.z;
             const float oo=along_x?(sd*ro.z):(sd*ro.x), od=along_x?(sd*ray.d.z):(sd*ray.d.x);
             const float32x4_t den={ad-od,-ad-od,od+ray.d.y,-od+ray.d.y};
-            const float32x4_t off={miter_end,miter_end,rail_half_width-.009f+margin,rail_half_width-.0017f+margin};
+            const float32x4_t off={miter_end,miter_end,rail_half_width-rail_outer_bevel+margin,rail_half_width-.0017f+margin};
             const float32x4_t dot_o={ao-oo,-ao-oo,oo+ro.y,-oo+ro.y};
             const float32x4_t num=vsubq_f32(off,dot_o);
             const float32x4_t eps12=vdupq_n_f32(1.e-12f);
@@ -1336,7 +1336,7 @@ ACG_HD inline bool clip_table_part(Span& s,ACG_RAY_REF ray,const Prim& part,floa
 #endif
         return clip_plane<NeedNormal>(s,ro,ray.d,along-out,miter_end) &&
                clip_plane<NeedNormal>(s,ro,ray.d,-along-out,miter_end) &&
-               clip_plane<NeedNormal>(s,ro,ray.d,out+up,rail_half_width-.009f+margin) &&
+               clip_plane<NeedNormal>(s,ro,ray.d,out+up,rail_half_width-rail_outer_bevel+margin) &&
                clip_plane<NeedNormal>(s,ro,ray.d,-out+up,rail_half_width-.0017f+margin);
     }
     Vec anchor=(part.box.a+part.box.b)*.5f;
@@ -1792,9 +1792,9 @@ static constexpr bool primary_slate_cross_clear=certify_primary_slate_cross();
 // All bounds are inset by >= 1 mm from rail bevels, corner miters, cushions, and pocket bounds.
 constexpr float timber_top_margin=.001f;
 constexpr float timber_rx_z0=hi(table_nose_z+cushion_width,rail_z-(rail_half_width-.0017f))+timber_top_margin;
-constexpr float timber_rx_z1=rail_z+(rail_half_width-.009f)-timber_top_margin;
+constexpr float timber_rx_z1=rail_z+(rail_half_width-rail_outer_bevel)-timber_top_margin;
 constexpr float timber_rz_x0=hi(table_nose_x+cushion_width,rail_x-(rail_half_width-.0017f))+timber_top_margin;
-constexpr float timber_rz_x1=rail_x+(rail_half_width-.009f)-timber_top_margin;
+constexpr float timber_rz_x1=rail_x+(rail_half_width-rail_outer_bevel)-timber_top_margin;
 constexpr float timber_side_px=pocket_bound+timber_top_margin;
 constexpr float timber_side_pz=side_pocket_z+pocket_bound+timber_top_margin;
 constexpr float timber_corner_px0=pocket_x-pocket_bound-timber_top_margin;
@@ -2169,7 +2169,7 @@ ACG_HD inline bool cushion_lamp_unoccluded(Vec p,Vec org,Vec geometric,const Hit
 constexpr float floor_extent_x=rail_x+rail_half_width;
 constexpr float floor_extent_z=rail_z+rail_half_width;
 constexpr float floor_slate_bot=-.110f;
-constexpr float floor_rail_outer_top=rail_top-.009f;
+constexpr float floor_rail_outer_top=rail_top-rail_outer_bevel;
 constexpr float floor_solid_margin=5.e-4f;
 constexpr Box floor_solid_table_box={
     {-floor_extent_x+floor_solid_margin,floor_slate_bot+floor_solid_margin,-floor_extent_z+floor_solid_margin},
@@ -2177,7 +2177,7 @@ constexpr Box floor_solid_table_box={
 };
 
 constexpr bool certify_floor_table_slab() {
-    if(!room_decomp_valid || !timber_lamp_inside_room || !room_has_table) return false;
+    if(!room_decomp_valid || !timber_lamp_inside_room || !room_has_table || pocket_top!=rail_top) return false;
     if(!(room_min_y<pocket_floor_y-.01f && pocket_floor_y<floor_slate_bot-.01f &&
          rail_bottom<=floor_slate_bot && floor_rail_outer_top>0.f)) return false;
     if(!(side_pocket_z+pocket_bound<floor_extent_z-.002f &&
@@ -2190,6 +2190,10 @@ constexpr bool certify_floor_table_slab() {
         const Box b=p.box;
         if(p.shape==Block && outside_room(b)) continue;
         if(p.shape==Screen) continue;
+        // Every non-Screen interior table primitive must stay inside the table envelope and below rail_top.
+        if(!(b.a.x>=-floor_extent_x-1.e-5f && b.b.x<=floor_extent_x+1.e-5f &&
+             b.a.z>=-floor_extent_z-1.e-5f && b.b.z<=floor_extent_z+1.e-5f &&
+             b.b.y<=rail_top+1.e-5f)) return false;
         if(p.shape==BoredBlock) {
             if(have_slate || p.mat!=Felt || b.a.y>floor_slate_bot || b.b.y!=0.f) return false;
             if(!(b.a.x<=-(rail_x-rail_half_width)-.002f && b.b.x>=(rail_x-rail_half_width)+.002f &&
@@ -2208,6 +2212,10 @@ constexpr bool certify_floor_table_slab() {
         } else if(p.shape==Well) {
             if(b.a.y!=pocket_floor_y || b.b.y!=pocket_top) return false;
             ++well_cnt;
+        } else if(p.shape==CushionX || p.shape==CushionZ) {
+            if(b.a.y<0.f) return false;
+        } else {
+            return false;
         }
     }
     return have_slate && rx_mask==3 && rz_mask==3 && well_cnt==6;
@@ -3081,7 +3089,7 @@ ACG_HD ACG_NOINLINE inline bool intersect_bounce_stage2(const Ray& r,const Balls
                            (t0>0.f) && inside_room_point(ro);
         if(ACG_UNLIKELY(!fast_ok))
             return intersect_with_inverse_general<true>(r,inv,balls,2,t0,far_t,h,false,false,true);
-#if defined(ACG_PACKED_ROOM)
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
         // Register-resident room/screen/lamp hit tracking eliminates mid-function stores to Hit& h
         // and pointer-alias reloads of Ray& r while remaining 100% bit-identical to intersect_room_shell.
         const float32x4_t iv={inv.x,inv.y,inv.z,0.f};
@@ -5860,7 +5868,9 @@ ACG_HD inline bool eval_unocc_area_cv_coeff(
     Vec c_d=(grey(1.f)-fv)*m.diffuse;
     if(m.rough>=0.55f && view.specular_probability>0.f && view.alpha_squared>1.e-6f)
         c_d=c_d+fv*(view.pdf_view_factor/view.alpha_squared);
-    out_cd_e=c_d*emission();
+    const Vec cd_e=c_d*emission();
+    if(!(fabsf(cd_e.x)<=3.4e38f && fabsf(cd_e.y)<=3.4e38f && fabsf(cd_e.z)<=3.4e38f)) return false;
+    out_cd_e=cd_e;
     out_F=F;
     return true;
 }
@@ -5990,6 +6000,8 @@ ACG_ALWAYS_INLINE bool eval_unocc_area_batch4_neon(
     const ShadePoint& sp,const Material& m,const BrdfView& view,int stage,
     bool compete,float area_over_n,uint32x4_t uu_i,uint32x4_t vv_i,
     Vec& out_rgb,float* out_sum_c_inv_lp=nullptr) {
+    static_assert(!(TestScreen && ReturnSumCInvLp),
+                  "Screen-occluded batch4 must not request unoccluded CV cil");
     const float dy=light_y-sp.p.y;
     if(!(dy>0.f && view.cosine>0.f && view.specular_probability!=0.f)) return false;
     const float32x4_t one=vdupq_n_f32(1.f);
