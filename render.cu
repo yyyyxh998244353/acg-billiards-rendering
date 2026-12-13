@@ -1499,7 +1499,8 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     int dis_uncover_spp = 0, int dis_wake_spp = 0,
     int rt_static_ball_spp = 0, std::uint16_t rt_static_ball_mask = 0u,
     float* direct_hdr = nullptr,
-    const std::uint16_t* rt_ball_spp_table = nullptr) {
+    const std::uint16_t* rt_ball_spp_table = nullptr,
+    bool direct_all_static = false) {
     acg_launch::CudaFrameParams fp{};
     fp.pixels = pixels;
     fp.pilot_stats = pilot_stats;
@@ -1545,6 +1546,7 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
         for (int b = 0; b < 16; ++b) fp.rt_ball_spp_table[b] = rt_ball_spp_table[b];
         fp.has_rt_ball_spp_table = 1u;
     }
+    fp.direct_all_static = direct_all_static ? 1u : 0u;
     fp.dis_uncover_spp = dis_uncover_spp;
     fp.dis_wake_spp = dis_wake_spp;
     fp.stbn_seed = sampling.stbn_seed;
@@ -1755,8 +1757,19 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
         }
         const size_t tstride = fp.temporal_state.active
             ? static_cast<size_t>(fp.temporal_state.cached_spp) : 0;
-        float* const direct_out = (fp.direct_hdr && fp.gbuf && fp.gbuf[i].mesh_id == 0)
-            ? (fp.direct_hdr + 3 * i) : nullptr;
+        const bool direct_all_static = (fp.direct_all_static != 0u);
+        float* direct_out = nullptr;
+        if (fp.direct_hdr && fp.gbuf) {
+            const acg_svgf::GBufferPixel& gb = fp.gbuf[i];
+            constexpr std::int16_t kMeshTimber =
+                static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Timber));
+            constexpr std::int16_t kMeshCushion =
+                static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::CushionCloth));
+            const bool is_direct_split_gb = direct_all_static
+                ? (gb.mesh_id == 0 || gb.mesh_id == kMeshCushion || (gb.mesh_id == kMeshTimber && gb.ny > 0.99f))
+                : (gb.mesh_id == 0);
+            if (is_direct_split_gb) direct_out = fp.direct_hdr + 3 * i;
+        }
         const RGB8 px = render_pixel<SharedPose>(
             x, y, fp.w, fp.h, fp.footprint, fp.stage, px_spp,
             device_balls, fp.poses, row_seed(y, fp.sample_seed),
@@ -1766,7 +1779,8 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
             fp.temporal_state.active ? &fp.temporal_state : nullptr,
             nullptr, nullptr, nullptr,
             fp.linear_hdr ? (fp.linear_hdr + 3 * i) : nullptr,
-            direct_out);
+            direct_out,
+            direct_all_static);
         if (!fp.linear_hdr) pixels[i] = px;
     } else {
         // Each 8x4 warp stays strictly inside one acg_felt::pitch cell.
@@ -3676,9 +3690,6 @@ int main(int argc, char** argv) try {
     }
     if(const char* ds=std::getenv("ACG_SVGF_DIRECT_SPLIT")) {
         svgf_direct_split=integer(ds,0,4,"SVGF direct/indirect split");
-#ifdef __CUDACC__
-        if(svgf_direct_split>2) throw std::runtime_error("ACG_SVGF_DIRECT_SPLIT>2 is currently CPU-only");
-#endif
         if(svgf_direct_split && !svgf_mode)
             throw std::runtime_error("ACG_SVGF_DIRECT_SPLIT requires ACG_SVGF=1|2");
     }
@@ -3756,7 +3767,7 @@ int main(int argc, char** argv) try {
     if(const char* rtba=std::getenv("ACG_RT_BALL_ADAPT")) {
         rt_ball_adapt=integer(rtba,0,4,"real-time velocity-adaptive ball/glass spp reallocation");
 #ifdef __CUDACC__
-        if(rt_ball_adapt>2) throw std::runtime_error("ACG_RT_BALL_ADAPT>2 is currently CPU-only");
+        if(rt_ball_adapt>3) throw std::runtime_error("ACG_RT_BALL_ADAPT>3 is currently CPU-only");
 #endif
         if(rt_ball_adapt && (!rt_adaptive || svgf_mode!=2 || (rt_ball_spp<=0 && rt_glass_spp<=0) ||
                              (!svgf_ball_temporal && !svgf_glass_temporal)))
@@ -3775,19 +3786,19 @@ int main(int argc, char** argv) try {
 #else
         if(!svgf_mode)
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
-        if(rt_amortize || rt_ball_adapt > 2 || svgf_ball_reproj > 4 || svgf_adaptive_levels > 5 || svgf_direct_split > 2 || svgf_static_penumbra > 2)
-            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_RT_BALL_ADAPT>2, ACG_SVGF_BALL_REPROJ>4, ACG_SVGF_ADAPTIVE_LEVELS>5, ACG_SVGF_DIRECT_SPLIT>2, ACG_SVGF_STATIC_PENUMBRA>2)");
+        if(rt_amortize || rt_ball_adapt > 3 || svgf_ball_reproj > 5 || svgf_adaptive_levels > 5 || svgf_direct_split > 4 || svgf_static_penumbra > 3)
+            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_RT_BALL_ADAPT>3, ACG_SVGF_BALL_REPROJ>5, ACG_SVGF_ADAPTIVE_LEVELS>5, ACG_SVGF_DIRECT_SPLIT>4, ACG_SVGF_STATIC_PENUMBRA>3)");
         if(rt_disocclude && svgf_mode!=2)
             throw std::runtime_error("ACG_RT_DISOCCLUDE on CUDA requires ACG_SVGF=2 and ACG_CUDA_SVGF=1");
         if(svgf_separable_set && svgf_separable==0)
             throw std::runtime_error("ACG_CUDA_SVGF=1 only supports separable a-trous (omit ACG_SVGF_SEPARABLE or set ACG_SVGF_SEPARABLE=1)");
         // GPU CudaSvgfState validates ACG_SVGF_FP16=0|1, ACG_SVGF_LEVELS=0..5,
         // ACG_SVGF_KERNEL=3|5, ACG_SVGF_STEP_BASE=2|3, ACG_SVGF_STATIC_CAP=0|1,
-        // ACG_SVGF_STATIC_PENUMBRA=0..2, ACG_SVGF_GLASS_TEMPORAL=0|1,
-        // ACG_SVGF_BALL_TEMPORAL=0|1, ACG_SVGF_BALL_REPROJ=0..4,
-        // ACG_SVGF_ADAPTIVE_LEVELS=0..5, ACG_SVGF_DIRECT_SPLIT=0..2,
+        // ACG_SVGF_STATIC_PENUMBRA=0..3, ACG_SVGF_GLASS_TEMPORAL=0|1,
+        // ACG_SVGF_BALL_TEMPORAL=0|1, ACG_SVGF_BALL_REPROJ=0..5,
+        // ACG_SVGF_ADAPTIVE_LEVELS=0..5, ACG_SVGF_DIRECT_SPLIT=0..4,
         // ACG_SVGF_SPEC_DEMOD=0..2, ACG_RT_DISOCCLUDE=0..2,
-        // ACG_RT_STATIC_BALL_SPP=0..16, ACG_RT_BALL_ADAPT=0..2, and
+        // ACG_RT_STATIC_BALL_SPP=0..16, ACG_RT_BALL_ADAPT=0..3, and
         // ACG_RT_ADAPTIVE/ACG_RT_GLASS_SPP/ACG_RT_GLASS_HALO/ACG_RT_BALL_SPP/ACG_RT_BALL_HALO above.
 #endif
     }
@@ -4680,7 +4691,8 @@ int main(int argc, char** argv) try {
             use_gpu_rt_adaptive ? rt_static_ball_spp : 0,
             use_gpu_rt_adaptive ? rt_static_ball_mask : static_cast<std::uint16_t>(0u),
             (cuda_svgf && svgf_direct_split) ? device_direct_hdr.get() : nullptr,
-            use_gpu_rt_adaptive ? cuda_rt_ball_spp_table_ptr : nullptr);
+            use_gpu_rt_adaptive ? cuda_rt_ball_spp_table_ptr : nullptr,
+            (cuda_svgf && svgf_direct_split >= 3));
         if (poses == 1 && use_tree)
             render_pixels<true><<<tile_grid_dim, tile_block>>>(frame_fp);
         else
@@ -4700,6 +4712,9 @@ int main(int argc, char** argv) try {
         gpu_ext.ball_temporal = (svgf_ball_temporal != 0);
         if (svgf_ball_temporal) {
             std::memcpy(gpu_ext.ball_temporal_cap, cuda_ball_cap, sizeof(cuda_ball_cap));
+            if (svgf_ball_reproj >= 5) {
+                std::memcpy(gpu_ext.ball_micro_scale, svgf_ball_micro_scale, sizeof(gpu_ext.ball_micro_scale));
+            }
         }
         gpu_ext.ball_reproj = svgf_ball_reproj;
         gpu_ext.adaptive_levels = svgf_adaptive_levels;
@@ -4710,6 +4725,30 @@ int main(int argc, char** argv) try {
         gpu_ext.direct_rgb = svgf_direct_split ? device_direct_hdr.get() : nullptr;
         gpu_ext.direct_split_mode = svgf_direct_split;
         gpu_ext.disocclude_has_wake = (rt_disocclude >= 2);
+        gpu_ext.direct_split_mask = acg_svgf_cuda::kGpuDirectSplitMaskDefault;
+        gpu_ext.direct_split_timber_top_only = true;
+        if (svgf_static_penumbra >= 3) {
+            const float inv_fp = 1.f / footprint;
+            const float half_w = 0.5f * static_cast<float>(w);
+            const float half_h = 0.5f * static_cast<float>(h);
+            std::uint16_t on_table_mask = 0u;
+            for (int b = 0; b < 16; ++b) {
+                const Vec c = prepared[0].c[b];
+                gpu_ext.ball_scr_cx[b] = c.x * inv_fp + half_w;
+                const float cz_w = (stage == 2) ? acg_scene_detail::camera_screen_z(c) : c.z;
+                gpu_ext.ball_scr_cy[b] = cz_w * inv_fp + half_h;
+                const float fz_w = (stage == 2) ? acg_scene_detail::camera_screen_z(Vec{c.x, 0.f, c.z}) : c.z;
+                gpu_ext.ball_felt_cy[b] = fz_w * inv_fp + half_h;
+                gpu_ext.ball_scr_r[b] = acg_scene_detail::ball_surface_radius(b, stage) * inv_fp;
+                if (svgf_have_prev &&
+                    std::fabs(c.y - acg_scene_detail::radius) <= 1.e-3f &&
+                    std::fabs(svgf_prev_balls.c[b].y - acg_scene_detail::radius) <= 1.e-3f) {
+                    on_table_mask = static_cast<std::uint16_t>(on_table_mask | (1u << b));
+                }
+            }
+            gpu_ext.static_penumbra_mode = svgf_static_penumbra;
+            gpu_ext.ball_on_table_mask = on_table_mask;
+        }
 
         CUDA_CHECK(cudaEventRecord(ev_svgf_begin));
         cuda_svgf_state.process(
@@ -5506,7 +5545,7 @@ int main(int argc, char** argv) try {
                 svgf_have_prev_penumbra=true;
                 if(svgf_static_penumbra && !svgf_prev_blocker_mask.empty()) svgf_have_prev_blocker_mask=true;
             }
-            std::cerr << "svgf=" << svgf_mode << " cuda_svgf=1 levels=" << svgf_levels
+            std::cerr << "svgf=" << svgf_mode << " cuda_svgf=1 levels=" << cuda_svgf_state.last_a_trous_levels()
                       << " kernel=" << svgf_kernel;
             if(svgf_fp16) std::cerr << " fp16=1";
             std::cerr << " separable=1";

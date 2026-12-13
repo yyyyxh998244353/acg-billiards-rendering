@@ -22,9 +22,10 @@
 //   - Per-pixel GPU RT-adaptive SPP / Sobol / PathControl helper matching CPU render_row_fast
 //   - GPU-resident ball-uncover disocclusion & moving-ball shadow-wake classifier (ACG_RT_DISOCCLUDE=1|2)
 //   - Adaptive a-trous level 3..5 (Timber + direct-lit Floor + static_safe==2 Felt penumbra L1 skip & L0 2x edge-stop tightening),
-//     Karis moving ball/glass & stationary reflection clamp + dead-zone confidence & 3x3 moving-glass micro-filter (ACG_SVGF_BALL_REPROJ=1..4),
-//     static penumbra certification (ACG_SVGF_STATIC_PENUMBRA=1|2), velocity-adaptive ball/glass SPP table (ACG_RT_BALL_ADAPT=1|2),
-//     stationary ball SPP reallocation (ACG_RT_STATIC_BALL_SPP), and Felt direct/indirect split (ACG_SVGF_DIRECT_SPLIT=1|2)
+//     Karis moving ball/glass & stationary reflection clamp + dead-zone confidence + 3x3 moving-glass & opaque-ball micro-filters (ACG_SVGF_BALL_REPROJ=1..5),
+//     static penumbra certification + co-moving Felt indirect ring & 5-tap wake DirectHist bilateral (ACG_SVGF_STATIC_PENUMBRA=1..3),
+//     velocity/cap-adaptive ball/glass SPP table (ACG_RT_BALL_ADAPT=1..3),
+//     stationary ball SPP reallocation (ACG_RT_STATIC_BALL_SPP), and certified table direct/indirect split + wake-safe L2 (ACG_SVGF_DIRECT_SPLIT=1..4)
 
 #include <cmath>
 #include <cstddef>
@@ -392,6 +393,10 @@ constexpr std::uint32_t kGpuAdaptiveLvl1MaskTimber =
 constexpr std::uint32_t kGpuAdaptiveLvl1MaskFloor =
     (1u << (1 + static_cast<int>(acg_scene_detail::Floor)));
 constexpr std::uint32_t kGpuAdaptiveLvl0MaskBase = (1u << 0);
+constexpr std::uint32_t kGpuDirectSplitMaskDefault =
+    (1u << 0) |
+    (1u << (1 + static_cast<int>(acg_scene_detail::Timber))) |
+    (1u << (1 + static_cast<int>(acg_scene_detail::CushionCloth)));
 
 ACG_HD constexpr std::uint32_t gpu_adaptive_lvl1_mask(
     int adaptive_levels,
@@ -401,7 +406,7 @@ ACG_HD constexpr std::uint32_t gpu_adaptive_lvl1_mask(
         : ((adaptive_levels >= 3) ? (custom_mask | kGpuAdaptiveLvl1MaskTimber) : custom_mask);
 }
 
-// Optional Wave-3/5/6/7 GPU SVGF extensions (backward-compatible default = all off).
+// Optional Wave-3/5/6/7/8 GPU SVGF extensions (backward-compatible default = all off).
 struct GpuSvgfExtOptions {
     bool glass_temporal = false;
     int glass_temporal_cap[2] = {0, 0}; // [0]=slot 6 (clear), [1]=slot 9 (amber)
@@ -412,12 +417,119 @@ struct GpuSvgfExtOptions {
     std::uint32_t adaptive_lvl0_mask = kGpuAdaptiveLvl0MaskBase;
     int rt_disocclude = 0;              // 0=off, 1=geo uncover/change, 2=+shadow wake clamp
     const std::uint8_t* disocclude = nullptr; // optional override mask (falls back to state buffer when rt_disocclude>=2)
-    int ball_reproj = 0;                // 0=stationary-only, 1=+moving opaque, 2=+slow glass, 3=+tight moving & stationary reflection clamp, 4=+<=20px dead-zone confidence & moving-glass 3x3 micro-filter
-    const float* direct_rgb = nullptr;  // optional Felt depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on mesh_id==0
-    int direct_split_mode = 0;          // 0=off, 1=L0-filtered indirect GI on Felt (keeps L1 skip), 2=full L0+L1 indirect GI on Felt
+    int ball_reproj = 0;                // 0=stationary-only, 1=+moving opaque, 2=+slow glass, 3=+tight moving & stationary reflection clamp, 4=+<=20px dead-zone confidence & moving-glass 3x3 micro-filter, 5=+8R reflection cap & albedo-demodulated 3x3 opaque-ball micro-filter
+    const float* direct_rgb = nullptr;  // optional depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on split static surfaces
+    int direct_split_mode = 0;          // 0=off, 1=Felt L0 indirect, 2=Felt L0+L1 indirect, 3=certified table surfaces (Felt/Cushion/Timber_Top) L0+L1 indirect, 4=+wake-safe L2 indirect pass
     bool disocclude_has_wake = true;    // false when disocclude carries geometry-only flags without shadow-wake bits
+    std::uint32_t direct_split_mask = kGpuDirectSplitMaskDefault; // static mesh_id mask (<31) split under mode 3|4
+    bool direct_split_timber_top_only = true; // when true under mode 3|4, split flat-top Timber (ny>0.99f) only
+    int static_penumbra_mode = 0;       // 0..2=legacy, 3=+co-moving Felt indirect ring around moving balls & 5-tap wake DirectHist bilateral
+    float ball_scr_cx[16] = {};         // optional length-16 current ball screen-space X centers (pixels)
+    float ball_scr_cy[16] = {};         // optional length-16 current ball screen-space Y centers (pixels)
+    float ball_felt_cy[16] = {};        // optional length-16 current ball felt-contact (y=0) screen-space Y centers (pixels)
+    float ball_scr_r[16] = {};          // optional length-16 current ball screen-space radii (pixels; <=0 disables slot)
+    std::uint16_t ball_on_table_mask = 0xFFFFu; // bit b=1 iff ball b is on table (prev & curr y ~= R)
+    float ball_micro_scale[16] = {};    // optional per-slot sigma scale for ball_reproj>=5 opaque 3x3 micro-filter (0 => default 1.0; <0 => disable slot)
 };
 using CudaSvgfExtParams = GpuSvgfExtOptions;
+
+// Direct-split cache key matching CPU acg_svgf::FilterState::compute_direct_split_key bit-for-bit.
+inline std::uint32_t compute_gpu_direct_split_key(const GpuSvgfExtOptions& ext) noexcept {
+    if (!ext.direct_rgb) return 0u;
+    if (ext.direct_split_mode >= 3) {
+        const std::uint32_t m = ext.direct_split_mask & 0x7FFFFFFFu;
+        if (m == 0u) return 0u;
+        return m | ((ext.direct_split_timber_top_only && ((m & (1u << 2)) != 0u)) ? 0x80000000u : 0u);
+    }
+    return 1u;
+}
+
+// Per-pixel direct-split membership predicate matching CPU FilterState::is_direct_px.
+ACG_HD inline bool gpu_is_direct_px(
+    std::int16_t mid,
+    float ny,
+    const void* direct_ptr,
+    std::uint32_t direct_mid_mask = 1u,
+    bool direct_timber_top_only = false) {
+    if (!direct_ptr || mid < 0 || mid >= 31) return false;
+    if (((direct_mid_mask >> mid) & 1u) == 0u) return false;
+    if (direct_timber_top_only && mid == 2) return ny > 0.99f;
+    return true;
+}
+
+// Co-moving Felt indirect ring descriptors (ACG_SVGF_STATIC_PENUMBRA=3) passed by __grid_constant__.
+struct GpuMovingRingDesc {
+    float dx = 0.f, dy = 0.f;
+    float cx = 0.f, cy_scr = 0.f, cy_felt = 0.f;
+    float pcx = 0.f, pcy_scr = 0.f, pcy_felt = 0.f;
+    float r_sil = 0.f, r_out = 0.f;
+    acg_svgf::BallStampRect cur_rc{0, -1, 0, -1};
+    acg_svgf::BallStampRect prev_rc{0, -1, 0, -1};
+};
+
+struct alignas(16) GpuMovingRings {
+    int n_mrings = 0;
+    int pad[3] = {0, 0, 0};
+    GpuMovingRingDesc mrings[16]{};
+};
+
+static_assert(std::is_trivially_copyable_v<GpuMovingRings> &&
+              sizeof(GpuMovingRings) % 16 == 0 &&
+              sizeof(GpuMovingRings) <= 4096,
+              "GpuMovingRings must be trivially copyable, 16-byte aligned, and <= 4096 bytes");
+
+// Build per-frame moving-ball Felt indirect ring descriptors on host (exact CPU svgf.h math).
+inline GpuMovingRings build_gpu_moving_rings(
+    int w, int h,
+    bool has_prev,
+    bool use_direct_split,
+    const float ball_dx[16],
+    const float ball_dy[16],
+    const GpuSvgfExtOptions& ext) {
+    GpuMovingRings out{};
+    const bool use_ring = (ext.static_penumbra_mode >= 3) && has_prev &&
+                          use_direct_split &&
+                          (ball_dx != nullptr) && (ball_dy != nullptr) &&
+                          w > 0 && h > 0;
+    if (!use_ring) return out;
+    for (int b = 0; b < 16; ++b) {
+        if (((ext.ball_on_table_mask >> b) & 1u) == 0u) continue;
+        const float bdx = ball_dx[b], bdy = ball_dy[b];
+        const float cx = ext.ball_scr_cx[b];
+        const float cy_s = ext.ball_scr_cy[b];
+        const float cy_f = ext.ball_felt_cy[b];
+        const float rb = ext.ball_scr_r[b];
+        if (!std::isfinite(bdx) || !std::isfinite(bdy) ||
+            !std::isfinite(cx) || !std::isfinite(cy_s) ||
+            !std::isfinite(cy_f) || !std::isfinite(rb) || !(rb > 0.f)) continue;
+        const float spd = std::hypotf(bdx, bdy);
+        if (!(spd > 0.15f)) continue;
+        const float r_sil = rb + 2.5f;
+        const float r_out = rb + 5.0f;
+        const float pcx = cx - bdx;
+        const float pcy_s = cy_s - bdy;
+        const float pcy_f = cy_f - bdy;
+        auto make_rc = [&](float ccx, float cys, float cyf, float pad) -> acg_svgf::BallStampRect {
+            const float ylo = (cys - r_sil < cyf - r_out) ? (cys - r_sil) : (cyf - r_out);
+            const float yhi = (cys + r_sil > cyf + r_out) ? (cys + r_sil) : (cyf + r_out);
+            const int x0_raw = static_cast<int>(std::floor(ccx - r_out - pad));
+            const int x1_raw = static_cast<int>(std::ceil(ccx + r_out + pad));
+            const int y0_raw = static_cast<int>(std::floor(ylo - pad));
+            const int y1_raw = static_cast<int>(std::ceil(yhi + pad));
+            const int x0 = (x0_raw > 0) ? x0_raw : 0;
+            const int x1 = (x1_raw < w - 1) ? x1_raw : (w - 1);
+            const int y0 = (y0_raw > 0) ? y0_raw : 0;
+            const int y1 = (y1_raw < h - 1) ? y1_raw : (h - 1);
+            return {x0, x1, y0, y1};
+        };
+        const acg_svgf::BallStampRect crc = make_rc(cx, cy_s, cy_f, 1.f);
+        const acg_svgf::BallStampRect prc = make_rc(pcx, pcy_s, pcy_f, 2.f);
+        if ((crc.x0 > crc.x1 || crc.y0 > crc.y1) &&
+            (prc.x0 > prc.x1 || prc.y0 > prc.y1)) continue;
+        out.mrings[out.n_mrings++] = {bdx, bdy, cx, cy_s, cy_f, pcx, pcy_s, pcy_f, r_sil, r_out, crc, prc};
+    }
+    return out;
+}
 
 // ---- Pure ACG_HD shadow-wake & disocclusion classifier matching CPU svgf.h / render.cu ----
 
@@ -1176,6 +1288,75 @@ ACG_HD inline void gpu_svgf_demod_pixel(
     flags[i] = flg;
 }
 
+// ---- Pass 1B: Co-moving Felt indirect ring tagger (ACG_SVGF_STATIC_PENUMBRA=3) ----
+
+ACG_HD inline void gpu_svgf_ring_tag_pixel(
+    int x, int y, int w,
+    const GpuMovingRings& rings,
+    std::uint8_t* ring_tag) {
+    const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                            static_cast<std::size_t>(x);
+    std::uint8_t tag = 0u;
+    const float fx = static_cast<float>(x) + 0.5f;
+    const float fy = static_cast<float>(y) + 0.5f;
+    for (int k = 0; k < rings.n_mrings; ++k) {
+        const GpuMovingRingDesc& mr = rings.mrings[k];
+        const acg_svgf::BallStampRect& prc = mr.prev_rc;
+        if (x < prc.x0 || x > prc.x1 || y < prc.y0 || y > prc.y1) continue;
+        const float ro2 = mr.r_out * mr.r_out;
+        const float rs2 = mr.r_sil * mr.r_sil;
+        const float dys = fy - mr.pcy_scr;
+        const float dyf = fy - mr.pcy_felt;
+        const float dys2 = dys * dys;
+        const float dyf2 = dyf * dyf;
+        if (dys2 > rs2 && dyf2 > ro2) continue;
+        const float dx_p = fx - mr.pcx;
+        const float dx2 = dx_p * dx_p;
+        if (dx2 + dys2 <= rs2) {
+            tag = static_cast<std::uint8_t>(tag | 0xC0u);
+        } else if (dx2 + dyf2 <= ro2) {
+            tag = static_cast<std::uint8_t>(tag | 0x80u);
+        }
+    }
+    for (int k = 0; k < rings.n_mrings; ++k) {
+        const GpuMovingRingDesc& mr = rings.mrings[k];
+        const acg_svgf::BallStampRect& crc = mr.cur_rc;
+        if (x < crc.x0 || x > crc.x1 || y < crc.y0 || y > crc.y1) continue;
+        const float ro2 = mr.r_out * mr.r_out;
+        const float rs2 = mr.r_sil * mr.r_sil;
+        const float dys = fy - mr.cy_scr;
+        const float dyf = fy - mr.cy_felt;
+        const float dys2 = dys * dys;
+        const float dyf2 = dyf * dyf;
+        if (dys2 > rs2 && dyf2 > ro2) continue;
+        const float dx_c = fx - mr.cx;
+        const float dx2 = dx_c * dx_c;
+        const bool in_sil = (dx2 + dys2 <= rs2);
+        const bool in_out = in_sil || (dx2 + dyf2 <= ro2);
+        if (!in_out) continue;
+        const std::uint8_t prev_k = static_cast<std::uint8_t>(tag & 0x1Fu);
+        bool take = (prev_k == 0u);
+        if (!take) {
+            const bool prev_sil = ((tag & 0x20u) != 0u);
+            if (in_sil && !prev_sil) {
+                take = true;
+            } else if (in_sil == prev_sil) {
+                const GpuMovingRingDesc& omr = rings.mrings[prev_k - 1u];
+                const float odx = fx - omr.cx;
+                const float ody = fy - (in_sil ? omr.cy_scr : omr.cy_felt);
+                const float od2 = odx * odx + ody * ody;
+                const float nd2 = dx2 + (in_sil ? dys2 : dyf2);
+                take = (nd2 < od2);
+            }
+        }
+        if (take) {
+            const std::uint8_t kcode = static_cast<std::uint8_t>(k + 1);
+            tag = static_cast<std::uint8_t>((tag & 0xC0u) | kcode | (in_sil ? 0x20u : 0u));
+        }
+    }
+    ring_tag[idx] = tag;
+}
+
 // ---- Pass 2: Depth gradient, temporal reprojection, variance clamp & moment accumulation ----
 
 ACG_HD inline bool gpu_reproject_moving_ball(
@@ -1394,7 +1575,12 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     const float* direct_rgb = nullptr,
     acg_svgf::DirectHist* direct_hist = nullptr,
     int direct_split_mode = 0,
-    bool disocclude_has_wake = true) {
+    bool disocclude_has_wake = true,
+    std::uint32_t direct_mid_mask = 1u,
+    bool direct_timber_top_only = false,
+    const GpuMovingRingDesc* mrings = nullptr,
+    const std::uint8_t* ring_tag = nullptr,
+    bool ring_active = false) {
     const std::size_t sw = static_cast<std::size_t>(w);
     const std::size_t i = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
     const std::int16_t mid = mesh_id[i];
@@ -1406,6 +1592,15 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     const std::uint8_t dis_flg = disocclude ? disocclude[i] : 0u;
     const bool is_uncover = (dis_flg & acg_svgf::kDisGeoUncover) != 0u;
     const bool is_wake = (dis_flg & acg_svgf::kDisWakeMask) != 0u;
+    const int eff_ds_mode = (direct_rgb != nullptr && direct_mid_mask != 0u)
+        ? ((direct_split_mode >= 4) ? 4
+            : ((direct_split_mode == 3) ? 3
+                : ((direct_split_mode == 2) ? 2 : 1)))
+        : 0;
+    const std::uint32_t eff_direct_mid_mask = (eff_ds_mode >= 3)
+        ? (direct_mid_mask & 0x7FFFFFFFu)
+        : ((eff_ds_mode >= 1) ? 1u : 0u);
+    const bool eff_direct_timber_top = (eff_ds_mode >= 3) && direct_timber_top_only;
     // Clear 0x90u after consuming Pass-1 amortized skip bit so Pass-4 adaptive skip_mask bits never collide.
     flg = static_cast<std::uint8_t>(flg & ~0x90u);
 
@@ -1528,6 +1723,8 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     bool glass_halo_acc = false;
     int glass_halo_gcap = 1;
     bool held_amort = false;
+    const std::uint8_t rtag_i = (ring_active && ring_tag != nullptr && mid == 0 && !is_glass)
+        ? ring_tag[i] : static_cast<std::uint8_t>(0u);
     if (glass_temporal && is_glass) {
         const int glass_cap0 = (glass_temporal_cap && glass_temporal_cap[0] > 1) ? glass_temporal_cap[0] : 1;
         const int glass_cap1 = (glass_temporal_cap && glass_temporal_cap[1] > 1) ? glass_temporal_cap[1] : 1;
@@ -1579,7 +1776,8 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
                         out.m2 = olum * olum;
                         out.history_len = -new_n;
                         glass_ok = true;
-                        glass_halo_acc = (mid == 0);
+                        glass_halo_acc = gpu_is_direct_px(
+                            mid, cur_g.ny, direct_rgb, eff_direct_mid_mask, eff_direct_timber_top);
                     }
                 }
             }
@@ -1716,10 +1914,89 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
             out.m1 = clum; out.m2 = clum * clum;
             out.history_len = -1.f;
         }
+    } else if ((rtag_i & 0x1Fu) != 0u && !skip_amort && mrings != nullptr &&
+               prev_mesh_id != nullptr && prev_hist != nullptr) {
+        const GpuMovingRingDesc& mr = mrings[(rtag_i & 0x1Fu) - 1u];
+        const bool is_sil = ((rtag_i & 0x20u) != 0u);
+        const float px = static_cast<float>(x) - mr.dx;
+        const float py = static_cast<float>(y) - mr.dy;
+        const int x0 = static_cast<int>(floorf(px));
+        const int y0 = static_cast<int>(floorf(py));
+        const float fx = px - static_cast<float>(x0);
+        const float fy = py - static_cast<float>(y0);
+        const float ws[4] = {(1.f - fx) * (1.f - fy), fx * (1.f - fy),
+                             (1.f - fx) * fy, fx * fy};
+        const int ox[4] = {0, 1, 0, 1}, oy[4] = {0, 0, 1, 1};
+        const float cur_r = is_sil
+            ? hypotf((static_cast<float>(x) + 0.5f) - mr.cx,
+                     (static_cast<float>(y) + 0.5f) - mr.cy_scr)
+            : 0.f;
+        float rr = 0.f, rg = 0.f, rb = 0.f, rm1 = 0.f, rm2 = 0.f, rlen = 0.f, wsum = 0.f;
+        const acg_svgf::BallStampRect& prc = mr.prev_rc;
+        if (prc.x0 <= prc.x1 && prc.y0 <= prc.y1) {
+            for (int k = 0; k < 4; ++k) {
+                const int sx = x0 + ox[k], sy = y0 + oy[k];
+                if (sx < 0 || sx >= w || sy < 0 || sy >= h ||
+                    sx < prc.x0 || sx > prc.x1 || sy < prc.y0 || sy > prc.y1) continue;
+                const std::size_t si = static_cast<std::size_t>(sy) * sw + static_cast<std::size_t>(sx);
+                if (prev_mesh_id[si] != 0) continue;
+                const acg_svgf::HistoryPixel hp = prev_hist[si];
+                if (!(hp.history_len > 0.f)) continue;
+                if (!gpu_isfinite(hp.r) || !gpu_isfinite(hp.g) || !gpu_isfinite(hp.b) ||
+                    !gpu_isfinite(hp.m1) || !gpu_isfinite(hp.m2) || !gpu_isfinite(hp.history_len)) continue;
+                float wk = ws[k];
+                if (is_sil) {
+                    const float pr_d = hypotf((static_cast<float>(sx) + 0.5f) - mr.pcx,
+                                              (static_cast<float>(sy) + 0.5f) - mr.pcy_scr);
+                    const float dr_r = cur_r - pr_d;
+                    wk *= gpu_fast_exp_neg(dr_r * dr_r * 4.f);
+                }
+                rr += wk * hp.r;
+                rg += wk * hp.g;
+                rb += wk * hp.b;
+                rm1 += wk * hp.m1;
+                rm2 += wk * hp.m2;
+                rlen += wk * hp.history_len;
+                wsum += wk;
+            }
+        }
+        if (wsum > 0.01f) {
+            const float inv_w = 1.f / wsum;
+            rr *= inv_w; rg *= inv_w; rb *= inv_w;
+            rm1 *= inv_w; rm2 *= inv_w; rlen *= inv_w;
+            constexpr float r_cap = 6.f;
+            const float new_len = gpu_min(rlen + 1.f, r_cap);
+            const float alpha = gpu_max(1.f / r_cap, 1.f / new_len);
+            out.r = (1.f - alpha) * rr + alpha * cr;
+            out.g = (1.f - alpha) * rg + alpha * cg;
+            out.b = (1.f - alpha) * rb + alpha * cb;
+            out.m1 = (1.f - alpha) * rm1 + alpha * clum;
+            out.m2 = (1.f - alpha) * rm2 + alpha * clum * clum;
+            out.history_len = new_len;
+        } else {
+            out.r = cr; out.g = cg; out.b = cb;
+            out.m1 = clum; out.m2 = clum * clum;
+            out.history_len = 1.f;
+        }
     } else if (valid_hist) {
         if (skip_amort && !is_wake && !is_uncover) {
             out = {pr, pg, pb, pm1, pm2, plen};
             held_amort = true;
+        } else if ((rtag_i & 0xC0u) != 0u) {
+            const bool exit_sil = ((rtag_i & 0x40u) != 0u);
+            if (exit_sil) {
+                out.r = cr; out.g = cg; out.b = cb;
+                out.m1 = clum; out.m2 = clum * clum;
+                out.history_len = 1.f;
+            } else {
+                constexpr float alpha = 0.50f;
+                out.r = (1.f - alpha) * pr + alpha * cr;
+                out.g = (1.f - alpha) * pg + alpha * cg;
+                out.b = (1.f - alpha) * pb + alpha * cb;
+                out.m1 = (1.f - alpha) * pm1 + alpha * clum;
+                out.m2 = (1.f - alpha) * pm2 + alpha * clum * clum;
+                out.history_len = 2.f;
+            }
         } else if (is_static_safe) {
             const float new_len = gpu_min(plen + 1.f, s_hist_cap);
             const float alpha = gpu_max(s_alpha_min, 1.f / new_len);
@@ -1736,7 +2013,8 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
             float gamma_hi = 1.5f;
             const bool clamp_history = (mode >= 2);
             const bool wake_active = clamp_history && is_wake;
-            const bool split_felt_ind = (direct_rgb != nullptr && mid == 0);
+            const bool split_felt_ind = gpu_is_direct_px(
+                mid, geom[i].ny, direct_rgb, eff_direct_mid_mask, eff_direct_timber_top);
             if (wake_active) {
                 if (split_felt_ind) {
                     // Direct shadow is already decoupled & reset; fast clamp-free decay tracks moving AO/caustics without zero-inflated clamp bias.
@@ -1833,7 +2111,7 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
 
     const float olum = gpu_luma(out.r, out.g, out.b);
     float ovar = gpu_max0(out.m2 - out.m1 * out.m1);
-    if (valid_hist && is_static_safe) {
+    if (rtag_i == 0u && valid_hist && is_static_safe) {
         const float vscale = gpu_min(1.f, gpu_max(s_var_floor, 1.f / gpu_max(1.f, out.history_len)));
         ovar *= vscale;
     }
@@ -1841,7 +2119,7 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
         flg = static_cast<std::uint8_t>(flg | 4u);
     }
     if (direct_rgb && direct_hist) {
-        if (mid == 0) {
+        if (gpu_is_direct_px(mid, geom[i].ny, direct_rgb, eff_direct_mid_mask, eff_direct_timber_top)) {
             if (!held_amort) {
                 const float raw_dr = direct_rgb[3 * i + 0];
                 const float raw_dg = direct_rgb[3 * i + 1];
@@ -1869,7 +2147,7 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
                     const bool dsplit_wake_ok = (disocclude != nullptr && disocclude_has_wake);
                     if (d_reset || !(dh.len > 0.f)) {
                         dh = {dr, dg, db, 1.f};
-                    } else if ((static_safe && static_safe[i] != 0u) || dsplit_wake_ok) {
+                    } else if ((static_safe && static_safe[i] != 0u) || (mid == 0 && dsplit_wake_ok)) {
                         const float dlen = gpu_min(dh.len + 1.f, s_hist_cap);
                         const float da = gpu_max(s_alpha_min, 1.f / dlen);
                         dh.r = (1.f - da) * dh.r + da * dr;
@@ -1892,12 +2170,12 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
         }
     }
     if (adaptive_levels > 0 && mid >= 0 && mid < 32 && !is_glass) {
-        const int eff_ds_mode = (direct_rgb != nullptr)
-            ? ((direct_split_mode >= 2) ? 2 : 1)
-            : 0;
         std::uint32_t eff_lvl1_mask = gpu_adaptive_lvl1_mask(adaptive_levels, adaptive_lvl1_mask);
         std::uint32_t eff_lvl0_mask = adaptive_lvl0_mask;
-        if (eff_ds_mode >= 1) {
+        if (eff_ds_mode >= 3) {
+            eff_lvl0_mask &= ~eff_direct_mid_mask;
+            eff_lvl1_mask &= ~eff_direct_mid_mask;
+        } else if (eff_ds_mode >= 1) {
             eff_lvl0_mask &= ~1u;
             if (eff_ds_mode >= 2) eff_lvl1_mask &= ~1u;
         }
@@ -1921,12 +2199,90 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
             out.history_len >= 8.f && ovar <= 0.05f * lum2_eps) af |= 0x10u;
         if (allow_adapt && adaptive_levels >= 2 && (((eff_lvl0_mask >> mid) & 1u) != 0u) &&
             out.history_len >= 12.f && !is_wake) af |= 0x90u;
+        if ((rtag_i & 0x1Fu) != 0u && out.history_len >= 1.f) af |= 0x10u;
         flg = static_cast<std::uint8_t>(flg | af);
     }
     flags[i] = flg;
     next_hist[i] = out;
     pack_gpu_color(ping_col + i, out.r, out.g, out.b, olum);
     ping_var[i] = ovar;
+}
+
+// ---- Pass 2B: Wake/uncover 5-tap cross-bilateral filter on fresh Felt DirectHist (sp=3) ----
+
+ACG_HD inline void gpu_svgf_wake_dir_bilat_pixel(
+    int x, int y, int w, int h,
+    const acg_svgf::DirectHist* src_dhist,
+    acg_svgf::DirectHist* dst_dhist,
+    const std::int16_t* mesh_id,
+    const std::uint8_t* flags,
+    const std::uint8_t* disocclude,
+    std::uint8_t dw_mask) {
+    const std::size_t sw = static_cast<std::size_t>(w);
+    const std::size_t i = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
+    const acg_svgf::DirectHist c = src_dhist[i];
+    if (mesh_id[i] != 0 || (flags[i] & 2u) != 0u ||
+        ((disocclude[i] & dw_mask) == 0u) || !(c.len > 0.f && c.len <= 1.5f) ||
+        !gpu_isfinite(c.r) || !gpu_isfinite(c.g) || !gpu_isfinite(c.b)) {
+        dst_dhist[i] = c;
+        return;
+    }
+    const float cl = gpu_luma(c.r, c.g, c.b);
+    if (!gpu_isfinite(cl)) {
+        dst_dhist[i] = c;
+        return;
+    }
+    constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
+    constexpr int ox[4] = {-1, 1, 0, 0};
+    constexpr int oy[4] = {0, 0, -1, 1};
+    float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, wsum = 0.5f;
+    for (int t = 0; t < 4; ++t) {
+        const int nx = x + ox[t];
+        const int ny = y + oy[t];
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+        const std::size_t ni = static_cast<std::size_t>(ny) * sw + static_cast<std::size_t>(nx);
+        if (mesh_id[ni] != 0 || (flags[ni] & 2u) != 0u) continue;
+        const acg_svgf::DirectHist nb = src_dhist[ni];
+        if (!(nb.len > 0.f) || !gpu_isfinite(nb.r) || !gpu_isfinite(nb.g) || !gpu_isfinite(nb.b)) continue;
+        const float nl = gpu_luma(nb.r, nb.g, nb.b);
+        if (!gpu_isfinite(nl)) continue;
+        const float dl = nl - cl;
+        const float expo = dl * dl * inv_2sig2;
+        if (expo >= 16.f) continue;
+        const float wt = 0.25f * gpu_fast_exp_neg(expo);
+        sr += wt * nb.r;
+        sg += wt * nb.g;
+        sb += wt * nb.b;
+        wsum += wt;
+    }
+    const float inv_w = 1.f / wsum;
+    dst_dhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
+}
+
+// ---- Pass 4 pre-L2: Wake-safe L2 skip flag update (ACG_SVGF_DIRECT_SPLIT=4) ----
+
+ACG_HD inline void gpu_svgf_ds4_l2_flags_pixel(
+    int x, int y, int w,
+    const std::int16_t* mesh_id,
+    const std::uint8_t* static_safe,
+    const std::uint8_t* ring_tag,
+    bool ring_active,
+    bool clear_other,
+    std::uint8_t* flags) {
+    const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                            static_cast<std::size_t>(x);
+    const std::int16_t m = mesh_id[idx];
+    std::uint8_t flg = flags[idx];
+    if (m >= 0 && m < 32 && (flg & 2u) == 0u) {
+        if (static_safe[idx] == 0u || (ring_active && ring_tag != nullptr && (ring_tag[idx] & 0x1Fu) != 0u)) {
+            flg = static_cast<std::uint8_t>(flg | 0x10u);
+        } else if (clear_other) {
+            flg = static_cast<std::uint8_t>(flg & static_cast<std::uint8_t>(~0x10u));
+        }
+    } else if (clear_other) {
+        flg = static_cast<std::uint8_t>(flg & static_cast<std::uint8_t>(~0x10u));
+    }
+    flags[idx] = flg;
 }
 
 // ---- Pass 3: Spatial 3x3 moment estimation for short history (history_len < 4) ----
@@ -2200,6 +2556,99 @@ ACG_HD inline void gpu_eval_ball_glass_micro_filter(
     out_r = sr * inv_w; out_g = sg * inv_w; out_b = sb * inv_w;
 }
 
+// ---- Surgical read-only 3x3 opaque-ball albedo-demodulated micro-filter (ball_reproj >= 5 && ball_temporal) ----
+
+ACG_HD inline float gpu_safe_ball_albedo(float a) {
+    return (gpu_isfinite(a) && a >= 0.f) ? gpu_max(a, 0.08f) : 1.f;
+}
+
+ACG_HD inline void gpu_eval_ball_opaque_micro_filter(
+    int x, int y, int w, int h, std::size_t i, std::int16_t mid,
+    const acg_svgf::HistoryPixel* nhist,
+    const acg_svgf::AtrousGeom* geoms,
+    const std::int16_t* mids,
+    const std::uint8_t* flgs,
+    const acg_svgf::GBufferPixel* gbuf,
+    const float* ball_micro_scale,
+    float& out_r, float& out_g, float& out_b) {
+    const acg_svgf::HistoryPixel nh = nhist[i];
+    out_r = nh.r; out_g = nh.g; out_b = nh.b;
+    if (mid < 100 || mid >= 116 || !gbuf) return;
+    const float slot_scale = ball_micro_scale ? ball_micro_scale[mid - 100] : 1.f;
+    if (!(slot_scale > 0.f)) return;
+    const float hlen = -nh.history_len;
+    if (!(hlen > 0.f && hlen < 8.f)) return;
+    if (!gpu_isfinite(nh.r) || !gpu_isfinite(nh.g) || !gpu_isfinite(nh.b)) return;
+    const float taper = (hlen <= 2.f) ? 1.f
+        : gpu_clamp((8.f - hlen) * (1.f / 6.f), 0.f, 1.f);
+    if (!(taper > 0.01f)) return;
+    const acg_svgf::AtrousGeom g = geoms[i];
+    const acg_svgf::GBufferPixel gb = gbuf[i];
+    const float ar = gpu_safe_ball_albedo(gb.ar);
+    const float ag = gpu_safe_ball_albedo(gb.ag);
+    const float ab = gpu_safe_ball_albedo(gb.ab);
+    const float cir = nh.r / ar, cig = nh.g / ag, cib = nh.b / ab;
+    if (!gpu_isfinite(cir) || !gpu_isfinite(cig) || !gpu_isfinite(cib)) return;
+    const float clum = gpu_max0(gpu_luma(cir, cig, cib));
+    const float raw_lum = gpu_max0(gpu_luma(nh.r, nh.g, nh.b));
+    const float cts = 1.f / (1.f + clum);
+    const float ctr = gpu_max0(cir) * cts;
+    const float ctg = gpu_max0(cig) * cts;
+    const float ctb = gpu_max0(cib) * cts;
+    const float sig_eff = 0.22f * slot_scale * (0.65f + 0.35f * taper);
+    const float inv_2s2 = 0.5f / gpu_max(1e-5f, sig_eff * sig_eff);
+    float sr = cir, sg = cig, sb = cib, wsum = 1.f;
+    const int y0 = y > 0 ? y - 1 : 0;
+    const int y1 = y + 1 < h ? y + 1 : h - 1;
+    const int x0 = x > 0 ? x - 1 : 0;
+    const int x1 = x + 1 < w ? x + 1 : w - 1;
+    const std::size_t sw = static_cast<std::size_t>(w);
+    for (int ny = y0; ny <= y1; ++ny) {
+        const std::size_t row = static_cast<std::size_t>(ny) * sw;
+        const int dy = gpu_iabs(ny - y);
+        for (int nx = x0; nx <= x1; ++nx) {
+            const int dx = gpu_iabs(nx - x);
+            if (dx == 0 && dy == 0) continue;
+            const std::size_t ni = row + static_cast<std::size_t>(nx);
+            if (mids[ni] != mid || (flgs[ni] & 2u) != 0u) continue;
+            const acg_svgf::AtrousGeom ng = geoms[ni];
+            const float ndot = g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz;
+            if (!(ndot >= 0.90f)) continue;
+            const acg_svgf::HistoryPixel nnh = nhist[ni];
+            if (!gpu_isfinite(nnh.r) || !gpu_isfinite(nnh.g) || !gpu_isfinite(nnh.b)) continue;
+            const acg_svgf::GBufferPixel ngb = gbuf[ni];
+            const float nar = gpu_safe_ball_albedo(ngb.ar);
+            const float nag = gpu_safe_ball_albedo(ngb.ag);
+            const float nab = gpu_safe_ball_albedo(ngb.ab);
+            const float nir = nnh.r / nar, nig = nnh.g / nag, nib = nnh.b / nab;
+            if (!gpu_isfinite(nir) || !gpu_isfinite(nig) || !gpu_isfinite(nib)) continue;
+            const float nlum = gpu_max0(gpu_luma(nir, nig, nib));
+            const float nts = 1.f / (1.f + nlum);
+            const float ntr = gpu_max0(nir) * nts;
+            const float ntg = gpu_max0(nig) * nts;
+            const float ntb = gpu_max0(nib) * nts;
+            const float dr = ntr - ctr, dg = ntg - ctg, db = ntb - ctb;
+            const float n_raw_lum = gpu_max0(gpu_luma(nnh.r, nnh.g, nnh.b));
+            const float hi_l = gpu_max(raw_lum, n_raw_lum);
+            const float hi_sc = (hi_l > 0.75f) ? gpu_min(16.f, 1.f + 0.5f * (hi_l - 0.75f)) : 1.f;
+            const float expo = (dr * dr + dg * dg + db * db) * inv_2s2 * (hi_sc * hi_sc);
+            if (!(expo < 12.f)) continue;
+            const float ws = ((dx + dy == 1) ? 0.5f : 0.25f) * taper;
+            const float wt = ws * gpu_pow128(ndot) * gpu_fast_exp_neg(expo);
+            sr += wt * nir; sg += wt * nig; sb += wt * nib;
+            wsum += wt;
+        }
+    }
+    if (wsum <= 1.f) return;
+    const float inv_w = 1.f / wsum;
+    const float rr = (sr * inv_w) * ar;
+    const float rg = (sg * inv_w) * ag;
+    const float rb = (sb * inv_w) * ab;
+    if (gpu_isfinite(rr) && gpu_isfinite(rg) && gpu_isfinite(rb)) {
+        out_r = rr; out_g = rg; out_b = rb;
+    }
+}
+
 // ---- Pass 4c: Separable 1D-V a-trous wavelet filter + optional fused remodulation & history writeback ----
 
 namespace detail {
@@ -2220,7 +2669,11 @@ ACG_HD inline void store_atrous_v_pixel(
     int glass_temporal = 0,
     int ball_temporal = 0,
     const std::uint8_t* disocclude = nullptr,
-    const acg_svgf::DirectHist* direct_hist = nullptr) {
+    const acg_svgf::DirectHist* direct_hist = nullptr,
+    std::uint32_t direct_mid_mask = 1u,
+    bool direct_timber_top_only = false,
+    bool use_ring_no_l0_wb = false,
+    const std::uint8_t* ring_tag = nullptr) {
     if constexpr (FuseRemod) {
         const acg_svgf::GBufferPixel gb = gbuf[i];
         float out_r = dr, out_g = dg, out_b = db;
@@ -2235,7 +2688,7 @@ ACG_HD inline void store_atrous_v_pixel(
                 out_b = db * gb.ab;
             }
         }
-        if (direct_hist && mid == 0) {
+        if (gpu_is_direct_px(mid, gb.ny, direct_hist, direct_mid_mask, direct_timber_top_only)) {
             const acg_svgf::DirectHist d = direct_hist[i];
             out_r += d.r;
             out_g += d.g;
@@ -2259,6 +2712,9 @@ ACG_HD inline void store_atrous_v_pixel(
         if ((glass_temporal && (flg & 2u) != 0u) ||
             (ball_temporal && mid >= 100 && (flg & 2u) == 0u)) {
             // Keep exact FP32 temporal EMA written in Pass 2 without FP16 round-trip.
+        } else if (use_ring_no_l0_wb && ring_tag != nullptr && mid == 0 && (flg & 2u) == 0u &&
+                   (ring_tag[i] & 0x1Fu) != 0u) {
+            // Keep Pass-2 co-moving indirect EMA on moving-ball Felt ring (no recursive L0 blur).
         } else if (!eff_static_safe || mid < 0 || mid >= 100 || (flg & 2u) != 0u) {
             next_hist[i].r = dr;
             next_hist[i].g = dg;
@@ -2292,7 +2748,12 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
     std::uint8_t skip_mask = 0u,
     const std::uint8_t* disocclude = nullptr,
     int ball_reproj = 0,
-    const acg_svgf::DirectHist* direct_hist = nullptr) {
+    const acg_svgf::DirectHist* direct_hist = nullptr,
+    std::uint32_t direct_mid_mask = 1u,
+    bool direct_timber_top_only = false,
+    bool use_ring_no_l0_wb = false,
+    const std::uint8_t* ring_tag = nullptr,
+    const float* ball_micro_scale = nullptr) {
     static_assert(Radius == 1 || Radius == 2, "Radius must be 1 (k=3) or 2 (k=5)");
     constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
                              Radius == 1 ? 0.25f : 1.f / 4.f,
@@ -2311,7 +2772,9 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
             detail::store_atrous_v_pixel<true, UseFp16>(
                 i, mid, flg, cc.r, cc.g, cc.b, dst_col,
                 false, static_safe, next_hist, linear_rgb, gbuf, out_rgb8,
-                glass_temporal, ball_temporal, disocclude, direct_hist);
+                glass_temporal, ball_temporal, disocclude, direct_hist,
+                direct_mid_mask, direct_timber_top_only,
+                use_ring_no_l0_wb, ring_tag);
         }
         return;
     }
@@ -2326,6 +2789,11 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
                     (mid == 106 || mid == 109) && geom != nullptr) {
                     gpu_eval_ball_glass_micro_filter(
                         x, y, w, h, i, mid, next_hist, geom, mesh_id, flags, out_r, out_g, out_b);
+                } else if (ball_reproj >= 5 && ball_temporal && (flg & 2u) == 0u &&
+                           mid >= 100 && geom != nullptr) {
+                    gpu_eval_ball_opaque_micro_filter(
+                        x, y, w, h, i, mid, next_hist, geom, mesh_id, flags, gbuf, ball_micro_scale,
+                        out_r, out_g, out_b);
                 } else {
                     const acg_svgf::HistoryPixel nh = next_hist[i];
                     out_r = nh.r; out_g = nh.g; out_b = nh.b;
@@ -2336,7 +2804,7 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
                     out_g *= gb.ag;
                     out_b *= gb.ab;
                 }
-                if (direct_hist && mid == 0) {
+                if (gpu_is_direct_px(mid, gb.ny, direct_hist, direct_mid_mask, direct_timber_top_only)) {
                     const acg_svgf::DirectHist d = direct_hist[i];
                     out_r += d.r;
                     out_g += d.g;
@@ -2359,7 +2827,9 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
         detail::store_atrous_v_pixel<FuseRemod, UseFp16>(
             i, mid, flg, cc.r, cc.g, cc.b, dst_col,
             write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8,
-            glass_temporal, ball_temporal, disocclude, direct_hist);
+            glass_temporal, ball_temporal, disocclude, direct_hist,
+            direct_mid_mask, direct_timber_top_only,
+            use_ring_no_l0_wb, ring_tag);
         if constexpr (WriteVar) dst_var[i] = h_var[i];
         return;
     }
@@ -2405,7 +2875,9 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
     detail::store_atrous_v_pixel<FuseRemod, UseFp16>(
         i, mid, flg, sum_r * inv_w, sum_g * inv_w, sum_b * inv_w, dst_col,
         write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8,
-        glass_temporal, ball_temporal, disocclude, direct_hist);
+        glass_temporal, ball_temporal, disocclude, direct_hist,
+        direct_mid_mask, direct_timber_top_only,
+        use_ring_no_l0_wb, ring_tag);
     if constexpr (WriteVar) dst_var[i] = sum_v * (inv_w * inv_w);
 }
 
@@ -2426,7 +2898,10 @@ ACG_HD inline void gpu_svgf_remod_pixel(
     int h = 0,
     const acg_svgf::AtrousGeom* geom = nullptr,
     int ball_reproj = 0,
-    const acg_svgf::DirectHist* direct_hist = nullptr) {
+    const acg_svgf::DirectHist* direct_hist = nullptr,
+    std::uint32_t direct_mid_mask = 1u,
+    bool direct_timber_top_only = false,
+    const float* ball_micro_scale = nullptr) {
     const std::size_t i = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
                           static_cast<std::size_t>(x);
     const acg_svgf::GBufferPixel gb = gbuf[i];
@@ -2440,6 +2915,11 @@ ACG_HD inline void gpu_svgf_remod_pixel(
                 (cmid == 106 || cmid == 109) && geom != nullptr && h > 0) {
                 gpu_eval_ball_glass_micro_filter(
                     x, y, w, h, i, cmid, next_hist, geom, mesh_id, flags, out_r, out_g, out_b);
+            } else if (ball_reproj >= 5 && ball_temporal && (flg & 2u) == 0u &&
+                       cmid >= 100 && geom != nullptr && h > 0) {
+                gpu_eval_ball_opaque_micro_filter(
+                    x, y, w, h, i, cmid, next_hist, geom, mesh_id, flags, gbuf, ball_micro_scale,
+                    out_r, out_g, out_b);
             } else {
                 const acg_svgf::HistoryPixel nh = next_hist[i];
                 out_r = nh.r; out_g = nh.g; out_b = nh.b;
@@ -2449,7 +2929,7 @@ ACG_HD inline void gpu_svgf_remod_pixel(
                 out_g *= gb.ag;
                 out_b *= gb.ab;
             }
-            if (direct_hist && cmid == 0) {
+            if (gpu_is_direct_px(cmid, gb.ny, direct_hist, direct_mid_mask, direct_timber_top_only)) {
                 const acg_svgf::DirectHist d = direct_hist[i];
                 out_r += d.r;
                 out_g += d.g;
@@ -2480,7 +2960,7 @@ ACG_HD inline void gpu_svgf_remod_pixel(
             out_b = c.b * gb.ab;
         }
     }
-    if (direct_hist && gb.mesh_id == 0) {
+    if (gpu_is_direct_px(gb.mesh_id, gb.ny, direct_hist, direct_mid_mask, direct_timber_top_only)) {
         const acg_svgf::DirectHist d = direct_hist[i];
         out_r += d.r;
         out_g += d.g;
@@ -2521,6 +3001,8 @@ struct alignas(16) CudaSvgfParams {
     unsigned char* out_rgb8 = nullptr;
     const float* direct_rgb = nullptr;
     acg_svgf::DirectHist* direct_hist = nullptr;
+    acg_svgf::DirectHist* tmp_direct_hist = nullptr;
+    std::uint8_t* ring_tag = nullptr;
 
     int w = 0;
     int h = 0;
@@ -2538,12 +3020,19 @@ struct alignas(16) CudaSvgfParams {
     int direct_split_mode = 0;
     std::uint32_t adaptive_lvl1_mask = 0u;
     std::uint32_t adaptive_lvl0_mask = 0u;
+    std::uint32_t direct_mid_mask = 1u;
     int glass_temporal_cap[2] = {1, 1};
     int ball_temporal_cap[16] = {};
     float ball_dx[16] = {};
     float ball_dy[16] = {};
+    float ball_micro_scale[16] = {};
     std::uint16_t any_other_ball_moving_mask = 0u;
     std::uint8_t tighten_timber_l0 = 0u;
+    std::uint8_t direct_timber_top_only = 0u;
+    std::uint8_t ring_active = 0u;
+    std::uint8_t use_ring_no_l0_wb = 0u;
+    std::uint8_t dw_mask = 0u;
+    std::uint8_t ds4_clear_other = 0u;
     bool disocclude_has_wake = true;
 };
 
@@ -2551,6 +3040,8 @@ static_assert(std::is_trivially_copyable_v<CudaSvgfParams> &&
               sizeof(CudaSvgfParams) % 16 == 0 &&
               sizeof(CudaSvgfParams) <= 4096,
               "CudaSvgfParams must be trivially copyable, 16-byte aligned, and <= 4096 bytes");
+static_assert(sizeof(CudaSvgfParams) + sizeof(GpuMovingRings) <= 4096,
+              "Combined CudaSvgfParams + GpuMovingRings must fit within sm_90 4 KB __grid_constant__ limit");
 
 // ---- Tile-mapped kernel bodies shared by CUDA __global__ wrappers and ACG_CUDA_EMU ----
 
@@ -2567,8 +3058,19 @@ ACG_HD inline void kernel_body_demod(int bx, int by, int tid, const CudaSvgfPara
                          p.irrad, p.geom, p.mesh_id, p.flags, p.disocclude);
 }
 
+ACG_HD inline void kernel_body_ring_tag(int bx, int by, int tid,
+                                        const CudaSvgfParams& p,
+                                        const GpuMovingRings& rings) {
+    int x = 0, y = 0;
+    acg_launch::acg_tile_pixel(bx, by, tid, x, y);
+    if (x >= p.w || y >= p.h) return;
+    gpu_svgf_ring_tag_pixel(x, y, p.w, rings, p.ring_tag);
+}
+
 template<bool UseFp16>
-ACG_HD inline void kernel_body_temporal(int bx, int by, int tid, const CudaSvgfParams& p) {
+ACG_HD inline void kernel_body_temporal(int bx, int by, int tid,
+                                        const CudaSvgfParams& p,
+                                        const GpuMovingRings& rings) {
     int x = 0, y = 0;
     acg_launch::acg_tile_pixel(bx, by, tid, x, y);
     if (x >= p.w || y >= p.h) return;
@@ -2582,7 +3084,27 @@ ACG_HD inline void kernel_body_temporal(int bx, int by, int tid, const CudaSvgfP
         p.ball_temporal, p.ball_temporal_cap,
         p.adaptive_levels, p.adaptive_lvl1_mask, p.adaptive_lvl0_mask,
         p.disocclude, p.ball_reproj, p.any_other_ball_moving_mask,
-        p.direct_rgb, p.direct_hist, p.direct_split_mode, p.disocclude_has_wake);
+        p.direct_rgb, p.direct_hist, p.direct_split_mode, p.disocclude_has_wake,
+        p.direct_mid_mask, p.direct_timber_top_only != 0u,
+        rings.mrings, p.ring_tag, p.ring_active != 0u);
+}
+
+ACG_HD inline void kernel_body_wake_dir_bilat(int bx, int by, int tid, const CudaSvgfParams& p) {
+    int x = 0, y = 0;
+    acg_launch::acg_tile_pixel(bx, by, tid, x, y);
+    if (x >= p.w || y >= p.h) return;
+    gpu_svgf_wake_dir_bilat_pixel(
+        x, y, p.w, p.h, p.direct_hist, p.tmp_direct_hist,
+        p.mesh_id, p.flags, p.disocclude, p.dw_mask);
+}
+
+ACG_HD inline void kernel_body_ds4_l2_flags(int bx, int by, int tid, const CudaSvgfParams& p) {
+    int x = 0, y = 0;
+    acg_launch::acg_tile_pixel(bx, by, tid, x, y);
+    if (x >= p.w || y >= p.h) return;
+    gpu_svgf_ds4_l2_flags_pixel(
+        x, y, p.w, p.mesh_id, p.static_safe, p.ring_tag,
+        p.ring_active != 0u, p.ds4_clear_other != 0u, p.flags);
 }
 
 template<bool UseFp16>
@@ -2631,7 +3153,9 @@ ACG_HD inline void kernel_body_atrous_v(int bx, int by, int tid, const CudaSvgfP
         p.write_history != 0u, p.static_safe, p.next_hist,
         p.linear_rgb, p.gbuf, p.out_rgb8,
         p.glass_temporal, p.ball_temporal, p.skip_mask, p.disocclude,
-        p.ball_reproj, p.direct_hist);
+        p.ball_reproj, p.direct_hist,
+        p.direct_mid_mask, p.direct_timber_top_only != 0u,
+        p.use_ring_no_l0_wb != 0u, p.ring_tag, p.ball_micro_scale);
 }
 
 template<bool UseFp16>
@@ -2643,7 +3167,8 @@ ACG_HD inline void kernel_body_remod(int bx, int by, int tid, const CudaSvgfPara
         x, y, p.w, static_cast<const GpuWorkingColor<UseFp16>*>(p.src_col),
         p.gbuf, p.linear_rgb, p.out_rgb8,
         p.next_hist, p.mesh_id, p.flags, p.glass_temporal, p.ball_temporal,
-        p.h, p.geom, p.ball_reproj, p.direct_hist);
+        p.h, p.geom, p.ball_reproj, p.direct_hist,
+        p.direct_mid_mask, p.direct_timber_top_only != 0u, p.ball_micro_scale);
 }
 
 } // namespace detail
@@ -2704,11 +3229,34 @@ void cuda_svgf_demod_kernel(const ACG_GRID_CONSTANT CudaSvgfParams p) {
                               static_cast<int>(threadIdx.x), p);
 }
 
+template<int = 0>
+__global__ ACG_LAUNCH_BOUNDS(128, 4)
+void cuda_svgf_ring_tag_kernel(const ACG_GRID_CONSTANT CudaSvgfParams p,
+                               const ACG_GRID_CONSTANT GpuMovingRings rings) {
+    detail::kernel_body_ring_tag(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                                 static_cast<int>(threadIdx.x), p, rings);
+}
+
 template<bool UseFp16>
 __global__ ACG_LAUNCH_BOUNDS(128, 4)
-void cuda_svgf_temporal_kernel(const ACG_GRID_CONSTANT CudaSvgfParams p) {
+void cuda_svgf_temporal_kernel(const ACG_GRID_CONSTANT CudaSvgfParams p,
+                               const ACG_GRID_CONSTANT GpuMovingRings rings) {
     detail::kernel_body_temporal<UseFp16>(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
-                                          static_cast<int>(threadIdx.x), p);
+                                          static_cast<int>(threadIdx.x), p, rings);
+}
+
+template<int = 0>
+__global__ ACG_LAUNCH_BOUNDS(128, 4)
+void cuda_svgf_wake_dir_bilat_kernel(const ACG_GRID_CONSTANT CudaSvgfParams p) {
+    detail::kernel_body_wake_dir_bilat(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                                       static_cast<int>(threadIdx.x), p);
+}
+
+template<int = 0>
+__global__ ACG_LAUNCH_BOUNDS(128, 4)
+void cuda_svgf_ds4_l2_flags_kernel(const ACG_GRID_CONSTANT CudaSvgfParams p) {
+    detail::kernel_body_ds4_l2_flags(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                                     static_cast<int>(threadIdx.x), p);
 }
 
 template<bool UseFp16>
@@ -2778,6 +3326,8 @@ public:
         free_ptr(d_disocclude_);
         free_ptr(d_dis_counts_);
         free_ptr(d_direct_hist_);
+        free_ptr(d_tmp_direct_hist_);
+        free_ptr(d_ring_tag_);
         if (last_done_) {
             (void)cudaEventDestroy(last_done_);
             last_done_ = nullptr;
@@ -2787,7 +3337,8 @@ public:
         h_ = 0;
         n_ = 0;
         has_prev_ = false;
-        prev_direct_split_ = false;
+        prev_direct_split_key_ = 0u;
+        last_levels_ = 0;
     }
 
     void reset(int w, int h, bool alloc_fp16 = false) {
@@ -2834,6 +3385,9 @@ public:
     const std::uint8_t* disocclude_data() const { return d_disocclude_; }
     const std::uint8_t* flags_data() const { return d_flags_; }
     const acg_svgf::DirectHist* direct_history() const { return d_direct_hist_; }
+    const std::uint8_t* ring_tag_data() const { return d_ring_tag_; }
+    bool has_tmp_direct_hist() const { return d_tmp_direct_hist_ != nullptr; }
+    int last_a_trous_levels() const { return last_levels_; }
 
     // Lazily allocates GPU disocclusion mask + 2-word counter ONLY when rt_disocclude > 0.
     // Computes per-pixel uncover/wake mask on GPU, strips d_static_safe on wake pixels,
@@ -2969,6 +3523,14 @@ private:
         return false;
     }
 
+    void ensure_tmp_direct_hist_buffer() {
+        if (!d_tmp_direct_hist_ && n_ > 0) alloc_buf(d_tmp_direct_hist_, n_);
+    }
+
+    void ensure_ring_tag_buffer() {
+        if (!d_ring_tag_ && n_ > 0) alloc_buf(d_ring_tag_, n_);
+    }
+
     template<bool UseFp16>
     void process_impl(float* d_linear_rgb,
                       const acg_svgf::GBufferPixel* d_gbuf,
@@ -2996,25 +3558,47 @@ private:
             cuda_check(cudaEventCreateWithFlags(&last_done_, cudaEventDisableTiming), "cudaEventCreateWithFlags");
         }
 
-        const bool use_direct_split = (ext.direct_rgb != nullptr);
+        const std::uint32_t direct_split_key = compute_gpu_direct_split_key(ext);
+        const bool use_direct_split = (direct_split_key != 0u);
         if (use_direct_split) {
             const bool just_alloc = ensure_direct_hist_buffer();
-            if (just_alloc || !prev_direct_split_) {
+            if (just_alloc || prev_direct_split_key_ != direct_split_key) {
                 cuda_check(cudaMemsetAsync(d_direct_hist_, 0, n_ * sizeof(acg_svgf::DirectHist), stream),
                            "cudaMemsetAsync(direct_hist)");
             }
         }
-        if (has_prev_ && (use_direct_split != prev_direct_split_)) {
+        if (has_prev_ && (direct_split_key != prev_direct_split_key_)) {
             has_prev_ = false;
         }
+
+        const int direct_split_mode = use_direct_split
+            ? ((ext.direct_split_mode >= 4) ? 4
+                : ((ext.direct_split_mode == 3) ? 3
+                    : ((ext.direct_split_mode == 2) ? 2 : 1)))
+            : 0;
+        const std::uint32_t direct_mid_mask = direct_split_key & 0x7FFFFFFFu;
+        const bool direct_timber_top_only = (direct_split_mode >= 3) && ext.direct_split_timber_top_only;
+        if (direct_split_mode >= 4 && levels == 2) {
+            levels = 3;
+        }
+
+        const GpuMovingRings rings = build_gpu_moving_rings(
+            w_, h_, has_prev_, use_direct_split, ball_dx, ball_dy, ext);
+        const bool ring_active = (rings.n_mrings > 0);
+        if (ring_active) ensure_ring_tag_buffer();
+
+        const std::uint8_t* const eff_disocclude = ext.disocclude
+            ? ext.disocclude
+            : ((ext.rt_disocclude >= 2 && has_prev_) ? d_disocclude_ : nullptr);
+        const bool use_wake_dir_bilat = (ext.static_penumbra_mode >= 3) &&
+                                        use_direct_split && (eff_disocclude != nullptr);
+        if (use_wake_dir_bilat) ensure_tmp_direct_hist_buffer();
 
         CudaSvgfParams p{};
         p.linear_rgb = d_linear_rgb;
         p.gbuf = d_gbuf;
         p.static_safe = d_static_safe;
-        p.disocclude = ext.disocclude
-            ? ext.disocclude
-            : ((ext.rt_disocclude >= 2 && has_prev_) ? d_disocclude_ : nullptr);
+        p.disocclude = eff_disocclude;
         p.irrad = d_irrad_;
         p.geom = d_geom_;
         p.prev_geom = d_prev_geom_;
@@ -3030,8 +3614,10 @@ private:
         p.dst_var = d_pong_var_;
         p.smooth_var = d_smooth_var_;
         p.out_rgb8 = d_out_rgb8;
-        p.direct_rgb = ext.direct_rgb;
+        p.direct_rgb = use_direct_split ? ext.direct_rgb : nullptr;
         p.direct_hist = use_direct_split ? d_direct_hist_ : nullptr;
+        p.tmp_direct_hist = use_wake_dir_bilat ? d_tmp_direct_hist_ : nullptr;
+        p.ring_tag = ring_active ? d_ring_tag_ : nullptr;
         p.w = w_;
         p.h = h_;
         p.mode = mode;
@@ -3043,23 +3629,32 @@ private:
                     : ((ext.adaptive_levels >= 3) ? 3
                         : ((ext.adaptive_levels == 2) ? 2 : ((ext.adaptive_levels == 1) ? 1 : 0)))))
             : 0;
-        const int direct_split_mode = use_direct_split
-            ? ((ext.direct_split_mode >= 2) ? 2 : 1)
-            : 0;
         p.has_prev = has_prev_ ? 1u : 0u;
         p.write_history = 0u;
         p.use_fp16 = UseFp16 ? 1u : 0u;
         p.skip_mask = 0u;
         p.glass_temporal = ext.glass_temporal ? 1 : 0;
         p.ball_temporal = ext.ball_temporal ? 1 : 0;
-        p.ball_reproj = (ext.ball_reproj >= 4) ? 4
-            : ((ext.ball_reproj == 3) ? 3
-                : ((ext.ball_reproj == 2) ? 2 : ((ext.ball_reproj == 1) ? 1 : 0)));
+        p.ball_reproj = (ext.ball_reproj >= 5) ? 5
+            : ((ext.ball_reproj == 4) ? 4
+                : ((ext.ball_reproj == 3) ? 3
+                    : ((ext.ball_reproj == 2) ? 2 : ((ext.ball_reproj == 1) ? 1 : 0))));
         p.adaptive_levels = adaptive_levels;
         p.direct_split_mode = direct_split_mode;
+        p.direct_mid_mask = direct_mid_mask;
+        p.direct_timber_top_only = direct_timber_top_only ? 1u : 0u;
+        p.ring_active = ring_active ? 1u : 0u;
+        p.use_ring_no_l0_wb = ring_active ? 1u : 0u;
+        p.dw_mask = ext.disocclude_has_wake
+            ? static_cast<std::uint8_t>(acg_svgf::kDisWakeMask | acg_svgf::kDisGeoUncover)
+            : acg_svgf::kDisGeoUncover;
+        p.ds4_clear_other = (adaptive_levels <= 0) ? 1u : 0u;
         std::uint32_t eff_lvl1_mask = gpu_adaptive_lvl1_mask(adaptive_levels, ext.adaptive_lvl1_mask);
         std::uint32_t eff_lvl0_mask = ext.adaptive_lvl0_mask;
-        if (direct_split_mode >= 1) {
+        if (direct_split_mode >= 3) {
+            eff_lvl0_mask &= ~direct_mid_mask;
+            eff_lvl1_mask &= ~direct_mid_mask;
+        } else if (direct_split_mode >= 1) {
             eff_lvl0_mask &= ~1u;
             if (direct_split_mode >= 2) eff_lvl1_mask &= ~1u;
         }
@@ -3071,6 +3666,8 @@ private:
             p.ball_temporal_cap[b] = (ext.ball_temporal_cap[b] > 1) ? ext.ball_temporal_cap[b] : 1;
             p.ball_dx[b] = ball_dx ? ball_dx[b] : 0.f;
             p.ball_dy[b] = ball_dy ? ball_dy[b] : 0.f;
+            const float ms = ext.ball_micro_scale[b];
+            p.ball_micro_scale[b] = (std::isfinite(ms) && ms != 0.f) ? ms : 1.f;
         }
         p.any_other_ball_moving_mask = compute_any_other_ball_moving_mask(p.ball_reproj, ball_dx, ball_dy);
         p.tighten_timber_l0 = 0u;
@@ -3080,9 +3677,24 @@ private:
         cuda_svgf_demod_kernel<0><<<grid, block, 0, stream>>>(p);
         cuda_check(cudaGetLastError(), "cuda_svgf_demod_kernel");
 
+        // Pass 1B: Co-moving Felt indirect ring tagging (static_penumbra_mode >= 3)
+        if (ring_active) {
+            cuda_svgf_ring_tag_kernel<0><<<grid, block, 0, stream>>>(p, rings);
+            cuda_check(cudaGetLastError(), "cuda_svgf_ring_tag_kernel");
+        }
+
         // Pass 2: Temporal reprojection, variance clamp & moment accumulation
-        cuda_svgf_temporal_kernel<UseFp16><<<grid, block, 0, stream>>>(p);
+        cuda_svgf_temporal_kernel<UseFp16><<<grid, block, 0, stream>>>(p, rings);
         cuda_check(cudaGetLastError(), "cuda_svgf_temporal_kernel");
+
+        // Pass 2B: Wake/uncover 5-tap cross-bilateral filter on fresh Felt DirectHist (static_penumbra_mode >= 3)
+        if (use_wake_dir_bilat) {
+            cuda_svgf_wake_dir_bilat_kernel<0><<<grid, block, 0, stream>>>(p);
+            cuda_check(cudaGetLastError(), "cuda_svgf_wake_dir_bilat_kernel");
+            std::swap(d_direct_hist_, d_tmp_direct_hist_);
+            p.direct_hist = d_direct_hist_;
+            p.tmp_direct_hist = d_tmp_direct_hist_;
+        }
 
         // Pass 3: Spatial 3x3 moment estimation for short history (history_len < 4)
         cuda_svgf_short_hist_kernel<UseFp16><<<grid, block, 0, stream>>>(p);
@@ -3093,16 +3705,24 @@ private:
         const int sbase = (step_base == 3) ? 3 : 2;
         int step = 1;
         for (int lvl = 0; lvl < levels; ++lvl) {
+            if (lvl == 2 && direct_split_mode >= 4 && d_static_safe != nullptr) {
+                cuda_svgf_ds4_l2_flags_kernel<0><<<grid, block, 0, stream>>>(p);
+                cuda_check(cudaGetLastError(), "cuda_svgf_ds4_l2_flags_kernel");
+            }
             p.step = step;
             p.write_history = (lvl == 0) ? 1u : 0u;
             p.skip_mask =
-                (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
+                (lvl >= 2 && direct_split_mode >= 4 && d_static_safe != nullptr) ? static_cast<std::uint8_t>(0x10u)
+                : (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
                 : (lvl == 0) ? ((adaptive_levels >= 2) ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u))
                              : static_cast<std::uint8_t>(0x10u);
             p.tighten_timber_l0 = (lvl == 0)
-                ? ((adaptive_levels >= 5 && !use_direct_split)
-                    ? static_cast<std::uint8_t>(2u)
-                    : ((adaptive_levels >= 4) ? static_cast<std::uint8_t>(1u) : static_cast<std::uint8_t>(0u)))
+                ? ((direct_split_mode >= 3)
+                    ? ((((direct_mid_mask & (1u << 2)) == 0u) && adaptive_levels >= 4)
+                        ? static_cast<std::uint8_t>(1u) : static_cast<std::uint8_t>(0u))
+                    : ((adaptive_levels >= 5 && !use_direct_split)
+                        ? static_cast<std::uint8_t>(2u)
+                        : ((adaptive_levels >= 4) ? static_cast<std::uint8_t>(1u) : static_cast<std::uint8_t>(0u))))
                 : static_cast<std::uint8_t>(0u);
             const bool write_var = (lvl + 1 < levels);
 
@@ -3148,13 +3768,15 @@ private:
         std::swap(d_mesh_id_, d_prev_mesh_id_);
         std::swap(d_next_hist_, d_prev_hist_);
         has_prev_ = true;
-        prev_direct_split_ = use_direct_split;
+        prev_direct_split_key_ = direct_split_key;
+        last_levels_ = levels;
     }
 
     int w_ = 0, h_ = 0;
     std::size_t n_ = 0;
     bool has_prev_ = false;
-    bool prev_direct_split_ = false;
+    std::uint32_t prev_direct_split_key_ = 0u;
+    int last_levels_ = 0;
     cudaEvent_t last_done_ = nullptr;
     cudaStream_t last_stream_ = nullptr;
     acg_svgf::AtrousGeom* d_geom_ = nullptr;
@@ -3176,6 +3798,8 @@ private:
     std::uint8_t* d_disocclude_ = nullptr;
     unsigned int* d_dis_counts_ = nullptr;
     acg_svgf::DirectHist* d_direct_hist_ = nullptr;
+    acg_svgf::DirectHist* d_tmp_direct_hist_ = nullptr;
+    std::uint8_t* d_ring_tag_ = nullptr;
 };
 
 #elif defined(ACG_CUDA_EMU)
@@ -3250,8 +3874,11 @@ public:
         smooth_var_.assign(n, 0.f);
         disocclude_.clear();
         direct_hist_.clear();
+        tmp_direct_hist_.clear();
+        ring_tag_.clear();
         has_prev_ = false;
-        prev_direct_split_ = false;
+        prev_direct_split_key_ = 0u;
+        last_levels_ = 0;
     }
 
     bool has_prev() const { return has_prev_; }
@@ -3262,6 +3889,9 @@ public:
     const std::uint8_t* disocclude_data() const { return disocclude_.empty() ? nullptr : disocclude_.data(); }
     const std::uint8_t* flags_data() const { return flags_.empty() ? nullptr : flags_.data(); }
     const acg_svgf::DirectHist* direct_history() const { return direct_hist_.empty() ? nullptr : direct_hist_.data(); }
+    const std::uint8_t* ring_tag_data() const { return ring_tag_.empty() ? nullptr : ring_tag_.data(); }
+    bool has_tmp_direct_hist() const { return !tmp_direct_hist_.empty(); }
+    int last_a_trous_levels() const { return last_levels_; }
 
     void classify_disocclude(
         const acg_svgf::GBufferPixel* gbuf,
@@ -3348,23 +3978,49 @@ private:
                       unsigned char* out_rgb8,
                       const GpuSvgfExtOptions& ext) {
         const std::size_t n = static_cast<std::size_t>(w_) * static_cast<std::size_t>(h_);
-        const bool use_direct_split = (ext.direct_rgb != nullptr);
+        const std::uint32_t direct_split_key = compute_gpu_direct_split_key(ext);
+        const bool use_direct_split = (direct_split_key != 0u);
         if (use_direct_split) {
-            if (direct_hist_.size() != n || !prev_direct_split_) {
+            if (direct_hist_.size() != n || prev_direct_split_key_ != direct_split_key) {
                 direct_hist_.assign(n, acg_svgf::DirectHist{});
             }
         }
-        if (has_prev_ && (use_direct_split != prev_direct_split_)) {
+        if (has_prev_ && (direct_split_key != prev_direct_split_key_)) {
             has_prev_ = false;
+        }
+
+        const int direct_split_mode = use_direct_split
+            ? ((ext.direct_split_mode >= 4) ? 4
+                : ((ext.direct_split_mode == 3) ? 3
+                    : ((ext.direct_split_mode == 2) ? 2 : 1)))
+            : 0;
+        const std::uint32_t direct_mid_mask = direct_split_key & 0x7FFFFFFFu;
+        const bool direct_timber_top_only = (direct_split_mode >= 3) && ext.direct_split_timber_top_only;
+        if (direct_split_mode >= 4 && levels == 2) {
+            levels = 3;
+        }
+
+        const GpuMovingRings rings = build_gpu_moving_rings(
+            w_, h_, has_prev_, use_direct_split, ball_dx, ball_dy, ext);
+        const bool ring_active = (rings.n_mrings > 0);
+        if (ring_active && ring_tag_.size() != n) {
+            ring_tag_.assign(n, 0u);
+        }
+
+        const std::uint8_t* const eff_disocclude = ext.disocclude
+            ? ext.disocclude
+            : ((ext.rt_disocclude >= 2 && has_prev_ && !disocclude_.empty()) ? disocclude_.data() : nullptr);
+        const bool use_wake_dir_bilat = (ext.static_penumbra_mode >= 3) &&
+                                        use_direct_split && (eff_disocclude != nullptr);
+        if (use_wake_dir_bilat && tmp_direct_hist_.size() != n) {
+            tmp_direct_hist_.assign(n, acg_svgf::DirectHist{});
         }
 
         CudaSvgfParams p{};
         p.linear_rgb = linear_rgb;
         p.gbuf = gbuf;
         p.static_safe = static_safe;
-        p.disocclude = ext.disocclude
-            ? ext.disocclude
-            : ((ext.rt_disocclude >= 2 && has_prev_ && !disocclude_.empty()) ? disocclude_.data() : nullptr);
+        p.disocclude = eff_disocclude;
         p.irrad = irrad_.data();
         p.geom = geom_.data();
         p.prev_geom = prev_geom_.data();
@@ -3382,8 +4038,10 @@ private:
         p.dst_var = pong_var_.data();
         p.smooth_var = smooth_var_.data();
         p.out_rgb8 = out_rgb8;
-        p.direct_rgb = ext.direct_rgb;
+        p.direct_rgb = use_direct_split ? ext.direct_rgb : nullptr;
         p.direct_hist = use_direct_split ? direct_hist_.data() : nullptr;
+        p.tmp_direct_hist = use_wake_dir_bilat ? tmp_direct_hist_.data() : nullptr;
+        p.ring_tag = ring_active ? ring_tag_.data() : nullptr;
         p.w = w_;
         p.h = h_;
         p.mode = mode;
@@ -3395,23 +4053,32 @@ private:
                     : ((ext.adaptive_levels >= 3) ? 3
                         : ((ext.adaptive_levels == 2) ? 2 : ((ext.adaptive_levels == 1) ? 1 : 0)))))
             : 0;
-        const int direct_split_mode = use_direct_split
-            ? ((ext.direct_split_mode >= 2) ? 2 : 1)
-            : 0;
         p.has_prev = has_prev_ ? 1u : 0u;
         p.write_history = 0u;
         p.use_fp16 = UseFp16 ? 1u : 0u;
         p.skip_mask = 0u;
         p.glass_temporal = ext.glass_temporal ? 1 : 0;
         p.ball_temporal = ext.ball_temporal ? 1 : 0;
-        p.ball_reproj = (ext.ball_reproj >= 4) ? 4
-            : ((ext.ball_reproj == 3) ? 3
-                : ((ext.ball_reproj == 2) ? 2 : ((ext.ball_reproj == 1) ? 1 : 0)));
+        p.ball_reproj = (ext.ball_reproj >= 5) ? 5
+            : ((ext.ball_reproj == 4) ? 4
+                : ((ext.ball_reproj == 3) ? 3
+                    : ((ext.ball_reproj == 2) ? 2 : ((ext.ball_reproj == 1) ? 1 : 0))));
         p.adaptive_levels = adaptive_levels;
         p.direct_split_mode = direct_split_mode;
+        p.direct_mid_mask = direct_mid_mask;
+        p.direct_timber_top_only = direct_timber_top_only ? 1u : 0u;
+        p.ring_active = ring_active ? 1u : 0u;
+        p.use_ring_no_l0_wb = ring_active ? 1u : 0u;
+        p.dw_mask = ext.disocclude_has_wake
+            ? static_cast<std::uint8_t>(acg_svgf::kDisWakeMask | acg_svgf::kDisGeoUncover)
+            : acg_svgf::kDisGeoUncover;
+        p.ds4_clear_other = (adaptive_levels <= 0) ? 1u : 0u;
         std::uint32_t eff_lvl1_mask = gpu_adaptive_lvl1_mask(adaptive_levels, ext.adaptive_lvl1_mask);
         std::uint32_t eff_lvl0_mask = ext.adaptive_lvl0_mask;
-        if (direct_split_mode >= 1) {
+        if (direct_split_mode >= 3) {
+            eff_lvl0_mask &= ~direct_mid_mask;
+            eff_lvl1_mask &= ~direct_mid_mask;
+        } else if (direct_split_mode >= 1) {
             eff_lvl0_mask &= ~1u;
             if (direct_split_mode >= 2) eff_lvl1_mask &= ~1u;
         }
@@ -3423,6 +4090,8 @@ private:
             p.ball_temporal_cap[b] = (ext.ball_temporal_cap[b] > 1) ? ext.ball_temporal_cap[b] : 1;
             p.ball_dx[b] = ball_dx ? ball_dx[b] : 0.f;
             p.ball_dy[b] = ball_dy ? ball_dy[b] : 0.f;
+            const float ms = ext.ball_micro_scale[b];
+            p.ball_micro_scale[b] = (std::isfinite(ms) && ms != 0.f) ? ms : 1.f;
         }
         p.any_other_ball_moving_mask = compute_any_other_ball_moving_mask(p.ball_reproj, ball_dx, ball_dy);
         p.tighten_timber_l0 = 0u;
@@ -3431,9 +4100,22 @@ private:
         emu_launch_tiles(w_, h_, [&](int bx, int by, int tid) {
             detail::kernel_body_demod(bx, by, tid, p);
         });
+        if (ring_active) {
+            emu_launch_tiles(w_, h_, [&](int bx, int by, int tid) {
+                detail::kernel_body_ring_tag(bx, by, tid, p, rings);
+            });
+        }
         emu_launch_tiles(w_, h_, [&](int bx, int by, int tid) {
-            detail::kernel_body_temporal<UseFp16>(bx, by, tid, p);
+            detail::kernel_body_temporal<UseFp16>(bx, by, tid, p, rings);
         });
+        if (use_wake_dir_bilat) {
+            emu_launch_tiles(w_, h_, [&](int bx, int by, int tid) {
+                detail::kernel_body_wake_dir_bilat(bx, by, tid, p);
+            });
+            direct_hist_.swap(tmp_direct_hist_);
+            p.direct_hist = direct_hist_.data();
+            p.tmp_direct_hist = tmp_direct_hist_.data();
+        }
         emu_launch_tiles(w_, h_, [&](int bx, int by, int tid) {
             detail::kernel_body_short_hist<UseFp16>(bx, by, tid, p);
         });
@@ -3442,16 +4124,25 @@ private:
         const int sbase = (step_base == 3) ? 3 : 2;
         int step = 1;
         for (int lvl = 0; lvl < levels; ++lvl) {
+            if (lvl == 2 && direct_split_mode >= 4 && static_safe != nullptr) {
+                emu_launch_tiles(w_, h_, [&](int bx, int by, int tid) {
+                    detail::kernel_body_ds4_l2_flags(bx, by, tid, p);
+                });
+            }
             p.step = step;
             p.write_history = (lvl == 0) ? 1u : 0u;
             p.skip_mask =
-                (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
+                (lvl >= 2 && direct_split_mode >= 4 && static_safe != nullptr) ? static_cast<std::uint8_t>(0x10u)
+                : (adaptive_levels <= 0) ? static_cast<std::uint8_t>(0u)
                 : (lvl == 0) ? ((adaptive_levels >= 2) ? static_cast<std::uint8_t>(0x80u) : static_cast<std::uint8_t>(0u))
                              : static_cast<std::uint8_t>(0x10u);
             p.tighten_timber_l0 = (lvl == 0)
-                ? ((adaptive_levels >= 5 && !use_direct_split)
-                    ? static_cast<std::uint8_t>(2u)
-                    : ((adaptive_levels >= 4) ? static_cast<std::uint8_t>(1u) : static_cast<std::uint8_t>(0u)))
+                ? ((direct_split_mode >= 3)
+                    ? ((((direct_mid_mask & (1u << 2)) == 0u) && adaptive_levels >= 4)
+                        ? static_cast<std::uint8_t>(1u) : static_cast<std::uint8_t>(0u))
+                    : ((adaptive_levels >= 5 && !use_direct_split)
+                        ? static_cast<std::uint8_t>(2u)
+                        : ((adaptive_levels >= 4) ? static_cast<std::uint8_t>(1u) : static_cast<std::uint8_t>(0u))))
                 : static_cast<std::uint8_t>(0u);
             const bool write_var = (lvl + 1 < levels);
 
@@ -3503,12 +4194,14 @@ private:
         prev_mesh_id_.swap(mesh_id_);
         prev_hist_.swap(next_hist_);
         has_prev_ = true;
-        prev_direct_split_ = use_direct_split;
+        prev_direct_split_key_ = direct_split_key;
+        last_levels_ = levels;
     }
 
     int w_ = 0, h_ = 0;
     bool has_prev_ = false;
-    bool prev_direct_split_ = false;
+    std::uint32_t prev_direct_split_key_ = 0u;
+    int last_levels_ = 0;
     std::vector<acg_svgf::AtrousGeom> geom_, prev_geom_;
     std::vector<std::int16_t> mesh_id_, prev_mesh_id_;
     std::vector<acg_svgf::HistoryPixel> prev_hist_, next_hist_;
@@ -3518,6 +4211,8 @@ private:
     std::vector<float> grad_z_, ping_var_, pong_var_, smooth_var_;
     std::vector<std::uint8_t> disocclude_;
     std::vector<acg_svgf::DirectHist> direct_hist_;
+    std::vector<acg_svgf::DirectHist> tmp_direct_hist_;
+    std::vector<std::uint8_t> ring_tag_;
 };
 
 #endif // __CUDACC__ / ACG_CUDA_EMU
