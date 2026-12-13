@@ -693,3 +693,92 @@ Wave 7 紧扣 Wave 6 的 8 种子 `Bias² / Var` 靶点图（`Felt_Unocc_Static`
 | W7-B 直/间接拆解与 `al=5` 盲审 | `claude-sonnet-5-5-high` (`agy-experts`) | R55 `svgf.h` + `render.cu` `DirectHist`、`DirectAddRemodSink`、`adaptive_levels=5` 与 NEON/标量路径一致性 | **捕获真实 P1-F1**：`ACG_RT_DISOCCLUDE=1` 下若直接传入无尾迹位 `disocclude` 指针，`DirectHist` 会误用 `s_hist_cap/s_alpha_min`（已增 `Options::disocclude_has_wake` 并在 NEON Path B 与标量 Pass 2 统一校验）；复核 `DirectAddRemodSink` 后乘反照率、`simple_budget` 与 `levels==0` 屏障均安全 |
 | W7-C 球速分级预算与 `br=4` 盲审 | `claude-sonnet-5-5-high` (`agy-experts`) | R56 `svgf.h` + `render.cu` `compute_rt_ball_spp_table`、LPT 权重与 `ball_reproj=4` 死区拒绝/玻璃微滤 | **捕获真实 P1-1/P1-2/P1-3**：去除 `rt_ball_spp>64`/`rt_glass_spp>256` 静默截断；新增可配 `glass_ball_mask` 并在 `render_row_fast` 校验 `tbl>0` 避免非折射槽饿死；`ball_reproj=4` 补齐 `d_ok` 全有限性守卫（NaN 时退回 `alpha=1.f`） |
 | W7-E CUDA 齐平与跨轨接缝双路盲审 | `claude-opus-5-5-medium` + `claude-sonnet-5-5-high` (`agy-experts`) | R57 `svgf_cuda.cuh` + `render.cu` GPU Wave-6 齐平与 5 轨全局跨接缝交互（`ds × cv × al × br × ba × amort`） | **捕获真实 W7-E F2/F3**：`build_static_safe_host` NaN `ball_dx/dy` 误判静止（已于 CUDA 与 CPU 双端修复）、`if(cuda_svgf)` 补 `sp>2` 守卫；**数学推导并由实测证真跨轨 Seam-2**（`ds=2` + `cv=1\|2` 负残差截断偏置），已以零代价能量守恒转入 `direct_out` 彻底修复 |
+
+
+---
+
+## 14. Wave 8（Rounds 58–62 + 6 路盲审加固）：认证台面直/间接拆解 + 2D Strip LPT + 预计算 Stokes 房间 CV + 共移间接环 + 球面微滤波 + CUDA H100 Wave-7 100% 齐平
+
+### 14.1 五轨并行架构与关键改动（Commits `b0f6b57..69cf03f`）
+
+Wave 8 基于 Section 13.3 的 16-子区域 `Bias² / Var` 分解与 CPU `sample` 剖析，组织 5 路独立 `Workspace: "share"` 并行实现并按顺序合入与跨轨和解，随后执行 6 路独立盲审加固：
+
+| 轮次 / Commit | 并行轨与文件 | 核心算法与工程改动 | 关键验证结果 |
+|---|---|---|---|
+| **R58** (`b0f6b57`) | **W8-D**：CPU 热路径瘦身 + 2D Strip LPT + 预计算 `RoomAnalyticCell` CV（`indirect_cv.h`, `scene.h`, `render.cu`） | ① 移除 `FixedAnalytic` 4× 模板展开并用 `RenderRowCtx` 瘦身 `render_row_fast`；② 2D 水平 Strip LPT 拆分重球/玻璃行（边界对齐 `lcm(8, penumbra.cell_px)`，`wt128_g32_4c`），消减渲染阶段 `__psynch_cvwait` **−30.9%..−36.1%**；③ 预计算 `32×32` 天花板 + `4×6×12` 墙面共 **1,312 个**双精度 Stokes/Arvo 矢量形态因子单元（`~110 KB` 按需堆分配，解析误差 `7.45e-09`，将 `indirect_cv_room_prepare` 从 `1,298→0` 样本清零）+ 后 RR 精简 `trace_primary_continue_cv1_cold<2>`（`cv=1` 指令开销降 **5.5×**、周期开销降 **7.4×**） | 40/40 0-byte 一致；`1t == 15t` 逐字节一致；16,384 样本无偏 `max\|Z\| = 1.18 (cv1) / 1.48 (cv2)`；`W8_R52_60_W4` 反超 Wave 6 |
+| **R59** (`64ffa69`) | **W8-A**：认证台面直/间接拆解 `ds=3\|4` + SVGF Sink 去膨胀（`svgf.h`, `scene.h`, `render.cu`） | ① 将 `DirectHist*` 折叠进 `LinearRemodSink` / `Rgb8RemodSink` 删除 `DirectAddRemodSink` 模板翻倍，**`__TEXT` 较 Wave 7 暴降 −557 KB（`1,589 KB → 1,032 KB`，比 Wave 6 还精简 −16 KB！）**；② `ACG_SVGF_DIRECT_SPLIT=3` 扩展直/间接拆解至全部认证台面表面（`Felt=0`、`CushionCloth=12`、平顶 `Timber: mid==2 && ny>0.99`，同时保留无分层 `Floor`/`Timber_Side` 走 SVGF，并对 `mid>0 && static_safe==0` 强制 `dcap=8` 防拖影）；③ `ds=4` 追加尾迹安全 L2 间接滤波（自动将 `levels==2` 升为 3 并在 `lvl>=2` 跳过 `static_safe==0`） | 独立使 `Timber_Top_Unocc` 降 **−15.2%**、`Cushion_Static` 降 **−33.1%**；150 帧长稳态直破 `0.0020` |
+| **R60** (`9f0973a`) | **W8-B**：运动球共移台呢间接环 + 尾迹 5-tap DirectHist 双边（`sp=3`）+ 表面感知分摊（`am=5`）（`svgf.h`, `render.cu`） | ① `ACG_SVGF_STATIC_PENUMBRA=3`：围绕桌上运动球构建刚性共移台呢间接环（`r_sil=r+2.5px`、`r_out=r+5.0px`，`r_cap=6`，在 `in_place_hist` 下于 `#pragma omp single` 拷贝 `prev_hist_`→`next_hist_` 保持严格无竞态，跳过 L1/L2 并抑制 L0 回写）+ 对新鲜尾迹/去遮挡 `DirectHist`（`len<=1.5`）施加 5-tap 交叉双边滤波（$\sigma_l=0.08$）；② `ACG_RT_AMORTIZE=5`：将 `rt_amortize_should_skip` 迁入 `acg_svgf`，区分无遮挡台呢（`h>=14 & rvar<=0.15*m1²+0.005` 75% 跳帧）、截断台呢与非台呢表面（`h>=15` 50%、`h>=20 & rel_var<=0.05` 75%） | `Felt_Penumbra_Static` **−12.5%**、`Felt_Wake` **−12.8%**（`ME` 逼近 0）、`BallROI` **−5.5%**；`am=5` 再省 4% SPP 且降 RMSE |
+| **R61** (`d2f0a06`) | **W8-C**：粗糙度缩放不透明球只读微滤波（`br=5`）+ `8R` 反射帽 + 感知上限球速分配（`ba=3`）（`svgf.h`, `render.cu`） | ① `ACG_SVGF_BALL_REPROJ=5`：在 G-buffer 写入不透明球反照率（`ar/ag/ab`），终层只读 3×3 同球反照率去调线性微滤波 `eval_ball_opaque_micro_filter`（平滑导体 `0.25×`、粗糙导体 `0.80×`、介电 `1.0×`，随 `hlen→8` 平滑衰减至 0）并将 3 处 `compute_ball_temporal_caps` 反射邻域帽扩至 `8R`；② `ACG_RT_BALL_ADAPT=3`：按球时域上限与球速四档分级分配不透明/玻璃球 SPP | `BallOpaque_Static` **−25.4%**、`BallOpaque_Moving` **−14.5%**、`HQ BallROI` **首次跌破 `0.010`（`0.00919`）** |
+| **R62** (`1ebe569`) | **W8-E**：CUDA H100 (`sm_90`) Wave-7 100% 齐平（`launch_map.h`, `render.cu`, `svgf_cuda.cuh`） | 在 GPU 管线完整落地 `al=5`（`ss==2` 半影 L1 跳过与 Felt L0 2× 边缘收紧）、`br=4`（`<=20px` 死区置信度与只读 3×3 运动玻璃 Karis 微滤波）、`ba=1\|2`（`CudaFrameParams::rt_ball_spp_table`）与 `ds=1\|2`（`device_direct_hdr` + `DirectHist` + `disocclude_has_wake`）；同步更新 `__CUDACC__` CLI 守卫（放行 `al<=5, br<=4, ba<=2, ds<=2, sp<=2`，拒绝 CPU 专属 Wave-8 模式） | `sm_90` mock-NVCC device+host 0 错误；`EmuSvgfState` 对拍 `FP32 0 LSB (max_lin 3.34e-06) / FP16 <=1 LSB`；`run.slurm` 72/72 同步 |
+| **Hardening** (`69cf03f`) | **Wave-8 6 路盲审加固**（`render.cu`, `svgf.h`, `scene.h`, `check_soft_intervals.cpp`） | 修复 6 路盲审确认的 6 处真实缺陷：① 慢路径 `render_pixel` 仅在 `dir_row != nullptr` 时读取 `svgf_gbuf`；② 玻璃槽位 `ball_micro_scale[b] = -1.f` 显式禁用且以 6 轴均粗糙度 `<0.20f` 消除 Ball 10（`rough∈[0.24,0.32]`）随滚动在 `0.25/0.80` 间跳变；③ `glass_step` 向上取整为 `strip_align` 整数倍（修复 `cell_px∈{3,6,12,24}` 对齐破坏）；④ `use_wake_dir_bilat` 门控 `mid==0 && len∈(0,1.5]`；⑤ `DirectHist` 编译期 `offsetof` 16B `static_assert`、`prev_ring_rect_count_` 越界夹紧与 Pass-B `g_ny[mid]`；⑥ 新增 `W8-H1..H4` 回归与跨平台 x86-64/ARM64 FP32 `<=2e-5f` 线性对齐断言 | 40/40 0-byte（vs W6 & W7）；5 模式 ASan/UBSan + 3 组奇分辨率全开关冒烟；`sm_90` device+host 0 错误；`i1` Linux x86-64 GCC 14.3.1（`render_def`/`render_ana`/`chk_gcc14`）全通过 |
+
+### 14.2 冷却独占 15t 720p Section-9.2 帕累托、LOO 消融与 150 帧长稳态（`69cf03f`）
+
+构建口径：Apple M5 Pro 15 核 `clang++ -std=c++17 -O3 -mcpu=native`（无 `-ffast-math`，`__TEXT = 1,032,192 B`）。质量口径：1024-spp A/B 分裂去噪底（`f22..27`）。主表耗时采用**冷机 7 档独占 3 轮交替中位数**（`ACG_TIMING_ONLY=1`，消除 69 连续跑的热漂移）；同时列出 23 档全套 LOO 相对增量与静止 `frame_000000` 帧率：
+
+| 预设 / 版本 | 冷机 `f12..27` (`f20..27`) | `ren` / `svgf` (ms) | **Full RMSE** | 较原基线 MSE | **BallROI** | **Glass (+2px)** | **Ghost** | **Flicker** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 原基线 `def_k5_L4_2spp` | 110.78 ms / **9.0 FPS** | 83.3 / 27.1 | `0.01255` | 基准 (0%) | `0.03851` | `0.17028` | `0.01401` | `0.01005` |
+| `W6_R52_60_W4` (Wave 6 甜点) | 16.90 ms / **59.2 FPS** (`70.9`) | 14.23 / 2.11 | `0.00527` | −82.4% | `0.01482` | `0.04152` | `0.00802` | `0.00419` |
+| `W8_R52_60_W4` (关新开关 0-byte 对照) | **16.81 ms / 59.5 FPS** (`70.9`) | 14.19 / 2.09 | **`0.00527`** | −82.4% | `0.01482` | `0.04152` | `0.00802` | `0.00419` |
+| `W7_R57_RR4` (Wave 7 60-FPS 标杆) | 15.69 ms / **63.8 FPS** (`65.3`) | 12.94 / 2.27 | `0.00421` | −88.7% | `0.01177` | `0.03220` | `0.00451` | `0.00336` |
+| `W7_R57_HQ` (Wave 7 电影 HQ) | 24.81 ms / **40.3 FPS** (`40.3`) | 21.97 / 2.39 | `0.00371` | −91.3% | `0.01028` | `0.02409` | `0.00378` | `0.00293` |
+| **`R62_FAST_cv1` (1 spp, `ds=4 sp=3 br=5 ba=3 am=5 cv=1`)** | **15.30 ms / 65.4 FPS** (**`71.1`**) | 10.78 / 3.95 | **`0.00405`** | **−89.6%** | **`0.01172`** | `0.03274` | `0.00546` | **`0.00335`** |
+| **`R62_W4_ds3_nocv` (2 spp, `ds=3`, 64+ FPS 破 0.004)** | **15.52 ms / 64.4 FPS** (**`67.3`**) | 12.08 / 2.91 | **`0.00396`** | **−90.0%** | **`0.01095`** | `0.03282` | `0.00467` | **`0.00321`** |
+| **`R62_W4_ds4_nocv` (2 spp, `ds=4`, 61+ FPS 旗舰)** | **16.24 ms / 61.6 FPS** (**`63.9`**) | 11.93 / 3.81 | **`0.00379`** | **−90.9%** | **`0.01094`** | `0.03282` | **`0.00458`** | **`0.00318`** |
+| **`R62_RR4_ds3_nocv` (2 spp, `ds=3`, 高帧精修)** | **17.59 ms / 56.8 FPS** (**`59.5`**) | 14.26 / 2.90 | **`0.00388`** | **−90.4%** | **`0.01054`** | `0.03258` | **`0.00416`** | **`0.00311`** |
+| **`R62_RR4_ds4_cv1` (2 spp, `ds=4`, 精修旗舰)** | **18.19 ms / 55.0 FPS** (**`58.1`**) | 13.91 / 3.77 | **`0.00373`** | **−91.2%** | **`0.01053`** | `0.03262` | **`0.00415`** | **`0.00308`** |
+| **`R62_HQ_ds4_cv1` (2 spp, 电影 HQ 旗舰)** | **23.16 ms / 43.2 FPS** (**`43.0`**) | 18.72 / 3.93 | **`0.00337`** | **−92.8%** | **`0.00919`** | **`0.02461`** | **`0.00346`** | **`0.00269`** |
+
+- **静止开球球架（`frame_000000`, `f12..27` / `f20..27`）**：`R62_FAST_nocv` 达 **`12.76 ms (78.4 FPS)` / `12.03 ms (83.1 FPS)`**（`avg_spp = 0.49`）；`R62_W4_ds4_cv1` **`13.95 ms (71.7 FPS)` / `13.02 ms (76.8 FPS)`**；`R62_RR4_ds4_cv1` **`16.80 ms (59.5 FPS)` / `15.39 ms (65.0 FPS)`**；`R62_HQ_ds4_cv1` **`19.32 ms (51.8 FPS)` / `18.69 ms (53.5 FPS)`**。
+- **核心里程碑**：
+  - **1 spp 极速档超越旧 2 spp 精修档**：`R62_FAST_cv1`（1 spp, `65.4 FPS / 71.1 FPS`）的 `Full=0.00405`、`BallROI=0.01172`、`Flicker=0.00335` 全面超越 Wave 7 2 spp 标杆 `W7_R57_RR4`（`0.00421 / 0.01177 / 0.00336`）且帧率更高！
+  - **61.6 FPS 逼近 Wave 7 40-FPS 电影 HQ**：`R62_W4_ds4_nocv` 在 **61.6 FPS（`f20..27` 63.9 FPS）** 下压出 **`0.00379`** 全图 RMSE（较原始 9.0 FPS 基线 **−90.9% 总 MSE**，较 Wave 6 60-FPS 甜点 **−48.3% MSE**）！
+  - **电影 HQ 首次跌破 `BallROI < 0.010`**：`R62_HQ_ds4_cv1` 在 **43.2 FPS** 下取得 **`Full = 0.00337`（F27 `0.00321`，总 MSE −92.8%）**、**`BallROI = 0.00919`**、**`Ghost = 0.00346`**、**`Flicker = 0.00269`**！
+  - **150 帧长稳态首次双破纪录（`frame_000027` × 150，`a=0.01`）**：`R62_RR4_ds4_s150_a01` 达 **`Full = 0.00182`**（首次跌破 `0.0020`，较 Wave 7 `0.00215` 再降 **−28.3% MSE**！）、**`BallROI = 0.00476`**（首次跌破 `0.0050`！）、**`Ghost = 0.00166`**、**`Flicker = 0.00000`**；`a=0.05` 下为 `0.00238` / `0.00522`。
+- **Leave-One-Out 消融（基于 `R62_RR4_ds4_cv1`，热态 23 档同批次 `21.01 ms` / `Full=0.00373` / `BallROI=0.01053` / `Ghost=0.00415`）**：
+  - `−ds4→2`（关闭认证台面扩展与 L2）：`Full 0.00373 → 0.00397`（**+6.4% RMSE / +13.3% MSE 恶化**）、`Ghost 0.00415 → 0.00429`，省 `svgf −1.23 ms` → **本轮头号全图画质贡献**；
+  - `−L2`（`ds=4 → ds=3`）：`Full 0.00373 → 0.00386`（**+3.5% RMSE**），省 **`svgf −1.27 ms`**（根因实锤：`lvl=2, step=9` 需 `19` 环行超过 `kMaxSepRingRows`，退回全局全帧 H→V 与额外 `smooth_var` 屏障——**Wave 9 头号免费提速靶点！**）；
+  - `−sp3`（退回 `sp=2`）：`Full 0.00373 → 0.00380`、**`BallROI 0.01053 → 0.01114`（+5.8% 恶化）**、**`Ghost 0.00415 → 0.00438`（+5.5% 恶化）**、**`Flicker 0.00308 → 0.00323`（+4.9% 恶化）**，仅增 `+0.09 ms`；
+  - `−br5`（退回 `br=4`）：`Full 0.00373 → 0.00376`、`BallROI 0.01053 → 0.01075`、`Flicker 0.00308 → 0.00312`；
+  - `−ba3`（退回 `ba=1`）：`Full 0.00373 → 0.00377`、`BallROI 0.01053 → 0.01085`、`Flicker 0.00308 → 0.00315`，但省 `ren −1.37 ms`（快球 `>20px` 2.5× 采样在 2D strip 中形成尾长条——Wave 9 可对单球高 spp 条带进一步细切或优化预算上限）；
+  - `−am5`（退回 `am=4`）：`Full 0.00373 → 0.00378`、`avg_spp 0.72 → 0.75`（`am=5` 既省 4% SPP 又降 RMSE！）；
+  - `−cv1`（关闭 `RoomAnalyticCell` CV）：`Timber_Side` 升 `+12.2%`（`0.00262 → 0.00294`）、`Floor` 升 `+4.6%`（`0.00327 → 0.00342`），在 `R62_FAST` 上零耗时开销（`16.34` vs `16.39 ms`）并降 `0.00407 → 0.00405`。
+
+### 14.3 Frame-27 16-子区域 MSE、8 种子 `Bias² / Var` 分解与 CPU Profile（锁定 Wave 9 靶点）
+
+| 细分子区域 | 面积 | `W7_R57_RR4` | **`R62_RR4_ds4_cv1` (MSE%)** | **`R62_HQ_ds4_cv1` (MSE%)** | `R62_RR4` **Bias%** | Wave 8 降幅 (`RR4`/`HQ` vs W7 `RR4`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`Felt_Unocc_Static`** | 53.3% | `0.00229` | **`0.00234` (23.0%)** | **`0.00155` (12.5%)** | **12.5%**（87.5% Var） | 成为 #1 MSE 大户（`DirectHist` 无空滤 + 75% 分摊方差底） |
+| **`Timber_Top_Unocc`** | 17.8% | `0.00441` | **`0.00378` (20.1%)** | **`0.00394` (26.8%)** | **6.8%**（**93.2% Var!**） | **−14.3%**（Bias% 从 38.1% 暴跌至 6.8%！） |
+| **`Felt_Wake`** | 1.5% | `0.01127` | **`0.00990` (11.3%)** | **`0.00769` (8.4%)** | **32.5%**（`ME=-0.018e-3`） | **−12.2% / −31.8%**（均值暗偏基本归零！） |
+| **`Floor`** | 10.7% | `0.00413` | **`0.00327` (9.1%)** | **`0.00330` (11.3%)** | **25.9%**（74.1% Var） | **−20.8%**（无分层 1-ray 面光仍是 Wave 9 靶点） |
+| **`BallOpaque_Moving`** | 0.4% | `0.01769` | **`0.01512` (7.0%)** | **`0.01443` (7.8%)** | **28.9%**（Ball 15 `0.0288`, Ball 2 `0.0204`） | **−14.5% / −18.4%** |
+| **`Felt_Penumbra_Static`** | 2.6% | `0.00610` | **`0.00534` (5.8%)** | **`0.00513` (6.5%)** | **59.2%**（`ME=-0.60e-3`） | **−12.5% / −15.9%** |
+| **`Cushion_Static`** | 5.7% | `0.00484` | **`0.00325` (4.7%)** | **`0.00310` (5.3%)** | **8.0%**（**92.0% Var!**） | **−32.9% / −36.0%（−55% MSE！）** |
+| **`Other (Pocket/Screen/Lamp)`** | 1.5% | `0.00624` | **`0.00594` (4.0%)** | **`0.00592` (4.9%)** | 37.8% | **−4.8%** |
+| **`BallGlass_Moving`** | 0.1% | `0.02264` | **`0.02268` (3.9%)** | **`0.01719` (2.8%)** | 25.7%（Ball 6 `47.1%` Bias） | 维持 W7 水平（Ball 6 折射偏置待攻克） |
+| **`Felt_Fallback_Static`** | 1.1% | `0.00690` | **`0.00608` (3.3%)** | **`0.00605` (4.1%)** | **4.1%**（95.9% Var） | **−11.9%** |
+| **`BallOpaque_Static`** | 0.3% | `0.01589` | **`0.01186` (3.2%)** | **`0.01191` (4.0%)** | **26.4%**（Ball 3 `52.6%` Bias） | **−25.4%（−44.3% MSE！）** |
+| **`Timber_Top_ScreenBlk`** | 0.9% | `0.00488` | **`0.00538` (2.0%)** | **`0.00555` (2.7%)** | 28.2% | 屏风后木框直射未分层（Wave 9 可加微双边或跳过拆解） |
+| **`Timber_Side/NonTop`** | 3.2% | `0.00380` | **`0.00262` (1.7%)** | **`0.00270` (2.3%)** | 46.1% | **−31.1%** |
+| **`Cushion_NearMoving`** | 1.0% | `0.00420` | **`0.00319` (0.8%)** | **`0.00280` (0.8%)** | **15.3%**（↓自 57.2%！） | **−24.0% / −33.3%** |
+| **All（全帧 F27）** | 100.0% | `0.00407` | **`0.00356`（8-seed `0.00358`）** | **`0.00321`** | **21.1%**（↓自 28.8%） | **−12.5% / −21.1% RMSE（−37.8% MSE）** |
+
+- **8× 误差热力图与 CPU `sample` 剖析共同锁定的 Wave 9 五大靶点**（热力图落于仓库外 `~/study/docs/acg-group-report/rt-pareto-720p-f27-r62.png`）：
+  1. **SVGF 加速与 `ds=4` L2 融环（`svgf_ms: 3.8–4.3 ms → ~2.0 ms`，预计立省 ~1.8–2.2 ms / +8–12 FPS！）**：扩充 `kMaxSepRingRows`（`19+` 行）使 `lvl=2, step=9` 重新命中每线程 L1D/L2 融环并消除 `ds=4` 的全帧 `flags_` 改写遍历、削减 `__psynch_cvwait`（当前 `2,832` 样本居总榜 #1）与 `compute_smooth_var_row`；并将 `rt_amortize_should_skip` 改为 `ACG_ALWAYS_INLINE` + 4×1 微瓦片整块判定（消除 353 样本）。
+  2. **静态认证表面直射方差再压缩（`Felt_Unocc_Static` 23.0% + `Timber_Top_Unocc` 20.1% + `Cushion_Static` 4.7% = 47.8% MSE 且 88%–93% 为纯方差！）**：探索更低 `static_alpha_min` 渐进衰减 / `DirectHist` 静止高历史自适应微降噪或未遮挡 `Timber_Top` 2×2/双点面光分层（在 `Timber_Top_ScreenBlk` 剔除屏风遮挡区或免拆解）。
+  3. **`Floor`（9.1% MSE，74.1% Var）+ `Felt_Fallback`（3.3%，95.9% Var）无偏低方差**：对静态未遮挡 `Floor` 实施编译期/格子级面光分层与低代价解析阴影控制变量，同时对 `Felt_Fallback_Static` 放宽或细分 `PenumbraGrid` 单元尺寸。
+  4. **高方差金属/玻璃球与静止球反射偏置（`Ball 15 = 0.0288`、`Ball 2 = 0.0204`、`Ball 3 = 0.0191 / 52.6% Bias`、`Ball 6 = 0.0249 / 47.1% Bias`）**：针对光滑金属球引入高频光泽重投影/镜面引导微滤波，并细化 `ba=3` 2D strip 切片以消除高 spp 快球尾长条。
+  5. **CUDA H100 (`sm_90`) Wave-8 100% 齐平**：将 `ds=3|4`、`sp=3`（共移间接环 + 5-tap 尾迹 DirectHist 双边）、`br=5`（不透明球反照率微滤波 + 8R 帽）与 `ba=3` 全量移植至 `svgf_cuda.cuh` + `render.cu`。
+
+### 14.4 Rounds 58–62 六路独立盲审 Consultation Receipt Table
+
+| 顾问 / 代理 | 模型与池 | 职责范围 | 独立发现与采纳裁决 |
+|---|---|---|---|
+| 本地独立代码与 CI 审计 | `task-reviewer` (`pro`, 本地只读) | `d3d5d06..1ebe569` 全量 diff、13 组宏编译矩阵、mock-NVCC `sm_90` host+device、26 组 CLI 负测、15 组奇分辨率冒烟、0 字节对拍、24 帧动态切换与 `run.slurm` 72/72 对账 | **0 P0 / 0 P1 / 0 P2**（全数验证通过，明确标注本机无真卡 `nvcc` 边界） |
+| W8-A & W8-C 独立盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R59（`ds=3\|4` + `RemodSink` 去膨胀）与 R61（`br=5` 不透明球微滤波 + `ba=3`）逐 hunk 审查 | **捕获 3 项真实加固点**：① 慢路径 `render_pixel` 无条件读 `svgf_gbuf`（F10，已门控 `if (dir_row)`）；② 玻璃槽位 `ball_micro_scale` 设为 `1.f`（F1，已改为 `-1.f`）且单点法线查 `material_ball` 致 Ball 10 在 `[0.24,0.32]` 跨 `0.25` 旋转跳变（F14，已改为 6 轴均值 `<0.20f`）；③ `DirectHist` 补齐 `offsetof` 16B `static_assert` 与 Pass-B `g_ny[mid]`（F3/F7）；F2/F4/F5/F6/F11 经源码复核否决 |
+| W8-B 独立盲审 | `claude-sonnet-5-5-high` (`agy-experts`) | R60（`sp=3` 共移台呢环 + 尾迹 5-tap DirectHist 双边 + `am=5` 表面感知分摊）OpenMP 竞态与边界审查 | 核对 `in_place_hist` 下 `hist_out_all == prev_hist_` 与 `snap_h == next_hist_` 严格互斥（否决 P0-2）；**采纳 2 项真实加固**：`prev_ring_rect_count_` 尺寸不符重置与坐标夹紧（P0-1）、Pass-A/Scalar `use_wake_dir_bilat` 门控 `mid==0 && len∈(0,1.5]` 与 Pass 2B `len>0` 守卫（P1-2/P1-3） |
+| W8-D Stokes 数学无偏盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R58 `indirect_cv.h` `RoomAnalyticCell` 双精度 Stokes 矢量形态因子、墙面凹凸法线半球积分与 `cos_thresh` 球面几何充分性 | **严格数学证真**墙面凹凸法线 $F_+(n)=(1+n_y)/2$ 精确线性、`cos_thresh = 1 - \frac{1}{2}m^2$ 严格充分、`p_c` 求值与预计算自洽无偏、`wi.y` 次正规数无 NaN 污染 |
+| W8-D 2D Strip LPT 与 Bounce CV 盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R58 `render.cu` 2D 水平 Strip LPT 与 `scene.h` `trace_bounce_loop_dry_cv` / `cv1_cold` / `cv_tail_cold` 竞态与 RR 配对审查 | 证真 RR 先加后杀配对无偏性与 LPT 切分无竞态；**捕获真实 P2-1**：`strip_align == 24`（`cell_px∈{3,6,12,24}`）时 `glass_step=32` 非 `strip_align` 倍数（已改为向上取整倍数）；为 `AllowCv2` 下 `!kRoomOnlyFast` 补注说明（P2-2） |
+| W8-E CUDA 齐平盲审 | `claude-sonnet-5-5-high` (`agy-experts`) | R62 `launch_map.h` + `render.cu` + `svgf_cuda.cuh` GPU `al=5, br=4, ba=1\|2, ds=1\|2` 齐平与缓冲区生命周期审查 | **0 证实 P0/P1/P2**；逐项复核 13 条待核对风险（`device_gbuf` 本帧先写、`render_pixel` 能量守恒负残差转移、`use_gpu_rt_adaptive` 覆盖 `ba>0`、`tighten_timber_l0` 为 `uint8_t`、`direct_hist` 终层互斥）全部源码证真；另尝试调用 `pal-gpt`（`gpt-6.2-sol` / `gpt-6.3-astra`）均因上游 Sub2API `#2 OpenAI` 6 分钟超时记为 `TIMEOUT` |
