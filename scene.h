@@ -7156,6 +7156,7 @@ ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry_cv(
                 if(room_cell) {
                     out=out+beta*(indirect_cv_weight(m,hit.mat)*indirect_cv_room_mean(*room_cell,n));
                 } else if constexpr(!kRoomOnlyFast) {
+                    // Under AllowCv2, narrow Wall bands outside RoomAnalyticCell intentionally fall back to binned D1 CV.
                     d1_cid=indirect_cv_d1_lookup_cold(*cv_tbl,hit.mat,hit.id,p,geometric);
                     if(d1_cid>=0) {
                         out=out+beta*(indirect_cv_weight(m,hit.mat)*cv_tbl->cells[d1_cid].mean);

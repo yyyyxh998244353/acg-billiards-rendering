@@ -77,7 +77,12 @@ static_assert(sizeof(HistoryPixel) == 24, "HistoryPixel must be 24 bytes");
 struct alignas(16) DirectHist {
     float r = 0.f, g = 0.f, b = 0.f, len = 0.f;
 };
-static_assert(sizeof(DirectHist) == 16, "DirectHist must be 16 bytes");
+static_assert(sizeof(DirectHist) == 16 &&
+              offsetof(DirectHist, r) == 0 &&
+              offsetof(DirectHist, g) == 4 &&
+              offsetof(DirectHist, b) == 8 &&
+              offsetof(DirectHist, len) == 12,
+              "DirectHist must be 16-byte tightly packed (r, g, b, len) for vld4q_f32");
 
 // Sparse per-pixel disocclusion & shadow-wake bitmask (ACG_RT_DISOCCLUDE=1|2).
 constexpr std::uint8_t kDisGeoUncover = 1u << 0; // prev was ball (>=100), curr is static (<100)
@@ -1562,15 +1567,20 @@ private:
                 row_ring_x1_.assign(static_cast<size_t>(h), -1);
                 prev_ring_rect_count_ = 0;
             }
-        } else if (prev_ring_rect_count_ > 0 && ring_tag_.size() == n) {
-            for (int r = 0; r < prev_ring_rect_count_; ++r) {
-                const BallStampRect& rc = prev_ring_rects_[r];
-                if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
-                const size_t span = static_cast<size_t>(rc.x1 - rc.x0 + 1);
-                for (int ry = rc.y0; ry <= rc.y1; ++ry) {
-                    std::memset(ring_tag_.data() + static_cast<size_t>(ry) * w + rc.x0, 0, span);
-                    row_ring_x0_[static_cast<size_t>(ry)] = w;
-                    row_ring_x1_[static_cast<size_t>(ry)] = -1;
+        } else if (prev_ring_rect_count_ > 0) {
+            if (ring_tag_.size() == n) {
+                for (int r = 0; r < prev_ring_rect_count_; ++r) {
+                    const BallStampRect& rc = prev_ring_rects_[r];
+                    if (rc.x0 > rc.x1 || rc.y0 > rc.y1) continue;
+                    const int x0 = std::max(0, rc.x0), x1 = std::min(w - 1, rc.x1);
+                    const int y0 = std::max(0, rc.y0), y1 = std::min(h - 1, rc.y1);
+                    if (x0 > x1 || y0 > y1) continue;
+                    const size_t span = static_cast<size_t>(x1 - x0 + 1);
+                    for (int ry = y0; ry <= y1; ++ry) {
+                        std::memset(ring_tag_.data() + static_cast<size_t>(ry) * w + x0, 0, span);
+                        row_ring_x0_[static_cast<size_t>(ry)] = w;
+                        row_ring_x1_[static_cast<size_t>(ry)] = -1;
+                    }
                 }
             }
             prev_ring_rect_count_ = 0;
@@ -2724,13 +2734,14 @@ private:
                                                 }
                                                 const float32x4x4_t dout = {{dor, dog, dob, dnl}};
                                                 vst4q_f32(&dhist_all[i].r, dout);
-                                                if (use_wake_dir_bilat && (d4_r & dw_mask4) != 0u) {
+                                                if (use_wake_dir_bilat && mid == 0 && (d4_r & dw_mask4) != 0u) {
                                                     alignas(16) std::uint32_t sm_arr[4];
                                                     vst1q_u32(sm_arr, skip_m);
                                                     for (int k = 0; k < 4; ++k) {
+                                                        const float dlen_k = dhist_all[i + k].len;
                                                         if (sm_arr[k] == 0u &&
                                                             ((disocclude[i + k] & dw_mask) != 0u) &&
-                                                            dhist_all[i + k].len <= 1.5f) {
+                                                            dlen_k > 0.f && dlen_k <= 1.5f) {
                                                             const int lx = x + k;
                                                             if (lx < dw_min) dw_min = lx;
                                                             if (lx > dw_max) dw_max = lx;
@@ -2846,9 +2857,10 @@ private:
                         if (disocclude) std::memcpy(&d4, disocclude + i, sizeof(d4));
                         std::uint32_t s4 = 0u;
                         if (static_safe) std::memcpy(&s4, static_safe + i, sizeof(s4));
+                        // fast_reproj_mask certifies constant per-mesh normal g_ny[mid] across the entire frame.
                         const bool pb_dm = (direct_rgb != nullptr) && (mid < 31) &&
                                            (((direct_mid_mask >> mid) & 1u) != 0u) &&
-                                           !(direct_timber_top_only && mid == 2 && !(g_ny[2] > 0.99f));
+                                           !(direct_timber_top_only && mid == 2 && !(g_ny[mid] > 0.99f));
                         bool ring_ok_b = true;
                         if (ring_active && mid == 0 && x + 3 >= rx0 && x <= rx1) {
                             std::uint32_t rt4;
@@ -3652,7 +3664,8 @@ private:
                                         dh.b = (1.f - da) * dh.b + da * db;
                                         dh.len = dlen;
                                     }
-                                    if (use_wake_dir_bilat && ((dflg & dw_mask) != 0u) && dh.len <= 1.5f) {
+                                    if (use_wake_dir_bilat && mid == 0 && ((dflg & dw_mask) != 0u) &&
+                                        dh.len > 0.f && dh.len <= 1.5f) {
                                         if (x < dw_min) dw_min = x;
                                         if (x > dw_max) dw_max = x;
                                         ++l_dw;
@@ -3751,7 +3764,7 @@ private:
                         const size_t i = row_off + static_cast<size_t>(x);
                         const DirectHist c = dhist_all[i];
                         if (mids_all[i] != 0 || (flgs_r[i] & 2u) ||
-                            ((disocclude[i] & dw_mask) == 0u) || !(c.len <= 1.5f) ||
+                            ((disocclude[i] & dw_mask) == 0u) || !(c.len > 0.f && c.len <= 1.5f) ||
                             !std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) {
                             tdhist[i] = c;
                             continue;
@@ -3799,7 +3812,8 @@ private:
                     for (int x = x_start; x <= x_end; ++x) {
                         const size_t i = row_off + static_cast<size_t>(x);
                         if (mids_all[i] == 0 && !(flgs_r[i] & 2u) &&
-                            ((disocclude[i] & dw_mask) != 0u) && dhist_all[i].len <= 1.5f) {
+                            ((disocclude[i] & dw_mask) != 0u) &&
+                            dhist_all[i].len > 0.f && dhist_all[i].len <= 1.5f) {
                             dhist_all[i] = tdhist[i];
                         }
                     }

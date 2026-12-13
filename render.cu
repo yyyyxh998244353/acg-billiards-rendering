@@ -4954,7 +4954,7 @@ int main(int argc, char** argv) try {
             else can_split = false;
         }
         if (w < 2 * strip_align) can_split = false;
-        const int glass_step = std::max(strip_align, 32);
+        const int glass_step = ((std::max(strip_align, 32) + strip_align - 1) / strip_align) * strip_align;
         constexpr uint16_t kGlassMask =
             static_cast<uint16_t>((1u << acg_scene_detail::glass_ball_slot) |
                                   (1u << acg_scene_detail::amber_ball_slot));
@@ -5248,10 +5248,14 @@ int main(int argc, char** argv) try {
                 constexpr std::int16_t kMeshTimber = static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Timber));
                 constexpr std::int16_t kMeshCushion = static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::CushionCloth));
                 for (int x = x0; x < x1; ++x) {
-                    const acg_svgf::GBufferPixel& cgb = svgf_gbuf[offset + static_cast<size_t>(x)];
-                    const bool split_px = direct_all_static
-                        ? (cgb.mesh_id == 0 || cgb.mesh_id == kMeshCushion || (cgb.mesh_id == kMeshTimber && cgb.ny > 0.99f))
-                        : (cgb.mesh_id == 0);
+                    float* dir_out = nullptr;
+                    if (dir_row) {
+                        const acg_svgf::GBufferPixel& cgb = svgf_gbuf[offset + static_cast<size_t>(x)];
+                        const bool split_px = direct_all_static
+                            ? (cgb.mesh_id == 0 || cgb.mesh_id == kMeshCushion || (cgb.mesh_id == kMeshTimber && cgb.ny > 0.99f))
+                            : (cgb.mesh_id == 0);
+                        if (split_px) dir_out = dir_row + 3 * static_cast<size_t>(x);
+                    }
                     (void)render_pixel<single,specialized_stage>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
                                                                   shadows?shadows[x]:-1.f,sampling,
                                                                   tvis_base?(tvis_base+(offset+static_cast<size_t>(x))*temporal_pixel_stride):nullptr,
@@ -5260,8 +5264,7 @@ int main(int argc, char** argv) try {
                                                                   tstate_ptr?&t_misses:nullptr,
                                                                   tstate_ptr?&t_stores:nullptr,
                                                                   lin_row + 3 * static_cast<size_t>(x),
-                                                                  (dir_row && split_px)
-                                                                      ? (dir_row + 3 * static_cast<size_t>(x)) : nullptr,
+                                                                  dir_out,
                                                                   direct_all_static);
                 }
             } else {
@@ -5525,18 +5528,28 @@ int main(int argc, char** argv) try {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));
                 if(svgf_ball_reproj>=5) {
                     const float bfp=acg_scene_detail::lo(.30f,footprint/acg_scene_detail::radius);
+                    constexpr Vec kProbeNormals[6]={
+                        {1.f,0.f,0.f},{-1.f,0.f,0.f},{0.f,1.f,0.f},{0.f,-1.f,0.f},{0.f,0.f,1.f},{0.f,0.f,-1.f}
+                    };
                     for(int b=0;b<16;++b) {
                         if(stage==2 && acg_scene_detail::is_glass_ball(b)) {
-                            sv_opts.ball_micro_scale[b]=1.f;
+                            sv_opts.ball_micro_scale[b]=-1.f;
                             continue;
                         }
                         acg_scene_detail::Hit bh{};
                         bh.mat=acg_scene_detail::Ball;
                         bh.id=b;
-                        bh.normal={0.f,1.f,0.f};
-                        const acg_scene_detail::Material bm=acg_scene_detail::material_ball(bh,prepared[0],time,stage,bfp);
-                        const bool is_cond=(acg_scene_detail::dot(bm.diffuse,bm.diffuse)<1.e-4f);
-                        sv_opts.ball_micro_scale[b]=is_cond?(bm.rough<0.25f?0.25f:0.80f):1.f;
+                        float rough_sum=0.f;
+                        bool is_cond=true;
+                        for(int k=0;k<6;++k) {
+                            bh.normal=kProbeNormals[k];
+                            const acg_scene_detail::Material bm=acg_scene_detail::material_ball(bh,prepared[0],time,stage,bfp);
+                            if(acg_scene_detail::dot(bm.diffuse,bm.diffuse)>=1.e-4f) is_cond=false;
+                            rough_sum+=bm.rough;
+                        }
+                        const float mean_rough=rough_sum*(1.f/6.f);
+                        // Smooth conductors (copper/chrome <= 0.165) use 0.25x; rough conductors (al/steel/brass >= 0.24) use 0.80x.
+                        sv_opts.ball_micro_scale[b]=is_cond?(mean_rough<0.20f?0.25f:0.80f):1.f;
                     }
                 }
             }

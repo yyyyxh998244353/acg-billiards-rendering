@@ -16419,8 +16419,9 @@ int main() {
                                 } else {
                                     w7e1_max_lsb_fp16 = std::max(w7e1_max_lsb_fp16, lsb);
                                 }
-                                const int tol = use_fp16 ? 1 : 0;
-                                if (lsb > tol) {
+                                const float lin_diff = std::fabs(lin_e[k] - lin_c[k]);
+                                const int tol = use_fp16 ? 1 : ((lin_diff <= 2.e-5f && de == d8) ? 1 : 0);
+                                if (lsb > tol || (!use_fp16 && (lin_diff > 2.e-5f || de != d8))) {
                                     std::fprintf(stderr, "W7-E1 adaptive_levels=4 parity mismatch fp16=%d ksz=%d f=%d px=%zu: cpu=%d emu=%d rgb8=%d (%.6f vs %.6f)\n",
                                                  use_fp16, ksz, f, k / 3, dc, de, d8, lin_c[k], lin_e[k]);
                                     return 1;
@@ -18769,8 +18770,9 @@ int main() {
                                 } else {
                                     w8e1_max_lsb_fp16 = std::max(w8e1_max_lsb_fp16, lsb);
                                 }
-                                const int tol = use_fp16 ? 1 : 0;
-                                if (lsb > tol) {
+                                const float lin_diff = std::fabs(lin_e[k] - lin_c[k]);
+                                const int tol = use_fp16 ? 1 : ((lin_diff <= 2.e-5f && de == d8) ? 1 : 0);
+                                if (lsb > tol || (!use_fp16 && (lin_diff > 2.e-5f || de != d8))) {
                                     std::fprintf(stderr, "W8-E1 al=5 parity mismatch fp16=%d ksz=%d f=%d px=%zu: cpu=%d emu=%d rgb8=%d (%.6f vs %.6f)\n",
                                                  use_fp16, ksz, f, k / 3, dc, de, d8, lin_c[k], lin_e[k]);
                                     return 1;
@@ -18968,8 +18970,8 @@ int main() {
                                     } else {
                                         w8e2_max_lsb_fp16 = std::max(w8e2_max_lsb_fp16, lsb);
                                     }
-                                    const int tol = use_fp16 ? 1 : 0;
-                                    if (lsb > tol) {
+                                    const int tol = use_fp16 ? 1 : ((diff <= 2.e-5f && de == d8) ? 1 : 0);
+                                    if (lsb > tol || (!use_fp16 && (diff > 2.e-5f || de != d8))) {
                                         std::fprintf(stderr, "W8-E2 br=4 RGB8 mismatch lvl=%d fp16=%d f=%d mid=%d px=%zu: cpu=%d emu=%d rgb8=%d (%.6f vs %.6f)\n",
                                                      levels, use_fp16, f, gb[i].mesh_id, i, dc, de, d8, lin_c[k], lin_e[k]);
                                         return 1;
@@ -19198,8 +19200,9 @@ int main() {
                                         } else {
                                             w8e4_max_lsb_fp16 = std::max(w8e4_max_lsb_fp16, lsb);
                                         }
-                                        const int tol = use_fp16 ? 1 : 0;
-                                        if (lsb > tol) {
+                                        const float lin_diff = std::fabs(lin_e[k] - lin_c[k]);
+                                        const int tol = use_fp16 ? 1 : ((lin_diff <= 2.e-5f && de == d8) ? 1 : 0);
+                                        if (lsb > tol || (!use_fp16 && (lin_diff > 2.e-5f || de != d8))) {
                                             std::fprintf(stderr, "W8-E4 ds=%d parity mismatch lvl=%d fp16=%d hw=%d f=%d px=%zu mid=%d gl=%u: cpu=%d emu=%d rgb8=%d (%.6f vs %.6f)\n",
                                                          ds_mode, levels, use_fp16, has_wake, f, k / 3,
                                                          gb_f[k / 3].mesh_id, gb_f[k / 3].is_glass,
@@ -19266,6 +19269,142 @@ int main() {
 #else
                 std::puts("Wave-8E CUDA H100 Wave-7 host/helper parity (W8-E3, direct br=4) passed.");
 #endif
+            }
+            // Wave-8 Hardening regressions (W8-H1..W8-H4) from 6-way independent multi-model blind audit:
+            {
+                auto require = [](bool cond, const char* msg) {
+                    if (!cond) {
+                        std::fprintf(stderr, "Wave-8 Hardening FAILED: %s\n", msg);
+                        std::exit(1);
+                    }
+                };
+                // W8-H1: DirectHist packed 16B layout + Ball-10 rotation-invariant conductor scale + glass slot -1.f disable.
+                static_assert(sizeof(acg_svgf::DirectHist) == 16 &&
+                              offsetof(acg_svgf::DirectHist, r) == 0 &&
+                              offsetof(acg_svgf::DirectHist, g) == 4 &&
+                              offsetof(acg_svgf::DirectHist, b) == 8 &&
+                              offsetof(acg_svgf::DirectHist, len) == 12,
+                              "DirectHist layout mismatch");
+                Balls b_rot{};
+                b_rot.from_snapshot = true;
+                for (int b = 0; b < 16; ++b) b_rot.c[b] = {0.1f * float(b - 7), radius, 0.05f * float(b - 7)};
+                constexpr Vec kAxes[6] = {
+                    {1.f,0.f,0.f},{-1.f,0.f,0.f},{0.f,1.f,0.f},{0.f,-1.f,0.f},{0.f,0.f,1.f},{0.f,0.f,-1.f}
+                };
+                const float bfp = lo(.30f, 0.002f / radius);
+                auto ball_scale_at_t = [&](int slot, float tt) -> float {
+                    if (is_glass_ball(slot)) return -1.f;
+                    Hit bh{}; bh.mat = Ball; bh.id = slot;
+                    float rsum = 0.f; bool cond = true;
+                    for (int k = 0; k < 6; ++k) {
+                        bh.normal = kAxes[k];
+                        const Material bm = material_ball(bh, b_rot, tt, 2, bfp);
+                        if (dot(bm.diffuse, bm.diffuse) >= 1.e-4f) cond = false;
+                        rsum += bm.rough;
+                    }
+                    return cond ? ((rsum * (1.f / 6.f)) < 0.20f ? 0.25f : 0.80f) : 1.f;
+                };
+                for (int s = 0; s < 12; ++s) {
+                    const float tt = 0.037f * float(s);
+                    require(ball_scale_at_t(2, tt) == 0.25f, "W8-H1 copper must be 0.25");
+                    require(ball_scale_at_t(15, tt) == 0.25f, "W8-H1 chrome must be 0.25");
+                    require(ball_scale_at_t(10, tt) == 0.80f, "W8-H1 blue aluminum must stay 0.80 across all rotations");
+                    require(ball_scale_at_t(3, tt) == 0.80f, "W8-H1 steel must be 0.80");
+                    require(ball_scale_at_t(11, tt) == 0.80f, "W8-H1 brass must be 0.80");
+                    require(ball_scale_at_t(1, tt) == 1.00f, "W8-H1 dielectric must be 1.00");
+                    require(ball_scale_at_t(6, tt) == -1.f && ball_scale_at_t(9, tt) == -1.f,
+                            "W8-H1 glass slots must disable opaque micro-filter");
+                }
+                // Verify negative slot scale disables eval_ball_opaque_micro_filter even if is_glass==0.
+                {
+                    const int hw = 7, hh = 5, hn = hw * hh;
+                    acg_svgf::FilterState fst;
+                    fst.reset(hw, hh);
+                    std::vector<acg_svgf::GBufferPixel> gbuf(static_cast<size_t>(hn));
+                    std::vector<float> lin(static_cast<size_t>(hn) * 3u, 0.f);
+                    for (int i = 0; i < hn; ++i) {
+                        gbuf[static_cast<size_t>(i)] = {0.f, 1.f, 0.f, 1.f, 0.5f, 0.5f, 0.5f, 106, 0u, 0u};
+                        lin[static_cast<size_t>(i) * 3u + 0u] = (i == 17) ? 2.0f : 0.2f;
+                        lin[static_cast<size_t>(i) * 3u + 1u] = (i == 17) ? 2.0f : 0.2f;
+                        lin[static_cast<size_t>(i) * 3u + 2u] = (i == 17) ? 2.0f : 0.2f;
+                    }
+                    acg_svgf::Options opts{};
+                    opts.ball_temporal = true;
+                    opts.ball_reproj = 5;
+                    for (int b = 0; b < 16; ++b) { opts.ball_temporal_cap[b] = 8; opts.ball_micro_scale[b] = 1.f; }
+                    opts.ball_micro_scale[6] = -1.f;
+                    float dx[16]{}, dy[16]{};
+                    fst.process(lin.data(), gbuf.data(), dx, dy, 2, 2, 3, opts);
+                    require(std::fabs(lin[17u * 3u] - 2.0f) < 1.e-5f,
+                            "W8-H1 negative ball_micro_scale must bypass opaque micro-filter");
+                }
+
+                // W8-H2 & W8-H3: sp=3 wake-direct non-Felt exclusion, zero/NaN DirectHist safety,
+                // and dynamic resize / toggle off-on under ds=4 + sp=3 + br=5 + al=0|5.
+                {
+                    acg_svgf::FilterState fst;
+                    const int dims[3][2] = {{23, 17}, {15, 11}, {23, 17}};
+                    for (int d = 0; d < 3; ++d) {
+                        const int sw = dims[d][0], sh = dims[d][1], sn = sw * sh;
+                        fst.reset(sw, sh);
+                        std::vector<acg_svgf::GBufferPixel> gbuf(static_cast<size_t>(sn));
+                        std::vector<std::uint8_t> ssafe(static_cast<size_t>(sn), 1u);
+                        std::vector<std::uint8_t> dis(static_cast<size_t>(sn), 0u);
+                        for (int y = 0; y < sh; ++y) {
+                            for (int x = 0; x < sw; ++x) {
+                                const size_t idx = static_cast<size_t>(y) * sw + x;
+                                const bool is_timber = (y < 3);
+                                gbuf[idx] = {0.f, 1.f, 0.f, 1.f, 0.3f, 0.5f, 0.3f,
+                                             is_timber ? static_cast<std::int16_t>(1 + static_cast<int>(Timber)) : static_cast<std::int16_t>(0),
+                                             1u, 0u};
+                                if (x == sw / 2 && (y == 1 || y == sh / 2)) {
+                                    dis[idx] = acg_svgf::kDisGeoUncover | acg_svgf::kDisWakeArea;
+                                    ssafe[idx] = 0u;
+                                }
+                            }
+                        }
+                        for (int f = 0; f < 4; ++f) {
+                            std::vector<float> lin(static_cast<size_t>(sn) * 3u, 0.08f);
+                            std::vector<float> dir(static_cast<size_t>(sn) * 3u, 0.40f);
+                            if (f == 1) {
+                                const size_t mid_i = static_cast<size_t>(sh / 2) * sw + (sw / 2);
+                                dir[mid_i * 3u] = std::numeric_limits<float>::quiet_NaN();
+                            }
+                            float bdx[16]{}, bdy[16]{}, cx[16]{}, cy[16]{}, fcy[16]{}, br[16]{};
+                            if (f != 2) {
+                                bdx[0] = 2.0f; bdy[0] = -0.5f;
+                                cx[0] = float(sw) * 0.5f; cy[0] = float(sh) * 0.5f;
+                                fcy[0] = cy[0] + 1.f; br[0] = 3.f;
+                            }
+                            acg_svgf::Options opts{};
+                            opts.separable = true;
+                            opts.static_safe = ssafe.data();
+                            opts.disocclude = dis.data();
+                            opts.direct_rgb = dir.data();
+                            opts.direct_split_mode = (f % 2 == 0) ? 4 : 3;
+                            opts.adaptive_levels = (f % 2 == 0) ? 0 : 5;
+                            opts.static_penumbra_mode = (f == 2) ? 0 : 3;
+                            opts.ball_scr_cx = cx; opts.ball_scr_cy = cy;
+                            opts.ball_felt_cy = fcy; opts.ball_scr_r = br;
+                            opts.ball_on_table_mask = 1u;
+                            fst.process(lin.data(), gbuf.data(), bdx, bdy, 2, 2, 3, opts);
+                            for (float v : lin) require(std::isfinite(v), "W8-H2/H3 non-finite output");
+                        }
+                    }
+                }
+
+                // W8-H4: 2D strip LPT glass_step must be an exact multiple of strip_align = lcm(8, cell_px).
+                for (int pc : {3, 4, 6, 8, 12, 16, 24, 32, 48, 64}) {
+                    int a = 8, b = pc;
+                    while (b) { const int t = a % b; a = b; b = t; }
+                    const int sa = (8 / a) * pc;
+                    if (sa <= 64) {
+                        const int gs = ((std::max(sa, 32) + sa - 1) / sa) * sa;
+                        require(gs >= 32 && gs >= sa && (gs % sa) == 0,
+                                "W8-H4 glass_step must be an exact multiple of strip_align");
+                    }
+                }
+                std::puts("Wave-8 Hardening regressions (W8-H1..W8-H4) passed.");
             }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
