@@ -1918,7 +1918,9 @@ using acg_svgf::DisoccludeDirtyRects;
                       size_t* out_uncover_count = nullptr,
                       int ball_halo = 0,
                       std::uint8_t* ball_halo_mask = nullptr,
-                      BallStampRect* prev_ball_halo_rects = nullptr) {
+                      BallStampRect* prev_ball_halo_rects = nullptr,
+                      bool store_ball_albedo = false,
+                      float ball_time = 0.f) {
     using namespace acg_scene_detail;
     const bool had_prev = has_prev_rects;
     BallStampRect old_prev_rects[16]{};
@@ -1979,7 +1981,20 @@ using acg_svgf::DisoccludeDirtyRects;
                 const Vec geom = dot(-ray.d, n) > 0.f ? n : -n;
                 gp.nx = geom.x; gp.ny = geom.y; gp.nz = geom.z;
                 gp.depth = t_ball;
-                gp.ar = 1.f; gp.ag = 1.f; gp.ab = 1.f;
+                if (store_ball_albedo && !glass) {
+                    Hit bh{};
+                    bh.mat = Ball;
+                    bh.id = slot;
+                    bh.normal = n;
+                    const float bfp = lo(.30f, footprint / radius);
+                    const Material bm = material_ball(bh, balls, ball_time, stage, bfp);
+                    const Vec ba = bm.diffuse + bm.f0;
+                    gp.ar = hi(ba.x, 0.02f);
+                    gp.ag = hi(ba.y, 0.02f);
+                    gp.ab = hi(ba.z, 0.02f);
+                } else {
+                    gp.ar = 1.f; gp.ag = 1.f; gp.ab = 1.f;
+                }
                 gp.mesh_id = static_cast<std::int16_t>(100 + slot);
                 gp.demodulate = 0u;
                 gp.is_glass = glass;
@@ -2370,7 +2385,9 @@ void update_svgf_gbuffer_cpu(
     const acg_scene_detail::PenumbraCell* cur_penumbra, const std::uint8_t* prev_penumbra_unocc,
     int pen_gx, int pen_gy, int pen_cell_px, bool safe_has_prev,
     GbufferCpuScratch& scratch, bool penumbra_clip = false,
-    int svgf_static_penumbra = 0) {
+    int svgf_static_penumbra = 0,
+    bool store_ball_albedo = false,
+    float ball_time = 0.f) {
     using namespace acg_scene_detail;
     out_uncover_count = 0;
     out_wake_count = 0;
@@ -2710,7 +2727,20 @@ void update_svgf_gbuffer_cpu(
                     const Vec geom = dot(-ray.d, n) > 0.f ? n : -n;
                     gp.nx = geom.x; gp.ny = geom.y; gp.nz = geom.z;
                     gp.depth = t_ball;
-                    gp.ar = 1.f; gp.ag = 1.f; gp.ab = 1.f;
+                    if (store_ball_albedo && !glass) {
+                        Hit bh{};
+                        bh.mat = Ball;
+                        bh.id = slot;
+                        bh.normal = n;
+                        const float bfp = lo(.30f, footprint / radius);
+                        const Material bm = material_ball(bh, curr_balls, ball_time, stage, bfp);
+                        const Vec ba = bm.diffuse + bm.f0;
+                        gp.ar = hi(ba.x, 0.02f);
+                        gp.ag = hi(ba.y, 0.02f);
+                        gp.ab = hi(ba.z, 0.02f);
+                    } else {
+                        gp.ar = 1.f; gp.ag = 1.f; gp.ab = 1.f;
+                    }
                     gp.mesh_id = static_cast<std::int16_t>(100 + slot);
                     gp.demodulate = 0u;
                     gp.is_glass = glass;
@@ -3562,7 +3592,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF_BALL_TEMPORAL requires ACG_SVGF=2");
     }
     if(const char* br=std::getenv("ACG_SVGF_BALL_REPROJ")) {
-        svgf_ball_reproj=integer(br,0,4,"SVGF moving ball/glass temporal reprojection");
+        svgf_ball_reproj=integer(br,0,5,"SVGF moving ball/glass temporal reprojection");
         if(svgf_ball_reproj && (svgf_mode!=2 || (!svgf_ball_temporal && !svgf_glass_temporal)))
             throw std::runtime_error("ACG_SVGF_BALL_REPROJ requires ACG_SVGF=2 and ACG_SVGF_BALL_TEMPORAL=1 or ACG_SVGF_GLASS_TEMPORAL=1");
     }
@@ -3651,7 +3681,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_RT_STATIC_BALL_SPP cannot exceed ACG_RT_BALL_SPP");
     }
     if(const char* rtba=std::getenv("ACG_RT_BALL_ADAPT")) {
-        rt_ball_adapt=integer(rtba,0,2,"real-time velocity-adaptive ball/glass spp reallocation");
+        rt_ball_adapt=integer(rtba,0,3,"real-time velocity-adaptive ball/glass spp reallocation");
 #ifdef __CUDACC__
         if(rt_ball_adapt) throw std::runtime_error("ACG_RT_BALL_ADAPT is currently CPU-only");
 #endif
@@ -3673,7 +3703,7 @@ int main(int argc, char** argv) try {
         if(!svgf_mode)
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
         if(rt_amortize || rt_ball_adapt || svgf_ball_reproj > 3 || svgf_adaptive_levels > 4 || svgf_direct_split || svgf_static_penumbra > 2)
-            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_RT_BALL_ADAPT, ACG_SVGF_BALL_REPROJ=4, ACG_SVGF_ADAPTIVE_LEVELS=5, ACG_SVGF_DIRECT_SPLIT, ACG_SVGF_STATIC_PENUMBRA>2)");
+            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_RT_BALL_ADAPT, ACG_SVGF_BALL_REPROJ>3, ACG_SVGF_ADAPTIVE_LEVELS=5, ACG_SVGF_DIRECT_SPLIT, ACG_SVGF_STATIC_PENUMBRA>2)");
         if(rt_disocclude && svgf_mode!=2)
             throw std::runtime_error("ACG_RT_DISOCCLUDE on CUDA requires ACG_SVGF=2 and ACG_CUDA_SVGF=1");
         if(svgf_separable_set && svgf_separable==0)
@@ -4243,7 +4273,8 @@ int main(int argc, char** argv) try {
                          nullptr, nullptr, nullptr,
                          active_ball_halo,
                          active_ball_halo ? svgf_ball_halo.data() : nullptr,
-                         active_ball_halo ? svgf_prev_ball_halo_rects : nullptr);
+                         active_ball_halo ? svgf_prev_ball_halo_rects : nullptr,
+                         svgf_ball_reproj >= 5, time);
         gbuf_dirty = acg_svgf_cuda::build_dirty_gbuffer_rects(
             w, h, prev_rects_copy, svgf_prev_ball_rects, 16,
             !cuda_gbuf_uploaded || !had_prev_rects);
@@ -4450,7 +4481,8 @@ int main(int argc, char** argv) try {
             acg_svgf::compute_ball_temporal_caps(
                 cuda_ball_cap, curr_c, prev_c, svgf_have_prev, footprint,
                 svgf_ball_reproj >= 1 ? 16 : 8, 0.015f, 2.5f * acg_scene_detail::radius,
-                svgf_ball_reproj >= 3 ? 6.0f * acg_scene_detail::radius : 0.f);
+                svgf_ball_reproj >= 5 ? 8.0f * acg_scene_detail::radius
+                    : (svgf_ball_reproj >= 3 ? 6.0f * acg_scene_detail::radius : 0.f));
             if (rt_static_ball_spp > 0 && svgf_have_prev) {
                 for (int b = 0; b < 16; ++b) {
                     if (!acg_scene_detail::is_glass_ball(b) && cuda_ball_cap[b] >= 8)
@@ -4622,7 +4654,8 @@ int main(int argc, char** argv) try {
             (use_penumbra_grid && svgf_have_prev_penumbra) ? svgf_prev_penumbra_unocc.data() : nullptr,
             sampling.penumbra.gx, sampling.penumbra.gy, sampling.penumbra.cell_px,
             frame > 0 && svgf_have_prev && svgf_have_prev_ball_rects && svgf_state.has_prev(),
-            svgf_gbuf_scratch, penumbra_clip, svgf_static_penumbra);
+            svgf_gbuf_scratch, penumbra_clip, svgf_static_penumbra,
+            svgf_ball_reproj >= 5, time);
         if(rt_disocclude) {
             dis_budget=acg_svgf::compute_disocclude_budget(
                 rt_disocclude,spp,count,dis_uncover_cnt,dis_wake_cnt,rt_wake_spp);
@@ -4648,7 +4681,8 @@ int main(int argc, char** argv) try {
             acg_svgf::compute_ball_temporal_caps(
                 pre_ball_cap,curr_c,prev_c,svgf_have_prev,footprint,
                 svgf_ball_reproj>=1?16:8,0.015f,2.5f*acg_scene_detail::radius,
-                svgf_ball_reproj>=3?6.0f*acg_scene_detail::radius:0.f);
+                svgf_ball_reproj>=5?8.0f*acg_scene_detail::radius
+                    :(svgf_ball_reproj>=3?6.0f*acg_scene_detail::radius:0.f));
             if(rt_static_ball_spp>0) {
                 for(int b=0;b<16;++b) {
                     if(!acg_scene_detail::is_glass_ball(b) && pre_ball_cap[b]>=8)
@@ -5343,7 +5377,9 @@ int main(int argc, char** argv) try {
                 if(had_prev_rects)
                     std::memcpy(prev_rects_copy,svgf_prev_ball_rects,sizeof(prev_rects_copy));
                 stamp_svgf_balls(svgf_gbuf.data(),svgf_static_gbuf.data(),w,h,footprint,prepared[0],stage,
-                                 svgf_prev_ball_rects,svgf_have_prev_ball_rects);
+                                 svgf_prev_ball_rects,svgf_have_prev_ball_rects,0,
+                                 nullptr,nullptr,nullptr,0,nullptr,nullptr,
+                                 svgf_ball_reproj>=5,time);
                 if(had_prev_rects) {
                     svgf_gbuf_dirty_count=0;
                     for(int b=0;b<16;++b) {
@@ -5408,7 +5444,8 @@ int main(int argc, char** argv) try {
                     acg_svgf::compute_ball_temporal_caps(
                         svgf_ball_cap,curr_c,prev_c,svgf_have_prev,footprint,
                         svgf_ball_reproj>=1?16:8,0.015f,2.5f*acg_scene_detail::radius,
-                        svgf_ball_reproj>=3?6.0f*acg_scene_detail::radius:0.f);
+                        svgf_ball_reproj>=5?8.0f*acg_scene_detail::radius
+                            :(svgf_ball_reproj>=3?6.0f*acg_scene_detail::radius:0.f));
                 }
             }
             const std::uint32_t kAdaptiveLvl1Mask =
@@ -5442,6 +5479,22 @@ int main(int argc, char** argv) try {
             };
             if(svgf_ball_temporal) {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));
+                if(svgf_ball_reproj>=5) {
+                    const float bfp=acg_scene_detail::lo(.30f,footprint/acg_scene_detail::radius);
+                    for(int b=0;b<16;++b) {
+                        if(stage==2 && acg_scene_detail::is_glass_ball(b)) {
+                            sv_opts.ball_micro_scale[b]=1.f;
+                            continue;
+                        }
+                        acg_scene_detail::Hit bh{};
+                        bh.mat=acg_scene_detail::Ball;
+                        bh.id=b;
+                        bh.normal={0.f,1.f,0.f};
+                        const acg_scene_detail::Material bm=acg_scene_detail::material_ball(bh,prepared[0],time,stage,bfp);
+                        const bool is_cond=(acg_scene_detail::dot(bm.diffuse,bm.diffuse)<1.e-4f);
+                        sv_opts.ball_micro_scale[b]=is_cond?(bm.rough<0.25f?0.25f:0.80f):1.f;
+                    }
+                }
             }
             float svgf_scr_cx[16]{}, svgf_scr_cy[16]{}, svgf_felt_cy[16]{}, svgf_scr_r[16]{};
             if(svgf_static_penumbra>=3) {

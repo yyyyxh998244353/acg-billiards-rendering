@@ -18111,6 +18111,310 @@ int main() {
                 }
                 std::puts("Wave-8 Track-B regression tests (W8-B1..B3) passed.");
             }
+            // Wave-8 Track-C Regression Tests (W8-C1..C4):
+            //   (W8-C1) compute_rt_ball_spp_table mode 3 cap-aware + velocity-tiered allocation & guards
+            //   (W8-C2) ball_reproj=5 read-only 3x3 albedo-demodulated opaque micro-filter (stripe preservation,
+            //           variance drop, hlen>=8 taper to exact 0, slot_scale<0 bypass, cross-mesh guard, all 3 paths)
+            //   (W8-C3) ball_reproj=5 NaN/Inf/extreme-HDR/OOB-mid safety
+            //   (W8-C4) r_reflect=8.0R cap reduction vs 6.0R + exact ball_reproj<=4 parity
+            {
+                // W8-C1: compute_rt_ball_spp_table mode 3
+                {
+                    float dx[16]{}, dy[16]{};
+                    int cap[16]{};
+                    for (int b = 0; b < 16; ++b) cap[b] = 16;
+                    // Stationary opaque slots with varying caps
+                    cap[0] = 16; // >=12 -> sta_s (4)
+                    cap[1] = 12; // >=12 -> sta_s (4)
+                    cap[2] = 8;  // 7..11 -> slow_s (6)
+                    cap[3] = 6;  // 3..6  -> rt_ball_spp (8)
+                    cap[4] = 3;  // 3..6  -> rt_ball_spp (8)
+                    cap[5] = 2;  // <=2   -> 1.25x (10)
+                    cap[7] = 1;  // <=2   -> 1.25x (10)
+                    // Moving opaque slots
+                    dx[8]  = 4.f;  cap[8]  = 1; // slow <=6px -> slow_s (6) when br>=1
+                    dx[10] = 9.f;  cap[10] = 1; // medium 6..12px -> rt_ball_spp (8)
+                    dx[11] = 15.f; cap[11] = 1; // medium-fast 12..20px -> 1.25x (10)
+                    dx[12] = 24.f; cap[12] = 1; // very fast >20px -> 2.5x (20)
+                    // NaN velocity fallback
+                    dx[13] = std::numeric_limits<float>::quiet_NaN(); cap[13] = 16; // -> sta_s (4)
+                    dx[14] = std::numeric_limits<float>::quiet_NaN(); cap[14] = 4;  // -> rt_ball_spp (8)
+                    // Glass slots 6 (slow 3px -> 1.5x=12) and 9 (fast 12px -> 2x=16)
+                    dx[6] = 3.f;
+                    dx[9] = 12.f;
+
+                    std::uint16_t tbl[16]{};
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 3, 2, 8, 4, 8, true, 5);
+                    if (tbl[0] != 4 || tbl[1] != 4 || tbl[2] != 6 || tbl[3] != 8 || tbl[4] != 8 ||
+                        tbl[5] != 10 || tbl[7] != 10 || tbl[8] != 6 || tbl[10] != 8 || tbl[11] != 10 ||
+                        tbl[12] != 20 || tbl[13] != 4 || tbl[14] != 8 || tbl[6] != 12 || tbl[9] != 16) {
+                        std::fprintf(stderr, "W8-C1a mode 3 table mismatch: "
+                                     "0=%u 1=%u 2=%u 3=%u 4=%u 5=%u 6=%u 7=%u 8=%u 9=%u 10=%u 11=%u 12=%u 13=%u 14=%u\n",
+                                     tbl[0], tbl[1], tbl[2], tbl[3], tbl[4], tbl[5], tbl[6], tbl[7],
+                                     tbl[8], tbl[9], tbl[10], tbl[11], tbl[12], tbl[13], tbl[14]);
+                        return 1;
+                    }
+                    // ball_reproj=0 must keep slow moving opaque at rt_ball_spp (8), not drop to 6
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 3, 2, 8, 4, 8, true, 0);
+                    if (tbl[8] != 8) {
+                        std::fprintf(stderr, "W8-C1b mode 3 ball_reproj=0 slow guard failed: tbl[8]=%u (exp 8)\n", tbl[8]);
+                        return 1;
+                    }
+                    // ball_cap==nullptr or !ball_temporal must keep stationary opaque at rt_ball_spp (not 1.25x)
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, nullptr, true, 3, 2, 8, 4, 8, true, 5);
+                    if (tbl[0] != 8 || tbl[5] != 8) {
+                        std::fprintf(stderr, "W8-C1c mode 3 null cap guard failed: tbl[0]=%u tbl[5]=%u\n", tbl[0], tbl[5]);
+                        return 1;
+                    }
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 3, 2, 8, 4, 8, false, 5);
+                    if (tbl[0] != 8 || tbl[5] != 8 || tbl[8] != 8) {
+                        std::fprintf(stderr, "W8-C1d mode 3 !ball_temporal guard failed: 0=%u 5=%u 8=%u\n", tbl[0], tbl[5], tbl[8]);
+                        return 1;
+                    }
+                    // slow_s must not exceed rt_ball_spp when rt_ball_spp == sta_s == 4
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 3, 2, 4, 4, 8, true, 5);
+                    if (tbl[2] != 4 || tbl[8] != 4) {
+                        std::fprintf(stderr, "W8-C1e mode 3 slow_s clamp failed: tbl[2]=%u tbl[8]=%u\n", tbl[2], tbl[8]);
+                        return 1;
+                    }
+                    // Stationary glass keeps rt_glass_spp; high user SPP (>64/256) not silently capped
+                    dx[6] = 0.f; dy[6] = 0.f;
+                    acg_svgf::compute_rt_ball_spp_table(tbl, dx, dy, cap, true, 3, 2, 80, 40, 300, true, 5);
+                    if (tbl[6] != 300 || tbl[9] != 300 || tbl[12] != 80) {
+                        std::fprintf(stderr, "W8-C1f mode 3 high-SPP cap failed: 6=%u 9=%u 12=%u\n", tbl[6], tbl[9], tbl[12]);
+                        return 1;
+                    }
+                }
+
+                // W8-C2: ball_reproj=5 read-only 3x3 albedo-demodulated opaque-ball micro-filter
+                {
+                    const int bw = 24, bh = 24;
+                    const size_t bn = static_cast<size_t>(bw) * bh;
+                    std::vector<acg_svgf::GBufferPixel> bgb(bn);
+                    for (int y = 0; y < bh; ++y) {
+                        for (int x = 0; x < bw; ++x) {
+                            const size_t idx = static_cast<size_t>(y) * bw + x;
+                            if (x >= 4 && x < 20 && y >= 4 && y < 20) {
+                                // Smooth sphere-like normal across the 16x16 patch
+                                const float nx = (float(x) - 11.5f) * 0.02f;
+                                const float ny = std::sqrt(std::max(0.1f, 1.f - nx * nx));
+                                const bool left_red = (x < 12);
+                                bgb[idx] = {nx, ny, 0.f, 1.2f,
+                                            left_red ? 0.85f : 0.92f,
+                                            left_red ? 0.08f : 0.88f,
+                                            left_red ? 0.08f : 0.78f,
+                                            102, 0, 0};
+                            } else {
+                                // Bright Felt background to test zero cross-mesh bleeding
+                                bgb[idx] = {0.f, 1.f, 0.f, 2.0f, 0.2f, 0.5f, 0.2f, 0, 1, 0};
+                            }
+                        }
+                    }
+                    auto make_noisy_frame = [&](int seed_sign) {
+                        std::vector<float> lin(bn * 3, 0.f);
+                        for (int y = 0; y < bh; ++y) {
+                            for (int x = 0; x < bw; ++x) {
+                                const size_t idx = static_cast<size_t>(y) * bw + x;
+                                if (bgb[idx].mesh_id == 102) {
+                                    const float noise = (((x + y) & 1) ? 0.08f : -0.08f) * float(seed_sign);
+                                    const float irr = 0.60f + noise;
+                                    lin[3 * idx + 0] = irr * bgb[idx].ar;
+                                    lin[3 * idx + 1] = irr * bgb[idx].ag;
+                                    lin[3 * idx + 2] = irr * bgb[idx].ab;
+                                } else {
+                                    lin[3 * idx + 0] = 5.0f;
+                                    lin[3 * idx + 1] = 5.0f;
+                                    lin[3 * idx + 2] = 5.0f;
+                                }
+                            }
+                        }
+                        return lin;
+                    };
+                    float zdx[16]{}, zdy[16]{};
+                    acg_svgf::Options o4{};
+                    o4.separable = true; o4.ball_temporal = true; o4.ball_reproj = 4;
+                    for (int b = 0; b < 16; ++b) o4.ball_temporal_cap[b] = 1;
+                    acg_svgf::Options o5 = o4; o5.ball_reproj = 5;
+
+                    acg_svgf::FilterState st4, st5_sep, st5_2d, st5_l0, st5_off;
+                    st4.reset(bw, bh); st5_sep.reset(bw, bh); st5_2d.reset(bw, bh);
+                    st5_l0.reset(bw, bh); st5_off.reset(bw, bh);
+
+                    std::vector<float> l4 = make_noisy_frame(1);
+                    std::vector<float> l5_sep = l4, l5_2d = l4, l5_l0 = l4, l5_off = l4;
+                    st4.process(l4.data(), bgb.data(), zdx, zdy, 2, 2, 3, o4);
+                    st5_sep.process(l5_sep.data(), bgb.data(), zdx, zdy, 2, 2, 3, o5);
+                    acg_svgf::Options o5_2d = o5; o5_2d.separable = false;
+                    st5_2d.process(l5_2d.data(), bgb.data(), zdx, zdy, 2, 2, 3, o5_2d);
+                    st5_l0.process(l5_l0.data(), bgb.data(), zdx, zdy, 2, 0, 3, o5);
+                    acg_svgf::Options o5_off = o5; o5_off.ball_micro_scale[2] = -1.f;
+                    st5_off.process(l5_off.data(), bgb.data(), zdx, zdy, 2, 2, 3, o5_off);
+
+                    double err4 = 0.0, err5 = 0.0, seam_err5 = 0.0;
+                    int cnt = 0, seam_cnt = 0;
+                    for (int y = 6; y < 18; ++y) {
+                        for (int x = 6; x < 18; ++x) {
+                            const size_t idx = static_cast<size_t>(y) * bw + x;
+                            const float tr = 0.60f * bgb[idx].ar;
+                            const float tg = 0.60f * bgb[idx].ag;
+                            const float tb = 0.60f * bgb[idx].ab;
+                            for (int c = 0; c < 3; ++c) {
+                                const float gt = (c == 0) ? tr : ((c == 1) ? tg : tb);
+                                const float d4 = l4[3 * idx + c] - gt;
+                                const float d5 = l5_sep[3 * idx + c] - gt;
+                                err4 += d4 * d4;
+                                err5 += d5 * d5;
+                                if (x == 11 || x == 12) seam_err5 += d5 * d5;
+                                if (std::fabs(l5_sep[3 * idx + c] - l5_2d[3 * idx + c]) > 1e-6f ||
+                                    std::fabs(l5_sep[3 * idx + c] - l5_l0[3 * idx + c]) > 1e-6f) {
+                                    std::fprintf(stderr, "W8-C2a path mismatch at (%d,%d,%d): sep=%.6f 2d=%.6f l0=%.6f\n",
+                                                 x, y, c, l5_sep[3 * idx + c], l5_2d[3 * idx + c], l5_l0[3 * idx + c]);
+                                    return 1;
+                                }
+                                if (l5_off[3 * idx + c] != l4[3 * idx + c]) {
+                                    std::fprintf(stderr, "W8-C2b slot_scale<0 bypass failed at (%d,%d,%d)\n", x, y, c);
+                                    return 1;
+                                }
+                            }
+                            ++cnt;
+                            if (x == 11 || x == 12) ++seam_cnt;
+                        }
+                    }
+                    const double rmse4 = std::sqrt(err4 / (3.0 * cnt));
+                    const double rmse5 = std::sqrt(err5 / (3.0 * cnt));
+                    const double seam_rmse5 = std::sqrt(seam_err5 / (3.0 * seam_cnt));
+                    if (!(rmse5 < 0.55 * rmse4 && seam_rmse5 < 0.55 * rmse4)) {
+                        std::fprintf(stderr, "W8-C2c stripe-preserving variance drop failed: rmse4=%.5f rmse5=%.5f seam5=%.5f\n",
+                                     rmse4, rmse5, seam_rmse5);
+                        return 1;
+                    }
+                    // Verify sharp red/ivory stripe contrast is preserved right on the boundary (x=11 vs x=12)
+                    const size_t i_red = size_t(12) * bw + 11, i_ivo = size_t(12) * bw + 12;
+                    if (!(l5_sep[3 * i_red + 1] < 0.06f && l5_sep[3 * i_ivo + 1] > 0.50f)) {
+                        std::fprintf(stderr, "W8-C2d stripe edge bled across red/ivory seam: red_g=%.4f ivo_g=%.4f\n",
+                                     l5_sep[3 * i_red + 1], l5_sep[3 * i_ivo + 1]);
+                        return 1;
+                    }
+                    // Verify zero cross-mesh bleeding on ball border pixel (x=4, y=12) adjacent to Felt=5.0
+                    const size_t i_edge = size_t(12) * bw + 4;
+                    if (!(l5_sep[3 * i_edge + 0] < 1.0f && l5_sep[3 * i_edge + 1] < 0.2f)) {
+                        std::fprintf(stderr, "W8-C2e background bled into ball edge: (%.4f, %.4f)\n",
+                                     l5_sep[3 * i_edge + 0], l5_sep[3 * i_edge + 1]);
+                        return 1;
+                    }
+                    // Verify history_len >= 8 tapers smoothly to exact 0 change vs ball_reproj=4
+                    acg_svgf::FilterState st4_c, st5_c;
+                    st4_c.reset(bw, bh); st5_c.reset(bw, bh);
+                    acg_svgf::Options o4_c = o4, o5_c = o5;
+                    o4_c.ball_temporal_cap[2] = 16; o5_c.ball_temporal_cap[2] = 16;
+                    std::vector<float> lc4, lc5;
+                    for (int f = 0; f < 9; ++f) {
+                        lc4 = make_noisy_frame((f & 1) ? 1 : -1);
+                        lc5 = lc4;
+                        st4_c.process(lc4.data(), bgb.data(), zdx, zdy, 2, 2, 3, o4_c);
+                        st5_c.process(lc5.data(), bgb.data(), zdx, zdy, 2, 2, 3, o5_c);
+                    }
+                    for (int y = 4; y < 20; ++y) {
+                        for (int x = 4; x < 20; ++x) {
+                            const size_t idx = static_cast<size_t>(y) * bw + x;
+                            for (int c = 0; c < 3; ++c) {
+                                if (lc4[3 * idx + c] != lc5[3 * idx + c]) {
+                                    std::fprintf(stderr, "W8-C2f hlen>=8 taper failed at (%d,%d,%d): %.6f vs %.6f\n",
+                                                 x, y, c, lc4[3 * idx + c], lc5[3 * idx + c]);
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // W8-C3: ball_reproj=5 NaN / Inf / extreme-HDR / OOB-mid safety
+                {
+                    const int bw = 16, bh = 16;
+                    const size_t bn = static_cast<size_t>(bw) * bh;
+                    std::vector<acg_svgf::GBufferPixel> bgb(bn);
+                    for (size_t i = 0; i < bn; ++i)
+                        bgb[i] = {0.f, 1.f, 0.f, 1.f, 0.5f, 0.5f, 0.5f, 102, 0, 0};
+                    bgb[4 * bw + 4].ar = std::numeric_limits<float>::quiet_NaN();
+                    bgb[4 * bw + 5].ag = std::numeric_limits<float>::infinity();
+                    bgb[4 * bw + 6].ab = -2.f;
+                    bgb[4 * bw + 7].ar = 0.f;
+                    // Out-of-range mid (>115) must not index out-of-bounds on ball_micro_scale_[16]
+                    bgb[10 * bw + 10].mesh_id = 120;
+                    std::vector<float> lin(bn * 3, 0.4f);
+                    lin[3 * (5 * bw + 5) + 0] = std::numeric_limits<float>::quiet_NaN();
+                    lin[3 * (5 * bw + 6) + 1] = std::numeric_limits<float>::infinity();
+                    // Extreme finite glint (tests hi_sc clamp prevents 0*inf=NaN)
+                    lin[3 * (8 * bw + 8) + 0] = 1e30f;
+                    lin[3 * (8 * bw + 8) + 1] = 1e30f;
+                    lin[3 * (8 * bw + 8) + 2] = 1e30f;
+                    lin[3 * (8 * bw + 9) + 0] = 1e30f;
+                    lin[3 * (8 * bw + 9) + 1] = 1e30f;
+                    lin[3 * (8 * bw + 9) + 2] = 1e30f;
+                    float zdx[16]{}, zdy[16]{};
+                    acg_svgf::Options o5{};
+                    o5.separable = true; o5.ball_temporal = true; o5.ball_reproj = 5;
+                    for (int b = 0; b < 16; ++b) o5.ball_temporal_cap[b] = 1;
+                    o5.ball_micro_scale[2] = std::numeric_limits<float>::quiet_NaN(); // falls back to 1.0
+                    acg_svgf::FilterState st;
+                    st.reset(bw, bh);
+                    st.process(lin.data(), bgb.data(), zdx, zdy, 2, 1, 3, o5);
+                    for (size_t k = 0; k < bn * 3; ++k) {
+                        if (!std::isfinite(lin[k])) {
+                            std::fprintf(stderr, "W8-C3 ball_reproj=5 non-finite output at k=%zu (val=%g)\n", k, lin[k]);
+                            return 1;
+                        }
+                    }
+                }
+
+                // W8-C4: r_reflect=8.0R cap reduction vs 6.0R + exact ball_reproj<=4 parity
+                {
+                    const float R = acg_scene_detail::radius;
+                    float c0[16][3]{}, c1[16][3]{};
+                    for (int b = 0; b < 16; ++b) {
+                        c0[b][0] = c1[b][0] = float(b) * 0.5f;
+                        c0[b][1] = c1[b][1] = R;
+                        c0[b][2] = c1[b][2] = 1.0f;
+                    }
+                    // Moving ball 6 near origin; stationary balls 3 (6.25R), 11 (7.75R), 4 (9.5R)
+                    c0[6][0] = 0.f; c0[6][2] = 0.f;
+                    c1[6][0] = 0.005f; c1[6][2] = 0.f;
+                    c0[3][0]  = c1[3][0]  = 0.005f + 6.25f * R; c0[3][2]  = c1[3][2]  = 0.f;
+                    c0[11][0] = c1[11][0] = 0.005f + 7.75f * R; c0[11][2] = c1[11][2] = 0.f;
+                    c0[4][0]  = c1[4][0]  = 0.005f + 9.50f * R; c0[4][2]  = c1[4][2]  = 0.f;
+                    int cap6[16]{}, cap8[16]{};
+                    acg_svgf::compute_ball_temporal_caps(cap6, c1, c0, true, 0.002f, 16, 0.015f, 2.5f * R, 6.0f * R);
+                    acg_svgf::compute_ball_temporal_caps(cap8, c1, c0, true, 0.002f, 16, 0.015f, 2.5f * R, 8.0f * R);
+                    if (!(cap6[3] == 16 && cap6[11] == 16 && cap8[3] <= 5 && cap8[11] <= 6 && cap8[4] == 16)) {
+                        std::fprintf(stderr, "W8-C4a r_reflect=8R check failed: c6=(%d,%d) c8=(%d,%d,%d)\n",
+                                     cap6[3], cap6[11], cap8[3], cap8[11], cap8[4]);
+                        return 1;
+                    }
+                    // Verify ball_reproj=4 ignores ball_micro_scale (exact 0-byte parity)
+                    const int bw = 12, bh = 12;
+                    const size_t bn = static_cast<size_t>(bw) * bh;
+                    std::vector<acg_svgf::GBufferPixel> bgb(bn);
+                    for (size_t i = 0; i < bn; ++i)
+                        bgb[i] = {0.f, 1.f, 0.f, 1.f, 0.7f, 0.3f, 0.2f, 102, 0, 0};
+                    std::vector<float> a(bn * 3, 0.5f), b(bn * 3, 0.5f);
+                    for (size_t i = 0; i < bn; ++i) a[3 * i] = b[3 * i] = (i & 1) ? 0.6f : 0.4f;
+                    float zdx[16]{}, zdy[16]{};
+                    acg_svgf::Options o4a{}, o4b{};
+                    o4a.separable = true; o4a.ball_temporal = true; o4a.ball_reproj = 4;
+                    for (int s = 0; s < 16; ++s) o4a.ball_temporal_cap[s] = 1;
+                    o4b = o4a;
+                    for (int s = 0; s < 16; ++s) o4b.ball_micro_scale[s] = 0.25f;
+                    acg_svgf::FilterState sa, sb;
+                    sa.reset(bw, bh); sb.reset(bw, bh);
+                    sa.process(a.data(), bgb.data(), zdx, zdy, 2, 1, 3, o4a);
+                    sb.process(b.data(), bgb.data(), zdx, zdy, 2, 1, 3, o4b);
+                    if (a != b) {
+                        std::fputs("W8-C4b ball_reproj=4 parity with ball_micro_scale failed.\n", stderr);
+                        return 1;
+                    }
+                }
+                std::puts("Wave-8 Track-C regression tests (W8-C1..C4) passed.");
+            }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
     std::puts("Wave 4B analytic z-slice stratification, clipped penumbra oracle, and static_alpha_min cap passed.");
     std::puts("Wave-4E CUDA GPU-resident SVGF Wave-3 parity (glass/ball temporal, adaptive levels, RT-adaptive budget) passed.");
