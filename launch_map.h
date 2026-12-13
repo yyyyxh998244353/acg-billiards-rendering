@@ -73,6 +73,7 @@ struct alignas(16) CudaFrameParams {
     void* pixels = nullptr;      // RGB8* output buffer
     void* pilot_stats = nullptr; // float2* pilot luminance/variance buffer (CUDA-only)
     float* linear_hdr = nullptr; // 3-float/pixel HDR buffer for SVGF
+    float* direct_hdr = nullptr; // optional 3-float/pixel Felt direct NEE buffer (ACG_SVGF_DIRECT_SPLIT)
     const acg_scene_detail::Balls* balls = nullptr;
     const float* shadow_cache = nullptr;
     const unsigned char* felt_preview_mask = nullptr;
@@ -125,6 +126,8 @@ struct alignas(16) CudaFrameParams {
     std::uint8_t primary_sobol = 0;
     std::uint8_t felt_preview_sparse = 0;
     std::uint16_t rt_static_ball_mask = 0u;
+    std::uint16_t rt_ball_spp_table[16]{};
+    std::uint8_t has_rt_ball_spp_table = 0;
 
     // Scene sub-structures
     acg_scene_detail::PenumbraGridView penumbra{};
