@@ -6,6 +6,7 @@
 #include "svgf.h"
 #include "launch_map.h"
 #include "svgf_cuda.cuh"
+#include "topic1_extras.h"
 #include <array>
 #include <cstdio>
 #include <initializer_list>
@@ -22096,6 +22097,300 @@ int main() {
                     opt.static_safe = sss.data(); opt.direct_rgb = dirs.data();
                     st_nan.process(lins.data(), gbs.data(), bdx, bdy, 2, 3, 3, opt);
                     std::puts("Wave-9H audit hardening regressions passed (W9-H1 glass-halo Karis NaN, W9-H2 CV finite & Floor cert, W9-H3 resize/coord bounds).");
+                }
+                // Topic 1 Optional Features Verification (SAH BVH, Principled BSDF, Mipmap, Dispersion, HDR CDF, Volumes, SSS, Toon):
+                {
+                    // 1. Exact Sweep SAH BVH: exact ray parity vs linear scan + SAH cost <= median cost on clustered layout.
+                    Balls b_asym{};
+                    float pos_asym[32] = {
+                        -1.05f, -0.45f, -1.00f, -0.40f, -0.95f, -0.44f, -0.90f, -0.38f,
+                        -0.88f, -0.46f, -0.82f, -0.41f, -0.78f, -0.43f, -0.74f, -0.39f,
+                        -0.70f, -0.45f, -0.66f, -0.40f, -0.62f, -0.44f, -0.58f, -0.39f,
+                        -0.54f, -0.43f,  0.92f,  0.35f,  1.05f,  0.42f,  1.12f,  0.48f
+                    };
+                    place_balls(b_asym, 0.f, pos_asym);
+                    BallBVH med_tree{}, sah_tree{};
+                    build_ball_bvh(med_tree, b_asym);
+                    build_ball_bvh_sah(sah_tree, b_asym);
+                    const float c_med = bvh_sah_cost(med_tree);
+                    const float c_sah = bvh_sah_cost(sah_tree);
+                    if (!(c_sah > 0.f && c_sah <= c_med + 1e-4f)) {
+                        std::fprintf(stderr, "T1-SAH failed: sah_cost=%.4f > med_cost=%.4f\n", c_sah, c_med);
+                        return 1;
+                    }
+                    Rng rng_sah{0x5a412345u};
+                    for (int k = 0; k < 2048; ++k) {
+                        const Vec ro = {(2.f * rng_sah.next() - 1.f) * 1.4f, 0.8f, (2.f * rng_sah.next() - 1.f) * 0.8f};
+                        const Vec tgt = {(2.f * rng_sah.next() - 1.f) * 1.2f, 0.02f, (2.f * rng_sah.next() - 1.f) * 0.6f};
+                        const Ray r = {ro, unit(tgt - ro)};
+                        const Vec inv = invdir(r.d);
+                        Balls b_scan = b_asym, b_s = b_asym;
+                        b_scan.tree = nullptr;
+                        b_s.tree = &sah_tree;
+                        Hit h_scan{far_t, {}, Felt, -1}, h_sah{far_t, {}, Felt, -1};
+                        intersect_balls<true>(r, inv, b_scan, 2, eps, h_scan);
+                        const bool hit1 = h_scan.t < far_t;
+                        const bool hit2 = intersect_ball_bvh<true>(sah_tree, b_s, r, inv, 2, eps, h_sah);
+                        if (hit1 != hit2 || (hit1 && (h_scan.id != h_sah.id || std::fabs(h_scan.t - h_sah.t) > 1e-5f))) {
+                            std::fprintf(stderr, "T1-SAH ray parity mismatch at k=%d\n", k);
+                            return 1;
+                        }
+                        const bool ah1 = any_hit_balls(r, inv, b_scan, 2, eps, 2.5f);
+                        const bool ah2 = any_hit_ball_bvh(sah_tree, b_s, r, inv, 2, eps, 2.5f);
+                        if (ah1 != ah2) {
+                            std::fprintf(stderr, "T1-SAH any_hit parity mismatch at k=%d\n", k);
+                            return 1;
+                        }
+                    }
+                    float ov_b = 0.f, ov_a = 0.f;
+                    const bool rebuilt_sah = refit_or_rebuild_ball_bvh(sah_tree, b_asym, 0.f, &ov_b, &ov_a, true);
+                    if (!rebuilt_sah || !(ov_a >= 0.f && std::isfinite(ov_a))) {
+                        std::fprintf(stderr, "T1-SAH refit_or_rebuild(..., use_sah=true) failed\n");
+                        return 1;
+                    }
+
+                    // 2. Disney Principled BSDF: PDF normalization & energy bounds across 3 material archetypes.
+                    const acg_extras::PrincipledMat pm_cases[3] = {
+                        {{0.04f, 0.28f, 0.15f}, 0.f, 0.82f, 0.22f, 0.85f, 0.30f, 0.f, 0.20f},   // velvet felt
+                        {{0.95f, 0.61f, 0.36f}, 1.f, 0.20f, 0.50f, 0.f,   0.f,   0.f, 0.10f},   // copper metal
+                        {{0.55f, 0.22f, 0.08f}, 0.f, 0.35f, 0.50f, 0.08f, 0.20f, 0.95f, 0.07f}  // clearcoat wood
+                    };
+                    const Vec pn = {0.f, 1.f, 0.f};
+                    const Vec pwo = unit({0.45f, 0.85f, 0.26f});
+                    Rng rng_p{0x91234567u};
+                    for (int mc = 0; mc < 3; ++mc) {
+                        double alb_sum = 0.0;
+                        constexpr int Np = 4096;
+                        for (int k = 0; k < Np; ++k) {
+                            const Vec wi = acg_extras::principled_sample(pm_cases[mc], pn, pwo, rng_p);
+                            const float cn = dot(pn, wi);
+                            if (cn <= 0.f) continue;
+                            const BrdfEval ev = acg_extras::principled_eval(pm_cases[mc], pn, pwo, wi);
+                            if (!(ev.pdf > 0.f && std::isfinite(ev.pdf))) {
+                                std::fprintf(stderr, "T1-Principled invalid pdf on case %d\n", mc);
+                                return 1;
+                            }
+                            const Vec contrib = ev.f * (cn / ev.pdf);
+                            alb_sum += acg_extras::luma(contrib);
+                        }
+                        const double mean_alb = alb_sum / double(Np);
+                        if (!(mean_alb > 0.02 && mean_alb <= 1.15)) {
+                            std::fprintf(stderr, "T1-Principled albedo out of bounds case=%d mean=%.4f\n", mc, mean_alb);
+                            return 1;
+                        }
+                        // Deterministic spherical quadrature of eval().pdf via half-vector parameterization
+                        // (d_omega_i = 4*(wo.h)*d_omega_h) accurately integrates sharp GGX peaks (a=0.04) with zero MC noise.
+                        double pdf_int = 0.0;
+                        constexpr int Nth = 128, Nph = 64;
+                        const double dt = 1.0 / double(Nth);
+                        const double d_phi = (2.0 * 3.14159265358979323846) / double(Nph);
+                        for (int it = 0; it < Nth; ++it) {
+                            const double t = (double(it) + 0.5) * dt;
+                            const double d_cos = 2.0 * t * dt; // c_h = 1 - t^2 concentrates resolution near GGX peak
+                            const float ch = static_cast<float>(1.0 - t * t);
+                            const float sh = std::sqrt(std::max(0.f, 1.f - ch * ch));
+                            for (int ip = 0; ip < Nph; ++ip) {
+                                const float phi = static_cast<float>((double(ip) + 0.5) * d_phi);
+                                const Vec h = {sh * std::cos(phi), ch, sh * std::sin(phi)};
+                                const float vdh = dot(pwo, h);
+                                if (!(vdh > 1e-6f)) continue;
+                                const Vec wi = h * (2.f * vdh) - pwo;
+                                if (!(dot(pn, wi) > 1e-6f)) continue;
+                                const float ev_pdf = acg_extras::principled_eval(pm_cases[mc], pn, pwo, wi).pdf;
+                                pdf_int += double(ev_pdf) * (4.0 * double(vdh)) * d_cos * d_phi;
+                            }
+                        }
+                        if (!(pdf_int > 0.75 && pdf_int <= 1.03)) {
+                            std::fprintf(stderr, "T1-Principled hemisphere PDF norm out of bounds case=%d norm=%.4f\n", mc, pdf_int);
+                            return 1;
+                        }
+                    }
+
+                    // 3. Adaptive Mipmap Pyramid: exact top-level energy preservation + monotonic LOD + NaN safety.
+                    const auto& mip = acg_extras::shared_mipmap();
+                    double mr = 0.0, mg = 0.0, mb = 0.0;
+                    for (const Vec& c : mip.levels[0]) { mr += c.x; mg += c.y; mb += c.z; }
+                    const double n0 = double(mip.levels[0].size());
+                    const Vec top_c = mip.levels[acg_extras::MipmapPyramid::kLevels - 1][0];
+                    if (std::fabs(top_c.x - mr / n0) > 1e-4 || std::fabs(top_c.y - mg / n0) > 1e-4 ||
+                        std::fabs(top_c.z - mb / n0) > 1e-4) {
+                        std::fprintf(stderr, "T1-Mipmap top-level mean mismatch\n");
+                        return 1;
+                    }
+                    float lod_near = -1.f, lod_far = -1.f;
+                    (void)mip.sample_trilinear(0.37f, 0.61f, 0.001f, 0.36f, &lod_near);
+                    (void)mip.sample_trilinear(0.37f, 0.61f, 0.040f, 0.36f, &lod_far);
+                    const Vec mip_nan = mip.sample_trilinear(std::numeric_limits<float>::quiet_NaN(), 0.f, 0.01f, 0.36f);
+                    if (!(lod_far > lod_near + 3.f && std::isfinite(mip_nan.x))) {
+                        std::fprintf(stderr, "T1-Mipmap LOD/NaN check failed: near=%.2f far=%.2f\n", lod_near, lod_far);
+                        return 1;
+                    }
+
+                    // 4. Cauchy Chromatic Dispersion: monotonic IOR(lambda) & white-light spectral conservation.
+                    const float n400 = acg_extras::cauchy_ior(6, 400.f);
+                    const float n550 = acg_extras::cauchy_ior(6, 550.f);
+                    const float n700 = acg_extras::cauchy_ior(6, 700.f);
+                    if (!(n400 > n550 && n550 > n700 && n700 > 1.48f)) {
+                        std::fprintf(stderr, "T1-Dispersion Cauchy IOR not monotonic: %.3f %.3f %.3f\n", n400, n550, n700);
+                        return 1;
+                    }
+                    const auto& spec = acg_extras::shared_spectral_table();
+                    double sr = 0.0, sg = 0.0, sb = 0.0;
+                    constexpr int Ns = 256;
+                    for (int i = 0; i < Ns; ++i) {
+                        const float lam = 380.f + (float(i) + 0.5f) * (320.f / float(Ns));
+                        const Vec wv = spec.eval(lam);
+                        sr += wv.x; sg += wv.y; sb += wv.z;
+                    }
+                    if (std::fabs(sr / Ns - 1.0) > 0.02 || std::fabs(sg / Ns - 1.0) > 0.02 || std::fabs(sb / Ns - 1.0) > 0.02) {
+                        std::fprintf(stderr, "T1-Dispersion white balance drift: (%.4f, %.4f, %.4f)\n", sr / Ns, sg / Ns, sb / Ns);
+                        return 1;
+                    }
+
+                    // 5. HDR Skybox 2D CDF IS: exact pole/cell round-trip consistency & E[1/pdf] == 4*pi.
+                    const auto& env = acg_extras::shared_hdr_env();
+                    if (env.marginal_cdf.front() != 0.f || std::fabs(env.marginal_cdf.back() - 1.f) > 1e-5f) {
+                        std::fprintf(stderr, "T1-HDR marginal CDF endpoints invalid\n");
+                        return 1;
+                    }
+                    Rng rng_e{0x77123456u};
+                    double omega_sum = 0.0;
+                    constexpr int Ne = 8192;
+                    for (int i = 0; i < Ne; ++i) {
+                        const float u1 = (i == 0) ? 1e-6f : ((i == 1) ? (1.f - 1e-6f) : rng_e.next());
+                        const float u2 = rng_e.next();
+                        Vec rad{}; float ep = 0.f;
+                        const Vec d = env.sample(u1, u2, rad, ep);
+                        const float p_check = env.pdf(d);
+                        if (!(ep > 0.f && p_check > 0.f && std::fabs(ep - p_check) / ep < 1e-4f)) {
+                            std::fprintf(stderr, "T1-HDR pdf mismatch at i=%d sample=%.6f eval=%.6f\n", i, ep, p_check);
+                            return 1;
+                        }
+                        omega_sum += 1.0 / double(ep);
+                    }
+                    const double est_4pi = omega_sum / double(Ne);
+                    if (std::fabs(est_4pi - 4.0 * 3.14159265358979323846) > 0.8) {
+                        std::fprintf(stderr, "T1-HDR solid angle integral failed: %.4f vs 12.566\n", est_4pi);
+                        return 1;
+                    }
+
+                    // 6. Participating Media: Homogeneous exact exp(-sigma_t d) + Inhomogeneous Ratio & Delta Tracking unbiasedness.
+                    acg_extras::ExtrasConfig vol_h_cfg{}, vol_i_cfg{};
+                    vol_h_cfg.vol_homo = 1;
+                    vol_i_cfg.vol_inhomo = 1;
+                    const Ray vray = {{0.1f, 0.25f, 0.05f}, unit({0.4f, 0.7f, -0.3f})};
+                    Rng rng_v{0x33445566u};
+                    const float th_est = acg_extras::volume_transmittance(vray, 0.9f, vol_h_cfg, rng_v);
+                    const float th_ref = std::exp(-acg_extras::kHomoSigmaT * (0.9f - eps));
+                    if (std::fabs(th_est - th_ref) > 1e-4f) {
+                        std::fprintf(stderr, "T1-VolHomo transmittance mismatch %.5f vs %.5f\n", th_est, th_ref);
+                        return 1;
+                    }
+                    double tau_ref = 0.0;
+                    constexpr int Nq = 512;
+                    for (int i = 0; i < Nq; ++i) {
+                        const float s = eps + (float(i) + 0.5f) * ((0.9f - eps) / float(Nq));
+                        tau_ref += double(acg_extras::kInhomoSigmaMax * acg_extras::inhomo_density(vray.o + vray.d * s)) * ((0.9 - double(eps)) / double(Nq));
+                    }
+                    const double ti_ref = std::exp(-tau_ref);
+                    double ti_sum = 0.0, ti_sum2 = 0.0;
+                    int delta_no_scatter = 0;
+                    constexpr int Nv = 8192;
+                    for (int i = 0; i < Nv; ++i) {
+                        const double t_s = double(acg_extras::volume_transmittance(vray, 0.9f, vol_i_cfg, rng_v));
+                        ti_sum += t_s; ti_sum2 += t_s * t_s;
+                        float ts = 0.f, va = 0.f, vg = 0.f;
+                        if (!acg_extras::sample_volume_scatter(vray, 0.9f, vol_i_cfg, rng_v, ts, va, vg)) ++delta_no_scatter;
+                    }
+                    const double ti_mean = ti_sum / double(Nv);
+                    const double ti_se = std::sqrt(std::max(1e-12, (ti_sum2 / double(Nv) - ti_mean * ti_mean) / double(Nv)));
+                    const double delta_surv = double(delta_no_scatter) / double(Nv);
+                    if (std::fabs(ti_mean - ti_ref) > 4.5 * ti_se + 0.003 || std::fabs(delta_surv - ti_ref) > 0.03) {
+                        std::fprintf(stderr, "T1-VolInhomo tracking biased: ratio=%.5f delta=%.5f ref=%.5f\n", ti_mean, delta_surv, ti_ref);
+                        return 1;
+                    }
+
+                    // 7. Random-Walk Channel-Independent SSS: smooth dielectric exit & ivory R > B channel separation.
+                    Balls b_sss{};
+                    place_balls(b_sss, 0.f, nullptr);
+                    const auto prof_rgb = acg_extras::sss_profile_for_ball(0, 1);
+                    const Vec c0 = b_sss.c[0];
+                    const Vec ep0 = c0 + Vec{0.f, radius - eps, 0.f};
+                    Rng rng_s{0x8899aabbU};
+                    double r_exit = 0.0, b_exit = 0.0;
+                    int exited = 0;
+                    for (int i = 0; i < 1024; ++i) {
+                        Vec beta = {1.f, 1.f, 1.f};
+                        Ray x_ray{};
+                        if (acg_extras::random_walk_sss_sphere(ep0, {0.f, -1.f, 0.f}, 0, b_sss, prof_rgb, rng_s, beta, x_ray)) {
+                            r_exit += beta.x;
+                            b_exit += beta.z;
+                            ++exited;
+                        }
+                    }
+                    if (!(exited > 200 && r_exit > b_exit * 1.4)) {
+                        std::fprintf(stderr, "T1-SSS channel separation failed: exited=%d R=%.2f B=%.2f\n", exited, r_exit, b_exit);
+                        return 1;
+                    }
+
+                    // 8. End-to-End trace_extended MIS Unbiasedness & Feature Smoke (catches sign/intensity/double-counting bugs!).
+                    const Ray felt_ray = {{0.f, 0.8f, 0.f}, {0.f, -1.f, 0.f}};
+                    double mean_mis = 0.0, mean_nee = 0.0, mean_bsdf = 0.0;
+                    constexpr int Nm = 2048;
+                    for (int mode = 0; mode < 3; ++mode) {
+                        acg_extras::ExtrasConfig mc{};
+                        mc.light_mask = 2; // overhead area lamp only
+                        mc.mis_ablate = mode;
+                        Rng rm{0x12345678u + static_cast<uint32_t>(mode * 997)};
+                        double acc = 0.0;
+                        for (int k = 0; k < Nm; ++k) {
+                            const Vec rad = acg_extras::trace_extended(felt_ray, b_sss, 2, 0.002f, 0.f, mc, rm, k, Nm);
+                            acc += double(acg_extras::luma(rad));
+                        }
+                        if (mode == 0) mean_mis = acc / double(Nm);
+                        else if (mode == 1) mean_bsdf = acc / double(Nm);
+                        else mean_nee = acc / double(Nm);
+                    }
+                    if (!(mean_mis > 0.08 && mean_nee > 0.08 && mean_bsdf > 0.08 &&
+                          std::fabs(mean_mis - mean_nee) / mean_mis < 0.08 &&
+                          std::fabs(mean_mis - mean_bsdf) / mean_mis < 0.15)) {
+                        std::fprintf(stderr, "T1-Integrator MIS mismatch: MIS=%.5f NEE=%.5f BSDF=%.5f\n", mean_mis, mean_nee, mean_bsdf);
+                        return 1;
+                    }
+                    // Verify all showcase modes run cleanly through trace_extended + sample_extras_camera
+                    for (int view = 1; view <= 6; ++view) {
+                        acg_extras::ExtrasConfig sc{};
+                        sc.camera_view = view;
+                        if (view == 1) sc.principled = 1;
+                        if (view == 2) sc.vol_inhomo = 1;
+                        if (view == 3) sc.vol_homo = 1;
+                        if (view == 4) sc.mipmap = 1;
+                        if (view == 5) sc.dispersion = 1;
+                        if (view == 6) { sc.sss = 1; sc.hdr_env = 1; }
+                        Rng rs{0x55aa0000u + static_cast<uint32_t>(view)};
+                        float pa = 0.f;
+                        const Ray cr = acg_extras::sample_extras_camera(64, 36, 128, 72, 0.002f, 2, sc, rs, pa);
+                        const Vec rv = acg_extras::trace_extended(cr, b_sss, 2, 0.002f, pa, sc, rs, 0, 1);
+                        if (!(std::isfinite(rv.x) && std::isfinite(rv.y) && std::isfinite(rv.z) && acg_extras::luma(rv) >= 0.f)) {
+                            std::fprintf(stderr, "T1-Integrator showcase view=%d non-finite output\n", view);
+                            return 1;
+                        }
+                    }
+
+                    // 9. Cartoon / Cel-Shading Post-Processor: 3x3 Sobel silhouette ink edge + size guard.
+                    std::vector<Vec> t_lin(9, {0.5f, 0.5f, 0.5f}), t_out;
+                    std::vector<acg_extras::ToonGBuf> t_gb(9);
+                    for (int i = 0; i < 9; ++i) {
+                        t_gb[i] = {{0.2f, 0.6f, 0.3f}, {0.f, 1.f, 0.f}, 1.0f, 0.f, (i == 4) ? 101 : 0};
+                    }
+                    acg_extras::apply_toon_stylization(3, 3, t_lin, t_gb, t_out);
+                    if (!(t_out.size() == 9 && t_out[4].x < 0.05f && t_out[4].y < 0.05f && t_out[4].z < 0.05f)) {
+                        std::fprintf(stderr, "T1-Toon failed to ink silhouette boundary\n");
+                        return 1;
+                    }
+                    std::printf("Topic-1 extras suite passed (SAH %.3f<=%.3f, Principled, Mipmap LOD %.2f->%.2f, Dispersion, HDR 4pi=%.2f, VolInhomo %.4f/%.4f~%.4f, SSS R/B=%.2f, MIS=%.4f/NEE=%.4f/BSDF=%.4f, Toon).\n",
+                                c_sah, c_med, lod_near, lod_far, est_4pi, ti_mean, delta_surv, ti_ref,
+                                r_exit / std::max(1e-6, b_exit), mean_mis, mean_nee, mean_bsdf);
                 }
             }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");
