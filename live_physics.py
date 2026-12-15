@@ -163,27 +163,108 @@ def _bounce(ball, nx, ny, restitution):
         ball.vy += kick*ny
 
 
+VALID_MODES = ('continuous', 'break_replay')
+
+
 class Simulation:
-    def __init__(self, seed=42, shot_interval=3.0):
+    def __init__(self, seed=42, shot_interval=3.0, mode='continuous',
+                 replay_duration=5.5, pre_break_delay=0.55,
+                 min_roll_time=2.8, settle_speed=0.18):
         if not math.isfinite(shot_interval) or shot_interval < STEP:
             raise ValueError('shot interval must be at least one simulation step')
+        if mode not in VALID_MODES:
+            raise ValueError(f'mode must be one of {VALID_MODES}')
+        if not math.isfinite(replay_duration) or replay_duration < STEP:
+            raise ValueError('replay_duration must be at least one simulation step')
+        if not math.isfinite(pre_break_delay) or pre_break_delay < 0:
+            raise ValueError('pre_break_delay must be finite and nonnegative')
+        if not math.isfinite(min_roll_time) or min_roll_time < 0:
+            raise ValueError('min_roll_time must be finite and nonnegative')
+        if not math.isfinite(settle_speed) or settle_speed < 0:
+            raise ValueError('settle_speed must be finite and nonnegative')
         self.random = random.Random(seed)
         self.shot_interval = shot_interval
+        self.mode = mode
+        self.replay_duration = replay_duration
+        self.pre_break_delay = pre_break_delay
+        self.min_roll_time = min_roll_time
+        self.settle_speed = settle_speed
         self.time = 0.
-        self.next_shot = .5
         self.shots = 0
+        self.break_count = 0
         self.racks = 1
+        self.paused = False
+        self.phase = 'ready'
+        self._break_started_at = None
         self.pocketed = []
         self._reset_rack()
+        self.next_shot = self.pre_break_delay if mode == 'break_replay' else .5
 
     def _reset_rack(self):
         self.balls = [LiveBall(ball.x, ball.y) for ball in rack()]
         self.pocketed.clear()
         self.break_pending = True
+        self.phase = 'ready'
+        self._break_started_at = None
+
+    def _max_rolling_speed(self):
+        return max((math.hypot(b.vx, b.vy) for b in self.balls if b.rolling), default=0.)
+
+    def _should_rerack(self):
+        if self.mode != 'break_replay' or self.phase != 'rolling' or self._break_started_at is None:
+            return False
+        elapsed = self.time - self._break_started_at
+        if elapsed >= self.replay_duration - EPS:
+            return True
+        if elapsed >= self.min_roll_time - EPS and self._max_rolling_speed() <= self.settle_speed:
+            return True
+        return False
+
+    def _rerack_for_replay(self):
+        self._reset_rack()
+        self.racks += 1
+        self.next_shot = self.time + self.pre_break_delay
+
+    def trigger_break(self):
+        self._reset_rack()
+        self.racks += 1
+        self.next_shot = self.time
+
+    def set_mode(self, mode):
+        if mode not in VALID_MODES:
+            raise ValueError(f'mode must be one of {VALID_MODES}')
+        if mode == self.mode:
+            return
+        self.mode = mode
+        if mode == 'break_replay':
+            if self.break_pending:
+                self.phase = 'ready'
+                self._break_started_at = None
+                self.next_shot = self.time + self.pre_break_delay
+            else:
+                self.phase = 'rolling'
+                self._break_started_at = self.time
+                self.next_shot = math.inf
+        else:
+            if self.break_pending:
+                self.phase = 'ready'
+                self.next_shot = self.time + min(self.pre_break_delay, self.shot_interval)
+            else:
+                self.phase = 'rolling'
+                self.next_shot = self.time + self.shot_interval
 
     def snapshot(self):
-        return dict(time=self.time, shots=self.shots, racks=self.racks, pocketed=self.pocketed.copy(),
-                    balls=[[i, b.x, b.y, b.z, b.vx, b.vy] for i, b in enumerate(self.balls) if not b.removed])
+        return dict(
+            time=self.time,
+            shots=self.shots,
+            racks=self.racks,
+            break_count=self.break_count,
+            mode=self.mode,
+            phase=self.phase,
+            paused=self.paused,
+            pocketed=self.pocketed.copy(),
+            balls=[[i, b.x, b.y, b.z, b.vx, b.vy] for i, b in enumerate(self.balls) if not b.removed],
+        )
 
     def _clear_line(self, x, y, tx, ty, *ignored):
         dx, dy = tx-x, ty-y
@@ -246,9 +327,16 @@ class Simulation:
             else:
                 return
         if self.break_pending:
-            x, y = self.balls[1].x, .012 + self.random.uniform(-.003, .003)
-            speed = SHOT_SPEED
+            if self.mode == 'break_replay':
+                x = self.balls[1].x
+                y = self.random.uniform(-.015, .017)
+                speed = self.random.uniform(5.5, 6.1)
+            else:
+                x, y = self.balls[1].x, .012 + self.random.uniform(-.003, .003)
+                speed = SHOT_SPEED
             self.break_pending = False
+            self.break_count += 1
+            self._break_started_at = self.time
         else:
             x, y = self._target(cue)
             speed = 3.4
@@ -264,6 +352,7 @@ class Simulation:
         cue.vx += impulse*nx
         cue.vy += impulse*ny
         self.shots += 1
+        self.phase = 'rolling'
 
     def _fall(self, index, ball, dt):
         ball.z += (ball.vz - .5*GRAVITY*dt)*dt
@@ -375,15 +464,41 @@ class Simulation:
     def advance(self, dt):
         if not math.isfinite(dt) or dt < 0:
             raise ValueError('time step must be finite and nonnegative')
+        if self.paused or dt == 0:
+            return
         until = self.time + dt
+        if self.mode == 'continuous':
+            while self.time < until:
+                if self.next_shot <= self.time:
+                    cue = self.balls[0]
+                    if cue.pocket is not None and not cue.removed:
+                        self.next_shot = self.time + STEP
+                    else:
+                        self._strike()
+                        self.next_shot += self.shot_interval
+                end = min(until, self.time + STEP, self.next_shot)
+                self._step(end-self.time)
+                self.time = end
+            return
+
         while self.time < until:
-            if self.next_shot <= self.time:
-                cue = self.balls[0]
-                if cue.pocket is not None and not cue.removed:
-                    self.next_shot = self.time + STEP
-                else:
-                    self._strike()
-                    self.next_shot += self.shot_interval
-            end = min(until, self.time + STEP, self.next_shot)
+            if self.phase == 'rolling' and self._should_rerack():
+                self._rerack_for_replay()
+            if self.phase == 'ready' and self.next_shot <= self.time + EPS:
+                self._strike()
+                self.next_shot = math.inf
+            if until - self.time <= EPS:
+                self.time = until
+                break
+            if self.phase == 'ready':
+                horizon = self.next_shot
+            else:
+                horizon = (self._break_started_at + self.replay_duration
+                           if self._break_started_at is not None else math.inf)
+            end = min(until, self.time + STEP, horizon)
+            if end <= self.time:
+                end = min(until, self.time + STEP)
             self._step(end-self.time)
             self.time = end
+            if self.phase == 'rolling' and self._should_rerack():
+                self._rerack_for_replay()
