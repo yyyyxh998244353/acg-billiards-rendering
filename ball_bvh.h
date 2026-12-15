@@ -128,7 +128,95 @@ inline float overlap_surface_area(Box a,Box b) {
     if(!(dz>0.f)) return 0.f;
     return 2.f*(dx*dy+dy*dz+dz*dx);
 }
+
+// Exact sweep Surface Area Heuristic (SAH) split across all 3 axes for up to 16 spheres.
+// Evaluates C(split) = SA(B_L) * N_L + SA(B_R) * N_R in double precision at every candidate partition.
+inline double surface_area_d(Box b) {
+    const double dx = double(b.b.x) - double(b.a.x);
+    const double dy = double(b.b.y) - double(b.a.y);
+    const double dz = double(b.b.z) - double(b.a.z);
+    if(!(dx>0.0 && dy>0.0 && dz>0.0)) return 0.0;
+    return 2.0*(dx*dy + dy*dz + dz*dx);
+}
+
+inline void build_range_sah(BallBVH &tree,const Balls &balls,int node,uint8_t *slots,int count) {
+    if(count==1) {
+        tree.tag[node]=int8_t(slots[0]);
+        store_leaf(tree,node,balls.c[slots[0]]);
+        return;
+    }
+    bool all_finite=true;
+    for(int i=0;i<count;++i) {
+        const Vec c=balls.c[slots[i]];
+        if(!(isfinite(c.x) && isfinite(c.y) && isfinite(c.z))) { all_finite=false; break; }
+    }
+    uint8_t best_order[BallBVH::slot_count];
+    int best_half=count/2;
+    double best_cost=1e300;
+    bool found_finite=false;
+    if(all_finite) {
+        for(int ax=0;ax<3;++ax) {
+            uint8_t order[BallBVH::slot_count];
+            for(int i=0;i<count;++i) order[i]=slots[i];
+            for(int i=1;i<count;++i) {
+                const uint8_t s=order[i];
+                const float key=axis(balls.c[s],ax);
+                int j=i;
+                while(j>0 && axis(balls.c[order[j-1]],ax)>key) { order[j]=order[j-1]; --j; }
+                order[j]=s;
+            }
+            Box prefix[BallBVH::slot_count], suffix[BallBVH::slot_count];
+            prefix[0]=bounds(balls.c[order[0]]);
+            for(int i=1;i<count;++i) prefix[i]=unite(prefix[i-1],bounds(balls.c[order[i]]));
+            suffix[count-1]=bounds(balls.c[order[count-1]]);
+            for(int i=count-2;i>=0;--i) suffix[i]=unite(bounds(balls.c[order[i]]),suffix[i+1]);
+            for(int half=1;half<count;++half) {
+                const double sa_l=surface_area_d(prefix[half-1]);
+                const double sa_r=surface_area_d(suffix[half]);
+                const double cost=sa_l*double(half)+sa_r*double(count-half);
+                if(!isfinite(cost)) continue;
+                if(!found_finite || cost<best_cost) {
+                    found_finite=true;
+                    best_cost=cost;
+                    best_half=half;
+                    for(int i=0;i<count;++i) best_order[i]=order[i];
+                }
+            }
+        }
+    }
+    if(found_finite) {
+        for(int i=0;i<count;++i) slots[i]=best_order[i];
+    }
+    const int half=best_half, left=node+1, right=left+(2*half-1);
+    tree.tag[node]=int8_t(-(node+2*count-1));
+    build_range_sah(tree,balls,left,slots,half);
+    build_range_sah(tree,balls,right,slots+half,count-half);
+    tree.box[node]=store_box(unite(load_box(tree.box[left]),load_box(tree.box[right])));
+}
 } // namespace ball_bvh_detail
+
+inline void build_ball_bvh_sah(BallBVH &tree,const Balls &balls) {
+    uint8_t slots[BallBVH::slot_count];
+    for(int i=0;i<BallBVH::slot_count;++i) slots[i]=uint8_t(i);
+#ifdef ACG_PACKED_ROOM
+    tree.packed_safe=true;
+#endif
+    ball_bvh_detail::build_range_sah(tree,balls,0,slots,BallBVH::slot_count);
+}
+
+// Compute expected SAH cost normalized by root surface area:
+// sum_{internal} (SA(B_i)/SA(B_0)) * c_trav + sum_{leaf} (SA(B_l)/SA(B_0)) * c_isect.
+inline float bvh_sah_cost(const BallBVH &tree,float c_trav=1.f,float c_isect=1.f) {
+    using namespace ball_bvh_detail;
+    const float root_sa=surface_area(load_box(tree.box[0]));
+    if(!(root_sa>0.f)) return 0.f;
+    float cost=0.f;
+    for(int i=0;i<BallBVH::node_count;++i) {
+        const float sa=surface_area(load_box(tree.box[i]));
+        cost+=(tree.tag[i]>=0?c_isect:c_trav)*(sa/root_sa);
+    }
+    return cost;
+}
 
 // Compute sibling-box overlap surface area normalized by root surface area.
 // Under SAH, P(hit node i | hit root) * P(hit L & R | hit node i) = SA(L ∩ R) / SA(root).
@@ -149,12 +237,14 @@ inline BallBVHQuality bvh_sibling_overlap(const BallBVH &tree) {
 // Refit the existing topology, then rebuild if sibling-box overlap exceeds threshold.
 // Returns true if a full rebuild was triggered.
 inline bool refit_or_rebuild_ball_bvh(BallBVH &tree,const Balls &balls,float overlap_threshold,
-                                      float *overlap_before=nullptr,float *overlap_after=nullptr) {
+                                      float *overlap_before=nullptr,float *overlap_after=nullptr,
+                                      bool use_sah=false) {
     refit_ball_bvh(tree,balls);
     const BallBVHQuality q=bvh_sibling_overlap(tree);
     if(overlap_before) *overlap_before=q.overlap_ratio;
     if(!(q.overlap_ratio<=overlap_threshold)) {
-        build_ball_bvh(tree,balls);
+        if(use_sah) build_ball_bvh_sah(tree,balls);
+        else build_ball_bvh(tree,balls);
         if(overlap_after) *overlap_after=bvh_sibling_overlap(tree).overlap_ratio;
         return true;
     }
