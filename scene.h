@@ -39,6 +39,15 @@
 #    define ACG_NOINLINE
 #  endif
 #endif
+// CPU-only noinline: keeps CPU code layout 0-byte identical while letting NVCC inline
+// hot inner-loop leaves on CUDA to eliminate per-call ABI register spills to local memory.
+#ifndef ACG_CPU_NOINLINE
+#  if defined(__CUDACC__) || defined(__CUDA__)
+#    define ACG_CPU_NOINLINE
+#  else
+#    define ACG_CPU_NOINLINE ACG_NOINLINE
+#  endif
+#endif
 
 #ifndef ACG_ALWAYS_INLINE
 #  if defined(__CUDACC__) || defined(__CUDA__)
@@ -374,7 +383,7 @@ static_assert(2*radius<glass_short_absorption_limit);
 static_assert(peak(glass_absorption(glass_ball_slot))*glass_short_absorption_limit<.025f);
 static_assert(glass_absorption(amber_ball_slot).x*glass_short_absorption_limit<.025f);
 #endif
-ACG_HD ACG_NOINLINE inline Vec glass_attenuation(int slot,float distance) {
+ACG_HD ACG_CPU_NOINLINE inline Vec glass_attenuation(int slot,float distance) {
     const Vec absorption=glass_absorption(slot);
 #ifdef ACG_GLASS_SHORT_ABSORPTION
     if(distance>=0.f && distance<=glass_short_absorption_limit) {
@@ -1020,6 +1029,36 @@ ACG_HD inline void sync_ball_bounds(Balls& balls) {
     balls.box.a=balls.box.a-grey(radius+eps);
     balls.box.b=balls.box.b+grey(radius+eps);
     balls.inside_room=inside_room_box(balls.box);
+}
+ACG_HD inline void place_balls_xyz(Balls &balls,const float *xyz48) {
+#if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
+    balls.glass_exit_mask=0;
+#endif
+#ifdef ACG_PACKED_ROOM
+    balls.packed=nullptr;
+#endif
+    balls.from_snapshot=true;
+    for(int i=0;i<16;++i) {
+        balls.c[i]={xyz48[3*i],xyz48[3*i+1],xyz48[3*i+2]};
+    }
+    sync_ball_bounds(balls);
+}
+ACG_HD inline void interpolate_balls(Balls &out,const Balls &a,const Balls &b,float alpha) {
+#if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
+    out.glass_exit_mask=0;
+#endif
+#ifdef ACG_PACKED_ROOM
+    out.packed=nullptr;
+#endif
+    out.tree=nullptr;
+    out.from_snapshot=true;
+    const float w0=1.f-alpha;
+    for(int i=0;i<16;++i) {
+        out.c[i]={a.c[i].x*w0+b.c[i].x*alpha,
+                  a.c[i].y*w0+b.c[i].y*alpha,
+                  a.c[i].z*w0+b.c[i].z*alpha};
+    }
+    sync_ball_bounds(out);
 }
 ACG_HD inline void place_balls(Balls &balls,float t,const float *positions) {
 #if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
@@ -2872,7 +2911,7 @@ ACG_HD ACG_NOINLINE bool intersect_balls_only_fallback(const Ray& r,Vec inv,cons
 }
 
 template<bool NeedNormal>
-ACG_HD ACG_NOINLINE bool intersect_balls_only(const Ray& r,Vec inv,const Balls& balls,
+ACG_HD ACG_CPU_NOINLINE bool intersect_balls_only(const Ray& r,Vec inv,const Balls& balls,
                                               int stage,float t0,float t1,Hit& h,bool packed_ray) {
 #ifdef ACG_PACKED_ROOM
     if(balls.tree && packed_ray && balls.tree->packed_safe) {
@@ -3480,7 +3519,7 @@ ACG_HD ACG_NOINLINE inline bool intersect_primary_static_fast(Ray r,Vec inv,int 
 #endif
 
 ACG_HD inline bool intersect_primary_masked(Ray r,const Balls &balls,int stage,float t0,float t1,Hit &h,
-                                            uint32_t primary_ball_mask) {
+                                            [[maybe_unused]] uint32_t primary_ball_mask) {
 #if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
     if(primary_ball_mask==0u) {
 #ifndef ACG_NO_PRIMARY_SLATE
@@ -4068,10 +4107,31 @@ ACG_HD ACG_NOINLINE inline Material material_cloth_far(Vec p,Vec normal,bool cus
     return {base*(tone*binding),grey(.022f),.78f+.10f*weave.height,weave.gradient};
 }
 
-#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
-// 4-float ARM64 HFA leaf for top-slate Felt (normal == {0,1,0}, |p| <= 16 m).
-// Returns (tone, rough, gx, gz) in s0..s3 with zero stack frame and 0-ULP parity with material(Felt).
+#if (defined(ACG_PACKED_ROOM) || defined(__CUDA_ARCH__)) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+// 4-float HFA leaf for top-slate Felt (normal == {0,1,0}, |p| <= 16 m).
+// Returns (tone, rough, gx, gz) with 0-ULP parity with material(Felt).
 struct FeltSlateEval { float tone, rough, gx, gz; };
+#if defined(__CUDA_ARCH__)
+__device__ inline FeltSlateEval eval_felt_slate(Vec p,float footprint) {
+    constexpr Vec fw={495,240,188}, ff={171,260,-540};
+    const float bw=texture_band(683.f*footprint);
+    const float bf=texture_band(711.f*footprint);
+    const SinCos sw=fast_sincos_rad(dot(p,fw));
+    const SinCos sf=fast_sincos_rad(dot(p,ff));
+    const float s_z=fast_sin_rad(12.f*p.z);
+    const float wh=bw*sw.s, fh=bf*sf.s;
+    const float weave_h=.62f*wh+.38f*fh;
+    const float cw=bw*.00032f*sw.c;
+    const float cf=bf*.00024f*sf.c;
+    const float gx=495.f*cw+171.f*cf;
+    const float gz=188.f*cw+(-540.f)*cf;
+    const float nap=.035f*fast_sin_rad(39.f*p.x+17.f*p.z+.8f*s_z);
+    return {.94f+nap+.16f*weave_h, .78f+.10f*weave_h, gx, gz};
+}
+#endif
+#endif
+
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
 ACG_NOINLINE inline FeltSlateEval eval_felt_slate(Vec p,float footprint) {
     constexpr Vec fw={495,240,188}, ff={171,260,-540};
     const float bw=texture_band(683.f*footprint);
@@ -4745,7 +4805,7 @@ ACG_HD ACG_NOINLINE inline float visibility_balls_only_fallback(const Ray& r,Vec
     return any_hit_balls(r,inv,balls,stage,eps,limit) ? 0.f : through;
 }
 
-ACG_HD ACG_NOINLINE inline float visibility_balls_only(const Ray& r,Vec inv,float limit,
+ACG_HD ACG_CPU_NOINLINE inline float visibility_balls_only(const Ray& r,Vec inv,float limit,
                                                        const Balls& balls,int stage,float through,bool packed_ray) {
 #ifdef ACG_PACKED_ROOM
     if(balls.tree && packed_ray && balls.tree->packed_safe) {
@@ -5166,12 +5226,12 @@ static_assert(sizeof(PathControl)==8,"PathControl must stay exactly 8 bytes (sin
 struct ShadePoint { Vec p, n, wo, geometric, origin; };
 
 #if !defined(ACG_NO_FAST_HOTPATH)
-ACG_HD ACG_NOINLINE inline Vec sample_direction_uv_sp(
+ACG_HD ACG_CPU_NOINLINE inline Vec sample_direction_uv_sp(
     const ShadePoint& sp,float rough,float specular_probability,float choice,float u,float v) {
     return sample_direction_uv_impl(sp.n,sp.wo,rough,specular_probability,choice,u,v);
 }
 
-ACG_HD ACG_NOINLINE inline Vec sample_direction_sp(
+ACG_HD ACG_CPU_NOINLINE inline Vec sample_direction_sp(
     const ShadePoint& sp,float rough,float specular_probability,Rng& rng,const FirstSample& first) {
     float choice,u,v;
     if(first.stbn && first.sample<16u) {
@@ -5496,7 +5556,7 @@ ACG_HD inline float area_light_irradiance_proxy(const ShadePoint& sp,bool& area_
 }
 
 #if !defined(ACG_NO_FAST_HOTPATH)
-ACG_HD ACG_NOINLINE inline Vec direct_sample_sp_pt_vis1_leaf(
+ACG_HD ACG_CPU_NOINLINE inline Vec direct_sample_sp_pt_vis1_leaf(
     const ShadePoint& sp,const Material& m,const BrdfView& view) {
     constexpr Vec intensity={.36f,.326f,.304f};
     const Vec delta=point_light_position-sp.p;
@@ -5516,7 +5576,7 @@ ACG_HD ACG_NOINLINE inline Vec direct_sample_sp_pt_cold(
     return direct_sample_sp_pt<FeltPass::Full>(sp,source,intensity,m,view,balls,stage,cached,nullptr,0);
 }
 
-ACG_HD ACG_NOINLINE inline Vec direct_sample_sp_area_indirect(
+ACG_HD ACG_CPU_NOINLINE inline Vec direct_sample_sp_area_indirect(
     const ShadePoint& sp,Vec source,const Material& m,const BrdfView& view,
     const Balls& balls,bool compete,float nee_pdf_scale) {
     constexpr Vec intensity=emission();
@@ -7185,7 +7245,7 @@ ACG_HD inline Vec glass_transmission_direction(Vec d,Vec n,GlassInterface optics
     return unit(d*optics.eta+n*(optics.eta*optics.incident_cosine-optics.transmitted_cosine));
 }
 
-ACG_HD ACG_NOINLINE inline bool glass_bounce(Vec d,Vec n,bool entering,float ior,float choice,Vec &dir,float &weight) {
+ACG_HD ACG_CPU_NOINLINE inline bool glass_bounce(Vec d,Vec n,bool entering,float ior,float choice,Vec &dir,float &weight) {
     const GlassInterface optics=glass_interface(d,n,entering,ior);
     if(choice<optics.reflectance) {
         dir=unit(d+n*(2*optics.incident_cosine));
@@ -7314,7 +7374,7 @@ static constexpr PenumbraHint k_secondary_penumbra[4]={
 static constexpr TemporalShadowAccess k_empty_temporal{};
 #endif
 
-ACG_HD ACG_NOINLINE inline bool trace_bounce_glass_step(
+ACG_HD ACG_CPU_NOINLINE inline bool trace_bounce_glass_step(
     Ray ray,Vec p,Vec geometric,bool front,int hit_id,int depth,int& max_hits,
     bool primary_felt,FirstSample first,Rng& rng,
     Vec& beta,float& eta_scale,int& medium,Vec& wi,Vec& next_origin) {
@@ -8342,7 +8402,7 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_sp_cold(
 }
 #endif
 
-template<FeltPass Pass,int FixedStage=-1>
+template<FeltPass Pass,int FixedStage=-1,bool AllowPrimaryGlass=true>
 ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage,float t,Rng &rng,
                                   bool analytic=false,float cached=-1,Vec irradiance={},float pixel_width=0,
                                   FirstSample first={},const PenumbraHint& penumbra={},
@@ -8375,7 +8435,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     float vis;
     bool front;
     constexpr bool felt=Pass!=FeltPass::Full;
-#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_COUNT_TRAVERSAL)
+#if (defined(ACG_PACKED_ROOM) || defined(__CUDA_ARCH__)) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_PRIMARY_SLATE) && !defined(ACG_COUNT_TRAVERSAL)
     const bool use_direct_slate=(!felt && stage==2 && penumbra.primary_ball_mask==0u);
     const float direct_depth=use_direct_slate
         ? primary_slate_cross_depth_lazy(ray,eps,far_t) : far_t;
@@ -8419,14 +8479,16 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         front=normal_cosine>0;
         geometric=front?hit.normal:-hit.normal;
         if(hit.mat==Lamp) return front?emission():Vec{};
-        if(ACG_UNLIKELY(stage==2 && hit.mat==Ball && is_glass_ball(hit.id))) {
-            return trace_primary_glass<FixedStage>(ray,p,geometric,front,hit.id,balls,stage,t,rng,
-                                                   analytic,pixel_width,first,penumbra.mode,control);
+        if constexpr(AllowPrimaryGlass) {
+            if(ACG_UNLIKELY(stage==2 && hit.mat==Ball && is_glass_ball(hit.id))) {
+                return trace_primary_glass<FixedStage>(ray,p,geometric,front,hit.id,balls,stage,t,rng,
+                                                       analytic,pixel_width,first,penumbra.mode,control);
+            }
         }
         const float half_pixel=hi(.5f*pixel_width,0.f);
         const float footprint=half_pixel/hi(.20f,fabsf(normal_cosine));
         const float ball_footprint=hit.mat==Ball?lo(.30f,footprint/radius):0.f;
-#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
+#if (defined(ACG_PACKED_ROOM) || defined(__CUDA_ARCH__)) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
         if(stage!=0 && hit.mat==Felt && hit.normal.x==0.f && hit.normal.y==1.f && hit.normal.z==0.f &&
            fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f) {
             const FeltSlateEval fe=eval_felt_slate(p,footprint);
@@ -9217,7 +9279,7 @@ ACG_HD constexpr Vec camera_plane(float x,float y,int w,int h,float pitch) {
 }
 
 constexpr float camera_aperture=.004f;
-ACG_HD constexpr float glass_screen_support(int w,int h,float pitch,bool tight=true) {
+ACG_HD constexpr float glass_screen_support(int w,int h,float pitch,[[maybe_unused]] bool tight=true) {
     float aperture_margin=camera_aperture;
 #ifdef ACG_TIGHT_GLASS_FOOTPRINT
     if(tight && w<=8192 && h<=8192) {

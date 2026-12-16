@@ -100,6 +100,7 @@ struct Sampling {
     std::uint8_t stbn=0;
     u32 stbn_seed=base_seed;
     std::uint16_t stbn_frame=0;
+    bool motion_interp=false;
 };
 
 RENDER_HD inline acg_scene_detail::FirstSample make_first_sample(
@@ -133,7 +134,8 @@ RENDER_HD constexpr bool felt_preview_anchor(int x,int y) {
 constexpr float felt_preview_x=1.10f,felt_preview_z=.48f,felt_sparse_reserve=.17f;
 constexpr float table_bed_margin=.035f,ball_detail_radius=.080f;
 constexpr float ball_detail_core_radius=.050f;
-constexpr unsigned char felt_preview_edge=1,felt_preview_inner_edge=2,felt_preview_core=3;
+constexpr unsigned char felt_preview_edge=1,felt_preview_core=3;
+[[maybe_unused]] constexpr unsigned char felt_preview_inner_edge=2;
 constexpr int felt_min_width=308,felt_min_height=173,felt_max_dimension=8192;
 
 // Bounds for mode 6's accepted sizes and snapshot centers. Reserve 1 mm
@@ -660,7 +662,7 @@ struct DirectDisplayRgb8 {
 };
 #endif
 
-template<bool SinglePose=false,int FixedStage=-1,int FixedAnalytic=-1>
+template<bool SinglePose=false,int FixedStage=-1,int FixedAnalytic=-1,bool AllowPrimaryGlass=true>
 RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int requested_stage,int spp,const Balls* balls,unsigned poses,
                                   RowSeed row,float cached,const Sampling& sampling,
                                   std::uint8_t* temporal_pixel_vis=nullptr,
@@ -776,8 +778,6 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
     float dr = 0, dg = 0, db = 0;
     for (int s = 0; s < spp; ++s) {
         const u32 seed = mix_bits(first + static_cast<u32>(s));
-        const unsigned pose = SinglePose ? 0u :
-            (static_cast<std::uint64_t>(mix_bits(seed ^ 0xba7c19u)) * poses) >> 32;
         Rng rng={hash32((seed?seed:base_seed)^path_key)};
         const FirstSample light=make_first_sample(sampling.random_light,s,light_key,sobol,sampling,x,y);
         const Ray ray=camera(x,y,w,h,stage,footprint,rng,light);
@@ -788,9 +788,32 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
             : empty_temporal;
         const bool use_analytic=(FixedAnalytic==0)?false:(sampling.penumbra.mode!=AnalyticMode::Off);
         Vec vd{};
-        const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
-            ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
-            sampling.path_control,direct_out?&vd:nullptr,direct_all_static);
+        Vec v{};
+        if constexpr (!SinglePose) {
+            if (sampling.motion_interp && poses >= 2u) {
+                const float jitter = float(mix_bits(seed ^ 0xba7c19u) & 0xffffffu) * (1.f / 16777216.f);
+                const float u = (float(s) + jitter) / float(spp);
+                const float scaled = u * float(poses - 1u);
+                unsigned p0 = static_cast<unsigned>(scaled);
+                if (p0 >= poses - 1u) p0 = poses - 2u;
+                const float alpha = scaled - float(p0);
+                Balls interp_b{};
+                interpolate_balls(interp_b, balls[p0], balls[p0 + 1u], alpha);
+                v=trace_felt_pass<FeltPass::Full,FixedStage,AllowPrimaryGlass>(
+                    ray,interp_b,stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
+                    sampling.path_control,direct_out?&vd:nullptr,direct_all_static);
+            } else {
+                const unsigned pose =
+                    (static_cast<std::uint64_t>(mix_bits(seed ^ 0xba7c19u)) * poses) >> 32;
+                v=trace_felt_pass<FeltPass::Full,FixedStage,AllowPrimaryGlass>(
+                    ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
+                    sampling.path_control,direct_out?&vd:nullptr,direct_all_static);
+            }
+        } else {
+            v=trace_felt_pass<FeltPass::Full,FixedStage,AllowPrimaryGlass>(
+                ray,balls[0],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
+                sampling.path_control,direct_out?&vd:nullptr,direct_all_static);
+        }
         r += v.x; g += v.y; b += v.z;
         if (direct_out) { dr += vd.x; dg += vd.y; db += vd.z; }
     }
@@ -1503,7 +1526,20 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     int rt_static_ball_spp = 0, std::uint16_t rt_static_ball_mask = 0u,
     float* direct_hdr = nullptr,
     const std::uint16_t* rt_ball_spp_table = nullptr,
-    bool direct_all_static = false) {
+    bool direct_all_static = false,
+    const std::uint8_t* static_safe = nullptr,
+    const acg_svgf::HistoryPixel* prev_hist = nullptr,
+    std::uint16_t* amort_qmc_cnt = nullptr,
+    int rt_amortize_mode = 0, int amort_target4 = 0, int amort_frame_parity = 0, float amort_hist_min = 4.f,
+    const std::uint16_t* primary_ball_tiles = nullptr, int primary_ball_gx = 0, int primary_ball_gy = 0,
+    const int* dis_budget_dev = nullptr,
+    acg_launch::CudaHotSample* hot_samples = nullptr,
+    unsigned long long* hot_count = nullptr,
+    std::uint32_t hot_capacity = 0,
+    int split_spp_thresh = 0,
+    acg_launch::CudaHotSample* glass_samples = nullptr,
+    unsigned long long* glass_count = nullptr,
+    std::uint32_t glass_capacity = 0) {
     acg_launch::CudaFrameParams fp{};
     fp.pixels = pixels;
     fp.pilot_stats = pilot_stats;
@@ -1518,6 +1554,15 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     fp.gbuf = gbuf;
     fp.ball_halo = ball_halo;
     fp.disocclude = disocclude;
+    fp.static_safe = static_safe;
+    fp.prev_hist = prev_hist;
+    fp.amort_qmc_cnt = amort_qmc_cnt;
+    fp.primary_ball_tiles = primary_ball_tiles;
+    fp.dis_budget_dev = dis_budget_dev;
+    fp.hot_samples = hot_samples;
+    fp.hot_count = hot_count;
+    fp.glass_samples = glass_samples;
+    fp.glass_count = glass_count;
     fp.count = count;
     fp.w = w;
     fp.h = h;
@@ -1550,6 +1595,16 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
         fp.has_rt_ball_spp_table = 1u;
     }
     fp.direct_all_static = direct_all_static ? 1u : 0u;
+    fp.motion_interp = sampling.motion_interp ? 1u : 0u;
+    fp.primary_ball_gx = primary_ball_gx;
+    fp.primary_ball_gy = primary_ball_gy;
+    fp.rt_amortize_mode = rt_amortize_mode;
+    fp.amort_target4 = amort_target4;
+    fp.amort_frame_parity = amort_frame_parity;
+    fp.amort_hist_min = amort_hist_min;
+    fp.split_spp_thresh = split_spp_thresh;
+    fp.hot_capacity = hot_capacity;
+    fp.glass_capacity = glass_capacity;
     fp.dis_uncover_spp = dis_uncover_spp;
     fp.dis_wake_spp = dis_wake_spp;
     fp.stbn_seed = sampling.stbn_seed;
@@ -1589,6 +1644,7 @@ __device__ inline Sampling unpack_cuda_sampling(const acg_launch::CudaFrameParam
     s.felt_preview_sparse = fp.felt_preview_sparse != 0u;
     s.felt_preview_feather = fp.felt_preview_feather;
     s.penumbra = fp.penumbra;
+    s.ball_tiles = {fp.primary_ball_tiles, fp.primary_ball_gx, fp.primary_ball_gy};
     s.adaptive_tile_spp = fp.adaptive_tile_spp;
     s.adaptive_tile_px = fp.adaptive_tile_px;
     s.adaptive_tx = fp.adaptive_tx;
@@ -1596,6 +1652,7 @@ __device__ inline Sampling unpack_cuda_sampling(const acg_launch::CudaFrameParam
     s.stbn = fp.stbn;
     s.stbn_seed = fp.stbn_seed;
     s.stbn_frame = fp.stbn_frame;
+    s.motion_interp = fp.motion_interp != 0u;
     return s;
 }
 
@@ -1706,19 +1763,20 @@ __global__ ACG_LAUNCH_BOUNDS(128, 4)
 void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
     const Balls* device_balls = fp.balls;
     if constexpr (SharedPose) {
-        // The shared-tree launches always receive exactly one pose.
+        // The shared-pose launches always receive exactly one pose.
         // All 128 threads participate before any out-of-bounds early return.
         __shared__ BallBVH block_tree;
         alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
         __shared__ const Balls* block_pose;
         const unsigned node = threadIdx.x;
-        if (node < BallBVH::node_count) {
+        const bool has_tree = (device_balls->tree != nullptr);
+        if (has_tree && node < BallBVH::node_count) {
             block_tree.box[node] = device_balls->tree->box[node];
             block_tree.tag[node] = device_balls->tree->tag[node];
         }
         if (node == 0) {
             auto* pose = ::new (pose_storage) Balls(*device_balls);
-            pose->tree = &block_tree;
+            pose->tree = has_tree ? &block_tree : nullptr;
             block_pose = pose;
         }
         __syncthreads();
@@ -1732,27 +1790,48 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
     auto* const pixels = static_cast<RGB8*>(fp.pixels);
     if constexpr (Pass == PixelPass::Full) {
         Sampling sampling = unpack_cuda_sampling(fp);
+        bool unocc_cell = false;
+        if (fp.rt_adaptive > 0 && sampling.penumbra.cells) {
+            const acg_scene_detail::PenumbraHint ph =
+                acg_scene_detail::lookup_penumbra_hint(sampling.penumbra, x, y);
+            unocc_cell = (ph.certified_cell && !ph.clipped_cell && ph.blocker_mask == 0 && ph.contact_mask == 0);
+        }
+        const std::uint8_t dis_flg = fp.disocclude != nullptr ? fp.disocclude[i] : static_cast<std::uint8_t>(0u);
+        const bool is_ball_halo = fp.ball_halo != nullptr && fp.ball_halo[i] != 0u;
+        if (fp.rt_amortize_mode > 0 && fp.linear_hdr != nullptr && fp.static_safe != nullptr && fp.prev_hist != nullptr) {
+            const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(fp.w);
+            if (acg_svgf::rt_amortize_should_skip(
+                    x, y, fp.rt_amortize_mode, fp.amort_frame_parity, fp.amort_target4, fp.amort_hist_min,
+                    fp.static_safe + row_off, fp.prev_hist + row_off,
+                    dis_flg, is_ball_halo,
+                    fp.gbuf ? (fp.gbuf + row_off) : nullptr, unocc_cell)) {
+                fp.linear_hdr[3 * i + 0] = -1.f;
+                fp.linear_hdr[3 * i + 1] = 0.f;
+                fp.linear_hdr[3 * i + 2] = 0.f;
+                return;
+            }
+            if (fp.amort_qmc_cnt && fp.static_safe[i] == 1u) {
+                const std::uint16_t qcnt = fp.amort_qmc_cnt[i];
+                sampling.stbn_frame = qcnt;
+                fp.amort_qmc_cnt[i] = static_cast<std::uint16_t>(qcnt + 1u);
+            }
+        }
+        const int d_unc = fp.dis_budget_dev ? fp.dis_budget_dev[0] : fp.dis_uncover_spp;
+        const int d_wake = fp.dis_budget_dev ? fp.dis_budget_dev[1] : fp.dis_wake_spp;
         int px_spp = fp.spp;
         if (fp.gbuf != nullptr && (fp.rt_adaptive > 0 || fp.rt_glass_spp > 0 || fp.rt_ball_spp > 0 ||
                                    fp.has_rt_ball_spp_table != 0u ||
-                                   (fp.disocclude != nullptr && (fp.dis_uncover_spp > 0 || fp.dis_wake_spp > 0)))) {
-            bool unocc_cell = false;
-            if (fp.rt_adaptive > 0 && sampling.penumbra.cells) {
-                const acg_scene_detail::PenumbraHint ph =
-                    acg_scene_detail::lookup_penumbra_hint(sampling.penumbra, x, y);
-                unocc_cell = (ph.certified_cell && !ph.clipped_cell && ph.blocker_mask == 0 && ph.contact_mask == 0);
-            }
+                                   (fp.disocclude != nullptr && (d_unc > 0 || d_wake > 0)))) {
             bool px_sobol = sampling.primary_sobol;
             acg_scene_detail::PathControl px_pc = sampling.path_control;
             acg_svgf_cuda::gpu_rt_adaptive_budget(
                 fp.gbuf[i],
-                fp.ball_halo != nullptr && fp.ball_halo[i] != 0u,
+                is_ball_halo,
                 unocc_cell,
                 fp.spp, fp.rt_adaptive, fp.rt_glass_spp, fp.rt_ball_spp,
                 sampling.random_light, sampling.primary_sobol, sampling.path_control,
                 px_spp, px_sobol, px_pc,
-                fp.disocclude != nullptr ? fp.disocclude[i] : static_cast<std::uint8_t>(0u),
-                fp.dis_uncover_spp, fp.dis_wake_spp,
+                dis_flg, d_unc, d_wake,
                 fp.rt_static_ball_spp, fp.rt_static_ball_mask,
                 fp.has_rt_ball_spp_table ? fp.rt_ball_spp_table : nullptr);
             sampling.primary_sobol = px_sobol;
@@ -1803,6 +1882,418 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
     }
 }
 
+#ifndef ACG_CUDA_MIN_BLOCKS
+#define ACG_CUDA_MIN_BLOCKS 3
+#endif
+
+// Wait-free warp-aggregated 64-bit queue reservation: collapses up to 32 active lanes into a
+// single hardware atomicAdd (eliminating L2 CAS spin-loop contention and 32-bit wraparound).
+__device__ inline unsigned long long device_warp_atomic_add_u64(
+    unsigned long long* cnt, std::uint32_t need) {
+    const unsigned mask = __activemask();
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned leader = static_cast<unsigned>(__ffs(mask) - 1);
+    const std::uint32_t leader_need = __shfl_sync(mask, need, leader);
+    unsigned long long warp_total = 0ull;
+    unsigned long long lane_off = 0ull;
+    if (__all_sync(mask, need == leader_need)) {
+        const unsigned rank = __popc(mask & ((1u << lane) - 1u));
+        const unsigned active_cnt = __popc(mask);
+        warp_total = static_cast<unsigned long long>(active_cnt) * static_cast<unsigned long long>(leader_need);
+        lane_off = static_cast<unsigned long long>(rank) * static_cast<unsigned long long>(leader_need);
+    } else {
+        unsigned m = mask;
+        while (m) {
+            const unsigned src = static_cast<unsigned>(__ffs(m) - 1);
+            const std::uint32_t v = __shfl_sync(mask, need, src);
+            if (src < lane) lane_off += static_cast<unsigned long long>(v);
+            warp_total += static_cast<unsigned long long>(v);
+            m &= (m - 1u);
+        }
+    }
+    unsigned long long warp_base = 0ull;
+    if (lane == leader) {
+        warp_base = atomicAdd(cnt, warp_total);
+    }
+    warp_base = __shfl_sync(mask, warp_base, leader);
+    return warp_base + lane_off;
+}
+
+// Two-pass sample-split GPU path tracing (ACG_CUDA_SAMPLE_SPLIT=1):
+// Pass 1 traces uniform low-spp non-glass pixels (AllowPrimaryGlass=false for zero glass
+// register pressure & warp divergence) with warp-convergent amortization tiling while
+// compacting high-spp/glass/ball/wake samples into fp.hot_samples.
+// Pass 2 distributes every hot sample (x, y, s) across all SMs with zero host synchronization.
+template<bool SharedPose>
+__global__ ACG_LAUNCH_BOUNDS(128, ACG_CUDA_MIN_BLOCKS)
+void render_pixels_split_fast(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
+    const Balls* device_balls = fp.balls;
+    if constexpr (SharedPose) {
+        __shared__ BallBVH block_tree;
+        alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
+        __shared__ const Balls* block_pose;
+        const unsigned node = threadIdx.x;
+        const bool has_tree = (device_balls->tree != nullptr);
+        if (has_tree && node < BallBVH::node_count) {
+            block_tree.box[node] = device_balls->tree->box[node];
+            block_tree.tag[node] = device_balls->tree->tag[node];
+        }
+        if (node == 0) {
+            auto* pose = ::new (pose_storage) Balls(*device_balls);
+            pose->tree = has_tree ? &block_tree : nullptr;
+            block_pose = pose;
+        }
+        __syncthreads();
+        device_balls = block_pose;
+    }
+    int x = 0, y = 0;
+    if (fp.rt_amortize_mode >= 3) {
+        acg_launch::acg_tile_pixel_amort(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                                         static_cast<int>(threadIdx.x), x, y);
+    } else {
+        acg_launch::acg_tile_pixel(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                                   static_cast<int>(threadIdx.x), x, y);
+    }
+    if (x >= fp.w || y >= fp.h) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(fp.w) + static_cast<size_t>(x);
+    Sampling sampling = unpack_cuda_sampling(fp);
+    bool unocc_cell = false;
+    if (fp.rt_adaptive > 0 && sampling.penumbra.cells) {
+        const acg_scene_detail::PenumbraHint ph =
+            acg_scene_detail::lookup_penumbra_hint(sampling.penumbra, x, y);
+        unocc_cell = (ph.certified_cell && !ph.clipped_cell && ph.blocker_mask == 0 && ph.contact_mask == 0);
+    }
+    const std::uint8_t dis_flg = fp.disocclude != nullptr ? fp.disocclude[i] : static_cast<std::uint8_t>(0u);
+    const bool is_ball_halo = fp.ball_halo != nullptr && fp.ball_halo[i] != 0u;
+    if (fp.rt_amortize_mode > 0 && fp.linear_hdr != nullptr && fp.static_safe != nullptr && fp.prev_hist != nullptr) {
+        const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(fp.w);
+        if (acg_svgf::rt_amortize_should_skip(
+                x, y, fp.rt_amortize_mode, fp.amort_frame_parity, fp.amort_target4, fp.amort_hist_min,
+                fp.static_safe + row_off, fp.prev_hist + row_off,
+                dis_flg, is_ball_halo,
+                fp.gbuf ? (fp.gbuf + row_off) : nullptr, unocc_cell)) {
+            fp.linear_hdr[3 * i + 0] = -1.f;
+            fp.linear_hdr[3 * i + 1] = 0.f;
+            fp.linear_hdr[3 * i + 2] = 0.f;
+            return;
+        }
+    }
+    const int d_unc = fp.dis_budget_dev ? fp.dis_budget_dev[0] : fp.dis_uncover_spp;
+    const int d_wake = fp.dis_budget_dev ? fp.dis_budget_dev[1] : fp.dis_wake_spp;
+    int px_spp = fp.spp;
+    if (fp.gbuf != nullptr && (fp.rt_adaptive > 0 || fp.rt_glass_spp > 0 || fp.rt_ball_spp > 0 ||
+                               fp.has_rt_ball_spp_table != 0u ||
+                               (fp.disocclude != nullptr && (d_unc > 0 || d_wake > 0)))) {
+        bool px_sobol = sampling.primary_sobol;
+        acg_scene_detail::PathControl px_pc = sampling.path_control;
+        acg_svgf_cuda::gpu_rt_adaptive_budget(
+            fp.gbuf[i], is_ball_halo, unocc_cell,
+            fp.spp, fp.rt_adaptive, fp.rt_glass_spp, fp.rt_ball_spp,
+            sampling.random_light, sampling.primary_sobol, sampling.path_control,
+            px_spp, px_sobol, px_pc,
+            dis_flg, d_unc, d_wake,
+            fp.rt_static_ball_spp, fp.rt_static_ball_mask,
+            fp.has_rt_ball_spp_table ? fp.rt_ball_spp_table : nullptr);
+        sampling.primary_sobol = px_sobol;
+        sampling.path_control = px_pc;
+    }
+    const bool direct_all_static = (fp.direct_all_static != 0u);
+    float* direct_out = nullptr;
+    bool is_glass = false;
+    if (fp.gbuf) {
+        const acg_svgf::GBufferPixel& gb = fp.gbuf[i];
+        is_glass = (gb.is_glass != 0u) || (gb.mesh_id == 106) || (gb.mesh_id == 109);
+        if (fp.direct_hdr) {
+            constexpr std::int16_t kMeshTimber =
+                static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Timber));
+            constexpr std::int16_t kMeshCushion =
+                static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::CushionCloth));
+            const bool is_direct_split_gb = direct_all_static
+                ? (gb.mesh_id == 0 || gb.mesh_id == kMeshCushion || (gb.mesh_id == kMeshTimber && gb.ny > 0.99f))
+                : (gb.mesh_id == 0);
+            if (is_direct_split_gb) direct_out = fp.direct_hdr + 3 * i;
+        }
+    }
+    // Conservatively route AA/DoF glass-boundary pixels to the glass pass even when ACG_RT_GLASS_HALO=0.
+    if (!is_glass && fp.stage == 2 && fp.footprint > 0.f) {
+        const float inv_fp = 1.f / fp.footprint;
+        const float px_c = static_cast<float>(x) + 0.5f;
+        const float py_c = static_cast<float>(y) + 0.5f;
+        const float half_w = 0.5f * static_cast<float>(fp.w);
+        const float half_h = 0.5f * static_cast<float>(fp.h);
+        constexpr int gslots[2] = {acg_scene_detail::glass_ball_slot, acg_scene_detail::amber_ball_slot};
+        for (int k = 0; k < 2; ++k) {
+            const Vec gc = device_balls->c[gslots[k]];
+            const float gr = acg_scene_detail::ball_surface_radius(gslots[k], 2);
+            if (gc.y + gr <= 0.f) continue;
+            const float gcx = gc.x * inv_fp + half_w;
+            const float gcy = acg_scene_detail::camera_screen_z(gc) * inv_fp + half_h;
+            const float r_pad = gr * inv_fp + 3.5f;
+            const float dx = px_c - gcx, dy = py_c - gcy;
+            if (dx * dx + dy * dy <= r_pad * r_pad) {
+                is_glass = true;
+                break;
+            }
+        }
+    }
+    const bool can_encode_hot = (x >= 0 && x <= 65535 && y >= 0 && y <= 65535 &&
+                                 px_spp > 0 && px_spp <= 65535);
+    const bool is_hot_opaque = (!is_glass) && (px_spp > fp.split_spp_thresh);
+    if (can_encode_hot && is_glass && fp.linear_hdr && fp.glass_samples && fp.glass_count) {
+        const std::uint32_t need = static_cast<std::uint32_t>(px_spp);
+        const unsigned long long base = device_warp_atomic_add_u64(fp.glass_count, need);
+        const unsigned long long cap = static_cast<unsigned long long>(fp.glass_capacity);
+        if (base + static_cast<unsigned long long>(need) <= cap) {
+            fp.linear_hdr[3 * i + 0] = 0.f;
+            fp.linear_hdr[3 * i + 1] = 0.f;
+            fp.linear_hdr[3 * i + 2] = 0.f;
+            if (direct_out) {
+                direct_out[0] = 0.f;
+                direct_out[1] = 0.f;
+                direct_out[2] = 0.f;
+            }
+            const std::uint32_t b32 = static_cast<std::uint32_t>(base);
+            for (int s = 0; s < px_spp; ++s) {
+                fp.glass_samples[b32 + static_cast<std::uint32_t>(s)] = {
+                    static_cast<std::uint16_t>(x),
+                    static_cast<std::uint16_t>(y),
+                    static_cast<std::uint16_t>(s),
+                    static_cast<std::uint16_t>(px_spp)};
+            }
+            return;
+        }
+        if (base < cap) {
+            for (std::uint32_t k = static_cast<std::uint32_t>(base); k < fp.glass_capacity; ++k) {
+                fp.glass_samples[k] = {0u, 0u, 0u, 0u};
+            }
+        }
+    } else if (can_encode_hot && is_hot_opaque && fp.linear_hdr && fp.hot_samples && fp.hot_count) {
+        const std::uint32_t need = static_cast<std::uint32_t>(px_spp);
+        const unsigned long long base = device_warp_atomic_add_u64(fp.hot_count, need);
+        const unsigned long long cap = static_cast<unsigned long long>(fp.hot_capacity);
+        if (base + static_cast<unsigned long long>(need) <= cap) {
+            fp.linear_hdr[3 * i + 0] = 0.f;
+            fp.linear_hdr[3 * i + 1] = 0.f;
+            fp.linear_hdr[3 * i + 2] = 0.f;
+            if (direct_out) {
+                direct_out[0] = 0.f;
+                direct_out[1] = 0.f;
+                direct_out[2] = 0.f;
+            }
+            const std::uint32_t b32 = static_cast<std::uint32_t>(base);
+            for (int s = 0; s < px_spp; ++s) {
+                fp.hot_samples[b32 + static_cast<std::uint32_t>(s)] = {
+                    static_cast<std::uint16_t>(x),
+                    static_cast<std::uint16_t>(y),
+                    static_cast<std::uint16_t>(s),
+                    static_cast<std::uint16_t>(px_spp)};
+            }
+            return;
+        }
+        if (base < cap) {
+            for (std::uint32_t k = static_cast<std::uint32_t>(base); k < fp.hot_capacity; ++k) {
+                fp.hot_samples[k] = {0u, 0u, 0u, 0u};
+            }
+        }
+    }
+    if (fp.rt_amortize_mode > 0 && fp.amort_qmc_cnt && fp.static_safe && fp.static_safe[i] == 1u) {
+        const std::uint16_t qcnt = fp.amort_qmc_cnt[i];
+        sampling.stbn_frame = qcnt;
+        fp.amort_qmc_cnt[i] = static_cast<std::uint16_t>(qcnt + 1u);
+    }
+    (void)render_pixel<SharedPose, 2, -1, false>(
+        x, y, fp.w, fp.h, fp.footprint, fp.stage, px_spp,
+        device_balls, fp.poses, row_seed(y, fp.sample_seed),
+        fp.shadow_cache ? fp.shadow_cache[i] : -1.f,
+        sampling, nullptr, nullptr, nullptr, nullptr, nullptr,
+        fp.linear_hdr ? (fp.linear_hdr + 3 * i) : nullptr,
+        direct_out, direct_all_static);
+}
+
+template<bool SharedPose, bool IsGlassPass = true>
+__global__ ACG_LAUNCH_BOUNDS(128, ACG_CUDA_MIN_BLOCKS)
+void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
+    const unsigned long long* const cnt_ptr = IsGlassPass ? fp.glass_count : fp.hot_count;
+    const acg_launch::CudaHotSample* const buf_ptr = IsGlassPass ? fp.glass_samples : fp.hot_samples;
+    const std::uint32_t cap = IsGlassPass ? fp.glass_capacity : fp.hot_capacity;
+    if (!cnt_ptr || !buf_ptr || !fp.linear_hdr) return;
+    const unsigned long long raw_total = *cnt_ptr;
+    const std::uint32_t total = (raw_total < static_cast<unsigned long long>(cap))
+        ? static_cast<std::uint32_t>(raw_total) : cap;
+    if (total == 0u) return;
+
+    const Balls* device_balls = fp.balls;
+    if constexpr (SharedPose) {
+        __shared__ BallBVH block_tree;
+        alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
+        __shared__ const Balls* block_pose;
+        const unsigned node = threadIdx.x;
+        const bool has_tree = (device_balls->tree != nullptr);
+        if (has_tree && node < BallBVH::node_count) {
+            block_tree.box[node] = device_balls->tree->box[node];
+            block_tree.tag[node] = device_balls->tree->tag[node];
+        }
+        if (node == 0) {
+            auto* pose = ::new (pose_storage) Balls(*device_balls);
+            pose->tree = has_tree ? &block_tree : nullptr;
+            block_pose = pose;
+        }
+        __syncthreads();
+        device_balls = block_pose;
+    }
+
+    using namespace acg_scene_detail;
+    const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
+    const int d_unc = fp.dis_budget_dev ? fp.dis_budget_dev[0] : fp.dis_uncover_spp;
+    const int d_wake = fp.dis_budget_dev ? fp.dis_budget_dev[1] : fp.dis_wake_spp;
+    const bool direct_all_static = (fp.direct_all_static != 0u);
+
+    for (std::uint32_t idx = tid; idx < total; idx += stride) {
+        const acg_launch::CudaHotSample hs = buf_ptr[idx];
+        if (hs.total_spp == 0u) continue;
+        const int x = static_cast<int>(hs.x);
+        const int y = static_cast<int>(hs.y);
+        const int s = static_cast<int>(hs.s);
+        const int px_spp_total = static_cast<int>(hs.total_spp);
+        const size_t i = static_cast<size_t>(y) * static_cast<size_t>(fp.w) + static_cast<size_t>(x);
+
+        Sampling sampling = unpack_cuda_sampling(fp);
+        PenumbraHint penumbra_hint{};
+        bool unocc_cell = false;
+        if (sampling.penumbra.cells) {
+            penumbra_hint = lookup_penumbra_hint(sampling.penumbra, x, y);
+            if (fp.rt_adaptive > 0) {
+                unocc_cell = (penumbra_hint.certified_cell && !penumbra_hint.clipped_cell &&
+                              penumbra_hint.blocker_mask == 0 && penumbra_hint.contact_mask == 0);
+            }
+        }
+        if constexpr (SharedPose) {
+            if (sampling.ball_tiles.masks)
+                penumbra_hint.primary_ball_mask = lookup_primary_ball_mask(sampling.ball_tiles, x, y);
+        }
+        const std::uint8_t dis_flg = fp.disocclude != nullptr ? fp.disocclude[i] : static_cast<std::uint8_t>(0u);
+        const bool is_ball_halo = fp.ball_halo != nullptr && fp.ball_halo[i] != 0u;
+        int dummy_spp = fp.spp;
+        bool sobol = sampling.primary_sobol;
+        PathControl px_pc = sampling.path_control;
+        if (fp.gbuf != nullptr) {
+            acg_svgf_cuda::gpu_rt_adaptive_budget(
+                fp.gbuf[i], is_ball_halo, unocc_cell,
+                fp.spp, fp.rt_adaptive, fp.rt_glass_spp, fp.rt_ball_spp,
+                sampling.random_light, sampling.primary_sobol, sampling.path_control,
+                dummy_spp, sobol, px_pc,
+                dis_flg, d_unc, d_wake,
+                fp.rt_static_ball_spp, fp.rt_static_ball_mask,
+                fp.has_rt_ball_spp_table ? fp.rt_ball_spp_table : nullptr);
+        }
+        float* direct_out = nullptr;
+        if (fp.direct_hdr && fp.gbuf) {
+            const acg_svgf::GBufferPixel& gb = fp.gbuf[i];
+            constexpr std::int16_t kMeshTimber =
+                static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Timber));
+            constexpr std::int16_t kMeshCushion =
+                static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::CushionCloth));
+            const bool is_direct_split_gb = direct_all_static
+                ? (gb.mesh_id == 0 || gb.mesh_id == kMeshCushion || (gb.mesh_id == kMeshTimber && gb.ny > 0.99f))
+                : (gb.mesh_id == 0);
+            if (is_direct_split_gb) direct_out = fp.direct_hdr + 3 * i;
+        }
+        const RowSeed row = row_seed(y, fp.sample_seed);
+        const auto column = static_cast<u32>(x);
+        const u32 first = mix_bits(row.sample_key ^ column);
+        const u32 path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
+        const u32 light_key = mix_bits(first ^ 0x9e764389u);
+        const u32 seed = mix_bits(first + static_cast<u32>(s));
+        Rng rng = {hash32((seed ? seed : base_seed) ^ path_key)};
+        const FirstSample light = make_first_sample(sampling.random_light, s, light_key, sobol, sampling, x, y);
+        const Ray ray = camera(x, y, fp.w, fp.h, fp.stage, fp.footprint, rng, light);
+        const bool use_analytic = (sampling.penumbra.mode != AnalyticMode::Off);
+        const TemporalShadowAccess empty_temporal{};
+        Vec vd{};
+        const Vec v = trace_felt_pass<FeltPass::Full, 2, IsGlassPass>(
+            ray, *device_balls, fp.stage, 0.f, rng, use_analytic,
+            fp.shadow_cache ? fp.shadow_cache[i] : -1.f, {}, fp.footprint, light,
+            penumbra_hint, empty_temporal, px_pc, direct_out ? &vd : nullptr, direct_all_static);
+        const float inv = 1.f / static_cast<float>(px_spp_total);
+        if (direct_out) {
+            // Preserve unbiased negative-residual CV contributions across samples before SVGF demod clamp.
+            atomicAdd(&direct_out[0], vd.x * inv);
+            atomicAdd(&direct_out[1], vd.y * inv);
+            atomicAdd(&direct_out[2], vd.z * inv);
+            atomicAdd(&fp.linear_hdr[3 * i + 0], (v.x - vd.x) * inv);
+            atomicAdd(&fp.linear_hdr[3 * i + 1], (v.y - vd.y) * inv);
+            atomicAdd(&fp.linear_hdr[3 * i + 2], (v.z - vd.z) * inv);
+        } else {
+            atomicAdd(&fp.linear_hdr[3 * i + 0], v.x * inv);
+            atomicAdd(&fp.linear_hdr[3 * i + 1], v.y * inv);
+            atomicAdd(&fp.linear_hdr[3 * i + 2], v.z * inv);
+        }
+    }
+}
+
+// Reconcile per-pixel control-variate residuals and clamp negative radiance once all samples
+// of each Pass-2 pixel have finished accumulating, matching render_pixel() exactly and preventing
+// negative CV pixels from colliding with SVGF's raw_r < 0 (-1.f) amortization-skip sentinel.
+template<bool IsGlassPass>
+__global__ void finalize_hot_samples_cv(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
+    const unsigned long long* const cnt_ptr = IsGlassPass ? fp.glass_count : fp.hot_count;
+    const acg_launch::CudaHotSample* const buf_ptr = IsGlassPass ? fp.glass_samples : fp.hot_samples;
+    const std::uint32_t cap = IsGlassPass ? fp.glass_capacity : fp.hot_capacity;
+    if (!cnt_ptr || !buf_ptr || !fp.linear_hdr) return;
+    const unsigned long long raw_total = *cnt_ptr;
+    const std::uint32_t total = (raw_total < static_cast<unsigned long long>(cap))
+        ? static_cast<std::uint32_t>(raw_total) : cap;
+    if (total == 0u) return;
+    const bool direct_all_static = (fp.direct_all_static != 0u);
+    const int indirect_cv = fp.path_control.indirect_cv;
+    const int analytic_area_cv = fp.path_control.analytic_area_cv;
+    const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
+    for (std::uint32_t idx = tid; idx < total; idx += stride) {
+        const acg_launch::CudaHotSample hs = buf_ptr[idx];
+        if (hs.total_spp == 0u || hs.s != 0u) continue;
+        const size_t i = static_cast<size_t>(hs.y) * static_cast<size_t>(fp.w) + static_cast<size_t>(hs.x);
+        float* direct_out = nullptr;
+        if (fp.direct_hdr && fp.gbuf) {
+            const acg_svgf::GBufferPixel& gb = fp.gbuf[i];
+            constexpr std::int16_t kMeshTimber =
+                static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Timber));
+            constexpr std::int16_t kMeshCushion =
+                static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::CushionCloth));
+            const bool is_direct_split_gb = direct_all_static
+                ? (gb.mesh_id == 0 || gb.mesh_id == kMeshCushion || (gb.mesh_id == kMeshTimber && gb.ny > 0.99f))
+                : (gb.mesh_id == 0);
+            if (is_direct_split_gb) direct_out = fp.direct_hdr + 3 * i;
+        }
+        float* const lin = fp.linear_hdr + 3 * i;
+        if (direct_out) {
+            float dd0 = direct_out[0], dd1 = direct_out[1], dd2 = direct_out[2];
+            float in0 = lin[0], in1 = lin[1], in2 = lin[2];
+            if (indirect_cv != 0) {
+                if (in0 < 0.f) { dd0 = fmaxf(0.f, dd0 + in0); in0 = 0.f; }
+                if (in1 < 0.f) { dd1 = fmaxf(0.f, dd1 + in1); in1 = 0.f; }
+                if (in2 < 0.f) { dd2 = fmaxf(0.f, dd2 + in2); in2 = 0.f; }
+            } else {
+                in0 = fmaxf(0.f, in0);
+                in1 = fmaxf(0.f, in1);
+                in2 = fmaxf(0.f, in2);
+            }
+            if (analytic_area_cv != 0) {
+                if (dd0 < 0.f) { in0 = fmaxf(0.f, in0 + dd0); dd0 = 0.f; }
+                if (dd1 < 0.f) { in1 = fmaxf(0.f, in1 + dd1); dd1 = 0.f; }
+                if (dd2 < 0.f) { in2 = fmaxf(0.f, in2 + dd2); dd2 = 0.f; }
+            }
+            direct_out[0] = dd0; direct_out[1] = dd1; direct_out[2] = dd2;
+            lin[0] = in0; lin[1] = in1; lin[2] = in2;
+        } else {
+            lin[0] = fmaxf(0.f, lin[0]);
+            lin[1] = fmaxf(0.f, lin[1]);
+            lin[2] = fmaxf(0.f, lin[2]);
+        }
+    }
+}
+
 void check(cudaError_t e, const char* operation) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(e));
 }
@@ -1827,6 +2318,25 @@ struct CudaEventGuard {
     operator cudaEvent_t() const noexcept { return ev; }
 };
 
+struct CudaStreamGuard {
+    cudaStream_t st = nullptr;
+    CudaStreamGuard() = default;
+    ~CudaStreamGuard() { reset(); }
+    CudaStreamGuard(const CudaStreamGuard&) = delete;
+    CudaStreamGuard& operator=(const CudaStreamGuard&) = delete;
+    void create_nonblocking() {
+        reset();
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    }
+    void reset() noexcept {
+        if (st) {
+            (void)cudaStreamDestroy(st);
+            st = nullptr;
+        }
+    }
+    operator cudaStream_t() const noexcept { return st; }
+};
+
 template<class T>
 struct CudaBuffer {
     T* ptr = nullptr;
@@ -1841,6 +2351,27 @@ struct CudaBuffer {
     void reset() noexcept {
         if (ptr) {
             (void)cudaFree(ptr);
+            ptr = nullptr;
+        }
+    }
+    T* get() const noexcept { return ptr; }
+    explicit operator bool() const noexcept { return ptr != nullptr; }
+};
+
+template<class T>
+struct CudaPinnedBuffer {
+    T* ptr = nullptr;
+    CudaPinnedBuffer() = default;
+    ~CudaPinnedBuffer() { reset(); }
+    CudaPinnedBuffer(const CudaPinnedBuffer&) = delete;
+    CudaPinnedBuffer& operator=(const CudaPinnedBuffer&) = delete;
+    void alloc(size_t n) {
+        reset();
+        if (n > 0) CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(T), cudaHostAllocDefault));
+    }
+    void reset() noexcept {
+        if (ptr) {
+            (void)cudaFreeHost(ptr);
             ptr = nullptr;
         }
     }
@@ -3415,21 +3946,24 @@ void update_svgf_gbuffer_cpu(
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc < 8 || argc > 71) {
-        std::cerr << "Usage: " << argv[0] << " stage(0..2) width height spp output.ppm time snapshot.txt [shutter_snapshot.txt ...]\n";
+    const bool live_pipe_mode = (argc == 5 && std::strcmp(argv[1], "--live-pipe") == 0);
+    if (!live_pipe_mode && (argc < 8 || argc > 71)) {
+        std::cerr << "Usage: " << argv[0] << " stage(0..2) width height spp output.ppm time snapshot.txt [shutter_snapshot.txt ...]\n"
+                  << "       " << argv[0] << " --live-pipe width height spp\n";
         return 2;
     }
     const int imax = std::numeric_limits<int>::max();
-    const int stage = integer(argv[1], 0, 2, "stage");
+    const int stage = live_pipe_mode ? 2 : integer(argv[1], 0, 2, "stage");
     const int w = integer(argv[2], 1, imax, "width"), h = integer(argv[3], 1, imax, "height");
     const float footprint=acg_scene_detail::camera_pixel_width(w,h);
-    const int spp = integer(argv[4], 1, imax, "spp");
-    const float time = scene_time(argv[6]);
+    const int base_spp = integer(argv[4], 1, imax, "spp");
+    int spp = base_spp;
+    const float time = live_pipe_mode ? 0.f : scene_time(argv[6]);
     const char* seed_env=std::getenv("ACG_SAMPLE_SEED");
     const u32 sample_seed=seed_env?static_cast<u32>(integer(seed_env,0,imax,"sample seed")):base_seed;
-    const bool sequence_mode=argc==8 && std::strcmp(argv[5],"--sequence")==0;
+    const bool sequence_mode=!live_pipe_mode && argc==8 && std::strcmp(argv[5],"--sequence")==0;
     const char* timing=std::getenv("ACG_TIMING_ONLY");
-    const bool timing_only=timing && std::strcmp(timing,"1")==0;
+    const bool timing_only=live_pipe_mode || (timing && std::strcmp(timing,"1")==0);
     bool cuda_timing=false;
     if(const char* ct=std::getenv("ACG_CUDA_TIMING"))
         cuda_timing=integer(ct,0,1,"CUDA timing breakdown")!=0;
@@ -3438,8 +3972,16 @@ int main(int argc, char** argv) try {
 #endif
     const auto frames=sequence_mode?sequence::read_manifest(argv[7]):std::vector<sequence::Frame>{};
     float balls[64 * 32];
-    const unsigned poses=sequence_mode?1:argc-7;
+    const unsigned poses=(live_pipe_mode || sequence_mode)?1u:static_cast<unsigned>(argc-7);
     Sampling sampling;
+    if(const char* mi=std::getenv("ACG_MOTION_INTERP"))
+        sampling.motion_interp=integer(mi,0,1,"continuous shutter motion interpolation")!=0;
+    int cuda_sample_split=0;
+    if(const char* css=std::getenv("ACG_CUDA_SAMPLE_SPLIT"))
+        cuda_sample_split=integer(css,0,1,"CUDA sample-split two-pass path tracing");
+#ifndef __CUDACC__
+    (void)cuda_sample_split;
+#endif
     if(const char* s=std::getenv("ACG_LOCAL_SPP")) sampling.local_spp=integer(s,spp,imax,"ball-neighborhood spp");
     if(const char* s=std::getenv("ACG_LOCAL_CORE_SPP")) {
         if(!sampling.local_spp) throw std::runtime_error("ACG_LOCAL_CORE_SPP requires ACG_LOCAL_SPP");
@@ -3453,6 +3995,7 @@ int main(int argc, char** argv) try {
     }
     if(const char* s=std::getenv("ACG_GLASS_HALO_SPP")) {
 #ifndef ACG_TIGHT_GLASS_FOOTPRINT
+        (void)s;
         throw std::runtime_error("ACG_GLASS_HALO_SPP requires a build with ACG_TIGHT_GLASS_FOOTPRINT");
 #else
         if(!sampling.glass_spp) throw std::runtime_error("ACG_GLASS_HALO_SPP requires ACG_GLASS_SPP");
@@ -3714,9 +4257,6 @@ int main(int argc, char** argv) try {
     }
     if(const char* rtam=std::getenv("ACG_RT_AMORTIZE")) {
         rt_amortize=integer(rtam,0,5,"real-time amortized static sampling");
-#ifdef __CUDACC__
-        if(rt_amortize) throw std::runtime_error("ACG_RT_AMORTIZE is currently CPU-only");
-#endif
         if(rt_amortize && (!rt_adaptive || !svgf_static_cap))
             throw std::runtime_error("ACG_RT_AMORTIZE requires ACG_RT_ADAPTIVE=1|2 and ACG_SVGF_STATIC_CAP=1");
     }
@@ -3769,9 +4309,6 @@ int main(int argc, char** argv) try {
     }
     if(const char* rtba=std::getenv("ACG_RT_BALL_ADAPT")) {
         rt_ball_adapt=integer(rtba,0,4,"real-time velocity-adaptive ball/glass spp reallocation");
-#ifdef __CUDACC__
-        if(rt_ball_adapt>3) throw std::runtime_error("ACG_RT_BALL_ADAPT>3 is currently CPU-only");
-#endif
         if(rt_ball_adapt && (!rt_adaptive || svgf_mode!=2 || (rt_ball_spp<=0 && rt_glass_spp<=0) ||
                              (!svgf_ball_temporal && !svgf_glass_temporal)))
             throw std::runtime_error("ACG_RT_BALL_ADAPT requires ACG_RT_ADAPTIVE=1|2, ACG_SVGF=2, ACG_RT_BALL_SPP or ACG_RT_GLASS_SPP > 0, and ACG_SVGF_BALL_TEMPORAL=1 or ACG_SVGF_GLASS_TEMPORAL=1");
@@ -3781,28 +4318,32 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF requires single-pose stage 2 without preview/rail filters or felt cache");
     }
     int cuda_svgf=0;
-    if(const char* csv=std::getenv("ACG_CUDA_SVGF"))
+    if(const char* csv=std::getenv("ACG_CUDA_SVGF")) {
         cuda_svgf=integer(csv,0,1,"CUDA GPU-resident SVGF");
+    }
+#ifdef __CUDACC__
+    else if(live_pipe_mode && svgf_mode) {
+        // In --live-pipe mode on CUDA binaries, auto-enable GPU-resident SVGF & sample split
+        // when unset so live_server.py works identically on CPU and CUDA builds.
+        cuda_svgf = 1;
+        if (!std::getenv("ACG_CUDA_SAMPLE_SPLIT") && stage == 2 && poses == 1 &&
+            !std::getenv("ACG_FELT_CACHE") && w <= 65535 && h <= 65535 && spp <= 65535) {
+            cuda_sample_split = 1;
+        }
+    }
+#endif
     if(cuda_svgf) {
 #ifndef __CUDACC__
         throw std::runtime_error("ACG_CUDA_SVGF requires CUDA");
 #else
         if(!svgf_mode)
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
-        if(rt_amortize || rt_ball_adapt > 3 || svgf_ball_reproj > 5 || svgf_adaptive_levels > 5 || svgf_direct_split > 4 || svgf_static_penumbra > 3)
-            throw std::runtime_error("ACG_CUDA_SVGF does not support CPU-only SVGF features (ACG_RT_AMORTIZE, ACG_RT_BALL_ADAPT>3, ACG_SVGF_BALL_REPROJ>5, ACG_SVGF_ADAPTIVE_LEVELS>5, ACG_SVGF_DIRECT_SPLIT>4, ACG_SVGF_STATIC_PENUMBRA>3)");
+        if(rt_ball_adapt > 4 || svgf_ball_reproj > 5 || svgf_adaptive_levels > 5 || svgf_direct_split > 4 || svgf_static_penumbra > 4)
+            throw std::runtime_error("ACG_CUDA_SVGF does not support requested out-of-range SVGF feature levels");
         if(rt_disocclude && svgf_mode!=2)
             throw std::runtime_error("ACG_RT_DISOCCLUDE on CUDA requires ACG_SVGF=2 and ACG_CUDA_SVGF=1");
         if(svgf_separable_set && svgf_separable==0)
             throw std::runtime_error("ACG_CUDA_SVGF=1 only supports separable a-trous (omit ACG_SVGF_SEPARABLE or set ACG_SVGF_SEPARABLE=1)");
-        // GPU CudaSvgfState validates ACG_SVGF_FP16=0|1, ACG_SVGF_LEVELS=0..5,
-        // ACG_SVGF_KERNEL=3|5, ACG_SVGF_STEP_BASE=2|3, ACG_SVGF_STATIC_CAP=0|1,
-        // ACG_SVGF_STATIC_PENUMBRA=0..3, ACG_SVGF_GLASS_TEMPORAL=0|1,
-        // ACG_SVGF_BALL_TEMPORAL=0|1, ACG_SVGF_BALL_REPROJ=0..5,
-        // ACG_SVGF_ADAPTIVE_LEVELS=0..5, ACG_SVGF_DIRECT_SPLIT=0..4,
-        // ACG_SVGF_SPEC_DEMOD=0..2, ACG_RT_DISOCCLUDE=0..2,
-        // ACG_RT_STATIC_BALL_SPP=0..16, ACG_RT_BALL_ADAPT=0..3, and
-        // ACG_RT_ADAPTIVE/ACG_RT_GLASS_SPP/ACG_RT_GLASS_HALO/ACG_RT_BALL_SPP/ACG_RT_BALL_HALO above.
 #endif
     }
 #ifdef __CUDACC__
@@ -3810,6 +4351,8 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("ACG_RT_DISOCCLUDE on CUDA requires ACG_CUDA_SVGF=1 and ACG_SVGF=2");
     if(rt_ball_adapt && !cuda_svgf)
         throw std::runtime_error("ACG_RT_BALL_ADAPT on CUDA requires ACG_CUDA_SVGF=1");
+    if(rt_amortize && !cuda_svgf)
+        throw std::runtime_error("ACG_RT_AMORTIZE on CUDA requires ACG_CUDA_SVGF=1");
     if(svgf_direct_split && !cuda_svgf)
         throw std::runtime_error("ACG_SVGF_DIRECT_SPLIT on CUDA requires ACG_CUDA_SVGF=1");
 #endif
@@ -3927,6 +4470,9 @@ int main(int argc, char** argv) try {
                          requested_anchors:0;
     if(requested_anchors && !anchor_spp)
         std::cerr << "Felt pyramid disabled: it requires a certified slate and flat shading normals.\n";
+    if(cuda_sample_split && (!cuda_svgf || poses != 1 || stage != 2 || anchor_spp != 0 ||
+                             w > 65535 || h > 65535 || spp > 65535))
+        throw std::runtime_error("ACG_CUDA_SAMPLE_SPLIT=1 requires ACG_CUDA_SVGF=1, single-pose stage 2 without felt pyramid, and w,h,spp <= 65535");
 #endif
     const char* query=std::getenv("ACG_BVH");
     const bool refit=query && std::strcmp(query,"refit")==0;
@@ -3994,7 +4540,12 @@ int main(int argc, char** argv) try {
         count64 > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) / sizeof(RGB8))
         throw std::length_error("image byte count exceeds platform limit");
     const size_t count = static_cast<size_t>(count64), bytes = count * sizeof(RGB8);
+#ifdef __CUDACC__
+    CudaPinnedBuffer<RGB8> image;
+    image.alloc(count);
+#else
     std::unique_ptr<RGB8[]> image(new RGB8[count]);
+#endif
     std::unique_ptr<unsigned char[]> preview_mask;
     std::unique_ptr<RGB8[]> preview_scratch;
     std::unique_ptr<RGBSum[]> box_scratch;
@@ -4012,11 +4563,9 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("ACG_FAR_RAIL_FILTER found no certified far-rail span");
     std::vector<float> cache;
     std::vector<acg_scene_detail::PenumbraCell> penumbra_cells;
-#ifndef __CUDACC__
     const int primary_ball_gx=(w+7)>>3, primary_ball_gy=(h+7)>>3;
     std::vector<uint16_t> primary_ball_tiles;
     if(poses==1) primary_ball_tiles.resize(static_cast<size_t>(primary_ball_gx)*static_cast<size_t>(primary_ball_gy),0xffffu);
-#endif
     std::vector<acg_adaptive::TileStats> adaptive_tiles;
     std::vector<int> adaptive_tile_spp;
     if(adaptive_mode!=acg_adaptive::Mode::Off) {
@@ -4136,6 +4685,8 @@ int main(int argc, char** argv) try {
         throw std::length_error("image height exceeds CUDA 2D grid limit");
     const dim3 tile_block(acg_launch::kTileBlockThreads);
     const dim3 tile_grid_dim(static_cast<unsigned>(tile_grid.gx), static_cast<unsigned>(tile_grid.gy));
+    const acg_launch::TileGrid amort_tile_grid = acg_launch::acg_tile_grid_amort(w, h);
+    const dim3 amort_grid_dim(static_cast<unsigned>(amort_tile_grid.gx), static_cast<unsigned>(amort_tile_grid.gy));
     CudaBuffer<BallBVH> device_trees;
     CudaBuffer<float> device_cache;
     CudaBuffer<Balls> device_balls;
@@ -4151,11 +4702,42 @@ int main(int argc, char** argv) try {
     CudaBuffer<acg_svgf::GBufferPixel> device_gbuf;
     CudaBuffer<std::uint8_t> device_static_safe;
     CudaBuffer<std::uint8_t> device_ball_halo;
+    CudaBuffer<std::uint16_t> device_primary_ball_tiles;
+    CudaBuffer<std::uint16_t> device_amort_qmc_cnt;
+    CudaBuffer<std::uint8_t> device_base_safe;
+    CudaBuffer<std::uint8_t> device_prev_penumbra_unocc;
+    CudaBuffer<std::uint16_t> device_prev_blocker_mask;
+    CudaBuffer<acg_svgf::GBufferPixel> device_static_gbuf;
+    CudaBuffer<acg_launch::CudaHotSample> device_hot_samples;
+    CudaBuffer<unsigned long long> device_hot_count;
+    CudaBuffer<acg_launch::CudaHotSample> device_glass_samples;
+    CudaBuffer<unsigned long long> device_glass_count;
+    std::uint32_t hot_sample_capacity = 0u;
+    std::uint32_t glass_sample_capacity = 0u;
     acg_svgf_cuda::CudaSvgfState cuda_svgf_state;
     std::vector<std::int16_t> svgf_host_prev_mesh_id;
     std::vector<std::uint16_t> svgf_prev_blocker_mask;
     bool svgf_have_prev_blocker_mask = false;
     bool cuda_gbuf_uploaded = false;
+    bool cuda_base_safe_uploaded = false;
+    bool cuda_static_gbuf_uploaded = false;
+    if(poses==1 && !primary_ball_tiles.empty()) {
+        device_primary_ball_tiles.alloc(primary_ball_tiles.size());
+    }
+    if(cuda_svgf && rt_amortize>=3 && temporal_seed_rotate && sampling.stbn && !sampling.random_light) {
+        device_amort_qmc_cnt.alloc(count);
+        CUDA_CHECK(cudaMemset(device_amort_qmc_cnt.get(), 0, count * sizeof(std::uint16_t)));
+    }
+    if(cuda_sample_split) {
+        const std::size_t cap64 = std::max<std::size_t>(524288u, count * 4u);
+        hot_sample_capacity = static_cast<std::uint32_t>(std::min<std::size_t>(cap64, 16777216u));
+        device_hot_samples.alloc(hot_sample_capacity);
+        device_hot_count.alloc(1);
+        const std::size_t gcap64 = std::max<std::size_t>(262144u, count);
+        glass_sample_capacity = static_cast<std::uint32_t>(std::min<std::size_t>(gcap64, 8388608u));
+        device_glass_samples.alloc(glass_sample_capacity);
+        device_glass_count.alloc(1);
+    }
     if(svgf_mode)
         device_linear_hdr.alloc(count*3);
     if(cuda_svgf && svgf_direct_split) {
@@ -4166,9 +4748,14 @@ int main(int argc, char** argv) try {
         svgf_prev_blocker_mask.assign(penumbra_cells.size(), 0u);
     if(cuda_svgf) {
         cuda_svgf_state.reset(w, h, svgf_fp16!=0);
+        device_static_gbuf.alloc(count);
         if(svgf_static_cap) {
             device_static_safe.alloc(count);
-            svgf_host_prev_mesh_id.assign(count, -1);
+            device_base_safe.alloc(count);
+            if(use_penumbra_grid) {
+                device_prev_penumbra_unocc.alloc(penumbra_cells.size());
+                if(svgf_static_penumbra) device_prev_blocker_mask.alloc(penumbra_cells.size());
+            }
         }
     }
     if(cuda_svgf || rt_adaptive) {
@@ -4202,8 +4789,14 @@ int main(int argc, char** argv) try {
     begin.create();
     end.create();
     CudaEventGuard ev_upload_begin, ev_upload_end, ev_pilot_begin, ev_pilot_end;
-    CudaEventGuard ev_dis_begin, ev_dis_end;
+    CudaEventGuard ev_dis_begin, ev_dis_end, ev_split_mid, ev_glass_done;
     CudaEventGuard ev_svgf_begin, ev_svgf_end, ev_d2h_begin, ev_d2h_end;
+    CudaStreamGuard stream_glass;
+    if (cuda_sample_split) {
+        ev_split_mid.create();
+        ev_glass_done.create();
+        stream_glass.create_nonblocking();
+    }
     if (cuda_timing) {
         ev_upload_begin.create();
         ev_upload_end.create();
@@ -4236,16 +4829,80 @@ int main(int argc, char** argv) try {
     if(rt_amortize>=3 && temporal_seed_rotate && sampling.stbn && !sampling.random_light && svgf_mode)
         amort_qmc_cnt.assign(static_cast<size_t>(w)*static_cast<size_t>(h), 0u);
 #endif
-    for(size_t frame=0;frame<(sequence_mode?frames.size():1);++frame) {
+    for(size_t frame=0; live_pipe_mode || frame<(sequence_mode?frames.size():1); ++frame) {
+    std::uint32_t live_frame_id = static_cast<std::uint32_t>(frame);
+    std::uint64_t live_pose_ts_ns = 0ull;
+    bool live_has_xyz = false;
+    bool live_reset_history = false;
+    float live_balls_xyz[48]{};
+    if (live_pipe_mode) {
+        std::uint8_t req_buf[220];
+        const size_t got = std::fread(req_buf, 1, sizeof(req_buf), stdin);
+        if (got == 0) break;
+        if (got != sizeof(req_buf))
+            throw std::runtime_error("live-pipe: truncated request header (" + std::to_string(got) + "/220 bytes)");
+        std::uint32_t magic = 0u, req_flags = 0u, req_stage = 0u, req_spp = 0u;
+        std::memcpy(&magic,           req_buf + 0,  4);
+        std::memcpy(&live_frame_id,   req_buf + 4,  4);
+        std::memcpy(&req_flags,       req_buf + 8,  4);
+        std::memcpy(&live_pose_ts_ns, req_buf + 12, 8);
+        std::memcpy(&req_stage,       req_buf + 20, 4);
+        std::memcpy(&req_spp,         req_buf + 24, 4);
+        std::memcpy(live_balls_xyz,   req_buf + 28, 192);
+        if (magic != 0x41434751u)
+            throw std::runtime_error("live-pipe: invalid magic");
+        if (req_stage != 2u)
+            throw std::runtime_error("live-pipe: unsupported stage " + std::to_string(req_stage) + " (expected 2)");
+        if (req_spp > 256u)
+            throw std::runtime_error("live-pipe: spp_override out of range (0..256)");
+        live_reset_history = (req_flags & 1u) != 0u;
+        live_has_xyz = (req_flags & 2u) != 0u;
+        for (int b = 0; b < 16; ++b) {
+            if (!std::isfinite(live_balls_xyz[3 * b + 0]) ||
+                !std::isfinite(live_balls_xyz[3 * b + 2]) ||
+                (live_has_xyz && !std::isfinite(live_balls_xyz[3 * b + 1]))) {
+                throw std::runtime_error("live-pipe: non-finite ball coordinate at slot " + std::to_string(b));
+            }
+        }
+        spp = (req_spp > 0u) ? static_cast<int>(req_spp) : base_spp;
+        if (live_reset_history) {
+            svgf_have_prev = false;
+            svgf_have_prev_ball_rects = false;
+            svgf_have_prev_penumbra = false;
+            if (!svgf_ball_halo.empty()) std::fill(svgf_ball_halo.begin(), svgf_ball_halo.end(), 0u);
+            for (int b = 0; b < 16; ++b) svgf_prev_ball_halo_rects[b] = {};
+#ifdef __CUDACC__
+            svgf_have_prev_blocker_mask = false;
+            if (cuda_svgf) {
+                cuda_svgf_state.reset(w, h, svgf_fp16 != 0);
+                std::fill(svgf_host_prev_mesh_id.begin(), svgf_host_prev_mesh_id.end(), static_cast<std::int16_t>(-1));
+                if (device_ball_halo)
+                    CUDA_CHECK(cudaMemsetAsync(device_ball_halo.get(), 0, count * sizeof(std::uint8_t), 0));
+                if (device_amort_qmc_cnt)
+                    CUDA_CHECK(cudaMemsetAsync(device_amort_qmc_cnt.get(), 0, count * sizeof(std::uint16_t), 0));
+            } else if (svgf_mode) {
+                svgf_state.reset(w, h);
+            }
+#else
+            if (svgf_mode) svgf_state.reset(w, h);
+            if (!amort_qmc_cnt.empty()) std::fill(amort_qmc_cnt.begin(), amort_qmc_cnt.end(), 0u);
+#ifdef _OPENMP
+            lpt_have_prev_cost = false;
+#endif
+#endif
+        }
+    }
     const u32 frame_seed=temporal_seed_rotate
         ? mix_bits(sample_seed ^ static_cast<u32>((temporal_window>1 ? (frame/static_cast<size_t>(temporal_window)) : frame) * 0x9e3779b9u))
         : sample_seed;
     sampling.stbn_frame=temporal_seed_rotate
         ? static_cast<std::uint16_t>((temporal_window>1 ? (frame/static_cast<size_t>(temporal_window)) : frame)&0xffffu)
         : 0u;
-    for(unsigned i=0;i<poses;++i) {
-        const auto data=sequence::load_snapshot(sequence_mode?frames[frame].snapshot_path:std::filesystem::path(argv[7+i]));
-        std::copy(data.begin(),data.end(),balls+32*i);
+    if (!live_pipe_mode) {
+        for(unsigned i=0;i<poses;++i) {
+            const auto data=sequence::load_snapshot(sequence_mode?frames[frame].snapshot_path:std::filesystem::path(argv[7+i]));
+            std::copy(data.begin(),data.end(),balls+32*i);
+        }
     }
     const auto total_start = Clock::now();
     Balls prepared[64];
@@ -4257,7 +4914,17 @@ int main(int argc, char** argv) try {
     unsigned bvh_rebuilds=0;
     for(unsigned i=0;i<poses;++i) {
         auto& state=prepared[i];
-        place_balls(state,time,balls+32*i);
+        if (live_pipe_mode) {
+            if (live_has_xyz) {
+                acg_scene_detail::place_balls_xyz(state, live_balls_xyz);
+            } else {
+                float pos2[32];
+                for (int b = 0; b < 16; ++b) { pos2[2*b] = live_balls_xyz[3*b]; pos2[2*b+1] = live_balls_xyz[3*b+2]; }
+                place_balls(state, time, pos2);
+            }
+        } else {
+            place_balls(state,time,balls+32*i);
+        }
 #if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
         if(stage==2) acg_scene_detail::certify_glass_exits(state);
 #endif
@@ -4267,7 +4934,7 @@ int main(int argc, char** argv) try {
 #endif
             continue;
         }
-        if((i || frame) && (refit || auto_bvh)) {
+        if(!live_reset_history && (i || frame) && (refit || auto_bvh)) {
             // A sequence has one pose. Refit its existing tree in place.
             // Shutter poses share topology, but refit overwrites every bound.
             if(i) std::copy_n(trees[i-1].tag,BallBVH::node_count,trees[i].tag);
@@ -4291,7 +4958,6 @@ int main(int argc, char** argv) try {
         }
         state.tree=trees+i;
     }
-#ifndef __CUDACC__
     if(poses==1 && !primary_ball_tiles.empty()) {
         acg_scene_detail::build_primary_ball_tile_mask(
             primary_ball_tiles.data(),w,h,footprint,stage,prepared[0]);
@@ -4299,7 +4965,6 @@ int main(int argc, char** argv) try {
     } else {
         sampling.ball_tiles={};
     }
-#endif
     FeltPreviewBounds preview_bounds{};
     if(filter_preview)
         preview_bounds=build_felt_preview_mask(preview_mask.get(),w,h,prepared[0],
@@ -4364,7 +5029,7 @@ int main(int argc, char** argv) try {
                   << " fallback_cells=" << penumbra_stats.fallback_cells;
     }
     cerr_line << '\n';
-    std::cerr << cerr_line.str();
+    if (!live_pipe_mode || frame == 0) std::cerr << cerr_line.str();
     const auto cache_start=Clock::now();
     if(const char* setting=std::getenv("ACG_INTERPOLATE"); setting && poses==1) {
         using namespace acg_scene_detail;
@@ -4445,6 +5110,10 @@ int main(int argc, char** argv) try {
     acg_svgf::DisoccludeBudget dis_budget{};
     float dis_gpu_ms = 0.f;
     acg_svgf_cuda::DirtyRectPlan gbuf_dirty{};
+    acg_svgf_cuda::GpuStampGbufParams gpu_stamp_params{};
+    bool run_gpu_stamp_gbuf = false;
+    acg_svgf_cuda::GpuStaticSafeParams gpu_ss_params{};
+    bool run_gpu_static_safe = false;
     if (need_device_gbuf) {
         const auto gb_start = Clock::now();
         if (!svgf_have_static_gbuf) {
@@ -4457,19 +5126,36 @@ int main(int argc, char** argv) try {
             svgf_have_static_gbuf = true;
         }
         BallStampRect prev_rects_copy[16]{};
+        BallStampRect prev_halo_rects_copy[16]{};
         const bool had_prev_rects = svgf_have_prev_ball_rects;
-        if (had_prev_rects)
+        if (had_prev_rects) {
             std::memcpy(prev_rects_copy, svgf_prev_ball_rects, sizeof(prev_rects_copy));
-        stamp_svgf_balls(svgf_gbuf.data(), svgf_static_gbuf.data(), w, h, footprint, prepared[0], stage,
-                         svgf_prev_ball_rects, svgf_have_prev_ball_rects, active_glass_halo,
-                         nullptr, nullptr, nullptr,
-                         active_ball_halo,
-                         active_ball_halo ? svgf_ball_halo.data() : nullptr,
-                         active_ball_halo ? svgf_prev_ball_halo_rects : nullptr,
-                         svgf_ball_reproj >= 5, time);
-        gbuf_dirty = acg_svgf_cuda::build_dirty_gbuffer_rects(
-            w, h, prev_rects_copy, svgf_prev_ball_rects, 16,
-            !cuda_gbuf_uploaded || !had_prev_rects);
+            std::memcpy(prev_halo_rects_copy, svgf_prev_ball_halo_rects, sizeof(prev_halo_rects_copy));
+        }
+        if (cuda_svgf) {
+            gpu_stamp_params = acg_svgf_cuda::build_gpu_stamp_gbuf_params(
+                device_gbuf.get(), device_static_gbuf.get(), device_balls.get(),
+                prepared[0], w, h, footprint, stage,
+                prev_rects_copy, svgf_prev_ball_rects, had_prev_rects,
+                active_glass_halo, active_ball_halo,
+                active_ball_halo ? device_ball_halo.get() : nullptr,
+                active_ball_halo ? prev_halo_rects_copy : nullptr,
+                active_ball_halo ? svgf_prev_ball_halo_rects : nullptr,
+                svgf_ball_reproj >= 5, time);
+            svgf_have_prev_ball_rects = true;
+            run_gpu_stamp_gbuf = true;
+        } else {
+            stamp_svgf_balls(svgf_gbuf.data(), svgf_static_gbuf.data(), w, h, footprint, prepared[0], stage,
+                             svgf_prev_ball_rects, svgf_have_prev_ball_rects, active_glass_halo,
+                             nullptr, nullptr, nullptr,
+                             active_ball_halo,
+                             active_ball_halo ? svgf_ball_halo.data() : nullptr,
+                             active_ball_halo ? svgf_prev_ball_halo_rects : nullptr,
+                             svgf_ball_reproj >= 5, time);
+            gbuf_dirty = acg_svgf_cuda::build_dirty_gbuffer_rects(
+                w, h, prev_rects_copy, svgf_prev_ball_rects, 16,
+                !cuda_gbuf_uploaded || !had_prev_rects);
+        }
         if (!cuda_svgf && had_prev_rects) {
             svgf_gbuf_dirty_count = 0;
             for (int b = 0; b < 16; ++b) {
@@ -4483,8 +5169,6 @@ int main(int argc, char** argv) try {
             svgf_have_gbuf_dirty = (svgf_gbuf_dirty_count > 0);
         }
         if (svgf_static_cap) {
-            const std::int16_t* const prev_mid_ptr =
-                cuda_svgf ? svgf_host_prev_mesh_id.data() : svgf_state.prev_mesh_id();
             const bool st_has_prev = cuda_svgf ? cuda_svgf_state.has_prev() : svgf_state.has_prev();
             std::uint16_t moving_ball_mask = 0u;
             if (!svgf_have_prev) {
@@ -4517,25 +5201,41 @@ int main(int argc, char** argv) try {
                     prev_c, curr_c, ball_r,
                     acg_scene_detail::soft_lamp, acg_scene_detail::point_light_position);
             }
-            build_svgf_static_safe(
-                svgf_static_safe.data(), svgf_static_base_safe.data(), svgf_gbuf.data(),
-                prev_mid_ptr, w, h,
-                prev_rects_copy, svgf_prev_ball_rects, svgf_ball_dx, svgf_ball_dy,
-                use_penumbra_grid ? penumbra_cells.data() : nullptr,
-                (use_penumbra_grid && svgf_have_prev_penumbra) ? svgf_prev_penumbra_unocc.data() : nullptr,
-                sampling.penumbra.gx, sampling.penumbra.gy, sampling.penumbra.cell_px,
-                frame > 0 && svgf_have_prev && had_prev_rects && st_has_prev, penumbra_clip,
-                svgf_static_penumbra,
-                (use_penumbra_grid && svgf_static_penumbra && svgf_have_prev_blocker_mask &&
-                 svgf_prev_blocker_mask.size() == penumbra_cells.size())
-                    ? svgf_prev_blocker_mask.data() : nullptr,
-                moving_ball_mask,
-                active_ball_halo ? svgf_ball_halo.data() : nullptr,
-                do_wake, wake_on_table_mask, stage,
-                active_ball_halo ? svgf_prev_ball_halo_rects : nullptr);
             if (cuda_svgf) {
-                acg_svgf_cuda::copy_dirty_mesh_ids_host(
-                    svgf_host_prev_mesh_id.data(), svgf_gbuf.data(), w, h, gbuf_dirty);
+                gpu_ss_params = acg_svgf_cuda::build_gpu_static_safe_params(
+                    device_static_safe.get(), device_base_safe.get(), device_gbuf.get(),
+                    cuda_svgf_state.prev_mesh_id(), w, h,
+                    prev_rects_copy, svgf_prev_ball_rects, svgf_ball_dx, svgf_ball_dy,
+                    use_penumbra_grid ? device_penumbra.get() : nullptr,
+                    (use_penumbra_grid && svgf_have_prev_penumbra) ? device_prev_penumbra_unocc.get() : nullptr,
+                    sampling.penumbra.gx, sampling.penumbra.gy, sampling.penumbra.cell_px,
+                    frame > 0 && svgf_have_prev && had_prev_rects && st_has_prev, penumbra_clip,
+                    svgf_static_penumbra,
+                    (use_penumbra_grid && svgf_static_penumbra && svgf_have_prev_blocker_mask &&
+                     svgf_prev_blocker_mask.size() == penumbra_cells.size())
+                        ? device_prev_blocker_mask.get() : nullptr,
+                    moving_ball_mask,
+                    active_ball_halo ? device_ball_halo.get() : nullptr,
+                    do_wake, wake_on_table_mask, stage,
+                    active_ball_halo ? svgf_prev_ball_halo_rects : nullptr);
+                run_gpu_static_safe = true;
+            } else {
+                build_svgf_static_safe(
+                    svgf_static_safe.data(), svgf_static_base_safe.data(), svgf_gbuf.data(),
+                    svgf_state.prev_mesh_id(), w, h,
+                    prev_rects_copy, svgf_prev_ball_rects, svgf_ball_dx, svgf_ball_dy,
+                    use_penumbra_grid ? penumbra_cells.data() : nullptr,
+                    (use_penumbra_grid && svgf_have_prev_penumbra) ? svgf_prev_penumbra_unocc.data() : nullptr,
+                    sampling.penumbra.gx, sampling.penumbra.gy, sampling.penumbra.cell_px,
+                    frame > 0 && svgf_have_prev && had_prev_rects && st_has_prev, penumbra_clip,
+                    svgf_static_penumbra,
+                    (use_penumbra_grid && svgf_static_penumbra && svgf_have_prev_blocker_mask &&
+                     svgf_prev_blocker_mask.size() == penumbra_cells.size())
+                        ? svgf_prev_blocker_mask.data() : nullptr,
+                    moving_ball_mask,
+                    active_ball_halo ? svgf_ball_halo.data() : nullptr,
+                    do_wake, wake_on_table_mask, stage,
+                    active_ball_halo ? svgf_prev_ball_halo_rects : nullptr);
             }
         }
         gbuffer_ms = elapsed_ms(gb_start);
@@ -4555,9 +5255,13 @@ int main(int argc, char** argv) try {
     if(filter_preview)
         CUDA_CHECK(cudaMemcpy(device_preview_mask.get(),preview_mask.get(),count,cudaMemcpyHostToDevice));
     if(use_penumbra_grid)
-        CUDA_CHECK(cudaMemcpy(device_penumbra.get(),penumbra_cells.data(),
-                              penumbra_cells.size()*sizeof(acg_scene_detail::PenumbraCell),
-                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpyAsync(device_penumbra.get(),penumbra_cells.data(),
+                                   penumbra_cells.size()*sizeof(acg_scene_detail::PenumbraCell),
+                                   cudaMemcpyHostToDevice, 0));
+    if(poses==1 && device_primary_ball_tiles)
+        CUDA_CHECK(cudaMemcpyAsync(device_primary_ball_tiles.get(),primary_ball_tiles.data(),
+                                   primary_ball_tiles.size()*sizeof(std::uint16_t),
+                                   cudaMemcpyHostToDevice, 0));
     if(temporal_window>1 && (!temporal_state.store_frame || temporal_batch))
         CUDA_CHECK(cudaMemcpy(device_temporal_cells.get(),temporal_cells.data(),
                               temporal_cells.size()*sizeof(acg_scene_detail::TemporalCellMask),
@@ -4565,15 +5269,45 @@ int main(int argc, char** argv) try {
     if(!cache.empty())
         CUDA_CHECK(cudaMemcpy(device_cache.get(),cache.data(),count*sizeof(float),cudaMemcpyHostToDevice));
     if(need_device_gbuf) {
-        CUDA_CHECK(acg_svgf_cuda::upload_dirty_gbuffer_cuda(
-            device_gbuf.get(), svgf_gbuf.data(), w, h, gbuf_dirty, 0));
-        cuda_gbuf_uploaded = true;
-        if(active_ball_halo)
-            CUDA_CHECK(cudaMemcpyAsync(device_ball_halo.get(), svgf_ball_halo.data(),
-                                       count * sizeof(std::uint8_t), cudaMemcpyHostToDevice, 0));
-        if(cuda_svgf && svgf_static_cap)
-            CUDA_CHECK(cudaMemcpyAsync(device_static_safe.get(), svgf_static_safe.data(),
-                                       count * sizeof(std::uint8_t), cudaMemcpyHostToDevice, 0));
+        if(run_gpu_stamp_gbuf) {
+            if(!cuda_static_gbuf_uploaded) {
+                CUDA_CHECK(cudaMemcpyAsync(device_static_gbuf.get(), svgf_static_gbuf.data(),
+                                           count * sizeof(acg_svgf::GBufferPixel), cudaMemcpyHostToDevice, 0));
+                if(active_ball_halo)
+                    CUDA_CHECK(cudaMemsetAsync(device_ball_halo.get(), 0, count * sizeof(std::uint8_t), 0));
+                cuda_static_gbuf_uploaded = true;
+            }
+            acg_svgf_cuda::gpu_stamp_gbuf_kernel<0><<<tile_grid_dim, tile_block>>>(gpu_stamp_params);
+            CUDA_CHECK(cudaGetLastError());
+            cuda_gbuf_uploaded = true;
+        } else {
+            CUDA_CHECK(acg_svgf_cuda::upload_dirty_gbuffer_cuda(
+                device_gbuf.get(), svgf_gbuf.data(), w, h, gbuf_dirty, 0));
+            cuda_gbuf_uploaded = true;
+            if(active_ball_halo)
+                CUDA_CHECK(cudaMemcpyAsync(device_ball_halo.get(), svgf_ball_halo.data(),
+                                           count * sizeof(std::uint8_t), cudaMemcpyHostToDevice, 0));
+        }
+        if(run_gpu_static_safe) {
+            if(!cuda_base_safe_uploaded) {
+                CUDA_CHECK(cudaMemcpyAsync(device_base_safe.get(), svgf_static_base_safe.data(),
+                                           count * sizeof(std::uint8_t), cudaMemcpyHostToDevice, 0));
+                cuda_base_safe_uploaded = true;
+            }
+            if(use_penumbra_grid && svgf_have_prev_penumbra) {
+                CUDA_CHECK(cudaMemcpyAsync(device_prev_penumbra_unocc.get(), svgf_prev_penumbra_unocc.data(),
+                                           svgf_prev_penumbra_unocc.size() * sizeof(std::uint8_t),
+                                           cudaMemcpyHostToDevice, 0));
+                if(svgf_static_penumbra && svgf_have_prev_blocker_mask &&
+                   svgf_prev_blocker_mask.size() == penumbra_cells.size()) {
+                    CUDA_CHECK(cudaMemcpyAsync(device_prev_blocker_mask.get(), svgf_prev_blocker_mask.data(),
+                                               svgf_prev_blocker_mask.size() * sizeof(std::uint16_t),
+                                               cudaMemcpyHostToDevice, 0));
+                }
+            }
+            acg_svgf_cuda::gpu_build_static_safe_kernel<0><<<tile_grid_dim, tile_block>>>(gpu_ss_params);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
     if(cuda_timing) CUDA_CHECK(cudaEventRecord(ev_upload_end));
     const double upload_ms=elapsed_ms(upload_start);
@@ -4589,17 +5323,16 @@ int main(int argc, char** argv) try {
             curr_c[b][2] = prepared[0].c[b].z;
             ball_r[b] = acg_scene_detail::radius;
         }
-        cuda_svgf_state.classify_disocclude(
+        cuda_svgf_state.classify_disocclude_async(
             device_gbuf.get(), footprint, stage, rt_disocclude, svgf_have_prev,
             prev_c, curr_c, ball_r,
             acg_scene_detail::soft_lamp, acg_scene_detail::point_light_position,
             svgf_static_cap ? device_static_safe.get() : nullptr,
-            dis_uncover_cnt, dis_wake_cnt,
+            spp, rt_wake_spp,
             0, ev_dis_begin, ev_dis_end);
-        if (has_prev_dis) {
-            dis_budget = acg_svgf::compute_disocclude_budget(
-                rt_disocclude, spp, count, dis_uncover_cnt, dis_wake_cnt, rt_wake_spp);
-        }
+        (void)dis_uncover_cnt;
+        (void)dis_wake_cnt;
+        (void)dis_budget;
     }
     double pilot_ms=0.0, alloc_ms=0.0;
     float pilot_gpu_ms=0.f;
@@ -4695,7 +5428,8 @@ int main(int argc, char** argv) try {
             svgf_ball_temporal ? cuda_ball_cap : nullptr,
             svgf_have_prev, rt_ball_adapt, spp,
             rt_ball_spp, rt_static_ball_spp, rt_glass_spp,
-            svgf_ball_temporal != 0, svgf_ball_reproj, rt_glass_mask);
+            svgf_ball_temporal != 0, svgf_ball_reproj, rt_glass_mask,
+            have_ball_mat_class ? svgf_ball_mat_class : nullptr);
         cuda_rt_ball_spp_table_ptr = cuda_rt_ball_spp_table;
     }
     CUDA_CHECK(cudaEventRecord(begin));
@@ -4729,6 +5463,10 @@ int main(int argc, char** argv) try {
             render_pixels<false,PixelPass::Fallback><<<tile_grid_dim,tile_block>>>(fallback_fp);
         }
     } else {
+        const int cuda_frame_parity = static_cast<int>((rt_amortize == 2 ? (frame >> 1) : frame) & 1u);
+        const int cuda_amort_target4 = static_cast<int>(((frame & 1u) << 1) | ((frame >> 1) & 1u));
+        const float cuda_amort_hist_min = (rt_amortize == 2) ? 20.f : 12.f;
+        const int split_thresh = (spp <= 1) ? 1 : 2;
         const acg_launch::CudaFrameParams frame_fp = make_cuda_frame_params(
             device.get(), nullptr, device_linear_hdr.get(), count, w, h, footprint, stage, spp,
             device_balls.get(), poses, frame_seed, device_cache.get(), sampling, {},
@@ -4739,17 +5477,54 @@ int main(int argc, char** argv) try {
             use_gpu_rt_adaptive ? rt_glass_spp : 0,
             use_gpu_rt_adaptive ? rt_ball_spp : 0,
             (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.disocclude_data() : nullptr,
-            (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? dis_budget.uncover_spp : 0,
-            (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? dis_budget.wake_spp : 0,
+            0, 0,
             use_gpu_rt_adaptive ? rt_static_ball_spp : 0,
             use_gpu_rt_adaptive ? rt_static_ball_mask : static_cast<std::uint16_t>(0u),
             (cuda_svgf && svgf_direct_split) ? device_direct_hdr.get() : nullptr,
             use_gpu_rt_adaptive ? cuda_rt_ball_spp_table_ptr : nullptr,
-            (cuda_svgf && svgf_direct_split >= 3));
-        if (poses == 1 && use_tree)
-            render_pixels<true><<<tile_grid_dim, tile_block>>>(frame_fp);
-        else
-            render_pixels<false><<<tile_grid_dim, tile_block>>>(frame_fp);
+            (cuda_svgf && svgf_direct_split >= 3),
+            (cuda_svgf && rt_amortize && svgf_static_cap) ? device_static_safe.get() : nullptr,
+            (cuda_svgf && rt_amortize) ? cuda_svgf_state.prev_history() : nullptr,
+            device_amort_qmc_cnt.get(),
+            (cuda_svgf && rt_amortize && has_prev_dis) ? rt_amortize : (cuda_svgf && rt_amortize && cuda_svgf_state.has_prev() ? rt_amortize : 0),
+            cuda_amort_target4, cuda_frame_parity, cuda_amort_hist_min,
+            (poses == 1 && device_primary_ball_tiles) ? device_primary_ball_tiles.get() : nullptr,
+            (poses == 1 && device_primary_ball_tiles) ? primary_ball_gx : 0,
+            (poses == 1 && device_primary_ball_tiles) ? primary_ball_gy : 0,
+            (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.disocclude_budget_device() : nullptr,
+            cuda_sample_split ? device_hot_samples.get() : nullptr,
+            cuda_sample_split ? device_hot_count.get() : nullptr,
+            cuda_sample_split ? hot_sample_capacity : 0u,
+            cuda_sample_split ? split_thresh : 0,
+            cuda_sample_split ? device_glass_samples.get() : nullptr,
+            cuda_sample_split ? device_glass_count.get() : nullptr,
+            cuda_sample_split ? glass_sample_capacity : 0u);
+        if (cuda_sample_split) {
+            CUDA_CHECK(cudaMemsetAsync(device_hot_count.get(), 0, sizeof(unsigned long long), 0));
+            CUDA_CHECK(cudaMemsetAsync(device_glass_count.get(), 0, sizeof(unsigned long long), 0));
+            const unsigned hot_blocks = static_cast<unsigned>(std::max(128, std::min(1056, prop.multiProcessorCount * 8)));
+            const unsigned glass_blocks = static_cast<unsigned>(std::max(64, std::min(528, prop.multiProcessorCount * 4)));
+            const dim3 split_grid_dim = (frame_fp.rt_amortize_mode >= 3) ? amort_grid_dim : tile_grid_dim;
+            render_pixels_split_fast<true><<<split_grid_dim, tile_block>>>(frame_fp);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(ev_split_mid, 0));
+            CUDA_CHECK(cudaStreamWaitEvent(stream_glass, ev_split_mid, 0));
+            render_hot_samples<true, true><<<glass_blocks, tile_block, 0, stream_glass>>>(frame_fp);
+            CUDA_CHECK(cudaGetLastError());
+            finalize_hot_samples_cv<true><<<glass_blocks, tile_block, 0, stream_glass>>>(frame_fp);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(ev_glass_done, stream_glass));
+            render_hot_samples<true, false><<<hot_blocks, tile_block, 0, 0>>>(frame_fp);
+            CUDA_CHECK(cudaGetLastError());
+            finalize_hot_samples_cv<false><<<hot_blocks, tile_block, 0, 0>>>(frame_fp);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaStreamWaitEvent(0, ev_glass_done, 0));
+        } else {
+            if (poses == 1)
+                render_pixels<true><<<tile_grid_dim, tile_block>>>(frame_fp);
+            else
+                render_pixels<false><<<tile_grid_dim, tile_block>>>(frame_fp);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(end));
@@ -4838,16 +5613,23 @@ int main(int argc, char** argv) try {
     if(cuda_timing) {
         CUDA_CHECK(cudaEventRecord(ev_d2h_end));
         CUDA_CHECK(cudaEventSynchronize(ev_d2h_end));
-        float gpu_upload_ms = 0.f, gpu_d2h_ms = 0.f;
+        float gpu_upload_ms = 0.f, gpu_d2h_ms = 0.f, pass1_ms = 0.f, pass2_ms = 0.f;
         CUDA_CHECK(cudaEventElapsedTime(&gpu_upload_ms, ev_upload_begin, ev_upload_end));
         CUDA_CHECK(cudaEventElapsedTime(&gpu_d2h_ms, ev_d2h_begin, ev_d2h_end));
+        if (cuda_sample_split) {
+            CUDA_CHECK(cudaEventElapsedTime(&pass1_ms, begin, ev_split_mid));
+            CUDA_CHECK(cudaEventElapsedTime(&pass2_ms, ev_split_mid, end));
+        }
         std::cerr << "cuda_timing=1 frame=" << frame
                   << std::fixed << std::setprecision(3)
                   << " upload_ms=" << gpu_upload_ms
                   << " pilot_ms=" << pilot_gpu_ms
                   << " disocclude_ms=" << dis_gpu_ms
-                  << " kernel_ms=" << render_gpu_ms
-                  << " svgf_ms=" << svgf_gpu_ms
+                  << " kernel_ms=" << render_gpu_ms;
+        if (cuda_sample_split) {
+            std::cerr << " pass1_ms=" << pass1_ms << " pass2_ms=" << pass2_ms;
+        }
+        std::cerr << " svgf_ms=" << svgf_gpu_ms
                   << " render_ms=" << render_ms
                   << " d2h_ms=" << gpu_d2h_ms
                   << " total_gpu_ms=" << (gpu_upload_ms + pilot_gpu_ms + dis_gpu_ms + render_gpu_ms + svgf_gpu_ms + gpu_d2h_ms)
@@ -5387,6 +6169,7 @@ int main(int argc, char** argv) try {
                 rctx.rt_ball_spp_table = rt_ball_spp_table_ptr;
                 rctx.direct_all_static = (svgf_direct_split >= 3);
 #ifdef _OPENMP
+                const bool measure_lpt = use_lpt_work && (!lpt_have_prev_cost || frame <= 2 || (frame & 7u) == 0u);
                 // 2D LPT strip order launches heavy glass/ball strips first on Super cores; dynamic,1 eliminates tail stragglers.
                 #pragma omp parallel for schedule(dynamic, 1) reduction(+:rt_adapt_samples)
 #endif
@@ -5395,7 +6178,7 @@ int main(int argc, char** argv) try {
                     const int y = use_lpt_work ? lpt_work_sorted[static_cast<size_t>(wi)].y : wi;
                     const int x0 = use_lpt_work ? lpt_work_sorted[static_cast<size_t>(wi)].x0 : 0;
                     const int x1 = use_lpt_work ? lpt_work_sorted[static_cast<size_t>(wi)].x1 : w;
-                    const auto row_t0 = use_lpt_work ? Clock::now() : Clock::time_point{};
+                    const auto row_t0 = measure_lpt ? Clock::now() : Clock::time_point{};
 #else
                     const int y = wi, x0 = 0, x1 = w;
 #endif
@@ -5408,7 +6191,7 @@ int main(int argc, char** argv) try {
                             y, x0, x1, seed, rctx);
                     }
 #ifdef _OPENMP
-                    if (use_lpt_work) {
+                    if (measure_lpt) {
                         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - row_t0).count();
                         lpt_item_us[static_cast<size_t>(wi)] =
                             static_cast<std::uint32_t>(us < 1 ? 1 : (us > 1000000 ? 1000000 : us));
@@ -5551,21 +6334,32 @@ int main(int argc, char** argv) try {
                     float gpa=0.f;
                     const acg_scene_detail::Ray gray=acg_extras::sample_extras_camera(
                         x,y,w,h,footprint,stage,toon_guide_cfg,grng,gpa);
-                    acg_extras::ToonGBuf gb{};
-                    (void)acg_extras::trace_extended(gray,prepared[0],stage,footprint,gpa,toon_guide_cfg,grng,0,1,&gb);
-                    extras_toon[offset+static_cast<size_t>(x)]=gb;
+                    extras_toon[offset+static_cast<size_t>(x)]=acg_extras::capture_toon_gbuf(
+                        gray,prepared[0],stage,footprint,gpa,toon_guide_cfg,grng);
                 }
                 float r=0.f,g=0.f,b=0.f;
                 for(int s=0;s<spp;++s) {
                     const u32 seed=mix_bits(first+static_cast<u32>(s));
-                    const unsigned pose=(poses==1u)?0u:
-                        static_cast<unsigned>((static_cast<std::uint64_t>(mix_bits(seed^0xba7c19u))*poses)>>32);
                     acg_scene_detail::Rng rng={acg_scene_detail::hash32((seed?seed:base_seed)^path_key)};
                     float pa=0.f;
                     const acg_scene_detail::Ray ray=acg_extras::sample_extras_camera(
                         x,y,w,h,footprint,stage,extras_cfg,rng,pa);
-                    const Vec v=acg_extras::trace_extended(
-                        ray,prepared[pose],stage,footprint,pa,extras_cfg,rng,s,spp,nullptr);
+                    Vec v{};
+                    if (sampling.motion_interp && poses >= 2u) {
+                        const float jitter = float(mix_bits(seed ^ 0xba7c19u) & 0xffffffu) * (1.f / 16777216.f);
+                        const float u = (float(s) + jitter) / float(spp);
+                        const float scaled = u * float(poses - 1u);
+                        unsigned p0 = static_cast<unsigned>(scaled);
+                        if (p0 >= poses - 1u) p0 = poses - 2u;
+                        const float alpha = scaled - float(p0);
+                        Balls interp_b{};
+                        acg_scene_detail::interpolate_balls(interp_b, prepared[p0], prepared[p0 + 1u], alpha);
+                        v=acg_extras::trace_extended(ray,interp_b,stage,footprint,pa,extras_cfg,rng,s,spp,nullptr);
+                    } else {
+                        const unsigned pose=(poses==1u)?0u:
+                            static_cast<unsigned>((static_cast<std::uint64_t>(mix_bits(seed^0xba7c19u))*poses)>>32);
+                        v=acg_extras::trace_extended(ray,prepared[pose],stage,footprint,pa,extras_cfg,rng,s,spp,nullptr);
+                    }
                     r+=v.x; g+=v.y; b+=v.z;
                 }
                 const float inv=1.f/float(spp);
@@ -5589,7 +6383,7 @@ int main(int argc, char** argv) try {
         else render_rows(std::false_type{},DynamicStage{});
     }
 #ifdef _OPENMP
-    if (use_lpt_work) {
+    if (use_lpt_work && (!lpt_have_prev_cost || frame <= 2 || (frame & 7u) == 0u)) {
         std::fill(lpt_prev_row_us.begin(), lpt_prev_row_us.end(), 0u);
         for (size_t wi = 0; wi < lpt_work_sorted.size(); ++wi) {
             const int y = lpt_work_sorted[wi].y;
@@ -5640,9 +6434,11 @@ int main(int argc, char** argv) try {
     if(sampling.far_rail_filter)
         smooth_far_rail(image.get(),w,h,footprint,prepared[0],far_rail_filter);
     const double far_filter_ms=elapsed_ms(far_filter_start);
+    double live_svgf_ms=0.0;
     if(svgf_mode) {
 #ifdef __CUDACC__
         if(cuda_svgf) {
+            live_svgf_ms = static_cast<double>(svgf_gpu_ms);
             svgf_prev_balls=prepared[0];
             svgf_have_prev=true;
             if(svgf_static_cap && use_penumbra_grid) {
@@ -5657,6 +6453,7 @@ int main(int argc, char** argv) try {
                 svgf_have_prev_penumbra=true;
                 if(svgf_static_penumbra && !svgf_prev_blocker_mask.empty()) svgf_have_prev_blocker_mask=true;
             }
+            if (!live_pipe_mode || frame == 0) {
             std::cerr << "svgf=" << svgf_mode << " cuda_svgf=1 levels=" << cuda_svgf_state.last_a_trous_levels()
                       << " kernel=" << svgf_kernel;
             if(svgf_fp16) std::cerr << " fp16=1";
@@ -5692,15 +6489,15 @@ int main(int argc, char** argv) try {
                 if(rt_static_ball_spp) std::cerr << " rt_static_ball_spp=" << rt_static_ball_spp;
                 if(rt_ball_adapt) std::cerr << " rt_ball_adapt=" << rt_ball_adapt;
                 if(active_ball_halo) std::cerr << " rt_ball_halo=" << active_ball_halo;
+                if(rt_amortize) std::cerr << " rt_amortize=" << rt_amortize;
+                if(cuda_sample_split) std::cerr << " cuda_sample_split=1";
             }
             if(rt_disocclude) {
                 std::cerr << " rt_disocclude=" << rt_disocclude
-                          << " dis_uncover=" << dis_uncover_cnt
-                          << " dis_wake=" << dis_wake_cnt
                           << " dis_ms=" << dis_gpu_ms;
-                if(rt_wake_spp) std::cerr << " rt_wake_spp=" << dis_budget.wake_spp;
             }
             std::cerr << '\n';
+            }
         } else
 #endif
         {
@@ -5864,6 +6661,7 @@ int main(int argc, char** argv) try {
                 svgf_gbuf.data(),svgf_ball_dx,svgf_ball_dy,
                 svgf_mode,svgf_levels,svgf_kernel,sv_opts);
             const double svgf_ms=elapsed_ms(sv_start);
+            live_svgf_ms=svgf_ms;
             svgf_prev_balls=prepared[0];
             svgf_have_prev=true;
             if(svgf_static_cap && use_penumbra_grid) {
@@ -5940,7 +6738,7 @@ int main(int argc, char** argv) try {
             }
 #endif
             cerr_line << '\n';
-            std::cerr << cerr_line.str();
+            if (!live_pipe_mode || frame == 0) std::cerr << cerr_line.str();
         }
     }
     double io_ms=0;
@@ -5954,6 +6752,29 @@ int main(int argc, char** argv) try {
         io_ms=elapsed_ms(io_start);
     }
     const double total_ms=elapsed_ms(total_start);
+    if (live_pipe_mode) {
+        std::uint8_t hdr[36];
+        const std::uint32_t resp_magic = 0x41434752u;
+        const std::uint32_t rw = static_cast<std::uint32_t>(w);
+        const std::uint32_t rh = static_cast<std::uint32_t>(h);
+        const float r_ms = static_cast<float>(render_ms);
+        const float s_ms = static_cast<float>(live_svgf_ms);
+        const float t_ms = static_cast<float>(total_ms);
+        std::memcpy(hdr + 0,  &resp_magic,      4);
+        std::memcpy(hdr + 4,  &live_frame_id,   4);
+        std::memcpy(hdr + 8,  &rw,              4);
+        std::memcpy(hdr + 12, &rh,              4);
+        std::memcpy(hdr + 16, &live_pose_ts_ns, 8);
+        std::memcpy(hdr + 24, &r_ms,            4);
+        std::memcpy(hdr + 28, &s_ms,            4);
+        std::memcpy(hdr + 32, &t_ms,            4);
+        if (std::fwrite(hdr, 1, sizeof(hdr), stdout) != sizeof(hdr) ||
+            std::fwrite(image.get(), 1, bytes, stdout) != bytes ||
+            std::fflush(stdout) != 0) {
+            break;
+        }
+        continue;
+    }
     // render_ms includes every CUDA sampling, reconstruction and tonemapping pass.
     // Frame wall time excludes manifest/snapshot parsing and persistent device setup.
     if(frame==0) std::cout << "backend,stage,width,height,spp,time,base_seed,render_ms,d2h_wall_ms,ppm_wall_ms,total_wall_ms,frame,prepare_ms,cache_ms,upload_ms,far_rail_filter,far_rail_filter_ms\n";
