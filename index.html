@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Analytical Billiards Path Tracing — 144 FPS H100 &amp; Dual-Engine Live Studio (ACG 2026)</title>
+  <meta name="description" content="Tsinghua ACG 2026 Topic-1: Zero-mesh analytical 9-foot billiards C++17/CUDA path tracer achieving 144.1 FPS on NVIDIA H100, NF-RMSE 0.00260 (MSE -98.6%), full Topic-1 optical effects, and zero-server 60 FPS WebGL 2 live simulator.">
+  <link rel="stylesheet" href="styles.css?v=w10">
+</head>
+<body>
+  <nav class="site-nav" aria-label="主导航">
+    <div class="container nav-inner">
+      <a class="brand" href="#top"><span class="brand-dot" aria-hidden="true"></span>ACG 2026 · Analytical Billiards PT</a>
+      <div class="nav-links">
+        <a href="#simulator">实时模拟器</a>
+        <a href="#compare">滑动对比</a>
+        <a href="#videos">视频成果</a>
+        <a href="#ablation">19组消融</a>
+        <a href="#topic1">Topic-1 特效</a>
+        <a href="#architecture">分工与分支</a>
+        <a href="https://github.com/yyyyxh998244353/acg-billiards-rendering" target="_blank" rel="noopener">GitHub ↗</a>
+      </div>
+    </div>
+  </nav>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <header class="hero">
+      <div class="container">
+        <div class="hero-kicker">Tsinghua ACG 2026 · Topic 1 (Image Rendering) · Wave-10 Final Checkpoint</div>
+        <h1>从 34 FPS 噪点基线到 144 FPS 零网格实时路径追踪</h1>
+        <p class="hero-sub">
+          全解析几何、零外部贴图、零网格资产的 9 英尺标准台球路径追踪引擎（C++17 / CUDA <code>sm_90</code>），集齐全部 10 项必做与 15 项 Topic-1 选做光学特效，在单张 NVIDIA H100 上跑出 <strong>720p60 144.1 FPS / 1080p60 70.9 FPS</strong> 与 <strong>MSE −98.6%</strong> 无偏参考画质，并内置零后端 <strong>60 FPS WebGL 2</strong> 交互台球模拟器。
+        </p>
+        <div class="authors-line">
+          <div><strong>杨鑫和 (Xinhe Yang)</strong> <span>· 渲染内核 / BVH / CV / 神谕 / SVGF / H100 CUDA</span></div>
+          <div><strong>刘海峰 (Haifeng Liu)</strong> <span>· 光学特效 (SSS/体积/色散/卡通) / 自适应半影 / 物理与交互模拟器</span></div>
+        </div>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#simulator">▶ 试玩 60 FPS 实时 WebGL 2 球台</a>
+          <a class="btn btn-brass" href="#ablation">📊 交互式 19 组 H100 消融探索器</a>
+          <a class="btn" href="assets/media/acg2026_wave10_report_slides.pdf" target="_blank" rel="noopener">📄 下载最终成果展示 PPT (PDF)</a>
+          <a class="btn" href="https://github.com/yyyyxh998244353/acg-billiards-rendering" target="_blank" rel="noopener">⌘ 查看源码与 7 条渐进分支</a>
+        </div>
+
+        <div class="kpi-grid" aria-label="核心实测指标">
+          <div class="kpi-card">
+            <div class="kpi-val emerald" id="kpi-fast-fps">144.1 FPS</div>
+            <div class="kpi-label">720p60 实时路径追踪峰值</div>
+            <div class="kpi-note">H100 Fast 1-spp · 较 Raw 2-spp 提速 4.2×</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val brass" id="kpi-sah-fps">127.0 FPS</div>
+            <div class="kpi-label">2-spp 主档 + SAH BVH</div>
+            <div class="kpi-note">L04 7.88 ms (−3.4% 无损) · 1080p60 达 70.9 FPS</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val sky" id="kpi-hq-rmse">0.00260</div>
+            <div class="kpi-label">HQ 档无偏 NF-RMSE 纪录</div>
+            <div class="kpi-note" id="kpi-hq-mse">MSE −98.6% vs Raw · Main 122.7 FPS</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-val">110.1 / 86.6</div>
+            <div class="kpi-label">Live PT 实流 FPS (H100 / CPU)</div>
+            <div class="kpi-note">H100 720p 110.1 FPS · M5 Pro 540p 86.6 FPS</div>
+          </div>
+        </div>
+
+        <figure class="hero-frame" data-zoom="assets/media/hero_4k.jpg" data-caption="4K UHD (3840×2160) · 2048 spp 无偏全路径追踪参考静帧（Frame 27 · 零网格解析台球桌 + 玻璃焦散 + 程序木纹与织布法线）">
+          <img src="assets/media/hero_4k.jpg" alt="4K 2048-spp 解析台球路径追踪静态成果图" fetchpriority="high">
+          <figcaption class="hero-caption">
+            <span><strong>4K UHD (3840×2160) · 2048 spp 无偏参考静帧</strong> — 零网格解析球桌、16 颗异质物理材质球（含 6 号透明玻璃与 9 号琥珀玻璃）、程序胡桃木纹与织布法线。</span>
+            <span>点击放大全屏查看 ↗</span>
+          </figcaption>
+        </figure>
+      </div>
+    </header>
+
+    <!-- Section 1: Zero-Server Live Interactive WebGL 2 Simulator -->
+    <section class="block" id="simulator">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>零后端 60 FPS WebGL 2 交互台球模拟器</h2>
+            <p>
+              无需安装 Python 或后端服务器，直接在本网页运行与仓库 <code>live_physics.py</code> <strong>1:1 逐位对齐</strong>的刚体碰撞求解器与完整解析 WebGL 2 着色器。支持拖拽旋转视角、滚轮缩放、6 轴自由拖拽面光源与点光源、一键重开球、玻璃折射与三态 Alpha 屏风阴影实时切换。
+            </p>
+          </div>
+          <a class="btn" href="simulator.html" target="_blank" rel="noopener">⛶ 全屏独立窗口打开模拟器 ↗</a>
+        </div>
+        <div class="sim-wrapper">
+          <div class="sim-bar">
+            <span>提示：拖拽画布旋转视角 · 滚轮缩放 · 双击复位 · 快捷键 <code>Space</code> 暂停 / <code>R</code> 重开球 / <code>1-4</code> 切换镜头</span>
+            <span class="badge-pill">✓ Golden Physics Parity: 480 steps max err = 3.5×10⁻¹⁵ m</span>
+          </div>
+          <iframe class="sim-iframe" src="simulator.html?embed=1" title="零后端 WebGL 2 实时交互台球模拟器" loading="lazy"></iframe>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Interactive Before/After Comparison Sliders -->
+    <section class="block" id="compare">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>同场景逐像素滑动对比（真实 Wave-10 渲染输出）</h2>
+            <p>左右拖动滑块，在完全相同的分辨率、相机、物理帧（Frame 27, <code>--seed 42</code>）与 Reinhard 色调映射下，直观检验降噪算法与 Topic-1 物理光学开关的真实差异。</p>
+          </div>
+        </div>
+        <div class="pill-tabs" id="slider-tabs" role="tablist" aria-label="对比场景切换"></div>
+        <div class="compare-stage" id="compare-stage" aria-label="前后渲染效果滑动对比">
+          <img id="compare-right" alt="开启优化或特效后的渲染结果">
+          <img id="compare-left" class="compare-top" alt="对照基线渲染结果">
+          <div class="compare-divider" id="compare-divider" aria-hidden="true"></div>
+          <div class="compare-handle" id="compare-handle" aria-hidden="true">⇄</div>
+          <span class="compare-tag left" id="compare-tag-left"></span>
+          <span class="compare-tag right" id="compare-tag-right"></span>
+        </div>
+        <div class="compare-desc">
+          <span id="compare-desc-text"></span>
+          <span>支持鼠标拖动与触屏滑动</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: Cinema & Real-Time Video Gallery -->
+    <section class="block" id="videos">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>NVIDIA H100 实机视频成果（离线影院版 &amp; 实时 60 FPS 版）</h2>
+            <p>所有视频均由单张 H100 PCIe (<code>sm_90</code>) 实机渲染，采用 H.264 BT.709 <code>+faststart</code> 封装以便浏览器秒开播放。</p>
+          </div>
+        </div>
+        <div class="video-grid">
+          <article class="media-card">
+            <video controls muted playsinline loop preload="metadata" poster="assets/media/poster_cinema.jpg">
+              <source src="assets/media/billiards_break_1080p30_48spp_h100.mp4" type="video/mp4">
+            </video>
+            <div class="media-body">
+              <h3>1080p30 离线影院成片（48 spp · 180 帧 · 6 秒完整开球）</h3>
+              <p>H100 单帧中位耗时 1.19 秒，完整呈现 16 球碰撞散射、滚动程序材质、球袋跌落、透明/琥珀双玻璃焦散与软阴影。</p>
+            </div>
+          </article>
+          <article class="media-card">
+            <video controls muted playsinline loop preload="metadata" poster="assets/media/poster_rt.jpg">
+              <source src="assets/media/billiards_rt_720p60_2spp_h100.mp4" type="video/mp4">
+            </video>
+            <div class="media-body">
+              <h3>720p60 Wave-10 实时路径追踪实录（2 spp · 122.7–144.1 FPS）</h3>
+              <p>双流样本拆分 + 无锁 Warp 聚合队列 + GPU 驻留零冗余 SVGF（<code>ds=4/sp=4/br=5</code>），在高速移动球下零拖影、零闪烁稳定超 120 FPS。</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: Interactive 19-Config H100 Ablation Explorer -->
+    <section class="block" id="ablation">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>最终主 Ckpt (<code>92ed6c9</code>) 19 组全量 H100 消融实验</h2>
+            <p>
+              统一基准：<code>--seed 42</code> 规范物理轨迹，720p60 测稳态帧耗时（p50/p95），720p30 <code>f22..27</code> 相对独立双流 1024-spp 无偏参考（<code>ref_1024_ab/{A,B}</code>）测 <strong>NF-RMSE</strong>、<strong>Flicker</strong> 与四分区误差归因。全部数据实时读取自 <code>data/metrics.json</code>。
+            </p>
+          </div>
+        </div>
+        <div class="ablation-shell">
+          <div class="pill-tabs" id="ablation-tabs" role="tablist" aria-label="消融视图切换">
+            <button type="button" class="pill-btn active" data-mode="speed">⚡ 速度消融 (Δ Time %)</button>
+            <button type="button" class="pill-btn" data-mode="quality">🎯 画质消融 (Δ NF-RMSE %)</button>
+            <button type="button" class="pill-btn" data-mode="subregions">🗺 四分区误差归因</button>
+            <button type="button" class="pill-btn" data-mode="table">📋 完整 19 组数据表 (可排序)</button>
+          </div>
+          <div id="ablation-view" aria-live="polite">正在加载消融数据…</div>
+        </div>
+
+        <div class="fig-grid">
+          <article class="fig-card contain">
+            <img src="assets/figures/fig_dashboard.jpg" alt="Wave-10 成果总览仪表盘" loading="lazy" data-zoom="assets/figures/fig_dashboard.jpg" data-caption="Wave-10 一页成果总览仪表盘：离线 4K / 影院视频 / H100 144 FPS / Live PT 双端实测">
+            <div class="fig-meta">
+              <div class="tag-line">Executive Dashboard</div>
+              <h3>成果总览仪表盘（单张 · 视频 · 实时 · 交互）</h3>
+              <p>从 34.2 FPS 基线到 144.1 FPS（4.2× 加速）+ MSE −98.6% 的完整跨越一览。</p>
+            </div>
+          </article>
+          <article class="fig-card contain">
+            <img src="assets/figures/fig_ablation_overview.jpg" alt="19 组主 Ckpt 消融柱状图" loading="lazy" data-zoom="assets/figures/fig_ablation_overview.jpg" data-caption="主 Ckpt (92ed6c9) 19 组 LOO 消融总览：每个有效模块的耗时与误差贡献一目了然">
+            <div class="fig-meta">
+              <div class="tag-line">19-Config Leave-One-Out</div>
+              <h3>双轴 LOO 消融总览（耗时 vs NF-RMSE）</h3>
+              <p>RT-Adaptive 是 #1 双赢（+74.7% 耗时 &amp; +45.5% 误差）；双流拆分纯无损省 66.5% 耗时；SAH BVH 再提速 3.4%。</p>
+            </div>
+          </article>
+          <article class="fig-card">
+            <img src="assets/figures/fig_loo_crops.jpg" alt="8 组关键消融 10 倍误差热图" loading="lazy" data-zoom="assets/figures/fig_loo_crops.jpg" data-caption="8 组关键 LOO 消融的 10× 误差放大图与四分区局部归因（Timber +506% MSE / Felt +318% MSE / Ball 9.50）">
+            <div class="fig-meta">
+              <div class="tag-line">10× Error Heatmaps</div>
+              <h3>关键模块 10× 放大残差热图</h3>
+              <p>肉眼直观印证：关神谕木轨 MSE 暴涨 +506%，关 ds=4 台布暴涨 +318%，关玻璃分裂焦散闪烁翻倍。</p>
+            </div>
+          </article>
+          <article class="fig-card contain">
+            <img src="assets/figures/fig_h100_bench.jpg" alt="H100 实卡性能阶梯与 Live PT 实测" loading="lazy" data-zoom="assets/figures/fig_h100_bench.jpg" data-caption="NVIDIA H100 sm_90 全档位性能分解（含 CAS 活锁根因修复前后对比与 1080p60 70.9 FPS）">
+            <div class="fig-meta">
+              <div class="tag-line">H100 sm_90 Profiling</div>
+              <h3>H100 实卡性能分解与 CAS 活锁修复</h3>
+              <p>将 atomicCAS 自旋队列替换为无锁 Warp 聚合 64 位原子加法后，移动帧耗时从 44.27 ms 骤降至 7.32 ms（6.0× 加速）。</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5: Topic-1 Optical & Stylized Showcase -->
+    <section class="block" id="topic1">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>Topic-1 全套光学与风格化特效展示</h2>
+            <p>全部采用 opt-in 开关设计（默认 <code>0</code> 与基础路径逐字节一致），经 ASan/UBSan、能量守恒/无偏性单测与开关配对渲染核验。点击任意图片可全屏放大。</p>
+          </div>
+        </div>
+        <div class="fig-grid three">
+          <article class="fig-card">
+            <img src="assets/media/staged_macro_hero.jpg" alt="微距异质材质与多层清漆" loading="lazy" data-zoom="assets/media/staged_macro_hero.jpg" data-caption="微距实拍：16 颗异质物理材质球（铜/钢/铝/镀铬/胡桃木/皮革/瓷釉/石材）+ 双玻璃球折射焦散">
+            <div class="fig-meta">
+              <div class="tag-line">Procedural PBR &amp; Caustics</div>
+              <h3>异质材质与多层清漆微距</h3>
+              <p>Disney Principled BSDF（<code>ACG_PRINCIPLED=1</code>）叠加滚动程序微凹凸与物理菲涅耳反射。</p>
+            </div>
+          </article>
+          <article class="fig-card">
+            <img src="assets/media/staged_macro_dispersion.jpg" alt="Cauchy 光谱色散微距" loading="lazy" data-zoom="assets/media/staged_macro_dispersion.jpg" data-caption="Cauchy 380–700 nm 物理光谱色散微距：玻璃球边缘与台布焦散呈现真实三棱镜彩虹色散">
+            <div class="fig-meta">
+              <div class="tag-line">Haifeng · Spectral Optics</div>
+              <h3>Cauchy 380–700 nm 光谱色散</h3>
+              <p>连续可见光谱波长采样驱动色散折射率，产生真实彩虹边缘与焦散色带（<code>ACG_DISPERSION=1</code>）。</p>
+            </div>
+          </article>
+          <article class="fig-card">
+            <img src="assets/media/staged_macro_hdr.jpg" alt="程序 HDR 环境天空盒微距" loading="lazy" data-zoom="assets/media/staged_macro_hdr.jpg" data-caption="程序 HDR 环境天空盒 + 2D-CDF 重要性采样微距：金属与玻璃球映射真实户外高动态范围天空">
+            <div class="fig-meta">
+              <div class="tag-line">Xinhe · HDR 2D-CDF IS</div>
+              <h3>HDR 天空盒与 2D-CDF 重要性采样</h3>
+              <p>64×32 亮度加权 2D-CDF 结合 MIS（<code>ACG_HDR_ENV=1</code>），低采样即可获得干净户外反射。</p>
+            </div>
+          </article>
+          <article class="fig-card">
+            <img src="assets/figures/fig_sss.jpg" alt="3D 随机游走 RGB SSS 对照" loading="lazy" data-zoom="assets/figures/fig_sss.jpg" data-caption="3D 随机游走分通道 RGB 次表面散射对照：Exit-NEE Hero-Channel MIS 将峰值权重从 77.6 压至 2.9">
+            <div class="fig-meta">
+              <div class="tag-line">Haifeng · Subsurface</div>
+              <h3>3D 随机游走 RGB 次表面散射</h3>
+              <p>红/绿/蓝独立自由程与出口 Hero-MIS，真实呈现象牙母球暖光晕与翡翠玉球通透质感（<code>ACG_SSS=1</code>）。</p>
+            </div>
+          </article>
+          <article class="fig-card">
+            <img src="assets/figures/fig_volume.jpg" alt="均匀与非均匀 3D fBM 体积烟雾" loading="lazy" data-zoom="assets/figures/fig_volume.jpg" data-caption="均匀体积雾（解析指数追踪）与非均匀 3D Domain-Warped fBM 台球巧克烟雾（Delta/Ratio Tracking）">
+            <div class="fig-meta">
+              <div class="tag-line">Haifeng · Participating Media</div>
+              <h3>均匀雾 &amp; 3D fBM 非均匀体积烟雾</h3>
+              <p>Henyey-Greenstein 相位函数 + Woodcock Delta/Ratio Tracking（<code>ACG_VOL_HOMO=1</code> / <code>ACG_VOL_INHOMO=1</code>）。</p>
+            </div>
+          </article>
+          <article class="fig-card">
+            <img src="assets/figures/fig_toon_disp.jpg" alt="色散与卡通 Sobel 描边对照" loading="lazy" data-zoom="assets/figures/fig_toon_disp.jpg" data-caption="Cauchy 光谱色散与 3-Band 卡通着色 + 深度/法线双通道 Sobel 抗锯齿描边对照">
+            <div class="fig-meta">
+              <div class="tag-line">Haifeng · NPR Stylization</div>
+              <h3>卡通风格化 + Sobel 深度法线墨线</h3>
+              <p>三阶亮度量化 + 深度/法线梯度边缘提取 + 琥珀玻璃球 9 号通透保留（<code>ACG_TOON=1</code>）。</p>
+            </div>
+          </article>
+          <article class="fig-card">
+            <img src="assets/figures/fig_mis.jpg" alt="MIS 多重重要性采样消融" loading="lazy" data-zoom="assets/figures/fig_mis.jpg" data-caption="MIS 消融对照：BSDF-only vs NEE-only vs Balance Heuristic MIS（低/高粗糙度全域稳态）">
+            <div class="fig-meta">
+              <div class="tag-line">Xinhe · Monte Carlo MIS</div>
+              <h3>MIS 三方消融验证</h3>
+              <p><code>ACG_MIS_ABLATE=0|1|2</code> 直观展示平衡启发式如何同时消除低粗糙度 NEE 噪点与高粗糙度 BSDF 噪点。</p>
+            </div>
+          </article>
+          <article class="fig-card">
+            <img src="assets/figures/fig_mipmap.jpg" alt="10 级解析 Mipmap 与自适应滤波" loading="lazy" data-zoom="assets/figures/fig_mipmap.jpg" data-caption="10 级解析 Mipmap + 像素足迹滤波：彻底消除远景台布与木纹摩尔纹">
+            <div class="fig-meta">
+              <div class="tag-line">Xinhe · Anti-Aliasing</div>
+              <h3>10 级解析 Mipmap 抗摩尔纹</h3>
+              <p>按光线微分足迹选择 Mipmap 层级（<code>ACG_MIPMAP=1</code> vs <code>ACG_MIPMAP_L0=1</code>），远景纹理丝滑无闪烁。</p>
+            </div>
+          </article>
+          <article class="fig-card">
+            <img src="assets/media/staged_alpha_balls.jpg" alt="非二值 Alpha 透明屏风阴影" loading="lazy" data-zoom="assets/media/staged_alpha_balls.jpg" data-caption="非二值 Alpha 透明格栅屏风与球体柔和半透明投影（红字必做项专项验证）">
+            <div class="fig-meta">
+              <div class="tag-line">Mandatory · Non-Binary Alpha</div>
+              <h3>非二值 Alpha 屏风透光阴影</h3>
+              <p>支持三态透明格栅透射（非 0/1 裁剪），实时 WebGL 2 与路径追踪双端一致。</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6: Architecture, Two-Author Attribution & Progressive Branches -->
+    <section class="block" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2>双人模块分工、渐进式功能分支与一键复现</h2>
+            <p>
+              仓库已从 <code>origin/main</code>（<code>9753b63</code>）整理出 <strong>7 条按最终确认有效功能依次演进、每条独立编译并通过全部测试</strong> 的分支链（杨鑫和 5 笔 + 刘海峰 5 笔），同时保留原始实测检查点标签 <code>archive/wave10-measured</code>（<code>92ed6c9</code>）。
+            </p>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="author-card">
+            <h3>杨鑫和 (Xinhe Yang)</h3>
+            <div class="author-email">yyyyxh329@outlook.com</div>
+            <ul>
+              <li><strong>核心渲染与加速</strong>：零网格解析 9 英尺球桌、程序材质（<code>ball_finishes.h</code>）、Exact Sweep SAH BVH（<code>ball_bvh.h</code>）、双跳 STBN 蓝噪声（<code>primary_sampling.h</code>）。</li>
+              <li><strong>数学降方差</strong>：Arvo-Stokes 解析面光 CV 与 <code>RoomAnalyticCell</code>（<code>indirect_cv.h</code>）、编译期认证 Timber/Cushion/Floor 可见性神谕。</li>
+              <li><strong>实时 SVGF 与 H100 CUDA</strong>：零冗余 SVGF（<code>svgf.h</code>: <code>ds=4/sp=4/br=5/amort=5</code>）、ARM64 NEON &amp; 2D Strip LPT、Wave-10 双流拆分与无锁 Warp 队列（<code>svgf_cuda.cuh</code>, <code>launch_map.h</code>）、<code>--live-pipe</code> 后端。</li>
+              <li><strong>Topic-1 渲染核心</strong>：Disney Principled BSDF、10 级解析 Mipmap、HDR 2D-CDF 天空盒与 MIS 消融框架。</li>
+            </ul>
+          </div>
+          <div class="author-card">
+            <h3>刘海峰 (Haifeng Liu)</h3>
+            <div class="author-email">lhf25@mails.tsinghua.edu.cn</div>
+            <ul>
+              <li><strong>物理仿真与半影加速</strong>：确定性刚体开球引擎（<code>physics.py</code>）、半影网格解析软阴影（<code>penumbra_grid.h</code>, <code>soft_intervals.h</code>）、独立 Pilot 方差自适应采样（<code>adaptive_sampling.h</code>）、2-bit 跨帧阴影复用（<code>temporal_shadow.h</code>）。</li>
+              <li><strong>Topic-1 高级光学与风格化</strong>：3D 随机游走 RGB SSS（Exit-NEE Hero-MIS）、均匀/非均匀 3D Domain-Warped fBM 体积烟雾、Cauchy 380–700 nm 光谱色散、3-Band 卡通 + Sobel 描边、连续快门运动模糊（<code>ACG_MOTION_INTERP</code>）。</li>
+              <li><strong>双引擎实时交互平台</strong>：60 FPS WebGL 2 自由视角球台 + Wave-10 路径追踪实流中控（<code>live_physics.py</code>, <code>live_server.py</code>, <code>live.html</code>, <code>live.js</code>, <code>test_live_physics.py</code>）与本项目静态交互网页。</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="branch-list" aria-label="7 条渐进式功能分支">
+          <div class="branch-item">
+            <a class="branch-name" href="https://github.com/yyyyxh998244353/acg-billiards-rendering/tree/feat/01-core-renderer-and-bvh" target="_blank" rel="noopener">feat/01-core-renderer-and-bvh</a>
+            <span class="branch-author xinhe">Xinhe Yang</span>
+            <span>解析 9 英尺球桌、程序球面材质、首跳 Sobol 分层与自适应 Ball BVH 基础</span>
+          </div>
+          <div class="branch-item">
+            <a class="branch-name" href="https://github.com/yyyyxh998244353/acg-billiards-rendering/tree/feat/02-physics-penumbra-and-adaptive" target="_blank" rel="noopener">feat/02-physics-penumbra-and-adaptive</a>
+            <span class="branch-author haifeng">Haifeng Liu</span>
+            <span>半影门控解析软阴影、独立 Pilot 方差自适应采样、2-bit 跨帧阴影复用（3 笔独立提交）</span>
+          </div>
+          <div class="branch-item">
+            <a class="branch-name" href="https://github.com/yyyyxh998244353/acg-billiards-rendering/tree/feat/03-realtime-svgf-and-cpu-neon" target="_blank" rel="noopener">feat/03-realtime-svgf-and-cpu-neon</a>
+            <span class="branch-author xinhe">Xinhe Yang</span>
+            <span>零冗余 SVGF (<code>ds=4/sp=4/br=5/amort=5</code>)、ARM64 NEON/LPT、Arvo-Stokes CV 与三类可见性神谕</span>
+          </div>
+          <div class="branch-item">
+            <a class="branch-name" href="https://github.com/yyyyxh998244353/acg-billiards-rendering/tree/feat/04-topic1-rendering-and-sah" target="_blank" rel="noopener">feat/04-topic1-rendering-and-sah</a>
+            <span class="branch-author xinhe">Xinhe Yang</span>
+            <span>Exact Sweep SAH BVH + Topic-1 核心材质/贴图/HDR 2D-CDF 天空盒与 MIS 消融</span>
+          </div>
+          <div class="branch-item">
+            <a class="branch-name" href="https://github.com/yyyyxh998244353/acg-billiards-rendering/tree/feat/05-topic1-optics-and-stylization" target="_blank" rel="noopener">feat/05-topic1-optics-and-stylization</a>
+            <span class="branch-author haifeng">Haifeng Liu</span>
+            <span>RGB 随机游走 SSS（Exit-NEE Hero-MIS）、3D Domain-Warped fBM 烟雾、Cauchy 色散与卡通 Sobel 描边</span>
+          </div>
+          <div class="branch-item">
+            <a class="branch-name" href="https://github.com/yyyyxh998244353/acg-billiards-rendering/tree/feat/06-cuda-h100-wave10" target="_blank" rel="noopener">feat/06-cuda-h100-wave10</a>
+            <span class="branch-author xinhe">Xinhe Yang</span>
+            <span>Wave-10 H100 双流拆分 144 FPS、无锁 Warp 队列、GPU G-Buffer、<code>--live-pipe</code> 后端与 19 组消融报告</span>
+          </div>
+          <div class="branch-item">
+            <a class="branch-name" href="https://github.com/yyyyxh998244353/acg-billiards-rendering/tree/feat/07-live-dual-engine-studio" target="_blank" rel="noopener">feat/07-live-dual-engine-studio</a>
+            <span class="branch-author haifeng">Haifeng Liu</span>
+            <span>双引擎实时球台（60 FPS WebGL 2 + Wave-10 路径追踪实流）、30 项集成测试与 Wave-10 文档终版</span>
+          </div>
+        </div>
+
+        <div class="code-box">
+          <button type="button" class="copy-btn" data-copy>复制命令</button>
+          <pre><code># 1. 本地编译双引擎实时路径追踪器（macOS Apple Silicon / Linux CPU）
+git clone -b feat/07-live-dual-engine-studio https://github.com/yyyyxh998244353/acg-billiards-rendering.git
+cd acg-billiards-rendering
+c++ -O3 -std=c++17 -x c++ render.cu -o render_live
+
+# 2. 启动双引擎实时演示台（WebGL 2 + Wave-10 C++ 实时路径追踪流）
+python3 live_server.py --pt-bin ./render_live --pt-width 960 --pt-height 540 --pt-spp 2
+
+# 3. 一键运行全套 C++17 ASan+UBSan+CUDA-Emu 回归与 30 项 Live Studio 测试
+clang++ -O2 -std=c++17 -DACG_CUDA_EMU -fsanitize=address,undefined -Wall -Wextra check_soft_intervals.cpp -o /tmp/check_tests && /tmp/check_tests
+ACG_LIVE_PT_BIN=./render_live python3 -m unittest -v test_live_physics.py</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:0.6rem;">
+      <span>Tsinghua Advanced Computer Graphics (ACG 2026) · Analytical Billiards Path Tracing · Xinhe Yang &amp; Haifeng Liu</span>
+      <span>Built strictly from verified Wave-10 checkpoint <code>92ed6c9</code> / <code>e1aebd7</code> · Zero external CDNs</span>
+    </div>
+  </footer>
+
+  <!-- Lightbox Modal -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="大图预览">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="关闭预览">×</button>
+    <div class="lightbox-inner">
+      <img id="lightbox-img" alt="全屏放大预览">
+      <div class="lightbox-caption" id="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <div class="chart-tooltip" id="chart-tooltip" role="tooltip"></div>
+  <script src="app.js?v=w10" defer></script>
+</body>
+</html>

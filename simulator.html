@@ -1,0 +1,484 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0e1412">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%23161a1c' stroke='%23a6dfb4' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='6.5' fill='%23f6f1df'/%3E%3Ctext x='16' y='19.5' font-size='10' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%23161a1c'%3E8%3C/text%3E%3C/svg%3E">
+  <title>实时三维台球渲染演示</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Inter, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      color: #edf1ec;
+      background: #0e1412;
+      font-synthesis: none;
+      --bg: #0e1412;
+      --panel: #151e1a;
+      --panel-alt: #1b2621;
+      --line: #2e3b35;
+      --line-strong: #465950;
+      --muted: #98a9a0;
+      --accent: #a6dfb4;
+      --accent-bg: #244032;
+      --gold: #e6be78;
+      --gold-bg: #3b301c;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: radial-gradient(circle at 50% 0%, #16231e 0%, #0e1412 58%); min-height: 100vh; }
+    main { width: min(100%, 1720px); margin: 0 auto; padding: clamp(10px, 1.5vw, 22px); display: flex; flex-direction: column; gap: 10px; }
+
+    header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+    .title-group { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+    h1 { display: flex; align-items: center; gap: .6rem; margin: 0; font-size: clamp(1.08rem, 1.8vw, 1.48rem); font-weight: 650; letter-spacing: .035em; }
+    .mark { display: inline-grid; place-items: center; width: 1.1em; height: 1.1em; border: 2px solid #c9d9ba; border-radius: 50%; flex-shrink: 0; }
+    .mark::after { content: ''; width: 42%; height: 42%; border-radius: 50%; background: #c9d9ba; }
+    .header-meta { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+    .badge { display: inline-flex; align-items: center; gap: .38rem; padding: .24rem .62rem; border-radius: 999px; font-size: .78rem; border: 1px solid var(--line-strong); background: var(--panel-alt); color: #d6e2db; }
+    .badge[data-phase="rolling"] { border-color: #4b7d62; background: #1a3126; color: #b9ecc8; }
+    .badge[data-phase="paused"] { border-color: #826a3b; background: var(--gold-bg); color: #f4d89f; }
+    .status { display: inline-flex; align-items: center; gap: .48rem; font-size: .82rem; color: #c3ccc5; }
+    .status::before { content: ''; width: .5rem; height: .5rem; border-radius: 50%; background: #c9a25f; }
+    .status[data-state="live"]::before { background: #9ee0b2; box-shadow: 0 0 8px #9ee0b255; }
+    .status[data-state="error"]::before { background: #eb997f; }
+
+    .view {
+      position: relative;
+      overflow: hidden;
+      width: 100%;
+      height: clamp(360px, 64vh, 720px);
+      height: clamp(360px, 64svh, 720px);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #131b18;
+      box-shadow: 0 12px 32px #00000055;
+      touch-action: none;
+    }
+    canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    #pt-stream {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #0d1310;
+      z-index: 2;
+    }
+    .pt-telemetry {
+      position: absolute;
+      left: 12px;
+      top: 10px;
+      z-index: 3;
+      display: inline-flex;
+      align-items: center;
+      gap: .45rem;
+      padding: .30rem .72rem;
+      border-radius: 999px;
+      font-size: .76rem;
+      font-weight: 500;
+      color: #e6f7ec;
+      background: #0d1612dc;
+      border: 1px solid #4d8a68bb;
+      backdrop-filter: blur(6px);
+      pointer-events: none;
+      user-select: none;
+      font-variant-numeric: tabular-nums;
+    }
+    .pt-toast {
+      position: absolute;
+      left: 50%;
+      top: 12px;
+      transform: translateX(-50%);
+      z-index: 4;
+      margin: 0;
+      max-width: min(92%, 680px);
+      padding: .46rem .88rem;
+      border-radius: 8px;
+      font-size: .78rem;
+      line-height: 1.45;
+      color: #f6e7c8;
+      background: #231d13ec;
+      border: 1px solid #9e7d40cc;
+      box-shadow: 0 8px 24px #00000066;
+      text-align: center;
+    }
+    .pt-toast[data-kind="info"] {
+      color: #dff7e7;
+      background: #13251dec;
+      border-color: #4f8f6bcc;
+    }
+    .canvas-hint {
+      position: absolute;
+      left: 12px;
+      bottom: 10px;
+      padding: .28rem .65rem;
+      border-radius: 999px;
+      font-size: .75rem;
+      color: #d6e0da;
+      background: #0d1411b8;
+      border: 1px solid #3c4d4488;
+      backdrop-filter: blur(6px);
+      pointer-events: none;
+      user-select: none;
+    }
+    .canvas-readout {
+      position: absolute;
+      right: 12px;
+      bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: .45rem;
+      padding: .28rem .65rem;
+      border-radius: 999px;
+      font-size: .75rem;
+      color: #d6e0da;
+      background: #0d1411b8;
+      border: 1px solid #3c4d4488;
+      backdrop-filter: blur(6px);
+      pointer-events: none;
+      font-variant-numeric: tabular-nums;
+    }
+    .notice { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: max-content; max-width: 90%; border-radius: 8px; margin: 0; padding: .75rem 1.2rem; background: #101715eb; border: 1px solid var(--line-strong); text-align: center; }
+    [hidden] { display: none !important; }
+
+    .action-strip {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: .65rem 1rem;
+      padding: .55rem .85rem;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--panel);
+    }
+    .playback-group, .engine-group, .stats-group { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .7rem; }
+    .segmented {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border-radius: 8px;
+      background: #101714;
+      border: 1px solid var(--line);
+      gap: 2px;
+    }
+    .segmented button {
+      border: 1px solid transparent;
+      background: transparent;
+      border-radius: 6px;
+      padding: .28rem .62rem;
+      font-size: .78rem;
+      color: #c5d4cb;
+    }
+    .segmented button:hover {
+      background: #1c2923;
+      border-color: transparent;
+      color: #eef5f0;
+    }
+    .segmented button.active {
+      background: var(--accent-bg);
+      border-color: #6db38b;
+      color: #e8ffed;
+      font-weight: 600;
+    }
+    .segmented button[data-unavailable="true"] {
+      color: #8f9e95;
+      border-style: dashed;
+    }
+    .stats { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.15rem; margin: 0; }
+    .stats > div { display: flex; align-items: baseline; gap: .42rem; }
+    dt, .muted-label { color: var(--muted); font-size: .78rem; }
+    dd { margin: 0; font-size: .96rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+    .pocket-inline { display: flex; align-items: center; gap: .45rem; min-height: 1.75rem; }
+    #pocketed { display: flex; flex-wrap: wrap; align-items: center; gap: .32rem; }
+    .empty { font-size: .8rem; color: var(--muted); }
+    .ball-chip { display: inline-grid; place-content: center; width: 1.48rem; height: 1.48rem; border-radius: 50%; border: 1px solid #ffffff40; background: var(--ball); box-shadow: inset 0 -3px 4px #0004; font-variant-numeric: tabular-nums; }
+    .ball-chip.stripe { background: linear-gradient(#f0e8d6 16%, var(--ball) 18% 81%, #f0e8d6 83%); }
+    .ball-chip b { display: grid; place-content: center; min-width: .92rem; height: .92rem; border-radius: 50%; color: #191b18; background: #f6f1df; font: 700 .65rem/1 Inter, sans-serif; }
+
+    button, select {
+      font: inherit;
+      font-size: .82rem;
+      color: #ebf0ec;
+      background: var(--panel-alt);
+      border: 1px solid var(--line-strong);
+      border-radius: 6px;
+      padding: .36rem .7rem;
+      cursor: pointer;
+      transition: background .14s ease, border-color .14s ease, color .14s ease;
+    }
+    button:hover, select:hover { border-color: #6f8b7d; background: #223029; }
+    button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button.primary { background: #264a37; border-color: #549674; color: #ecfff1; font-weight: 600; }
+    button.primary:hover { background: #2e5a43; border-color: #77c29b; }
+    button.active { background: var(--accent-bg); border-color: #6db38b; color: #e2ffe9; font-weight: 600; }
+    button.gold-active { background: var(--gold-bg); border-color: var(--gold); color: #ffebbf; font-weight: 600; }
+    .inline-field { display: inline-flex; align-items: center; gap: .38rem; color: var(--muted); font-size: .78rem; }
+
+    .controls-shell {
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--panel);
+      overflow: hidden;
+    }
+    .controls-shell > summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: .52rem .85rem;
+      font-size: .84rem;
+      font-weight: 600;
+      color: #d6e2db;
+      cursor: pointer;
+      user-select: none;
+      list-style: none;
+      border-bottom: 1px solid transparent;
+    }
+    .controls-shell[open] > summary { border-bottom-color: var(--line); }
+    .controls-shell > summary::-webkit-details-marker { display: none; }
+    .summary-hint { font-weight: 400; font-size: .76rem; color: var(--muted); }
+
+    .controls-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      padding: 10px;
+    }
+    .card {
+      background: #121a17;
+      border: 1px solid #26332d;
+      border-radius: 8px;
+      padding: .68rem .78rem;
+      display: flex;
+      flex-direction: column;
+      gap: .58rem;
+    }
+    .card-title {
+      margin: 0;
+      font-size: .8rem;
+      font-weight: 650;
+      letter-spacing: .03em;
+      color: #c8d8ce;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: .38rem; }
+    .btn-row button { flex: 1 1 auto; padding: .34rem .52rem; font-size: .78rem; text-align: center; }
+    .btn-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .38rem; }
+    .btn-grid-2 button { padding: .34rem .5rem; font-size: .78rem; text-align: center; }
+
+    .toggle-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: .4rem;
+    }
+    .toggle-pill {
+      display: flex;
+      align-items: center;
+      gap: .45rem;
+      padding: .36rem .52rem;
+      border-radius: 6px;
+      border: 1px solid var(--line);
+      background: #17211d;
+      color: #dce6e0;
+      font-size: .78rem;
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle-pill:hover { border-color: var(--line-strong); }
+    .toggle-pill input { accent-color: #79cf9b; width: .95rem; height: .95rem; margin: 0; cursor: pointer; }
+    .toggle-pill.wide { grid-column: 1 / -1; }
+
+    .slider-columns {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: .65rem;
+    }
+    .slider-block { display: flex; flex-direction: column; gap: .32rem; }
+    .slider-heading { font-size: .75rem; font-weight: 600; color: var(--gold); display: flex; align-items: center; gap: .35rem; }
+    .slider-heading.lamp { color: #bfe8cf; }
+    .slider-row { display: grid; grid-template-columns: 1.25rem 1fr 3.3rem; align-items: center; gap: .35rem; font-size: .75rem; color: var(--muted); }
+    .slider-row input[type="range"] { width: 100%; margin: 0; accent-color: #84d3a2; cursor: pointer; }
+    .slider-row.fill input[type="range"] { accent-color: #e6be78; }
+    .slider-row output { text-align: right; color: #dbe6df; font-variant-numeric: tabular-nums; font-size: .74rem; }
+
+    footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: .5rem 1rem;
+      padding: .2rem .2rem 0;
+      color: var(--muted);
+      font-size: .78rem;
+    }
+    .readout { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; font-variant-numeric: tabular-nums; }
+    .readout output { color: #e2e9e3; }
+    .divider { height: .75rem; width: 1px; background: var(--line); }
+
+    @media (max-width: 1120px) {
+      .controls-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .card.sliders-card { grid-column: 1 / -1; }
+    }
+    @media (max-width: 740px) {
+      .view { height: clamp(300px, 56vh, 520px); height: clamp(300px, 56svh, 520px); }
+      .controls-grid { grid-template-columns: 1fr; }
+      .slider-columns { grid-template-columns: 1fr; }
+      .toggle-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+  <style>
+    body.embed-mode { padding: 0; background: #0c1412; }
+    body.embed-mode header.topbar { display: none; }
+    body.embed-mode .studio-shell { max-width: 100%; margin: 0; border-radius: 0; border: 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="title-group">
+        <h1><span class="mark" aria-hidden="true"></span>实时三维台球渲染</h1>
+        <span id="phase-badge" class="badge" data-phase="ready">准备开球</span>
+      </div>
+      <div class="header-meta">
+        <span id="status" class="status" role="status">连接中</span>
+      </div>
+    </header>
+
+    <section class="view" aria-label="实时三维球台">
+      <canvas id="table" aria-label="三维台球实时渲染画布，支持拖拽旋转与滚轮缩放"></canvas>
+      <video id="webgl-fallback" hidden controls muted playsinline loop preload="none" poster="assets/media/poster_rt.jpg" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#0c1412;"><source src="assets/media/billiards_rt_720p60_2spp_h100.mp4" type="video/mp4"></video>
+      <img id="pt-stream" alt="Wave-10 C++/CUDA 实时路径追踪画面" hidden>
+      <div id="pt-telemetry" class="pt-telemetry" role="status" hidden>Wave-10 路径追踪 | 启动渲染管线…</div>
+      <p id="notice" class="notice" role="status">加载球台中</p>
+      <p id="pt-toast" class="pt-toast" role="status" hidden></p>
+      <div id="canvas-hint" class="canvas-hint">拖拽旋转 · 滚轮缩放 · 双击复位视角</div>
+      <div id="canvas-readout" class="canvas-readout"><output id="cam-label">斜俯视全景</output><span class="divider" aria-hidden="true"></span><output id="fps-overlay">— FPS</output></div>
+    </section>
+
+    <section class="action-strip" aria-label="回放控制、渲染引擎与局势统计">
+      <div class="playback-group">
+        <button id="btn-break" type="button" class="primary">立即重开球</button>
+        <button id="btn-pause" type="button">暂停</button>
+        <label class="inline-field" for="mode-select">模式
+          <select id="mode-select">
+            <option value="break_replay" selected>循环开球</option>
+            <option value="continuous">连续清台</option>
+          </select>
+        </label>
+        <label class="inline-field" for="speed-select">倍速
+          <select id="speed-select">
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1.0×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2.0×</option>
+          </select>
+        </label>
+        <button id="btn-reset-demo" type="button" title="重置镜头、光源与全部渲染开关为默认演示状态">一键复原演示</button>
+        <button id="btn-screenshot" type="button" title="保存当前 WebGL 或 C++ 路径追踪画面为本地图片">保存截图</button>
+      </div>
+      <div class="engine-group" aria-label="纯前端运行模式">
+        <span class="muted-label">运行引擎</span>
+        <span class="status live" title="物理求解器已逐位对齐 live_physics.py (480步误差 3.5e-15 m)">WebGL 2 + JS 物理 (零后端 · 60 FPS)</span>
+      </div>
+      <div class="stats-group">
+        <dl class="stats">
+          <div><dt>球局</dt><dd id="rack">—</dd></div>
+          <div><dt>击球</dt><dd id="shots">—</dd></div>
+          <div><dt>模拟时间</dt><dd id="clock">—</dd></div>
+        </dl>
+        <div class="pocket-inline">
+          <span class="muted-label" id="pocket-label">落袋</span>
+          <div id="pocketed" aria-labelledby="pocket-label"><span class="empty">—</span></div>
+        </div>
+      </div>
+    </section>
+
+    <details class="controls-shell" open>
+      <summary>
+        <span>镜头 · 可移动光源 · Topic 1 实时渲染对照</span>
+        <span class="summary-hint">点击展开 / 收起控制面板</span>
+      </summary>
+      <div class="controls-grid">
+        <section class="card" aria-label="镜头与特性开关">
+          <h2 class="card-title">镜头视角预设</h2>
+          <div class="btn-grid-2" id="cam-presets">
+            <button type="button" data-cam="overview" class="active">斜俯视全景</button>
+            <button type="button" data-cam="closeup">低机位质感特写</button>
+            <button type="button" data-cam="glass">玻璃折射与焦散</button>
+            <button type="button" data-cam="alpha">屏风 Alpha 阴影</button>
+          </div>
+          <h2 class="card-title">渲染特性对比 (Topic 1)</h2>
+          <div class="toggle-grid">
+            <label class="toggle-pill"><input id="feat-reflect" type="checkbox" checked>球间与清漆反射</label>
+            <label class="toggle-pill"><input id="feat-relief" type="checkbox" checked>法线与凹凸纹理</label>
+            <label class="toggle-pill"><input id="feat-glass" type="checkbox" checked>玻璃折射焦散</label>
+            <label class="toggle-pill" title="勾选：三阶非二值 Alpha 镂空屏风与半透明阴影；取消：实心不透明屏风遮挡对比"><input id="feat-alpha" type="checkbox" checked>三阶 Alpha 屏风阴影</label>
+            <label class="toggle-pill wide"><input id="feat-hdr" type="checkbox">HDR 日落天空盒环境光</label>
+          </div>
+        </section>
+
+        <section class="card" aria-label="光源模式与预设">
+          <h2 class="card-title">光源组合 (硬影 / 软影对比)</h2>
+          <div class="btn-row" id="light-mask-group">
+            <button type="button" data-light-mask="3" class="active">双光源</button>
+            <button type="button" data-light-mask="1">仅点光硬影</button>
+            <button type="button" data-light-mask="2">仅面光软影</button>
+          </div>
+          <h2 class="card-title">光源位置预设</h2>
+          <div class="btn-grid-2" id="light-presets">
+            <button type="button" data-light-preset="center" class="active">正中顶灯</button>
+            <button type="button" data-light-preset="left">左侧掠射</button>
+            <button type="button" data-light-preset="right">右侧掠射</button>
+            <button type="button" data-light-preset="low">低空特写</button>
+          </div>
+          <label class="toggle-pill" style="margin-top:auto;">
+            <input id="feat-orbit-light" type="checkbox">自动巡航光源（实时扫动反射、焦散与三阶阴影）
+          </label>
+        </section>
+
+        <section class="card sliders-card" aria-label="面光源与点光源实时坐标">
+          <h2 class="card-title">实时可移动光源位置 (m)</h2>
+          <div class="slider-columns">
+            <div class="slider-block">
+              <div class="slider-heading lamp">面光源 · 软阴影 / 反射灯带</div>
+              <label class="slider-row">X<input id="lamp-x" type="range" min="-1.45" max="1.45" step="0.01" value="0.00"><output id="lamp-x-val">0.00</output></label>
+              <label class="slider-row">Y<input id="lamp-y" type="range" min="-1.10" max="1.30" step="0.01" value="-0.15"><output id="lamp-y-val">-0.15</output></label>
+              <label class="slider-row">Z<input id="lamp-z" type="range" min="0.45" max="2.10" step="0.01" value="1.24"><output id="lamp-z-val">1.24</output></label>
+            </div>
+            <div class="slider-block">
+              <div class="slider-heading">点光源 · 硬阴影 / 高光点</div>
+              <label class="slider-row fill">X<input id="fill-x" type="range" min="-1.45" max="1.45" step="0.01" value="0.68"><output id="fill-x-val">0.68</output></label>
+              <label class="slider-row fill">Y<input id="fill-y" type="range" min="-1.10" max="1.35" step="0.01" value="1.08"><output id="fill-y-val">1.08</output></label>
+              <label class="slider-row fill">Z<input id="fill-z" type="range" min="0.45" max="2.00" step="0.01" value="0.86"><output id="fill-z-val">0.86</output></label>
+            </div>
+          </div>
+        </section>
+      </div>
+    </details>
+
+    <footer>
+      <label class="inline-field" for="quality">渲染精度 (DPR)
+        <select id="quality">
+          <option value="0.65">节能 · 0.65×</option>
+          <option value="1" selected>原生 · 1×</option>
+          <option value="1.5">超采样 · 1.5×</option>
+          <option value="2">超采样 · 2×</option>
+        </select>
+      </label>
+      <div class="readout">
+        <span>绘图缓冲</span><output id="resolution">—</output>
+        <span class="divider" aria-hidden="true"></span>
+        <output id="fps" aria-label="实测帧率">— FPS</output>
+      </div>
+    </footer>
+    <noscript>请启用 JavaScript 查看实时球台。</noscript>
+  </main>
+  <script src="sim_physics.js" defer></script>
+  <script src="simulator.js" defer></script>
+</body>
+</html>
