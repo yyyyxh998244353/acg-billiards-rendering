@@ -1,12 +1,32 @@
 import http.client
 import json
 import math
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
 import threading
 import time
 import unittest
 
 from live_physics import CONTACT_RADIUS, POCKET_FLOOR, POCKETS, STEP, LiveBall, Simulation
-from live_server import MAX_CONTROL_BODY, LiveServer, run_clock
+from live_server import (
+    MAX_CONTROL_BODY,
+    PT_COMMON_ENV,
+    PT_FLAG_HAS_3D_XYZ,
+    PT_FLAG_RESET_HISTORY,
+    PT_PRESETS,
+    PT_REMOVED_BALL_XYZ,
+    PT_REQ_MAGIC,
+    PT_REQ_STRUCT,
+    PT_RESP_MAGIC,
+    PT_RESP_STRUCT,
+    LiveServer,
+    encode_rgb8_bmp,
+    pack_pt_balls,
+    run_clock,
+)
 from physics import D, LENGTH, R, WIDTH, rack
 
 
@@ -496,6 +516,464 @@ class LiveServerControlTest(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertFalse(http_thread.is_alive())
         self.assertLess(elapsed, 2.0)
+
+
+def _write_mock_pt_script(directory, log_path):
+    script_path = Path(directory) / 'mock_render_live.py'
+    script = f"""#!{sys.executable}
+import json
+import os
+import struct
+import sys
+
+REQ_STRUCT = struct.Struct('<IIIQII48f')
+RESP_STRUCT = struct.Struct('<IIIIQfff')
+REQ_MAGIC = 0x41434751
+RESP_MAGIC = 0x41434752
+LOG_PATH = {str(log_path)!r}
+
+def log_event(event):
+    with open(LOG_PATH, 'a', encoding='utf-8') as fh:
+        fh.write(json.dumps(event) + '\\n')
+
+def read_exact(stream, size):
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+def main():
+    if len(sys.argv) != 5 or sys.argv[1] != '--live-pipe':
+        sys.stderr.write(f'bad argv: {{sys.argv}}\\n')
+        sys.stderr.flush()
+        return 2
+    width = int(sys.argv[2])
+    height = int(sys.argv[3])
+    spp = int(sys.argv[4])
+    acg_env = {{k: v for k, v in os.environ.items() if k.startswith('ACG_')}}
+    log_event({{'type': 'start', 'pid': os.getpid(), 'width': width, 'height': height, 'spp': spp, 'env': acg_env}})
+
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    pixel_count = width * height
+    while True:
+        raw = read_exact(stdin, REQ_STRUCT.size)
+        if raw is None:
+            log_event({{'type': 'eof', 'pid': os.getpid()}})
+            return 0
+        fields = REQ_STRUCT.unpack(raw)
+        magic, frame_id, flags, pose_ts_ns, stage, spp_override = fields[:6]
+        balls = list(fields[6:])
+        if magic != REQ_MAGIC:
+            sys.stderr.write(f'bad magic: 0x{{magic:08x}}\\n')
+            sys.stderr.flush()
+            return 3
+        log_event({{
+            'type': 'frame',
+            'pid': os.getpid(),
+            'magic': magic,
+            'frame_id': frame_id,
+            'flags': flags,
+            'pose_ts_ns': pose_ts_ns,
+            'stage': stage,
+            'spp_override': spp_override,
+            'balls': balls,
+        }})
+        hdr = RESP_STRUCT.pack(RESP_MAGIC, frame_id, width, height, pose_ts_ns, 12.5, 3.25, 16.0)
+        rgb = bytes(((frame_id * 17 + i) & 0xFF) for i in range(pixel_count * 3))
+        stdout.write(hdr)
+        stdout.write(rgb)
+        stdout.flush()
+        sys.stderr.write(f'mock_frame={{frame_id}} flags={{flags}}\\n')
+        sys.stderr.flush()
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+"""
+    script_path.write_text(script, encoding='utf-8')
+    script_path.chmod(0o755)
+    return str(script_path)
+
+
+def _read_trace_events(log_path):
+    p = Path(log_path)
+    if not p.exists():
+        return []
+    return [json.loads(line) for line in p.read_text(encoding='utf-8').splitlines() if line.strip()]
+
+
+def _assert_valid_encoded_image(test_case, payload, content_type):
+    if content_type == 'image/jpeg':
+        test_case.assertTrue(payload.startswith(b'\xff\xd8'))
+        test_case.assertTrue(payload.endswith(b'\xff\xd9'))
+    elif content_type == 'image/bmp':
+        test_case.assertTrue(payload.startswith(b'BM'))
+        file_size = struct.unpack_from('<I', payload, 2)[0]
+        test_case.assertEqual(file_size, len(payload))
+    else:
+        test_case.fail(f'unexpected image Content-Type: {content_type}')
+
+
+class PathTraceWireAndEncoderTest(unittest.TestCase):
+    def test_wire_contract_sizes_and_presets(self):
+        self.assertEqual(PT_REQ_STRUCT.size, 220)
+        self.assertEqual(PT_RESP_STRUCT.size, 36)
+        self.assertEqual(PT_REQ_MAGIC, 0x41434751)
+        self.assertEqual(PT_RESP_MAGIC, 0x41434752)
+        self.assertEqual(set(PT_PRESETS.keys()), {'fast', 'balanced', 'hq'})
+        self.assertEqual(PT_PRESETS['fast']['spp'], 1)
+        self.assertEqual(PT_PRESETS['balanced']['spp'], 2)
+        self.assertEqual(PT_PRESETS['hq']['spp'], 2)
+        self.assertEqual(PT_COMMON_ENV['ACG_SVGF'], '2')
+        self.assertEqual(PT_COMMON_ENV['ACG_ANALYTIC_AREA_CV'], '2')
+        self.assertIn(PT_COMMON_ENV['ACG_RR_START'], {'0', '1', '2', '3'})
+
+    def test_pack_pt_balls_maps_axes_and_removed_slots(self):
+        sim = Simulation(seed=5, mode='break_replay')
+        sim.balls[0].x, sim.balls[0].y, sim.balls[0].z = 0.25, -0.15, 0.028575
+        sim.balls[5].removed = True
+        sim.balls[12].removed = True
+
+        coords = pack_pt_balls(sim.snapshot())
+        self.assertEqual(len(coords), 48)
+        # Non-removed: (bx, by, bz) -> (bx, bz, by)
+        self.assertAlmostEqual(coords[0], 0.25, places=6)
+        self.assertAlmostEqual(coords[1], 0.028575, places=6)
+        self.assertAlmostEqual(coords[2], -0.15, places=6)
+        # Removed balls -> (0.0, -0.35, 0.0)
+        for slot in (5, 12):
+            self.assertEqual(tuple(coords[slot * 3:(slot + 1) * 3]), PT_REMOVED_BALL_XYZ)
+
+    def test_bmp_fallback_encoder_padding_and_bgr_pixels(self):
+        # 5x3 image: row_bytes = 15, stride = 16 (1 pad byte per row).
+        width, height = 5, 3
+        rgb = bytearray(width * height * 3)
+        # Top-left (x=0, y=0): pure red (255, 0, 0)
+        rgb[0:3] = bytes((255, 0, 0))
+        # Bottom-right (x=4, y=2): pure blue (0, 0, 255)
+        br = ((height - 1) * width + (width - 1)) * 3
+        rgb[br:br + 3] = bytes((0, 0, 255))
+
+        bmp = encode_rgb8_bmp(bytes(rgb), width, height)
+        self.assertEqual(bmp[:2], b'BM')
+        file_size, _, _, offset = struct.unpack_from('<IHHI', bmp, 2)
+        bi_size, bi_w, bi_h, planes, bpp, comp, img_size = struct.unpack_from('<IiiHHII', bmp, 14)
+        self.assertEqual(offset, 54)
+        self.assertEqual(bi_size, 40)
+        self.assertEqual((bi_w, bi_h, planes, bpp, comp), (5, 3, 1, 24, 0))
+        self.assertEqual(img_size, 16 * 3)
+        self.assertEqual(file_size, 54 + 16 * 3)
+        self.assertEqual(len(bmp), file_size)
+        # Bottom-up BMP: first stored row is y=2, pixel x=4 is BGR=(255, 0, 0) for pure blue.
+        self.assertEqual(bmp[54 + 4 * 3:54 + 4 * 3 + 3], b'\xff\x00\x00')
+        self.assertEqual(bmp[54 + 15], 0)  # row padding byte
+        # Last stored row is y=0, pixel x=0 is BGR=(0, 0, 255) for pure red.
+        top_row = 54 + 2 * 16
+        self.assertEqual(bmp[top_row:top_row + 3], b'\x00\x00\xff')
+        self.assertEqual(bmp[top_row + 15], 0)
+
+
+class PathTraceLiveServerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.log_path = Path(self.tmpdir.name) / 'pt_trace.jsonl'
+        self.mock_bin = _write_mock_pt_script(self.tmpdir.name, self.log_path)
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _start_server(self, pt_bin, with_clock=False, width=16, height=12, spp=2):
+        sim = Simulation(seed=42, mode='break_replay', replay_duration=5.5, pre_break_delay=0.55)
+        server = LiveServer(
+            ('127.0.0.1', 0),
+            sim.snapshot(),
+            simulation=sim,
+            pt_bin=pt_bin,
+            pt_width=width,
+            pt_height=height,
+            pt_spp=spp,
+        )
+        host, port = server.server_address
+        stop_event = threading.Event()
+        http_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        http_thread.start()
+        clock_thread = None
+        if with_clock:
+            clock_thread = threading.Thread(
+                target=run_clock, args=(server, sim, stop_event), daemon=True,
+            )
+            clock_thread.start()
+
+        def cleanup():
+            stop_event.set()
+            if clock_thread is not None:
+                clock_thread.join(timeout=2)
+            server.close_streams()
+            server.shutdown()
+            http_thread.join(timeout=2)
+            server.server_close()
+
+        self.addCleanup(cleanup)
+        return sim, server, host, port
+
+    def _request(self, host, port, method, path, body=None):
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            headers = {'Content-Type': 'application/json'} if body is not None else {}
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, dict(resp.getheaders()), raw
+        finally:
+            conn.close()
+
+    def _post_control(self, host, port, payload):
+        status, _, raw = self._request(host, port, 'POST', '/control', json.dumps(payload).encode('utf-8'))
+        return status, json.loads(raw.decode('utf-8'))
+
+    def test_pt_unavailable_stats_and_503_responses(self):
+        _, _, host, port = self._start_server(pt_bin=None)
+        status, _, raw = self._request(host, port, 'GET', '/pt/stats')
+        self.assertEqual(status, 200)
+        stats = json.loads(raw.decode('utf-8'))
+        self.assertFalse(stats['available'])
+        self.assertFalse(stats['active'])
+        self.assertEqual(stats['frames_rendered'], 0)
+        for key in (
+            'fps', 'render_ms', 'svgf_ms', 'cpp_total_ms', 'encode_ms',
+            'pose_to_display_ms', 'p50_e2e_ms', 'p95_e2e_ms',
+            'frames_rendered', 'active', 'available', 'preset', 'width', 'height',
+        ):
+            self.assertIn(key, stats)
+
+        for ep in ('/pt/frame', '/pt/stream'):
+            st, _, body = self._request(host, port, 'GET', ep)
+            self.assertEqual(st, 503)
+            self.assertFalse(json.loads(body.decode('utf-8'))['ok'])
+
+        st, data = self._post_control(host, port, {'action': 'set_renderer', 'renderer': 'pathtrace'})
+        self.assertEqual(st, 503)
+        self.assertFalse(data['ok'])
+
+        st, data = self._post_control(host, port, {'action': 'set_pt_preset', 'preset': 'bogus'})
+        self.assertEqual(st, 400)
+        self.assertFalse(data['ok'])
+
+    def test_pt_frame_lazy_start_rerack_reset_history_and_removed_ball(self):
+        sim, server, host, port = self._start_server(pt_bin=self.mock_bin, width=16, height=12, spp=2)
+
+        # Lazy start: before any frame/stream request, subprocess is not spawned.
+        status, _, raw = self._request(host, port, 'GET', '/pt/stats')
+        self.assertEqual(status, 200)
+        stats0 = json.loads(raw.decode('utf-8'))
+        self.assertTrue(stats0['available'])
+        self.assertFalse(stats0['active'])
+        self.assertEqual(_read_trace_events(self.log_path), [])
+
+        # Set deterministic ball positions including a removed ball.
+        with server.sim_lock:
+            sim.balls[0].x, sim.balls[0].y, sim.balls[0].z = 0.31, -0.22, 0.028575
+            sim.balls[5].removed = True
+
+        # Frame 1: first frame must set reset_history (bit 0) and has_3d_xyz (bit 1) -> flags == 3.
+        st1, hdr1, img1 = self._request(host, port, 'GET', '/pt/frame')
+        self.assertEqual(st1, 200)
+        _assert_valid_encoded_image(self, img1, hdr1.get('Content-Type'))
+
+        # Frame 2 (same rack): reset_history cleared -> flags == 2.
+        st2, hdr2, img2 = self._request(host, port, 'GET', '/pt/frame')
+        self.assertEqual(st2, 200)
+        _assert_valid_encoded_image(self, img2, hdr2.get('Content-Type'))
+
+        # Re-rack via break_now -> Frame 3 must set reset_history again -> flags == 3.
+        st_brk, brk_data = self._post_control(host, port, {'action': 'break_now'})
+        self.assertEqual(st_brk, 200)
+        self.assertEqual(brk_data['racks'], 2)
+
+        st3, hdr3, img3 = self._request(host, port, 'GET', '/pt/frame')
+        self.assertEqual(st3, 200)
+        _assert_valid_encoded_image(self, img3, hdr3.get('Content-Type'))
+
+        events = _read_trace_events(self.log_path)
+        starts = [e for e in events if e['type'] == 'start']
+        frames = [e for e in events if e['type'] == 'frame']
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]['width'], 16)
+        self.assertEqual(starts[0]['height'], 12)
+        self.assertEqual(starts[0]['spp'], 2)
+        for k, v in PT_COMMON_ENV.items():
+            self.assertEqual(starts[0]['env'].get(k), v)
+        for k, v in PT_PRESETS['balanced']['env'].items():
+            self.assertEqual(starts[0]['env'].get(k), v)
+
+        self.assertEqual(len(frames), 3)
+        self.assertEqual([f['frame_id'] for f in frames], [1, 2, 3])
+        self.assertEqual(frames[0]['flags'], PT_FLAG_RESET_HISTORY | PT_FLAG_HAS_3D_XYZ)
+        self.assertEqual(frames[1]['flags'], PT_FLAG_HAS_3D_XYZ)
+        self.assertEqual(frames[2]['flags'], PT_FLAG_RESET_HISTORY | PT_FLAG_HAS_3D_XYZ)
+        self.assertEqual(frames[0]['stage'], 2)
+        self.assertEqual(frames[0]['spp_override'], 2)
+        self.assertGreater(frames[0]['pose_ts_ns'], 0)
+
+        # Verify (bx, by, bz) -> (bx, bz, by) and removed ball (0, -0.35, 0) on wire.
+        f0_balls = frames[0]['balls']
+        self.assertAlmostEqual(f0_balls[0], 0.31, places=5)
+        self.assertAlmostEqual(f0_balls[1], 0.028575, places=5)
+        self.assertAlmostEqual(f0_balls[2], -0.22, places=5)
+        self.assertAlmostEqual(f0_balls[5 * 3], 0.0, places=5)
+        self.assertAlmostEqual(f0_balls[5 * 3 + 1], -0.35, places=5)
+        self.assertAlmostEqual(f0_balls[5 * 3 + 2], 0.0, places=5)
+
+        # Verify rolling telemetry in /pt/stats.
+        st_s, _, raw_s = self._request(host, port, 'GET', '/pt/stats')
+        self.assertEqual(st_s, 200)
+        stats = json.loads(raw_s.decode('utf-8'))
+        self.assertTrue(stats['available'])
+        self.assertTrue(stats['active'])
+        self.assertEqual(stats['frames_rendered'], 3)
+        self.assertEqual(stats['preset'], 'balanced')
+        self.assertEqual(stats['width'], 16)
+        self.assertEqual(stats['height'], 12)
+        self.assertAlmostEqual(stats['render_ms'], 12.5, places=2)
+        self.assertAlmostEqual(stats['svgf_ms'], 3.25, places=2)
+        self.assertAlmostEqual(stats['cpp_total_ms'], 16.0, places=2)
+        self.assertGreaterEqual(stats['encode_ms'], 0.0)
+        self.assertGreaterEqual(stats['pose_to_display_ms'], 0.0)
+        self.assertGreaterEqual(stats['p95_e2e_ms'], stats['p50_e2e_ms'])
+
+    def test_pt_preset_switch_restarts_worker_with_new_env_and_reset_history(self):
+        _, _, host, port = self._start_server(pt_bin=self.mock_bin, width=16, height=12, spp=2)
+
+        # Initial balanced frame
+        st, _, _ = self._request(host, port, 'GET', '/pt/frame')
+        self.assertEqual(st, 200)
+
+        # Switch to fast
+        st, res = self._post_control(host, port, {'action': 'set_pt_preset', 'preset': 'fast'})
+        self.assertEqual(st, 200)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['preset'], 'fast')
+        st, _, _ = self._request(host, port, 'GET', '/pt/frame')
+        self.assertEqual(st, 200)
+
+        # Switch to hq
+        st, res = self._post_control(host, port, {'action': 'set_pt_preset', 'preset': 'hq'})
+        self.assertEqual(st, 200)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['preset'], 'hq')
+        st, _, _ = self._request(host, port, 'GET', '/pt/frame')
+        self.assertEqual(st, 200)
+
+        events = _read_trace_events(self.log_path)
+        starts = [e for e in events if e['type'] == 'start']
+        eofs = [e for e in events if e['type'] == 'eof']
+        frames = [e for e in events if e['type'] == 'frame']
+
+        self.assertEqual(len(starts), 3)
+        # First two processes exited cleanly via stdin EOF (zero zombies).
+        self.assertEqual(len(eofs), 2)
+        self.assertEqual(len({s['pid'] for s in starts}), 3)
+
+        self.assertEqual(starts[1]['spp'], 1)
+        self.assertEqual(starts[1]['env']['ACG_RR_START'], '0')
+        self.assertEqual(starts[1]['env']['ACG_SVGF_STATIC_ALPHA_MIN'], '0.05')
+        self.assertNotIn('ACG_SVGF_STATIC_ALPHA', starts[1]['env'])
+        self.assertEqual(starts[1]['env']['ACG_RT_AMORTIZE'], '5')
+        self.assertEqual(starts[2]['spp'], 2)
+        self.assertEqual(starts[2]['env']['ACG_RT_GLASS_SPP'], '16')
+        self.assertEqual(starts[2]['env']['ACG_RT_BALL_SPP'], '12')
+        self.assertEqual(starts[2]['env']['ACG_RT_AMORTIZE'], '0')
+
+        # Every frame immediately after preset switch has reset_history set.
+        self.assertEqual([f['flags'] for f in frames], [3, 3, 3])
+        self.assertEqual([f['spp_override'] for f in frames], [2, 1, 2])
+
+    def test_pt_stream_multipart_frames_and_clean_disconnect_shutdown(self):
+        _, server, host, port = self._start_server(pt_bin=self.mock_bin, width=16, height=12, spp=2)
+
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request('GET', '/pt/stream')
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.getheader('Content-Type'), 'multipart/x-mixed-replace; boundary=acgframe')
+
+        parsed_frames = []
+        for _ in range(3):
+            boundary_line = resp.fp.readline()
+            while boundary_line == b'\r\n':
+                boundary_line = resp.fp.readline()
+            self.assertEqual(boundary_line, b'--acgframe\r\n')
+            part_headers = {}
+            while True:
+                hline = resp.fp.readline()
+                if hline in (b'\r\n', b''):
+                    break
+                k, _, v = hline.decode('ascii').partition(':')
+                part_headers[k.strip().lower()] = v.strip()
+            length = int(part_headers['content-length'])
+            body = resp.fp.read(length)
+            self.assertEqual(len(body), length)
+            _assert_valid_encoded_image(self, body, part_headers['content-type'])
+            parsed_frames.append(body)
+
+        self.assertEqual(len(parsed_frames), 3)
+        resp.close()
+        conn.close()
+
+        # Wait briefly for server handler to notice client disconnect and stop pumping.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if server.pt_stats()['stream_clients'] == 0:
+                break
+            time.sleep(0.02)
+        self.assertEqual(server.pt_stats()['stream_clients'], 0)
+
+        # Ensure pump stopped after client disconnected.
+        time.sleep(0.08)
+        rendered_a = server.pt_stats()['frames_rendered']
+        time.sleep(0.12)
+        rendered_b = server.pt_stats()['frames_rendered']
+        self.assertEqual(rendered_a, rendered_b)
+
+        # Closing server streams cleanly sends EOF to worker subprocess.
+        server.close_streams()
+        events = _read_trace_events(self.log_path)
+        starts = [e for e in events if e['type'] == 'start']
+        eofs = [e for e in events if e['type'] == 'eof']
+        self.assertEqual(len(starts), len(eofs))
+
+    def test_paused_clock_does_not_spam_sse_and_wakes_promptly_on_resume(self):
+        _, server, host, port = self._start_server(pt_bin=None, with_clock=True)
+
+        st, pause_data = self._post_control(host, port, {'action': 'pause'})
+        self.assertEqual(st, 200)
+        self.assertTrue(pause_data['paused'])
+        # Allow any in-flight tick that grabbed sim_lock right before pause to settle.
+        time.sleep(0.03)
+        seq_after_pause = server._seq
+
+        # During 300ms pause, run_clock must NOT spam 60 Hz JSON/SSE publishes.
+        time.sleep(0.30)
+        self.assertEqual(server._seq, seq_after_pause)
+
+        # Resuming wakes run_clock promptly and resumes publishing.
+        t0 = time.monotonic()
+        st, resume_data = self._post_control(host, port, {'action': 'resume'})
+        self.assertEqual(st, 200)
+        self.assertFalse(resume_data['paused'])
+        seq_on_resume = resume_data['seq']
+
+        deadline = time.monotonic() + 0.5
+        while server._seq <= seq_on_resume and time.monotonic() < deadline:
+            time.sleep(0.005)
+        wake_ms = (time.monotonic() - t0) * 1000.0
+        self.assertGreater(server._seq, seq_on_resume)
+        self.assertLess(wake_ms, 150.0)
 
 
 if __name__ == '__main__':

@@ -344,6 +344,9 @@ float screenCoverage(vec2 xz) {
   float w = SCREEN_X.y - SCREEN_X.x;
   float h = SCREEN_Z.y - SCREEN_Z.x;
   if (lx < 0.0 || lz < 0.0 || lx > w || lz > h) return 0.0;
+  // When feat-alpha is OFF (uFeatures.w < 0.5), render solid opaque rectangle (coverage = 1.0)
+  // for honest A/B comparison against 3-state non-binary alpha filigree (matching ACG_EXTRAS_OPAQUE_MASK=1).
+  if (uFeatures.w < 0.5) return 1.0;
   if (lx < 0.014 || lz < 0.014 || lx > w - 0.014 || lz > h - 0.014) return 1.0;
   float cell = 0.056;
   float u = abs(fract((lx - 0.014) / cell) - 0.5);
@@ -352,7 +355,6 @@ float screenCoverage(vec2 xz) {
   return (u * u + v * v < 0.032) ? 0.65 : 0.0;
 }
 float screenTransmittancePoint(vec3 p, vec3 lightPos) {
-  if (uFeatures.w < 0.5) return 1.0;
   float denom = lightPos.y - p.y;
   if (abs(denom) < 1e-4) return 1.0;
   float t = (SCREEN_Y - p.y) / denom;
@@ -361,7 +363,6 @@ float screenTransmittancePoint(vec3 p, vec3 lightPos) {
   return 1.0 - screenCoverage(hitXZ);
 }
 float screenTransmittanceArea(vec3 p) {
-  if (uFeatures.w < 0.5) return 1.0;
   if ((p.y <= SCREEN_Y && uLampPos.y + lampHalfSize.y <= SCREEN_Y) ||
       (p.y >= SCREEN_Y && uLampPos.y - lampHalfSize.y >= SCREEN_Y)) {
     return 1.0;
@@ -1714,16 +1715,16 @@ function createRenderer(gl, g) {
       }
 
       // Pass 5: Carved 3-State Alpha Diamond Filigree Screen (0.0 / 0.65 / 1.0)
-      // Subpass 0 writes depth for opaque brass posts + solid 1.0 ribs/frame;
-      // Subpass 1 blends 0.65 semi-transparent tracery without depth writes.
-      if (state.features[3] > 0.5) {
-        gl.useProgram(screen.program);
-        gl.bindVertexArray(screenVAO);
-        gl.disable(gl.BLEND);
-        gl.depthMask(true);
-        gl.uniform1i(screen.uniforms.uScreenPass, 0);
-        gl.drawArrays(gl.TRIANGLES, 0, screenVerts.length / 7);
+      // When feat-alpha is OFF (features[3] < 0.5), screenCoverage() returns 1.0 across the panel,
+      // so Subpass 0 renders a solid opaque screen casting a solid opaque shadow for A/B comparison.
+      gl.useProgram(screen.program);
+      gl.bindVertexArray(screenVAO);
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+      gl.uniform1i(screen.uniforms.uScreenPass, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, screenVerts.length / 7);
 
+      if (state.features[3] > 0.5) {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         gl.depthMask(false);
@@ -2085,11 +2086,280 @@ async function start() {
     markDirty();
   }
 
-  // Bind Playback Controls
+  // Bind Playback Controls & Studio Demo Actions
   $('btn-break').addEventListener('click', () => sendControl({ action: 'break_now' }));
   $('btn-pause').addEventListener('click', () => sendControl({ action: 'toggle_pause' }));
   $('mode-select').addEventListener('change', e => sendControl({ action: 'set_mode', mode: e.target.value }));
   $('speed-select').addEventListener('change', e => sendControl({ action: 'set_speed', speed: Number(e.target.value) }));
+
+  // Dual-Engine Studio State (WebGL 2 vs C++ Wave-9 Path Tracer)
+  const ptImg = $('pt-stream');
+  const ptTelemetry = $('pt-telemetry');
+  const ptToast = $('pt-toast');
+  const ptPresetGroup = $('pt-preset-group');
+  const btnEnginePt = $('btn-engine-pt');
+  const canvasHint = $('canvas-hint');
+  const canvasReadout = $('canvas-readout');
+  const PT_UNAVAILABLE_HINT = '未检测到 C++ 路径追踪程序：请先编译 ./render_live，或在启动 live_server.py 时传入 --pt-bin <路径>。';
+
+  let engineMode = 'webgl';
+  let engineSwitchSeq = 0;
+  let ptAvailable = false;
+  let ptPreset = 'balanced';
+  let ptPollTimer = null;
+  let ptPollInFlight = false;
+  let ptToastTimer = null;
+  let connected = false, lastMessage = 0, lastFrame = 0, frames = 0, measureSince = 0, forceDraw = true;
+  function resetMeter() {
+    frames = 0; measureSince = 0;
+    $('fps').textContent = '— FPS';
+    $('fps-overlay').textContent = '— FPS';
+  }
+
+  function showToast(text, kind = 'warn', durationMs = 5200) {
+    if (ptToastTimer) { clearTimeout(ptToastTimer); ptToastTimer = null; }
+    ptToast.textContent = text;
+    ptToast.dataset.kind = kind;
+    ptToast.hidden = !text;
+    if (text && durationMs > 0) {
+      ptToastTimer = setTimeout(() => {
+        ptToast.hidden = true;
+        ptToastTimer = null;
+      }, durationMs);
+    }
+  }
+
+  async function fetchPtStats() {
+    try {
+      const resp = await fetch('/pt/stats', { cache: 'no-store' });
+      if (!resp.ok) return null;
+      return await resp.json();
+    } catch (err) {
+      console.warn('PT stats request failed:', err);
+      return null;
+    }
+  }
+
+  function formatPtTelemetry(stats) {
+    if (!stats || !stats.frames_rendered) {
+      return 'C++ 路径追踪 | 启动渲染管线…';
+    }
+    const r = Number(stats.render_ms || 0).toFixed(1);
+    const s = Number(stats.svgf_ms || 0).toFixed(1);
+    const e = Number(stats.pose_to_display_ms || 0).toFixed(1);
+    const f = Number(stats.fps || 0).toFixed(1);
+    return `C++ 路径追踪 | 渲染 ${r} ms | SVGF ${s} ms | 端到端 ${e} ms | ${f} FPS`;
+  }
+
+  function syncPtAvailability(stats) {
+    ptAvailable = !!(stats && stats.available);
+    if (stats && stats.preset) {
+      ptPreset = stats.preset;
+      setActiveButton('pt-preset-group', `button[data-pt-preset="${ptPreset}"]`);
+    }
+    btnEnginePt.dataset.unavailable = ptAvailable ? 'false' : 'true';
+    btnEnginePt.title = ptAvailable
+      ? '切换到 C++ Wave-9 SVGF 实时路径追踪流'
+      : PT_UNAVAILABLE_HINT;
+  }
+
+  function stopPtPolling() {
+    if (ptPollTimer !== null) {
+      clearInterval(ptPollTimer);
+      ptPollTimer = null;
+    }
+    ptPollInFlight = false;
+  }
+
+  function pollPtStatsOnce() {
+    if (engineMode !== 'pathtrace' || ptPollInFlight) return;
+    ptPollInFlight = true;
+    fetchPtStats().then(stats => {
+      ptPollInFlight = false;
+      if (engineMode !== 'pathtrace' || !stats) return;
+      syncPtAvailability(stats);
+      ptTelemetry.textContent = formatPtTelemetry(stats);
+      if (stats.width && stats.height) {
+        $('resolution').textContent = `${stats.width} × ${stats.height} (PT)`;
+      }
+      if (stats.frames_rendered > 0) {
+        $('fps').textContent = `${Number(stats.fps || 0).toFixed(1)} FPS`;
+      }
+      if (stats.last_error) {
+        showToast(`路径追踪异常：${stats.last_error}`, 'warn', 6000);
+      }
+    });
+  }
+
+  function startPtPolling() {
+    stopPtPolling();
+    pollPtStatsOnce();
+    ptPollTimer = setInterval(pollPtStatsOnce, 400);
+  }
+
+  async function setEngineMode(mode) {
+    const reqSeq = ++engineSwitchSeq;
+    if (mode === 'pathtrace') {
+      const stats = await fetchPtStats();
+      if (reqSeq !== engineSwitchSeq) return;
+      syncPtAvailability(stats);
+      if (!stats || !stats.available) {
+        engineMode = 'webgl';
+        setActiveButton('engine-switch', 'button[data-engine="webgl"]');
+        showToast(PT_UNAVAILABLE_HINT, 'warn', 6500);
+        return;
+      }
+      engineMode = 'pathtrace';
+      setActiveButton('engine-switch', 'button[data-engine="pathtrace"]');
+      ptPresetGroup.hidden = false;
+      ptTelemetry.hidden = false;
+      ptTelemetry.textContent = formatPtTelemetry(stats);
+      canvasHint.hidden = true;
+      canvasReadout.hidden = true;
+      ptImg.hidden = false;
+      ptImg.src = `/pt/stream?t=${Date.now()}`;
+      if (stats.width && stats.height) {
+        $('resolution').textContent = `${stats.width} × ${stats.height} (PT)`;
+      }
+      startPtPolling();
+      return;
+    }
+
+    engineMode = 'webgl';
+    stopPtPolling();
+    ptImg.hidden = true;
+    ptImg.removeAttribute('src');
+    ptTelemetry.hidden = true;
+    ptPresetGroup.hidden = true;
+    canvasHint.hidden = false;
+    canvasReadout.hidden = false;
+    setActiveButton('engine-switch', 'button[data-engine="webgl"]');
+    resetMeter();
+    if (renderer) {
+      $('resolution').textContent = `${gl.drawingBufferWidth} × ${gl.drawingBufferHeight}`;
+    }
+    forceDraw = true;
+    markDirty();
+  }
+
+  ptImg.addEventListener('error', () => {
+    if (engineMode !== 'pathtrace') return;
+    pollPtStatsOnce();
+  });
+
+  $('engine-switch').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-engine]');
+    if (!btn) return;
+    const target = btn.dataset.engine;
+    if (target === engineMode && target === 'webgl') return;
+    setEngineMode(target);
+  });
+
+  ptPresetGroup.addEventListener('click', async e => {
+    const btn = e.target.closest('button[data-pt-preset]');
+    if (!btn) return;
+    const preset = btn.dataset.ptPreset;
+    ptPreset = preset;
+    setActiveButton('pt-preset-group', `button[data-pt-preset="${preset}"]`);
+    ptTelemetry.textContent = 'C++ 路径追踪 | 切换预设中…';
+    const res = await sendControl({ action: 'set_pt_preset', preset });
+    if (res && res.ok && res.pt) {
+      syncPtAvailability(res.pt);
+      showToast(`已切换路径追踪预设：${btn.textContent}`, 'info', 2500);
+    }
+  });
+
+  function resetDemoState() {
+    selectCameraPreset('overview');
+    renderState.orbitPhase = 0;
+    renderState.lightMask = 3;
+    setActiveButton('light-mask-group', 'button[data-light-mask="3"]');
+    selectLightPreset('center');
+    renderState.features[0] = 1;
+    renderState.features[1] = 1;
+    renderState.features[2] = 1;
+    renderState.features[3] = 1;
+    renderState.envMode = 0;
+    $('feat-reflect').checked = true;
+    $('feat-relief').checked = true;
+    $('feat-glass').checked = true;
+    $('feat-alpha').checked = true;
+    $('feat-hdr').checked = false;
+    forceDraw = true;
+    markDirty();
+    showToast('已复原默认演示视角、光源与渲染开关', 'info', 2600);
+  }
+
+  function formatTimestamp() {
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  }
+
+  function triggerDownload(href, filename, revoke = false) {
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    if (revoke) setTimeout(() => URL.revokeObjectURL(href), 1500);
+  }
+
+  async function saveScreenshot() {
+    const stamp = formatTimestamp();
+    if (engineMode === 'pathtrace') {
+      try {
+        const resp = await fetch('/pt/frame', { cache: 'no-store' });
+        if (!resp.ok) {
+          showToast('未能获取 C++ 路径追踪截图', 'warn', 3500);
+          return;
+        }
+        const ctype = (resp.headers.get('Content-Type') || '').toLowerCase();
+        const ext = ctype.includes('jpeg') ? 'jpg' : (ctype.includes('bmp') ? 'bmp' : 'png');
+        const blob = await resp.blob();
+        triggerDownload(URL.createObjectURL(blob), `billiards-pt-${ptPreset}-${stamp}.${ext}`, true);
+        showToast('已保存 C++ 路径追踪截图', 'info', 2500);
+      } catch (err) {
+        console.warn('PT screenshot failed:', err);
+        showToast('路径追踪截图失败', 'warn', 3500);
+      }
+      return;
+    }
+
+    if (!renderer) {
+      showToast('WebGL 画布尚未就绪', 'warn', 3000);
+      return;
+    }
+    // Draw synchronously in the current turn so WebGL default backbuffer is populated before readback.
+    renderer.resize();
+    renderer.draw(playback.data, playback.count || 0, renderState, true);
+    const filename = `billiards-webgl-${stamp}.png`;
+    if (canvas.toBlob) {
+      canvas.toBlob(blob => {
+        if (!blob) {
+          showToast('WebGL 截图导出失败', 'warn', 3000);
+          return;
+        }
+        triggerDownload(URL.createObjectURL(blob), filename, true);
+        showToast('已保存 WebGL 2 截图', 'info', 2500);
+      }, 'image/png');
+    } else {
+      triggerDownload(canvas.toDataURL('image/png'), filename, false);
+      showToast('已保存 WebGL 2 截图', 'info', 2500);
+    }
+  }
+
+  $('btn-reset-demo').addEventListener('click', resetDemoState);
+  $('btn-screenshot').addEventListener('click', saveScreenshot);
+  window.addEventListener('pagehide', () => {
+    stopPtPolling();
+    if (ptImg.getAttribute('src')) {
+      ptImg.src = '';
+      ptImg.removeAttribute('src');
+    }
+  });
+  fetchPtStats().then(stats => { if (stats) syncPtAvailability(stats); });
 
   // Bind Camera Presets
   $('cam-presets').addEventListener('click', e => {
@@ -2206,12 +2476,6 @@ async function start() {
   syncLightSliders();
 
   const source = new EventSource('/events');
-  let connected = false, lastMessage = 0, lastFrame = 0, frames = 0, measureSince = 0, forceDraw = true;
-  function resetMeter() {
-    frames = 0; measureSince = 0;
-    $('fps').textContent = '— FPS';
-    $('fps-overlay').textContent = '— FPS';
-  }
   function disconnected(text) {
     connected = false; resetMeter();
     if (!renderer) return;
@@ -2281,7 +2545,17 @@ async function start() {
   function frame(now) {
     const dt = lastFrame ? Math.min(0.15, (now - lastFrame) / 1000) : 0;
     lastFrame = now;
-    if (connected && now - lastMessage > 5000) disconnected('状态更新中断');
+    const latestSnap = playback.queue.length ? playback.queue[playback.queue.length - 1] : null;
+    const isPaused = !!(latestSnap && latestSnap.paused);
+    if (connected && !isPaused && now - lastMessage > 5000) disconnected('状态更新中断');
+    if (engineMode === 'pathtrace') {
+      if (connected && playback.queue.length) {
+        const sample = playback.sample(dt);
+        updateScore(sample, Math.max(sample.time, playback.cursor));
+      }
+      requestAnimationFrame(frame);
+      return;
+    }
     if (renderer) {
       const resized = renderer.resize();
       if (resized) resetMeter();

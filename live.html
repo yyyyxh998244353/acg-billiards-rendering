@@ -57,6 +57,58 @@
     }
     canvas { display: block; width: 100%; height: 100%; cursor: grab; }
     canvas:active { cursor: grabbing; }
+    #pt-stream {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #0d1310;
+      z-index: 2;
+    }
+    .pt-telemetry {
+      position: absolute;
+      left: 12px;
+      top: 10px;
+      z-index: 3;
+      display: inline-flex;
+      align-items: center;
+      gap: .45rem;
+      padding: .30rem .72rem;
+      border-radius: 999px;
+      font-size: .76rem;
+      font-weight: 500;
+      color: #e6f7ec;
+      background: #0d1612dc;
+      border: 1px solid #4d8a68bb;
+      backdrop-filter: blur(6px);
+      pointer-events: none;
+      user-select: none;
+      font-variant-numeric: tabular-nums;
+    }
+    .pt-toast {
+      position: absolute;
+      left: 50%;
+      top: 12px;
+      transform: translateX(-50%);
+      z-index: 4;
+      margin: 0;
+      max-width: min(92%, 680px);
+      padding: .46rem .88rem;
+      border-radius: 8px;
+      font-size: .78rem;
+      line-height: 1.45;
+      color: #f6e7c8;
+      background: #231d13ec;
+      border: 1px solid #9e7d40cc;
+      box-shadow: 0 8px 24px #00000066;
+      text-align: center;
+    }
+    .pt-toast[data-kind="info"] {
+      color: #dff7e7;
+      background: #13251dec;
+      border-color: #4f8f6bcc;
+    }
     .canvas-hint {
       position: absolute;
       left: 12px;
@@ -102,7 +154,39 @@
       border-radius: 10px;
       background: var(--panel);
     }
-    .playback-group, .stats-group { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .75rem; }
+    .playback-group, .engine-group, .stats-group { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .7rem; }
+    .segmented {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border-radius: 8px;
+      background: #101714;
+      border: 1px solid var(--line);
+      gap: 2px;
+    }
+    .segmented button {
+      border: 1px solid transparent;
+      background: transparent;
+      border-radius: 6px;
+      padding: .28rem .62rem;
+      font-size: .78rem;
+      color: #c5d4cb;
+    }
+    .segmented button:hover {
+      background: #1c2923;
+      border-color: transparent;
+      color: #eef5f0;
+    }
+    .segmented button.active {
+      background: var(--accent-bg);
+      border-color: #6db38b;
+      color: #e8ffed;
+      font-weight: 600;
+    }
+    .segmented button[data-unavailable="true"] {
+      color: #8f9e95;
+      border-style: dashed;
+    }
     .stats { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1.15rem; margin: 0; }
     .stats > div { display: flex; align-items: baseline; gap: .42rem; }
     dt, .muted-label { color: var(--muted); font-size: .78rem; }
@@ -261,12 +345,15 @@
 
     <section class="view" aria-label="实时三维球台">
       <canvas id="table" aria-label="三维台球实时渲染画布，支持拖拽旋转与滚轮缩放"></canvas>
+      <img id="pt-stream" alt="C++ Wave-9 实时路径追踪画面" hidden>
+      <div id="pt-telemetry" class="pt-telemetry" role="status" hidden>C++ 路径追踪 | 启动渲染管线…</div>
       <p id="notice" class="notice" role="status">加载球台中</p>
-      <div class="canvas-hint">拖拽旋转 · 滚轮缩放 · 双击复位视角</div>
-      <div class="canvas-readout"><output id="cam-label">斜俯视全景</output><span class="divider" aria-hidden="true"></span><output id="fps-overlay">— FPS</output></div>
+      <p id="pt-toast" class="pt-toast" role="status" hidden></p>
+      <div id="canvas-hint" class="canvas-hint">拖拽旋转 · 滚轮缩放 · 双击复位视角</div>
+      <div id="canvas-readout" class="canvas-readout"><output id="cam-label">斜俯视全景</output><span class="divider" aria-hidden="true"></span><output id="fps-overlay">— FPS</output></div>
     </section>
 
-    <section class="action-strip" aria-label="回放控制与局势统计">
+    <section class="action-strip" aria-label="回放控制、渲染引擎与局势统计">
       <div class="playback-group">
         <button id="btn-break" type="button" class="primary">立即重开球</button>
         <button id="btn-pause" type="button">暂停</button>
@@ -285,6 +372,20 @@
             <option value="2">2.0×</option>
           </select>
         </label>
+        <button id="btn-reset-demo" type="button" title="重置镜头、光源与全部渲染开关为默认演示状态">一键复原演示</button>
+        <button id="btn-screenshot" type="button" title="保存当前 WebGL 或 C++ 路径追踪画面为本地图片">保存截图</button>
+      </div>
+      <div class="engine-group" aria-label="渲染引擎切换">
+        <span class="muted-label">渲染引擎</span>
+        <div class="segmented" id="engine-switch" role="group" aria-label="渲染引擎切换">
+          <button id="btn-engine-webgl" type="button" data-engine="webgl" class="active">WebGL 2 交互自由视角</button>
+          <button id="btn-engine-pt" type="button" data-engine="pathtrace" title="切换到 C++ Wave-9 SVGF 实时路径追踪">C++ Wave-9 实时路径追踪</button>
+        </div>
+        <div class="segmented" id="pt-preset-group" role="group" aria-label="路径追踪画质预设" hidden>
+          <button type="button" data-pt-preset="fast">极速 1spp</button>
+          <button type="button" data-pt-preset="balanced" class="active">均衡 2spp</button>
+          <button type="button" data-pt-preset="hq">精修 HQ</button>
+        </div>
       </div>
       <div class="stats-group">
         <dl class="stats">
@@ -318,7 +419,7 @@
             <label class="toggle-pill"><input id="feat-reflect" type="checkbox" checked>球间与清漆反射</label>
             <label class="toggle-pill"><input id="feat-relief" type="checkbox" checked>法线与凹凸纹理</label>
             <label class="toggle-pill"><input id="feat-glass" type="checkbox" checked>玻璃折射焦散</label>
-            <label class="toggle-pill"><input id="feat-alpha" type="checkbox" checked>三阶 Alpha 屏风阴影</label>
+            <label class="toggle-pill" title="勾选：三阶非二值 Alpha 镂空屏风与半透明阴影；取消：实心不透明屏风遮挡对比"><input id="feat-alpha" type="checkbox" checked>三阶 Alpha 屏风阴影</label>
             <label class="toggle-pill wide"><input id="feat-hdr" type="checkbox">HDR 日落天空盒环境光</label>
           </div>
         </section>

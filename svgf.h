@@ -41,6 +41,12 @@
 #  endif
 #endif
 
+#if defined(__CUDACC__) || defined(__CUDA__)
+#  define ACG_SVGF_HD __host__ __device__
+#else
+#  define ACG_SVGF_HD
+#endif
+
 namespace acg_svgf {
 
 struct GBufferPixel {
@@ -390,7 +396,7 @@ struct Options {
 //     with additive floor 0.005 (triggers cleanly under direct_split), while clipped/fallback Felt
 //     keeps 50% unless h>=20 & rel_var<=0.05 (zero regression on Felt_Fallback_Static).
 //   - Non-Felt (Timber, Cushion, Floor): 50% skip delayed to h>=15, 75% tightened to h>=20 & rel_var<=0.05.
-ACG_ALWAYS_INLINE bool rt_amortize_should_skip(
+ACG_SVGF_HD ACG_ALWAYS_INLINE bool rt_amortize_should_skip(
     int x, int y, int rt_amortize_mode, int frame_parity, int amort_target4, float amort_hist_min,
     const std::uint8_t* static_safe_row, const HistoryPixel* prev_hist_row,
     std::uint8_t dis_flg, bool is_ball_halo,
@@ -409,8 +415,15 @@ ACG_ALWAYS_INLINE bool rt_amortize_should_skip(
     if (!pat2 && !pat4) return false;
     if (static_safe_row[x] != 1u) return false;
     const HistoryPixel& hp = prev_hist_row[x];
+    auto is_fin = [](float v) -> bool {
+#ifdef __CUDA_ARCH__
+        return isfinite(v) != 0;
+#else
+        return std::isfinite(v);
+#endif
+    };
     if (rt_amortize_mode >= 5) {
-        if (!std::isfinite(hp.history_len) || !std::isfinite(hp.m1) || !std::isfinite(hp.m2)) return false;
+        if (!is_fin(hp.history_len) || !is_fin(hp.m1) || !is_fin(hp.m2)) return false;
         if (pat2 && pat4 && hp.history_len >= 15.f) return true;
         const bool is_felt = (gb_row != nullptr && gb_row[x].mesh_id == 0);
         if (is_felt) {
@@ -418,11 +431,11 @@ ACG_ALWAYS_INLINE bool rt_amortize_should_skip(
             if (pat2 && pat4) return true;
             if (felt_unocc_ok && hp.history_len >= 14.f) {
                 const float rvar = hp.m2 - hp.m1 * hp.m1;
-                if (std::isfinite(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1) + 0.005f)
+                if (is_fin(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1) + 0.005f)
                     return pat4;
             } else if (!felt_unocc_ok && hp.history_len >= 20.f) {
                 const float rvar = hp.m2 - hp.m1 * hp.m1;
-                if (std::isfinite(rvar) && rvar <= 0.05f * (hp.m1 * hp.m1 + 1.e-4f))
+                if (is_fin(rvar) && rvar <= 0.05f * (hp.m1 * hp.m1 + 1.e-4f))
                     return pat4;
             }
             return pat2;
@@ -430,7 +443,7 @@ ACG_ALWAYS_INLINE bool rt_amortize_should_skip(
         if (!(hp.history_len >= 15.f)) return false;
         if (hp.history_len >= 20.f) {
             const float rvar = hp.m2 - hp.m1 * hp.m1;
-            if (std::isfinite(rvar) && rvar <= 0.05f * (hp.m1 * hp.m1 + 1.e-4f))
+            if (is_fin(rvar) && rvar <= 0.05f * (hp.m1 * hp.m1 + 1.e-4f))
                 return pat4;
         }
         return pat2;
@@ -439,7 +452,7 @@ ACG_ALWAYS_INLINE bool rt_amortize_should_skip(
     if (pat2 && pat4) return true;
     if (hp.history_len >= 16.f) {
         const float rvar = hp.m2 - hp.m1 * hp.m1;
-        if (std::isfinite(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1 + 1.e-4f))
+        if (is_fin(rvar) && rvar <= 0.15f * (hp.m1 * hp.m1 + 1.e-4f))
             return pat4;
     }
     return pat2;

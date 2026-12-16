@@ -853,3 +853,56 @@ Wave 8 基于 Section 13.3 的 16-子区域 `Bias² / Var` 分解与 CPU `sample
 | W9-C 地板神谕盲审 | `claude-sonnet-5-5-high` (`agy-experts`) | R66 `certify_floor_table_slab`、`floor_lamp_classify` 与 `-Z` 倒角裁剪神谕 | **采纳 3 项加固（P1-1 / P1-2 / P2-2）**：抽取共享常量 `rail_outer_bevel=.009f` 统一绑定 `Rail` 裁剪、`timber_rx_z1` 与 `floor_rail_outer_top`（配 `static_assert`），并强化 `certify_floor_table_slab()` 验证 `pocket_top==rail_top` 与全部内腔非 Screen 图元包络且拒绝未知形状 |
 | W9-D CPU / LPT / Ball 盲审 | `claude-sonnet-5-5-high` (`agy-experts`) | R64 `rt_amortize_tile4_state`、2D Strip LPT、寄存器驻留 `intersect_bounce_stage2`、`clears_table_cross` 与 `ba=4` | 核对全量源码确认 `inside_room_point` 与 `vclt_f32` 保证 `0×Inf=NaN` 不可达、`rt_amortize_tile4_state` 全通道有限性与 `cuts[64]` 上界安全 |
 | W9-E CUDA 真实 diff 盲审 | `claude-opus-5-5-medium` (`agy-experts`) | R67 `launch_map.h` + `svgf_cuda.cuh` + `render.cu` Wave-8 齐平真实 `-U0` diff | 核验 `mrings[16]` 上界、`DirectHist` 双缓冲对称性与非原地 `next_hist_` 更新；**采纳 2 项防御加固**：增补 `static_assert(1 + int(Timber) == 2)` 与 `make_rc` 浮点坐标 `[-1e6, 1e6]` 夹紧防极端值 `float→int` UB（P2-3） |
+
+
+---
+
+## 16. Wave-10：H100 双流样本拆分、GPU 驻留 G-Buffer/StaticSafe、Warp 聚合无锁队列、双引擎真路径追踪直播流与 Topic-1 视觉抛光
+
+### 16.1 构建与测量口径
+- **NVIDIA H100 PCIe (`sm_90`)**：`i1` 登录节点编译、`i5` 实卡独占（`srun -p compute -w i5 -n1 -c16 --gres=gpu:h100:1 -t 00:02:00`，`OMP_NUM_THREADS=16`），官方 NVIDIA CUDA 12.8.93 (`nvcc -O3 -std=c++17 -arch=sm_90 --use_fast_math -Xcompiler -fopenmp`) + GCC 14.3.1。
+- **Apple M5 Pro 15-core CPU（零 GPU）**：macOS `clang++ -O3 -std=c++17 -mcpu=native -Xpreprocessor -fopenmp`。
+- **同口径质量评分**：`traj30`（28 帧）`f22..27` 严格对照 `ref_1024_ab/{A,B}` 无偏交叉项估算器（`NF-RMSE = sqrt(max(0, mean((C-A)*(C-B))))` 与同口径去噪底 `Flicker`）。所有新增开关（`ACG_CUDA_SAMPLE_SPLIT`、`ACG_MOTION_INTERP`）默认关闭，相对基线 `6df8f49` 5/5 逐字节 SHA-256 完全一致。
+
+### 16.2 核心架构迭代与实卡根因归因
+
+| 迭代阶段 | 关键改动与根因 | H100 `sm_90` 实测效果 |
+|---|---|---|
+| **W10-1 双流样本拆分 + 4-Phase Warp 分摊** | `render.cu` / `launch_map.h`：`ACG_CUDA_SAMPLE_SPLIT=1` 将首 Pass（`AllowPrimaryGlass=false`，剔除折射寄存器压力）与 Pass 2（`render_hot_samples<true, false>` 常规热/尾迹像素在 stream 0 + `render_hot_samples<true, true>` 纯玻璃像素在非阻塞 `stream_glass` 并发执行）拆分；`acg_tile_grid_amort` / `acg_tile_pixel_amort` 把 16×16 宏瓦片按 4-phase 双射映射到 32-lane Warp，使分摊跳过掩码在整条 Warp 内 100% 收敛 | 消除单 Pass 中 1–2 spp 静态台面与 8–16 spp 玻璃/移动球同 Warp 的长尾拖累，50–75% 静态 Warp 整条提前退休 |
+| **W10-2 GPU 驻留 G-Buffer & StaticSafe + 零同步 Disocclusion** | `svgf_cuda.cuh` / `render.cu`：新增 `gpu_stamp_gbuf_kernel`（56 regs / 0 B spill，含落袋球 `c.y + r_surf <= 0` 守卫）、`gpu_build_static_safe_kernel`（21 regs / 0 B spill）与 `gpu_compute_disocclude_budget_kernel`（26 regs / 0 B spill） | Host `gbuffer_ms` 由 `1.41 ms (720p)` / `3.01 ms (1080p)` 降至 **`0.00 ms`**；PCIe 上传减半至 `0.09 ms (720p)` / `0.16 ms (1080p)`；消除帧间 `cudaMemcpy` 同步停顿 |
+| **W10-3 寄存器压力与热叶内联 (`mb=3`)** | `scene.h` / `render.cu`：对 9 个极小热点 CUDA 叶子函数引入 `ACG_CPU_NOINLINE`（保留大型 BVH/材质函数 `ACG_NOINLINE` 避免 `ptxas` 编译爆炸），启用 `ACG_BVH=scan` 路径 `SharedPose=true`，并经 `mb=2/3/4` 实卡扫描选定 `ACG_CUDA_MIN_BLOCKS=3`（168 regs/thread） | Pass-1 `spill loads` 由 `4,916 B` 降 **−90%** 至 **`508 B`**（Pass-2 仅 `180–196 B`）；`nvcc` 全量编译仅 1m41s |
+| **W10-4 实卡 Profile 捕获 CAS 活锁 → Warp 聚合 64-bit 无锁队列 + CV 对冲** | 审计加固首版引入 `atomicCAS` 自旋预留导致 H100 114 SM 并发入队发生 L2 活锁（720p 动态帧 `9.62 → 44.27 ms`，1080p `18.17 → 111.06 ms`）；改用 **`device_warp_atomic_add_u64`**（每 Warp 32 路聚合为 1 次硬件 64 位 `atomicAdd`，零重试/永不回绕，跨界单线程将 `[base, cap)` 尾槽写 `total_spp=0` 哨兵），并追加 0-spill `finalize_hot_samples_cv`（25 regs）在 Pass 2 末尾精确完成与 `render_pixel` 等价的负残差 CV 对冲与非负钳位；补齐 `svgf_cuda.cuh` `sp=4` 移动玻璃与尾迹双边对齐 | 动态帧耗时骤降 **−83%**（`44.27 → 7.32 ms`）；720p60 破 **144 FPS**、1080p60 破 **61.7 FPS**；Cinema HQ `NF-RMSE` 刷新至 **`0.00260`**（`Flicker = 0.00232`） |
+| **W10-5 双引擎常驻 `--live-pipe` 直播流** | `render.cu` / `live_server.py` / `live.html` / `live.js`：220 B 请求 / 36 B 响应二进制协议，支持 3D 球坐标（含落袋球）、`reset_history`、零重启档位切换、严格 `stage==2 / spp<=256 / isfinite` 协议校验，以及 CUDA 构建下 `--live-pipe` 自动启用 `cuda_svgf=1` + `cuda_sample_split=1` | M5 Pro 纯 CPU（零 GPU）：540p fast **`86.6 FPS` (`11.75 ms`)**、720p bal **`49.5 FPS`**；H100 实卡（零手动 `ACG_CUDA_*`）：720p fast **`110.1 FPS` (`9.09 ms`)**、720p bal **`97.1 FPS`**、1080p fast **`53.1 FPS`** |
+| **W10-6 Topic-1 选做视觉抛光** | `topic1_extras.h` / `render.cu`：无偏出射 NEE + 吞吐量加权 Hero-Channel MIS 3D 随机游走 SSS（峰值权重由 `77.56 → 2.92`，RR 截断率 `<0.5%`）、域扭曲 3 倍频 fBM 非均匀烟雾（`kInhomoSigmaMax=0.88f`）、9 号琥珀球卡通修正 + Sobel 天空边界防泄漏 + depth-0 `capture_toon_gbuf` 接线、HDR 地板地平线裁剪、连续快门运动模糊 `ACG_MOTION_INTERP=1` | 全部 7 组答辩视觉图（`01/03/05/08/09/10/11`）重新渲染并人工视觉核验通过；SSS 象牙母球与翡翠球平滑无萤火虫噪点 |
+
+### 16.3 最终实卡基准汇总（NVIDIA H100 PCIe `sm_90` Wave-10 vs Wave-9 vs CPU）
+
+| 档位 / 分辨率 | `traj30` (28f, p50) | `traj60` (91f, p50 / p95) | 静态球阵 | `svgf / gbuf` (ms) | `NF-RMSE` (`f22..27`) | `Flicker` | 相对原 2spp MSE | 相对 W9 H100 提速 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **CPU 初版基线 (720p 2spp)** | 110.78 ms (9.0 FPS) | — | — | 88.50 / — | `0.01255` | — | — | — |
+| **H100 原基线 raw / +SVGF (720p)** | 36.54 / 37.12 ms (27.4 / 26.9 FPS) | 36.79 ms (27.2 FPS) | — | 0.62 / 1.41 | `0.02191` / `0.01253` | `0.03064` / `0.01010` | 基线 | — |
+| **CPU M5 Pro 15核 Wave-9 (720p)** | 16.05–20.16 ms (49.6–62.3 FPS) | — | — | 3.35 / — | `0.00286`–`0.00330` | `0.00270`–`0.00305` | −97.7% ~ −98.3% | — |
+| **H100 Wave-9 (720p 1spp / 2spp / HQ)** | 21.94 / 23.21 / 30.84 ms (45.6 / 43.1 / 32.4 FPS) | 21.10 / 22.22 / 29.63 ms (47.4 / 45.0 / 33.7 FPS) | — | 0.51 / 1.41 | `0.00305` / `0.00290` / `0.00270` | `0.00293` / `0.00286` / `0.00253` | −98.1% ~ −98.5% | `1.00×` |
+| **H100 Wave-10 Fast 540p (1spp)** | — | **4.46 ms (224.2 FPS)** / p95 5.39 ms | — | **0.30 / 0.00** | — | — | — | — |
+| **H100 Wave-10 Fast 720p (1spp)** | **7.32 ms (136.6 FPS)** | **6.94 ms (144.1 FPS)** / p95 7.82 ms | **6.13 ms (163.0 FPS)** | **0.51 / 0.00** | **`0.00334`** | **`0.00268`** | **−97.7%** | **3.04×**（较 CPU 初版 **16.0×**） |
+| **H100 Wave-10 Balanced 720p (2spp)** | **8.54 ms (117.1 FPS)** | **8.06 ms (124.1 FPS)** / p95 9.09 ms | **6.95 ms (143.9 FPS)** | **0.51 / 0.00** | **`0.00301`** | **`0.00248`** | **−98.1%** | **2.76×**（较 CPU 初版 **13.8×**） |
+| **H100 Wave-10 No-Amort 720p (2spp)** | **10.06 ms (99.4 FPS)** | — | — | **0.51 / 0.00** | **`0.00274`** | **`0.00257`** | **−98.4%** | — |
+| **H100 Wave-10 Cinema HQ 720p (2spp)** | **11.44 ms (87.4 FPS)** | **10.84 ms (92.3 FPS)** / p95 11.10 ms | — | **0.51 / 0.00** | **`0.00260` (新纪录)** | **`0.00232` (新纪录)** | **−98.6%** | **2.74×**（胜 W9 4spp HQ） |
+| **H100 Wave-10 Fast 1080p (1spp)** | — | **14.10 ms (70.9 FPS)** / p95 15.12 ms | — | **1.05 / 0.00** | — | — | — | — |
+| **H100 Wave-10 Balanced 1080p (2spp)** | — | **16.21 ms (61.7 FPS)** / p95 17.24 ms | — | **1.04 / 0.00** | — | — | — | **2.59×**（突破 1080p60!） |
+| **H100 Wave-10 Cinema HQ 1080p (2spp)** | — | **23.20 ms (43.1 FPS)** / p95 23.76 ms | — | **1.03 / 0.00** | — | — | — | **2.48×** |
+| **H100 `--live-pipe` E2E（自动 CUDA）** | 720p fast **9.09 ms (110.1 FPS)** · 720p bal **10.30 ms (97.1 FPS)** · 1080p fast **18.82 ms (53.1 FPS)** | — | — | 0.51 / 0.00 | — | — | — | — |
+
+### 16.4 Wave-10 三路独立盲审与复核 Consultation Receipt Table
+
+| 顾问 / 代理 | 模型与池 | 职责范围 | 独立发现与实证裁决 |
+|---|---|---|---|
+| 本地只读代码与 CI 审计（三轮） | `task-reviewer` (`pro`, 本地只读) | 全量 diff 审查、宏编译矩阵、CLI/`--live-pipe` 边界负测、`run.slurm` 95/95 环境变量对账、加固后与 Warp 聚合增量复核 | **初轮捕获 1 P0 + 7 P1 + 4 P2**：队列越界/尾槽风险、CUDA `--live-pipe` 未自动开 `cuda_svgf`、落袋球 false halo、`reset_history` 残留、`stage`/`NaN` 未校验、`ACG_RT_GLASS_HALO=0` 玻璃路由、`sp=4` GPU 对齐、`amort_qmc_cnt` 漂移等；**二轮捕获 `svgf_cuda.cuh` `use_sp4` 编译错与负 CV `-1.f` 哨兵冲突**（用 `finalize_hot_samples_cv` 根治）；**三轮对 `device_warp_atomic_add_u64` + 64-bit 尾槽清零给出最终 PASS** |
+| 外部契约与架构盲审 | `gpt-6.2-sol` (`pal-gpt`) | `launch_map.h` + `render.cu` + `svgf_cuda.cuh` CUDA 双流拆分、16-bit 编码上界与 `--live-pipe` 契约 | 独立交叉确认有界队列预留、16-bit 坐标/SPP 守卫（`<=65535`）、`amort_qmc_cnt` 计数一致与 `--live-pipe` 输入校验（全部采纳修复） |
+| 内部正交数学与脚本盲审 | `claude-opus-5-5-medium` (`agy-experts`) | `topic1_extras.h`（SSS Hero-Channel MIS + exit-NEE、fBM 烟雾、卡通/HDR）与 `live_server.py` 并发/协议健壮性 | 数学验证 3D 随机游走 SSS Hero-Channel MIS 与出射 NEE MIS 严格无偏；采纳 `resp_frame_id`/尺寸校验、`_state_lock` 读保护、`proc.kill()` 兜底与 `st[]` 钳位统一（全部采纳并补齐单测） |
+
+### 16.5 最终验证门禁实测记录
+- **ASan + UBSan + `-DACG_CUDA_EMU` 全套 C++ 回归**：`clang++ -O2 -std=c++17 -mcpu=native -fsanitize=address,undefined -DACG_CUDA_EMU check_soft_intervals.cpp` — **PASS（0 错误）**，涵盖 `W10` 落袋球 Halo、SSS exit-NEE MIS、Warp 分摊双射与全部 Wave 1–9 回归。
+- **0 字节基线兼容（vs `6df8f49`）**：`still.ppm`、`mb.ppm`、`seq/f00`、`seq/f15`、`seq/f27`（全 Wave-9 SVGF）— **5/5 SHA-256 逐字节完全一致**。
+- **宏编译与脚本对账**：`-DACG_NO_FAST_HOTPATH`、`-DACG_NO_REFRACTION`、`-DACG_CUDA_EMU` 全部编过；`python3 -m unittest test_live_physics.py -v` **26/26 OK**；`run.slurm` `env -u` **95/95 环境变量完全同步**；`git diff --check` 0 告警。
+- **H100 `sm_90` 实卡终验**：`nvcc 12.8.93` 0 错误编译，全部 13 组 `traj30`/`traj60`/`static` 档位 + 3 组自动 CUDA `--live-pipe` + 2 组异常协议负测 + 1024-spp A/B `NF-RMSE`/`Flicker` 实测通过；证据图与 JSON 归档于 `/Users/yyyyxh/study/docs/acg-group-report/oral-figures/`（`14_h100_final_benchmark.png`、`17_live_simulator_showcase.png`、`20_oral_executive_dashboard.png`、`h100_wave10_metrics.json`）。
