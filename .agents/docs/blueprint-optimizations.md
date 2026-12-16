@@ -802,7 +802,7 @@ Wave 8 基于 Section 13.3 的 16-子区域 `Bias² / Var` 分解与 CPU `sample
 
 ### 15.2 最终冰冷独占 15t 720p Section-9.2 Grand Pareto（M5 Pro, `f12..27` 3-rep 中位数 & `f22..27` 1024-spp A/B 无噪 RMSE）
 
-> **Wave-9 核心标志组合 (`W9_CORE`)**：`W8_CORE` + `ACG_SVGF_STATIC_PENUMBRA=4` + `ACG_RT_BALL_ADAPT=4` + `ACG_ANALYTIC_AREA_CV=2` + `ACG_UNOCC_TIMBER=6` + `ACG_UNOCC_FLOOR=2`。对比图与 8× 误差热图归档于 `/Users/yyyyxh/study/docs/acg-group-report/rt-pareto-720p-f27-r67.png`。
+> **Wave-9 核心标志组合 (`W9_CORE`)**：`W8_CORE` + `ACG_SVGF_STATIC_PENUMBRA=4` + `ACG_RT_BALL_ADAPT=4` + `ACG_ANALYTIC_AREA_CV=2` + `ACG_UNOCC_TIMBER=6` + `ACG_UNOCC_FLOOR=2`。对比图与 8× 误差热图归档于仓库外文档目录 `../docs/acg-group-report/rt-pareto-720p-f27-r67.png`。
 
 | 档位 / 版本 | 冰冷独占 15t 720p (`f12..27` / `f20..27`) | `ren / svgf` (ms) | `Full` NF-RMSE | 相对基线 MSE | `BallROI` | `Glass` | `Ghost` | `Flicker` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -905,7 +905,7 @@ Wave 8 基于 Section 13.3 的 16-子区域 `Bias² / Var` 分解与 CPU `sample
 - **ASan + UBSan + `-DACG_CUDA_EMU` 全套 C++ 回归**：`clang++ -O2 -std=c++17 -mcpu=native -fsanitize=address,undefined -DACG_CUDA_EMU check_soft_intervals.cpp` — **PASS（0 错误）**，涵盖 `W10` 落袋球 Halo、SSS exit-NEE MIS、Warp 分摊双射与全部 Wave 1–9 回归。
 - **0 字节基线兼容（vs `6df8f49`）**：`still.ppm`、`mb.ppm`、`seq/f00`、`seq/f15`、`seq/f27`（全 Wave-9 SVGF）— **5/5 SHA-256 逐字节完全一致**。
 - **宏编译与脚本对账**：`-DACG_NO_FAST_HOTPATH`、`-DACG_NO_REFRACTION`、`-DACG_CUDA_EMU` 全部编过；`python3 -m unittest test_live_physics.py -v` **26/26 OK**；`run.slurm` `env -u` **95/95 环境变量完全同步**；`git diff --check` 0 告警。
-- **H100 `sm_90` 实卡终验**：`nvcc 12.8.93` 0 错误编译，全部 13 组 `traj30`/`traj60`/`static` 档位 + 3 组自动 CUDA `--live-pipe` + 2 组异常协议负测 + 1024-spp A/B `NF-RMSE`/`Flicker` 实测通过；证据图与 JSON 归档于 `/Users/yyyyxh/study/docs/acg-group-report/oral-figures/`（`14_h100_final_benchmark.png`、`17_live_simulator_showcase.png`、`20_oral_executive_dashboard.png`、`h100_wave10_metrics.json`）。
+- **H100 `sm_90` 实卡终验**：`nvcc 12.8.93` 0 错误编译，全部 13 组 `traj30`/`traj60`/`static` 档位 + 3 组自动 CUDA `--live-pipe` + 2 组异常协议负测 + 1024-spp A/B `NF-RMSE`/`Flicker` 实测通过；证据图与 JSON 归档于仓库外文档目录 `../docs/acg-group-report/oral-figures/`（`14_h100_final_benchmark.png`、`17_live_simulator_showcase.png`、`20_oral_executive_dashboard.png`、`h100_wave10_metrics.json`）。
 
 
 ---
@@ -943,4 +943,4 @@ Wave 8 基于 Section 13.3 的 16-子区域 `Bias² / Var` 分解与 CPU `sample
 | `L13_no_ball_reproj` | 8.12 | 123.2 | −0.4% | `0.00322` | +6.9% / +14.4% | `0.00296` | `1.86 / 2.85 / 2.71 / 5.51` | 仅 0.03 ms 压低移动球闪烁 19.4% |
 | `L14_no_svgf` | 14.30 | 69.9 | **+75.4%** | `0.01638` | **+444.9% / +2869%** | `0.02293` | `11.55 / 17.68 / 25.98 / 17.80` | 0.51 ms GPU-SVGF 是实时低采样重建的决定性基座 |
 
-- **证据归档（仓库外 `/Users/yyyyxh/study/docs/acg-group-report/`）**：完整 JSON `oral-figures/final_ckpt_ablation_metrics.json`、双联消融柱状图 `oral-figures/21_final_ckpt_ablation_overview.png`、8 组 10× 误差放大图 `oral-figures/22_final_ckpt_loo_visual_crops.png`，以及基于官方 Claude `pptx` skill (`pptxgenjs` + `apply_theme.js` + `validate.py`) 生成的 13 页结构化展示 PPT `oral-slides/ACG2026_最终报告主Ckpt消融与成果展示.pptx`（附同版 PDF）。
+- **证据归档（仓库外文档目录 `../docs/acg-group-report/`）**：完整 JSON `oral-figures/final_ckpt_ablation_metrics.json`、双联消融柱状图 `oral-figures/21_final_ckpt_ablation_overview.png`、8 组 10× 误差放大图 `oral-figures/22_final_ckpt_loo_visual_crops.png`，以及基于官方 Claude `pptx` skill (`pptxgenjs` + `apply_theme.js` + `validate.py`) 生成的 13 页结构化展示 PPT `oral-slides/ACG2026_最终报告主Ckpt消融与成果展示.pptx`（附同版 PDF）。
