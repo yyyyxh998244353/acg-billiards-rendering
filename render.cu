@@ -134,7 +134,8 @@ RENDER_HD constexpr bool felt_preview_anchor(int x,int y) {
 constexpr float felt_preview_x=1.10f,felt_preview_z=.48f,felt_sparse_reserve=.17f;
 constexpr float table_bed_margin=.035f,ball_detail_radius=.080f;
 constexpr float ball_detail_core_radius=.050f;
-constexpr unsigned char felt_preview_edge=1,felt_preview_inner_edge=2,felt_preview_core=3;
+constexpr unsigned char felt_preview_edge=1,felt_preview_core=3;
+[[maybe_unused]] constexpr unsigned char felt_preview_inner_edge=2;
 constexpr int felt_min_width=308,felt_min_height=173,felt_max_dimension=8192;
 
 // Bounds for mode 6's accepted sizes and snapshot centers. Reserve 1 mm
@@ -3994,6 +3995,7 @@ int main(int argc, char** argv) try {
     }
     if(const char* s=std::getenv("ACG_GLASS_HALO_SPP")) {
 #ifndef ACG_TIGHT_GLASS_FOOTPRINT
+        (void)s;
         throw std::runtime_error("ACG_GLASS_HALO_SPP requires a build with ACG_TIGHT_GLASS_FOOTPRINT");
 #else
         if(!sampling.glass_spp) throw std::runtime_error("ACG_GLASS_HALO_SPP requires ACG_GLASS_SPP");

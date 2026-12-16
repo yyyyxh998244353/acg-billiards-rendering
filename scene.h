@@ -3519,7 +3519,7 @@ ACG_HD ACG_NOINLINE inline bool intersect_primary_static_fast(Ray r,Vec inv,int 
 #endif
 
 ACG_HD inline bool intersect_primary_masked(Ray r,const Balls &balls,int stage,float t0,float t1,Hit &h,
-                                            uint32_t primary_ball_mask) {
+                                            [[maybe_unused]] uint32_t primary_ball_mask) {
 #if !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
     if(primary_ball_mask==0u) {
 #ifndef ACG_NO_PRIMARY_SLATE
@@ -9279,7 +9279,7 @@ ACG_HD constexpr Vec camera_plane(float x,float y,int w,int h,float pitch) {
 }
 
 constexpr float camera_aperture=.004f;
-ACG_HD constexpr float glass_screen_support(int w,int h,float pitch,bool tight=true) {
+ACG_HD constexpr float glass_screen_support(int w,int h,float pitch,[[maybe_unused]] bool tight=true) {
     float aperture_margin=camera_aperture;
 #ifdef ACG_TIGHT_GLASS_FOOTPRINT
     if(tight && w<=8192 && h<=8192) {

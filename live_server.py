@@ -24,7 +24,6 @@ except ImportError:
 
 
 FRAME_PERIOD = 1 / 60
-STEPS_PER_FRAME = 4
 PHYSICS_STEP = STEP
 MIN_SPEED = 0.25
 MAX_SPEED = 2.0
@@ -47,6 +46,8 @@ PT_DEFAULT_STAGE = 2
 PT_DEFAULT_WIDTH = 960
 PT_DEFAULT_HEIGHT = 540
 PT_DEFAULT_SPP = 2
+PT_MAX_DIMENSION = 8192
+PT_MAX_SPP = 256
 PT_STREAM_BOUNDARY = b'acgframe'
 PT_TELEMETRY_WINDOW = 60
 
@@ -90,6 +91,8 @@ PT_COMMON_ENV = {
     'ACG_TEMPORAL_SEED_ROTATE': '1',
     'ACG_RR_START': '0',
     'ACG_RR_MODE': '4',
+    # Frozen C3 reference traversal for cross-platform (H100 + M5 Pro CPU) consistency.
+    # Optional H100 variant ACG_BVH=auto ACG_BVH_SAH=1 (L04) measured -3.4% frame time at 720p.
     'ACG_BVH': 'scan',
 }
 
@@ -142,7 +145,7 @@ def discover_pt_bin(explicit=_AUTO_PT_BIN):
         return None
     if explicit is not _AUTO_PT_BIN:
         candidate = Path(explicit).expanduser()
-        return str(candidate) if _is_executable_file(candidate) else None
+        return str(candidate.resolve()) if _is_executable_file(candidate) else None
     repo_root = Path(__file__).resolve().parent
     candidates = (
         Path.cwd() / 'render_live',
@@ -151,7 +154,7 @@ def discover_pt_bin(explicit=_AUTO_PT_BIN):
     )
     for candidate in candidates:
         if _is_executable_file(candidate):
-            return str(candidate)
+            return str(candidate.resolve())
     return None
 
 
@@ -244,8 +247,11 @@ class PathTraceWorker:
         self._width = int(width)
         self._height = int(height)
         self._spp = int(spp)
-        if self._width <= 0 or self._height <= 0 or self._spp <= 0:
-            raise ValueError('width, height, and spp must be positive integers')
+        if (self._width <= 0 or self._height <= 0 or
+                self._width > PT_MAX_DIMENSION or self._height > PT_MAX_DIMENSION):
+            raise ValueError(f'width and height must be in [1, {PT_MAX_DIMENSION}]')
+        if self._spp <= 0 or self._spp > PT_MAX_SPP:
+            raise ValueError(f'spp must be in [1, {PT_MAX_SPP}]')
         if preset is None:
             preset = 'fast' if self._spp == 1 else 'balanced'
         if preset not in PT_PRESETS:
@@ -284,7 +290,8 @@ class PathTraceWorker:
         return self._preset
 
     def _build_env(self):
-        env = os.environ.copy()
+        # Scrub inherited ACG_* variables so ambient shell settings never contaminate live presets.
+        env = {k: v for k, v in os.environ.items() if not k.startswith('ACG_')}
         env.update(PT_COMMON_ENV)
         env.update(PT_PRESETS[self._preset]['env'])
         return env
@@ -451,12 +458,19 @@ class PathTraceWorker:
                     err = self._last_error
                 return None, None, err
 
-            enc_start_ns = time.monotonic_ns()
-            encoded, ctype = encode_rgb8(raw_rgb, resp_w, resp_h)
-            enc_end_ns = time.monotonic_ns()
+            try:
+                enc_start_ns = time.monotonic_ns()
+                encoded, ctype = encode_rgb8(raw_rgb, resp_w, resp_h)
+                enc_end_ns = time.monotonic_ns()
+            except Exception as exc:
+                with self._state_lock:
+                    self._last_error = f'encode failed: {exc}'
+                    err = self._last_error
+                return None, None, err
 
             encode_ms = (enc_end_ns - enc_start_ns) / 1e6
             pose_ref_ns = resp_pose_ts if resp_pose_ts else pose_ts_ns
+            # Server-side pose-to-encode latency (exposed as pose_to_display_ms for UI compatibility).
             e2e_ms = max(0.0, (enc_end_ns - pose_ref_ns) / 1e6)
             sample = (
                 time.monotonic(),
@@ -478,17 +492,23 @@ class PathTraceWorker:
             return encoded, ctype, None
 
     def _pump_loop(self):
-        while True:
-            with self._frame_cond:
-                if self._closed or self._stream_clients <= 0:
-                    self._pump_thread = None
-                    return
-            frame_bytes, _, err = self.render_frame()
-            if frame_bytes is None:
+        me = threading.current_thread()
+        try:
+            while True:
                 with self._frame_cond:
+                    if self._closed or self._stream_clients <= 0:
+                        if self._pump_thread is me:
+                            self._pump_thread = None
+                        self._frame_cond.notify_all()
+                        return
+                frame_bytes, _, _ = self.render_frame()
+                if frame_bytes is None:
+                    return
+        finally:
+            with self._frame_cond:
+                if self._pump_thread is me:
                     self._pump_thread = None
-                    self._frame_cond.notify_all()
-                return
+                self._frame_cond.notify_all()
 
     def acquire_stream(self):
         with self._frame_cond:
@@ -581,28 +601,31 @@ class PathTraceWorker:
             self._frame_cond.notify_all()
         if pump is not None and pump.is_alive():
             pump.join(timeout=1.0)
-            if pump.is_alive():
-                # Unblock a stuck pipe read before reaping under _io_lock.
-                proc = self._proc
-                if proc is not None:
-                    try:
-                        if proc.stdin is not None and not proc.stdin.closed:
-                            proc.stdin.close()
-                    except OSError:
-                        pass
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
-                pump.join(timeout=2.0)
-                if pump.is_alive() and proc is not None:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    pump.join(timeout=1.0)
-        with self._io_lock:
+        # Acquire _io_lock with bounded waits; if an in-flight /pt/frame or pump read
+        # is stalled, signal the subprocess without touching buffered stdin concurrently.
+        acquired = self._io_lock.acquire(timeout=0.5)
+        if not acquired:
+            proc = self._proc
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+            acquired = self._io_lock.acquire(timeout=2.0)
+        if not acquired:
+            proc = self._proc
+            if proc is not None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            self._io_lock.acquire()
+        try:
             self._stop_proc_locked()
+        finally:
+            self._io_lock.release()
+        if pump is not None and pump.is_alive():
+            pump.join(timeout=1.0)
 
 
 class LiveHandler(BaseHTTPRequestHandler):
@@ -816,10 +839,14 @@ class LiveServer(ThreadingHTTPServer):
             self._clock_epoch += 1
             self._clock_cond.notify_all()
 
-    def wait_clock_wake(self, timeout, stop_event=None):
+    def clock_epoch(self):
+        with self._clock_cond:
+            return self._clock_epoch
+
+    def wait_clock_wake(self, timeout, stop_event=None, expected_epoch=None):
         deadline = time.monotonic() + timeout
         with self._clock_cond:
-            start_epoch = self._clock_epoch
+            start_epoch = self._clock_epoch if expected_epoch is None else expected_epoch
             while not self.closed:
                 if stop_event is not None and stop_event.is_set():
                     return True
@@ -882,7 +909,12 @@ class LiveServer(ThreadingHTTPServer):
                         'pt': self.pt_worker.stats(),
                     }
                 try:
-                    self.pt_worker.ensure_started()
+                    if not self.pt_worker.ensure_started():
+                        return 503, {
+                            'ok': False,
+                            'error': 'path-trace worker unavailable or closed',
+                            'pt': self.pt_worker.stats(),
+                        }
                 except Exception as exc:
                     return 503, {'ok': False, 'error': str(exc), 'pt': self.pt_worker.stats()}
             return 200, {
@@ -980,13 +1012,14 @@ def run_clock(server, simulation, stop_event=None):
     deadline = time.monotonic() + FRAME_PERIOD
     sim_budget = 0.0
     while (stop_event is None or not stop_event.is_set()) and not server.closed:
+        epoch = server.clock_epoch()
         with server.sim_lock:
             if server.closed:
                 break
             paused = simulation.paused
         if paused:
             sim_budget = 0.0
-            server.wait_clock_wake(PAUSE_POLL_INTERVAL, stop_event=stop_event)
+            server.wait_clock_wake(PAUSE_POLL_INTERVAL, stop_event=stop_event, expected_epoch=epoch)
             deadline = time.monotonic() + FRAME_PERIOD
             continue
 
@@ -1044,10 +1077,10 @@ def main():
         parser.error('击球间隔至少为一个物理步长（1/240 秒）')
     if not math.isfinite(args.replay_duration) or args.replay_duration < PHYSICS_STEP:
         parser.error('循环开球时长至少为一个物理步长（1/240 秒）')
-    if args.pt_width <= 0 or args.pt_height <= 0:
-        parser.error('路径追踪分辨率宽高必须为正整数')
-    if args.pt_spp <= 0:
-        parser.error('路径追踪 spp 必须为正整数')
+    if args.pt_width <= 0 or args.pt_height <= 0 or args.pt_width > PT_MAX_DIMENSION or args.pt_height > PT_MAX_DIMENSION:
+        parser.error(f'路径追踪分辨率宽高必须在 1 到 {PT_MAX_DIMENSION} 之间')
+    if args.pt_spp <= 0 or args.pt_spp > PT_MAX_SPP:
+        parser.error(f'路径追踪 spp 必须在 1 到 {PT_MAX_SPP} 之间')
 
     sim_mode = CLI_MODE_MAP[args.mode]
     simulation = Simulation(

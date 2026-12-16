@@ -2092,7 +2092,7 @@ async function start() {
   $('mode-select').addEventListener('change', e => sendControl({ action: 'set_mode', mode: e.target.value }));
   $('speed-select').addEventListener('change', e => sendControl({ action: 'set_speed', speed: Number(e.target.value) }));
 
-  // Dual-Engine Studio State (WebGL 2 vs C++ Wave-9 Path Tracer)
+  // Dual-Engine Studio State (WebGL 2 vs Wave-10 C++/CUDA Path Tracer)
   const ptImg = $('pt-stream');
   const ptTelemetry = $('pt-telemetry');
   const ptToast = $('pt-toast');
@@ -2142,13 +2142,13 @@ async function start() {
 
   function formatPtTelemetry(stats) {
     if (!stats || !stats.frames_rendered) {
-      return 'C++ 路径追踪 | 启动渲染管线…';
+      return 'Wave-10 路径追踪 | 启动渲染管线…';
     }
     const r = Number(stats.render_ms || 0).toFixed(1);
     const s = Number(stats.svgf_ms || 0).toFixed(1);
     const e = Number(stats.pose_to_display_ms || 0).toFixed(1);
     const f = Number(stats.fps || 0).toFixed(1);
-    return `C++ 路径追踪 | 渲染 ${r} ms | SVGF ${s} ms | 端到端 ${e} ms | ${f} FPS`;
+    return `Wave-10 路径追踪 | 渲染 ${r} ms | SVGF ${s} ms | 端到端 ${e} ms | ${f} FPS`;
   }
 
   function syncPtAvailability(stats) {
@@ -2159,7 +2159,7 @@ async function start() {
     }
     btnEnginePt.dataset.unavailable = ptAvailable ? 'false' : 'true';
     btnEnginePt.title = ptAvailable
-      ? '切换到 C++ Wave-9 SVGF 实时路径追踪流'
+      ? '切换到 Wave-10 C++/CUDA SVGF 实时路径追踪流'
       : PT_UNAVAILABLE_HINT;
   }
 
@@ -2261,7 +2261,7 @@ async function start() {
     const preset = btn.dataset.ptPreset;
     ptPreset = preset;
     setActiveButton('pt-preset-group', `button[data-pt-preset="${preset}"]`);
-    ptTelemetry.textContent = 'C++ 路径追踪 | 切换预设中…';
+    ptTelemetry.textContent = 'Wave-10 路径追踪 | 切换预设中…';
     const res = await sendControl({ action: 'set_pt_preset', preset });
     if (res && res.ok && res.pt) {
       syncPtAvailability(res.pt);

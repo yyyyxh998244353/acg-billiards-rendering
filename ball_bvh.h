@@ -5,6 +5,7 @@
 // upload the tree alongside the matching Balls snapshot. No host pointers.
 struct BallBVH {
     static constexpr int slot_count=16, node_count=2*slot_count-1;
+    static_assert(node_count<=127,"BallBVH escape offsets must fit in int8_t");
 #ifdef ACG_PACKED_ROOM
     PackedNode box[node_count];
     bool packed_safe;
@@ -109,7 +110,7 @@ inline void refit_ball_bvh(BallBVH &tree,const Balls &balls) {
 struct BallBVHQuality {
     float sibling_overlap_sa=0.f;
     float root_sa=0.f;
-    float overlap_ratio=0.f; // Expected extra sibling-box overlap tests per root hit under SAH.
+    float overlap_ratio=0.f; // Heuristic: summed sibling intersection-box surface area normalized by root SA.
 };
 
 namespace ball_bvh_detail {
@@ -218,8 +219,9 @@ inline float bvh_sah_cost(const BallBVH &tree,float c_trav=1.f,float c_isect=1.f
     return cost;
 }
 
-// Compute sibling-box overlap surface area normalized by root surface area.
-// Under SAH, P(hit node i | hit root) * P(hit L & R | hit node i) = SA(L ∩ R) / SA(root).
+// Heuristic: summed sibling intersection-box surface area normalized by root surface area.
+// Used as a cheap rebuild trigger (not an exact ray traversal probability, since rays can
+// intersect disjoint sibling boxes sequentially without intersecting their overlap volume).
 inline BallBVHQuality bvh_sibling_overlap(const BallBVH &tree) {
     using namespace ball_bvh_detail;
     const float root_sa=surface_area(load_box(tree.box[0]));

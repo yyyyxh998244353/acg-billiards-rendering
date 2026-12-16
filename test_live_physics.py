@@ -9,7 +9,9 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
+import live_server
 from live_physics import CONTACT_RADIUS, POCKET_FLOOR, POCKETS, STEP, LiveBall, Simulation
 from live_server import (
     MAX_CONTROL_BODY,
@@ -974,6 +976,131 @@ class PathTraceLiveServerTest(unittest.TestCase):
         wake_ms = (time.monotonic() - t0) * 1000.0
         self.assertGreater(server._seq, seq_on_resume)
         self.assertLess(wake_ms, 150.0)
+
+    def test_pt_worker_env_scrub_relative_path_and_bounds(self):
+        # 1. Explicit relative path resolves to an absolute executable path.
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(self.tmpdir.name)
+            rel = './' + os.path.basename(self.mock_bin)
+            resolved = live_server.discover_pt_bin(rel)
+            self.assertIsNotNone(resolved)
+            self.assertTrue(os.path.isabs(resolved))
+            self.assertEqual(os.path.realpath(resolved), os.path.realpath(self.mock_bin))
+        finally:
+            os.chdir(old_cwd)
+
+        # 2. Constructor enforces renderer protocol dimension and SPP bounds.
+        sim = Simulation(seed=42)
+        with self.assertRaises(ValueError):
+            live_server.PathTraceWorker(lambda: (sim.snapshot(), time.monotonic_ns()),
+                                        pt_bin=None, width=8193, height=64, spp=2)
+        with self.assertRaises(ValueError):
+            live_server.PathTraceWorker(lambda: (sim.snapshot(), time.monotonic_ns()),
+                                        pt_bin=None, width=64, height=64, spp=257)
+
+        # 3. Ambient ACG_* shell variables must be scrubbed before applying live preset.
+        old_val = os.environ.get('ACG_BVH_SAH')
+        old_view = os.environ.get('ACG_CAMERA_VIEW')
+        os.environ['ACG_BVH_SAH'] = '1'
+        os.environ['ACG_CAMERA_VIEW'] = '2'
+        try:
+            worker = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=self.mock_bin,
+                width=16,
+                height=12,
+                spp=2,
+            )
+            env = worker._build_env()
+            self.assertNotIn('ACG_BVH_SAH', env)
+            self.assertNotIn('ACG_CAMERA_VIEW', env)
+            self.assertEqual(env['ACG_BVH'], 'scan')
+            self.assertEqual(env['ACG_SVGF'], '2')
+        finally:
+            if old_val is None:
+                os.environ.pop('ACG_BVH_SAH', None)
+            else:
+                os.environ['ACG_BVH_SAH'] = old_val
+            if old_view is None:
+                os.environ.pop('ACG_CAMERA_VIEW', None)
+            else:
+                os.environ['ACG_CAMERA_VIEW'] = old_view
+
+    def test_pt_close_unblocks_stalled_single_frame_request(self):
+        ready_marker = Path(self.tmpdir.name) / 'stall_ready.flag'
+        stall_script = Path(self.tmpdir.name) / 'stall_pt.py'
+        stall_script.write_text(
+            f'#!{sys.executable}\n'
+            'import pathlib, sys, time\n'
+            'data = sys.stdin.buffer.read(220)\n'
+            'if len(data) == 220:\n'
+            f'    pathlib.Path({str(ready_marker)!r}).write_text("ready", encoding="utf-8")\n'
+            'time.sleep(30)\n',
+            encoding='utf-8',
+        )
+        stall_script.chmod(0o755)
+        sim = Simulation(seed=42)
+        worker = live_server.PathTraceWorker(
+            lambda: (sim.snapshot(), time.monotonic_ns()),
+            pt_bin=str(stall_script),
+            width=16,
+            height=12,
+            spp=2,
+        )
+        result = {}
+
+        def _req():
+            result['res'] = worker.render_frame()
+
+        t = threading.Thread(target=_req, daemon=True)
+        t.start()
+        # Wait deterministically until the stalled worker actually received the 220 B request.
+        deadline = time.monotonic() + 3.0
+        while not ready_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(ready_marker.exists(), 'stalled worker never entered blocking read')
+        t0 = time.monotonic()
+        worker.close()
+        close_s = time.monotonic() - t0
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertLess(close_s, 3.5)
+        self.assertIsNone(result['res'][0])
+
+    def test_pt_encoder_error_and_closed_renderer_return_503(self):
+        _, server, host, port = self._start_server(pt_bin=self.mock_bin, width=16, height=12, spp=2)
+        with mock.patch.object(live_server, 'encode_rgb8', side_effect=RuntimeError('jpeg boom')):
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            conn.request('GET', '/pt/frame')
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode('utf-8'))
+            conn.close()
+            self.assertEqual(resp.status, 503)
+            self.assertIn('encode failed: jpeg boom', body['error'])
+            self.assertIn('encode failed: jpeg boom', server.pt_stats()['last_error'])
+
+        # After closing worker, set_renderer='pathtrace' must fail cleanly with 503.
+        server.pt_worker.close()
+        st, body = self._post_control(host, port, {'action': 'set_renderer', 'renderer': 'pathtrace'})
+        self.assertEqual(st, 503)
+        self.assertFalse(body['ok'])
+
+    def test_real_live_pipe_binary_if_configured(self):
+        real_bin = os.environ.get('ACG_LIVE_PT_BIN')
+        if not real_bin or not os.path.isfile(real_bin):
+            self.skipTest('ACG_LIVE_PT_BIN not set')
+        _, server, host, port = self._start_server(pt_bin=real_bin, width=64, height=36, spp=1)
+        conn = http.client.HTTPConnection(host, port, timeout=15)
+        conn.request('GET', '/pt/frame')
+        resp = conn.getresponse()
+        body = resp.read()
+        self.assertEqual(resp.status, 200)
+        _assert_valid_encoded_image(self, body, resp.getheader('Content-Type'))
+        st = server.pt_stats()
+        self.assertEqual(st['frames_rendered'], 1)
+        self.assertGreater(st['cpp_total_ms'], 0.0)
+        conn.close()
 
 
 if __name__ == '__main__':

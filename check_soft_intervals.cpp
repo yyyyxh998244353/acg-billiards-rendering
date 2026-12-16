@@ -11617,7 +11617,6 @@ int main() {
             // Wave-5 Track E: GPU-resident shadow-wake disocclusion, wake RT-adaptive budget,
             // Pass-2 asymmetric wake clamping / static_safe stripping, and adaptive_levels=3 (variance-gated flat-top Timber L1 skip).
             {
-                const float z16[16]{};
                 static_assert(std::is_trivially_copyable_v<acg_svgf_cuda::CudaDisoccludeParams> &&
                               sizeof(acg_svgf_cuda::CudaDisoccludeParams) % 16 == 0 &&
                               sizeof(acg_svgf_cuda::CudaDisoccludeParams) <= 4096,
@@ -13079,7 +13078,6 @@ int main() {
                             g.mesh_id = 0; g.demodulate = static_cast<std::uint8_t>(dem ? 1 : 0); g.is_glass = 0;
                         }
                     }
-                    double max_z_main = 0.0;
                     for (int cfg = 0; cfg < 2; ++cfg) {
                         const int lvls = (cfg == 0) ? 4 : 3;
                         const int ksz = (cfg == 0) ? 5 : 3;
@@ -20480,7 +20478,8 @@ int main() {
                     const float fp720 = camera_pixel_width(W720, H720);
                     constexpr float lx0 = -light_hx, lx1 = light_hx;
                     constexpr float lz0 = light_z - light_hz, lz1 = light_z + light_hz;
-                    uint64_t vis_floor = 0, cnt_umb = 0, cnt_unocc = 0, cnt_clip = 0, cnt_pt_umb = 0;
+                    uint64_t vis_floor = 0, cnt_umb = 0, cnt_clip = 0, cnt_pt_umb = 0;
+                    [[maybe_unused]] uint64_t cnt_unocc = 0;
                     for (int y = 0; y < H720; ++y) {
                         for (int x = 0; x < W720; ++x) {
                             const Ray ray = camera_guide(camera_plane(float(x) + 0.5f, float(y) + 0.5f, W720, H720, fp720), 2);
@@ -22631,8 +22630,76 @@ int main() {
                                              m_mis, m_nee, m_bsdf);
                                 return 1;
                             }
+                            // Mono SSS (sss=2) and non-cue ball (#1) finiteness & positive radiance check
+                            {
+                                acg_extras::ExtrasConfig sc2{};
+                                sc2.sss = 2;
+                                sc2.light_mask = 2;
+                                Rng rs2{0x77cc4321u};
+                                const Vec c1 = b_sss.c[1];
+                                const Ray r1 = {{c1.x, c1.y + 0.35f, c1.z}, {0.f, -1.f, 0.f}};
+                                double acc1 = 0.0;
+                                for (int k = 0; k < 64; ++k) {
+                                    const Vec rad = acg_extras::trace_extended(r1, b_sss, 2, 0.002f, 0.f, sc2, rs2, k, 64);
+                                    if (!(std::isfinite(rad.x) && std::isfinite(rad.y) && std::isfinite(rad.z) &&
+                                          rad.x >= 0.f && rad.y >= 0.f && rad.z >= 0.f)) {
+                                        std::fprintf(stderr, "W10 SSS mono (#1) non-finite/negative radiance\n");
+                                        return 1;
+                                    }
+                                    acc1 += double(acg_extras::luma(rad));
+                                }
+                                if (!(acc1 > 0.0)) {
+                                    std::fprintf(stderr, "W10 SSS mono (#1) produced zero radiance\n");
+                                    return 1;
+                                }
+                            }
                         }
-                        std::puts("Wave-10 regressions (place_balls_xyz, interpolate_balls, warp-amort bijection, Topic-1 fixes, SSS exit-NEE MIS, GPU static_safe & gbuf pocket-halo parity) passed.");
+                        // Domain-warped 3D fBM inhomo_density bounds & zero-outside-box check
+                        {
+                            const float d_out_lo = acg_extras::inhomo_density({0.f, -0.5f, 0.f});
+                            const float d_out_hi = acg_extras::inhomo_density({0.f, 3.0f, 0.f});
+                            const float d_out_xz = acg_extras::inhomo_density({5.0f, 0.5f, 5.0f});
+                            if (d_out_lo != 0.f || d_out_hi != 0.f || d_out_xz != 0.f) {
+                                std::fprintf(stderr, "W10 inhomo_density leaked outside volume box\n");
+                                return 1;
+                            }
+                            float max_d = 0.f;
+                            for (int ix = -4; ix <= 4; ++ix) {
+                                for (int iy = 0; iy <= 5; ++iy) {
+                                    for (int iz = -4; iz <= 4; ++iz) {
+                                        const Vec p = {ix * 0.25f, 0.08f + iy * 0.14f, iz * 0.14f};
+                                        const float d = acg_extras::inhomo_density(p);
+                                        if (!(std::isfinite(d) && d >= 0.f && d <= 1.0f + 1e-5f)) {
+                                            std::fprintf(stderr, "W10 inhomo_density out of [0,1] bound: %.5f\n", d);
+                                            return 1;
+                                        }
+                                        if (d > max_d) max_d = d;
+                                    }
+                                }
+                            }
+                            if (!(max_d > 0.05f)) {
+                                std::fprintf(stderr, "W10 inhomo_density interior max too small: %.5f\n", max_d);
+                                return 1;
+                            }
+                        }
+                        // SAH BVH non-finite coordinate graceful fallback (must still yield a valid 31-node tree)
+                        {
+                            Balls b_nan = b_sss;
+                            b_nan.c[15] = {std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+                            BallBVH sah_nan{};
+                            build_ball_bvh_sah(sah_nan, b_nan);
+                            uint32_t seen_slots = 0u;
+                            for (int ni = 0; ni < BallBVH::node_count; ++ni) {
+                                if (sah_nan.tag[ni] >= 0) {
+                                    seen_slots |= (1u << sah_nan.tag[ni]);
+                                }
+                            }
+                            if (seen_slots != 0xFFFFu) {
+                                std::fprintf(stderr, "W10 SAH non-finite fallback lost leaf slots: 0x%x\n", seen_slots);
+                                return 1;
+                            }
+                        }
+                        std::puts("Wave-10 regressions (place_balls_xyz, interpolate_balls, warp-amort bijection, Topic-1 fixes, SSS exit-NEE MIS, inhomo fBM bounds, SAH NaN fallback, GPU static_safe & gbuf pocket-halo parity) passed.");
                     }
                 }
             }
