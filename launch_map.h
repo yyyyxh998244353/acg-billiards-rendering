@@ -13,6 +13,7 @@
 
 namespace acg_svgf {
 struct GBufferPixel;
+struct HistoryPixel;
 }
 
 #ifndef ACG_HD
@@ -66,6 +67,39 @@ ACG_HD inline void acg_tile_pixel(int bx, int by, int tid, int& px, int& py) {
     py = by * 8  + ((warp >> 1) << 2) + (lane >> 3);
 }
 
+// Warp-convergent amortization tile grid & pixel bijection (for ACG_RT_AMORTIZE >= 3).
+// Splits each 16x16 macro-tile into 2 blocks of 128 threads:
+//   by_raw = 2*my + rp (rp in {0,1} = row parity y&1, constant across the whole block).
+// Within each block, each warp w in {0..3} covers 8 rows x 4 contiguous cols (32 pixels) with:
+//   qx = w ^ (rp << 1), px = bx*16 + (qx<<2) + (lane&3), py = my*16 + (lane>>2)*2 + rp.
+// Invariants (constant across all 32 threads in warp w):
+//   (((px >> 2) + 2*py) & 3) == w              (exact pat4 phase)
+//   (((px >> 2) ^ py) & 1)   == ((w ^ rp) & 1) (exact pat2 parity)
+// Result: skipped static tiles retire 50% (pat2) to 75% (pat4) of warps at 100% convergence.
+ACG_HD constexpr TileGrid acg_tile_grid_amort(int w, int h) {
+    return {(w > 0) ? ((w + 15) / 16) : 0,
+            (h > 0) ? (((h + 15) / 16) * 2) : 0};
+}
+
+ACG_HD inline void acg_tile_pixel_amort(int bx, int by_raw, int tid, int& px, int& py) {
+    const int lane = tid & 31, warp = tid >> 5;
+    const int rp = by_raw & 1;
+    const int my = by_raw >> 1;
+    const int qx = warp ^ (rp << 1);
+    px = bx * 16 + (qx << 2) + (lane & 3);
+    py = my * 16 + ((lane >> 2) << 1) + rp;
+}
+
+struct alignas(8) CudaHotSample {
+    std::uint16_t x;
+    std::uint16_t y;
+    std::uint16_t s;
+    std::uint16_t total_spp;
+};
+
+static_assert(std::is_trivially_copyable_v<CudaHotSample> && sizeof(CudaHotSample) == 8,
+              "CudaHotSample must be 8-byte trivially copyable");
+
 // Trivially-copyable, 16-byte aligned kernel launch parameter block passed by value with
 // __grid_constant__ so all threads read frame metadata from constant memory without spilling.
 struct alignas(16) CudaFrameParams {
@@ -83,6 +117,15 @@ struct alignas(16) CudaFrameParams {
     const acg_svgf::GBufferPixel* gbuf = nullptr;
     const std::uint8_t* ball_halo = nullptr;
     const std::uint8_t* disocclude = nullptr;
+    const std::uint8_t* static_safe = nullptr;
+    const acg_svgf::HistoryPixel* prev_hist = nullptr;
+    std::uint16_t* amort_qmc_cnt = nullptr;
+    const std::uint16_t* primary_ball_tiles = nullptr;
+    const int* dis_budget_dev = nullptr; // optional device [uncover_spp, wake_spp] (zero-sync disocclude)
+    CudaHotSample* hot_samples = nullptr;
+    unsigned long long* hot_count = nullptr;
+    CudaHotSample* glass_samples = nullptr;
+    unsigned long long* glass_count = nullptr;
     std::size_t count = 0;
 
     // Frame dimensions & dispatch metadata
@@ -129,6 +172,18 @@ struct alignas(16) CudaFrameParams {
     std::uint16_t rt_ball_spp_table[16]{};
     std::uint8_t has_rt_ball_spp_table = 0;
     std::uint8_t direct_all_static = 0;
+    std::uint8_t motion_interp = 0;
+    std::uint8_t _pad_ctrl = 0;
+    int primary_ball_gx = 0;
+    int primary_ball_gy = 0;
+    int rt_amortize_mode = 0;
+    int amort_target4 = 0;
+    int amort_frame_parity = 0;
+    float amort_hist_min = 4.f;
+    int split_spp_thresh = 0;
+    std::uint32_t hot_capacity = 0;
+    std::uint32_t glass_capacity = 0;
+    std::uint32_t _pad_split = 0;
 
     // Scene sub-structures
     acg_scene_detail::PenumbraGridView penumbra{};

@@ -11617,7 +11617,6 @@ int main() {
             // Wave-5 Track E: GPU-resident shadow-wake disocclusion, wake RT-adaptive budget,
             // Pass-2 asymmetric wake clamping / static_safe stripping, and adaptive_levels=3 (variance-gated flat-top Timber L1 skip).
             {
-                const float z16[16]{};
                 static_assert(std::is_trivially_copyable_v<acg_svgf_cuda::CudaDisoccludeParams> &&
                               sizeof(acg_svgf_cuda::CudaDisoccludeParams) % 16 == 0 &&
                               sizeof(acg_svgf_cuda::CudaDisoccludeParams) <= 4096,
@@ -13079,7 +13078,6 @@ int main() {
                             g.mesh_id = 0; g.demodulate = static_cast<std::uint8_t>(dem ? 1 : 0); g.is_glass = 0;
                         }
                     }
-                    double max_z_main = 0.0;
                     for (int cfg = 0; cfg < 2; ++cfg) {
                         const int lvls = (cfg == 0) ? 4 : 3;
                         const int ksz = (cfg == 0) ? 5 : 3;
@@ -20480,7 +20478,8 @@ int main() {
                     const float fp720 = camera_pixel_width(W720, H720);
                     constexpr float lx0 = -light_hx, lx1 = light_hx;
                     constexpr float lz0 = light_z - light_hz, lz1 = light_z + light_hz;
-                    uint64_t vis_floor = 0, cnt_umb = 0, cnt_unocc = 0, cnt_clip = 0, cnt_pt_umb = 0;
+                    uint64_t vis_floor = 0, cnt_umb = 0, cnt_clip = 0, cnt_pt_umb = 0;
+                    [[maybe_unused]] uint64_t cnt_unocc = 0;
                     for (int y = 0; y < H720; ++y) {
                         for (int x = 0; x < W720; ++x) {
                             const Ray ray = camera_guide(camera_plane(float(x) + 0.5f, float(y) + 0.5f, W720, H720, fp720), 2);
@@ -22391,6 +22390,317 @@ int main() {
                     std::printf("Topic-1 extras suite passed (SAH %.3f<=%.3f, Principled, Mipmap LOD %.2f->%.2f, Dispersion, HDR 4pi=%.2f, VolInhomo %.4f/%.4f~%.4f, SSS R/B=%.2f, MIS=%.4f/NEE=%.4f/BSDF=%.4f, Toon).\n",
                                 c_sah, c_med, lod_near, lod_far, est_4pi, ti_mean, delta_surv, ti_ref,
                                 r_exit / std::max(1e-6, b_exit), mean_mis, mean_nee, mean_bsdf);
+
+                    // 10. Wave-10 Regressions: place_balls_xyz, interpolate_balls, acg_tile_pixel_amort bijection &
+                    // warp-invariance, Topic-1 fixes (amber #9 toon, sky Sobel zero-leak, capture_toon_gbuf, HDR clip,
+                    // mis_ablate==1 zero point-light leak), and GPU static_safe kernel bit-for-bit EMU parity.
+                    {
+                        float xyz[48]{};
+                        for (int b = 0; b < 16; ++b) {
+                            xyz[3 * b + 0] = -0.8f + 0.1f * float(b);
+                            xyz[3 * b + 1] = (b == 15) ? -0.35f : radius;
+                            xyz[3 * b + 2] = 0.25f * std::sin(float(b));
+                        }
+                        Balls bxyz{}, ba{}, bb{}, bi{};
+                        place_balls_xyz(bxyz, xyz);
+                        if (!bxyz.inside_room || std::fabs(bxyz.c[15].y - (-0.35f)) > 1e-6f ||
+                            std::fabs(bxyz.c[0].x - (-0.8f)) > 1e-6f) {
+                            std::fprintf(stderr, "W10 place_balls_xyz failed (inside_room=%d)\n", int(bxyz.inside_room));
+                            return 1;
+                        }
+                        place_balls(ba, 0.f, nullptr);
+                        place_balls(bb, 1.f, nullptr);
+                        interpolate_balls(bi, ba, bb, 0.25f);
+                        for (int b = 0; b < 16; ++b) {
+                            const Vec d = bi.c[b] - (ba.c[b] * 0.75f + bb.c[b] * 0.25f);
+                            if (dot(d, d) > 1e-10f) {
+                                std::fprintf(stderr, "W10 interpolate_balls mismatch at slot %d\n", b);
+                                return 1;
+                            }
+                        }
+
+                        // acg_tile_pixel_amort bijection & exact (pat2, pat4) warp invariance
+                        {
+                            const int tw = 53, th = 37;
+                            const acg_launch::TileGrid ag = acg_launch::acg_tile_grid_amort(tw, th);
+                            std::vector<int> seen(static_cast<size_t>(tw) * static_cast<size_t>(th), 0);
+                            for (int by = 0; by < ag.gy; ++by) {
+                                for (int bx = 0; bx < ag.gx; ++bx) {
+                                    for (int warp = 0; warp < 4; ++warp) {
+                                        int p4_ref = -1, p2_ref = -1;
+                                        for (int lane = 0; lane < 32; ++lane) {
+                                            int px = 0, py = 0;
+                                            acg_launch::acg_tile_pixel_amort(bx, by, warp * 32 + lane, px, py);
+                                            const int p4 = (((px >> 2) + 2 * py) & 3);
+                                            const int p2 = (((px >> 2) ^ py) & 1);
+                                            if (lane == 0) { p4_ref = p4; p2_ref = p2; }
+                                            if (p4 != p4_ref || p2 != p2_ref || p4 != warp) {
+                                                std::fprintf(stderr, "W10 acg_tile_pixel_amort warp invariance failed\n");
+                                                return 1;
+                                            }
+                                            if (px >= 0 && px < tw && py >= 0 && py < th) {
+                                                ++seen[static_cast<size_t>(py) * static_cast<size_t>(tw) + static_cast<size_t>(px)];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            for (size_t i = 0; i < seen.size(); ++i) {
+                                if (seen[i] != 1) {
+                                    std::fprintf(stderr, "W10 acg_tile_pixel_amort bijection failed at %zu (seen=%d)\n", i, seen[i]);
+                                    return 1;
+                                }
+                            }
+                        }
+
+                        // Topic-1 fixes: capture_toon_gbuf (#9 amber vs #6 clear), sky Sobel zero-leak,
+                        // HDR Floor horizon clip, and mis_ablate==1 zero point-light leak.
+                        {
+                            acg_extras::ExtrasConfig ec{};
+                            Rng rt{0x1234abcd};
+                            const Vec c9 = b_sss.c[amber_ball_slot];
+                            const Vec c6 = b_sss.c[glass_ball_slot];
+                            const auto g9 = acg_extras::capture_toon_gbuf({{c9.x, c9.y + 0.5f, c9.z}, {0.f, -1.f, 0.f}}, b_sss, 2, 0.002f, 0.f, ec, rt);
+                            const auto g6 = acg_extras::capture_toon_gbuf({{c6.x, c6.y + 0.5f, c6.z}, {0.f, -1.f, 0.f}}, b_sss, 2, 0.002f, 0.f, ec, rt);
+                            if (!(g9.obj_id == 100 + amber_ball_slot && g9.albedo.x > g9.albedo.z * 3.f &&
+                                  g6.obj_id == 100 + glass_ball_slot && g6.albedo.z > g6.albedo.x)) {
+                                std::fprintf(stderr, "W10 capture_toon_gbuf amber/clear mismatch\n");
+                                return 1;
+                            }
+                            // Diagonal sky corner must NOT create a false edge at center (1,1)
+                            std::vector<Vec> dl(9, {0.4f, 0.4f, 0.4f}), dout;
+                            std::vector<acg_extras::ToonGBuf> dgb(9, {{0.3f, 0.5f, 0.3f}, {0.f, 1.f, 0.f}, 1.f, 0.f, 1});
+                            dgb[0] = {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}, 1e9f, 0.f, -1}; // diagonal sky only
+                            acg_extras::apply_toon_stylization(3, 3, dl, dgb, dout);
+                            if (dout[4].x < 0.08f) {
+                                std::fprintf(stderr, "W10 toon Sobel diagonal sky false-edge detected: %.4f\n", dout[4].x);
+                                return 1;
+                            }
+                            // HDR floor horizon clip
+                            acg_extras::ExtrasConfig hc{};
+                            hc.hdr_env = 1;
+                            Hit hh{};
+                            bool esc = false;
+                            const bool h_ok = acg_extras::intersect_scene_extras({{2.5f, 0.5f, 0.f}, {0.f, -1.f, 0.f}}, b_sss, 2, hc, rt, hh, esc);
+                            if (h_ok || !esc) {
+                                std::fprintf(stderr, "W10 HDR floor horizon clip failed (ok=%d esc=%d)\n", int(h_ok), int(esc));
+                                return 1;
+                            }
+                            // mis_ablate==1 point-light-only must return 0 (BSDF cannot hit delta point light)
+                            acg_extras::ExtrasConfig pm{};
+                            pm.light_mask = 1;
+                            pm.mis_ablate = 1;
+                            const Vec pzero = acg_extras::trace_extended({{0.f, 0.8f, 0.f}, {0.f, -1.f, 0.f}}, b_sss, 2, 0.002f, 0.f, pm, rt, 0, 1);
+                            if (pzero.x > 1e-6f || pzero.y > 1e-6f || pzero.z > 1e-6f) {
+                                std::fprintf(stderr, "W10 mis_ablate==1 leaked point light: (%.5f,%.5f,%.5f)\n", pzero.x, pzero.y, pzero.z);
+                                return 1;
+                            }
+                        }
+
+#ifdef ACG_CUDA_EMU
+                        // Bit-for-bit parity between build_static_safe_host and gpu_build_static_safe_pixel (EMU)
+                        {
+                            const int sw = 64, sh = 40;
+                            const size_t sn = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+                            const int pcell = 8, pgx = 8, pgy = 5;
+                            std::vector<uint8_t> base_safe(sn), out_host(sn), out_gpu(sn), ball_halo(sn, 0u);
+                            std::vector<acg_svgf::GBufferPixel> gb(sn);
+                            std::vector<int16_t> prev_mid(sn, 0);
+                            std::vector<PenumbraCell> cur_pen(static_cast<size_t>(pgx * pgy));
+                            std::vector<uint8_t> prev_unocc(static_cast<size_t>(pgx * pgy), 0u);
+                            std::vector<uint16_t> prev_blk(static_cast<size_t>(pgx * pgy), 0u);
+                            for (int y = 0; y < sh; ++y) {
+                                for (int x = 0; x < sw; ++x) {
+                                    const size_t i = static_cast<size_t>(y * sw + x);
+                                    base_safe[i] = static_cast<uint8_t>((x + y) % 3);
+                                    gb[i].mesh_id = (x >= 20 && x <= 26 && y >= 15 && y <= 21) ? 102 : ((y < 4) ? 2 : 0);
+                                    gb[i].is_glass = (x == 40 && y == 20) ? 1u : 0u;
+                                    prev_mid[i] = (x == 22 && y == 18) ? 0 : gb[i].mesh_id;
+                                    ball_halo[i] = ((x == 12 && y == 12) || (x == 28 && y == 18)) ? 1u : 0u;
+                                }
+                            }
+                            for (int ci = 0; ci < pgx * pgy; ++ci) {
+                                cur_pen[ci].valid_rect = 1;
+                                cur_pen[ci].static_clear = 1;
+                                cur_pen[ci].clipped = (ci % 3 == 0) ? 1 : 0;
+                                cur_pen[ci].edge_ball_clear = (ci % 5 == 0) ? 1 : 0;
+                                cur_pen[ci].blocker_mask = (ci % 2 == 0) ? 0u : static_cast<uint16_t>(1u << (ci % 4));
+                                cur_pen[ci].contact_mask = 0u;
+                                prev_unocc[ci] = static_cast<uint8_t>((ci % 2 == 0 ? 1u : 0u) | (ci % 5 == 0 ? 2u : 0u));
+                                prev_blk[ci] = cur_pen[ci].blocker_mask;
+                            }
+                            acg_svgf::BallStampRect prev_r[16]{}, cur_r[16]{}, halo_r[16]{};
+                            float bdx[16]{}, bdy[16]{};
+                            for (int b = 0; b < 16; ++b) { prev_r[b] = {1, 0, 1, 0}; cur_r[b] = {1, 0, 1, 0}; halo_r[b] = {1, 0, 1, 0}; }
+                            prev_r[0] = {8, 14, 8, 14}; cur_r[0] = {10, 16, 9, 15}; bdx[0] = 2.f; bdy[0] = 1.f; halo_r[0] = {6, 18, 6, 17};
+                            prev_r[2] = {20, 26, 15, 21}; cur_r[2] = {20, 26, 15, 21}; bdx[2] = 0.f; bdy[2] = 0.f;
+                            prev_r[6] = {38, 42, 18, 22}; cur_r[6] = {39, 43, 18, 22}; bdx[6] = 1.f; bdy[6] = 0.f;
+                            const uint16_t mov_mask = (1u << 0) | (1u << 6);
+                            const uint16_t wake_mask = (1u << 0);
+                            acg_svgf_cuda::build_static_safe_host(
+                                out_host.data(), base_safe.data(), gb.data(), prev_mid.data(), sw, sh,
+                                prev_r, cur_r, bdx, bdy, cur_pen.data(), prev_unocc.data(),
+                                pgx, pgy, pcell, true, true, 4, prev_blk.data(), mov_mask,
+                                ball_halo.data(), true, wake_mask, 2, halo_r);
+                            const auto gp = acg_svgf_cuda::build_gpu_static_safe_params(
+                                out_gpu.data(), base_safe.data(), gb.data(), prev_mid.data(), sw, sh,
+                                prev_r, cur_r, bdx, bdy, cur_pen.data(), prev_unocc.data(),
+                                pgx, pgy, pcell, true, true, 4, prev_blk.data(), mov_mask,
+                                ball_halo.data(), true, wake_mask, 2, halo_r);
+                            acg_svgf_cuda::emu_build_static_safe_gpu(gp);
+                            for (size_t i = 0; i < sn; ++i) {
+                                if (out_host[i] != out_gpu[i]) {
+                                    std::fprintf(stderr, "W10 gpu_build_static_safe EMU mismatch at %zu: host=%u gpu=%u\n",
+                                                 i, unsigned(out_host[i]), unsigned(out_gpu[i]));
+                                    return 1;
+                                }
+                            }
+
+                            // Bit-for-bit parity check for gpu_stamp_gbuf_pixel (EMU) across frame 0, moving frame 1,
+                            // glass_halo=2, ball_halo=2, and pocketed ball (0,-0.35,0) zero-false-halo invariant!
+                            std::vector<acg_svgf::GBufferPixel> sgbuf(sn), gbuf_gpu(sn);
+                            std::vector<uint8_t> bhalo_gpu(sn, 0u);
+                            for (size_t i = 0; i < sn; ++i) {
+                                sgbuf[i] = {0.f, 1.f, 0.f, 1.25f, 0.026f, 0.236f, 0.139f, 0, 1u, 0u};
+                            }
+                            acg_svgf::BallStampRect pr0[16]{}, cr0[16]{}, cr1[16]{}, hr0[16]{}, hr1[16]{};
+                            const float fp_g = camera_pixel_width(sw, sh);
+                            const auto gp0 = acg_svgf_cuda::build_gpu_stamp_gbuf_params(
+                                gbuf_gpu.data(), sgbuf.data(), &ba, ba, sw, sh, fp_g, 2,
+                                pr0, cr0, false, 2, 2, bhalo_gpu.data(), nullptr, hr0, true, 0.f);
+                            acg_svgf_cuda::emu_stamp_gbuf_gpu(gp0);
+                            int ball_px0 = 0, glass_px0 = 0, halo_px0 = 0;
+                            for (size_t i = 0; i < sn; ++i) {
+                                if (gbuf_gpu[i].mesh_id >= 100) ++ball_px0;
+                                if (gbuf_gpu[i].is_glass) ++glass_px0;
+                                if (bhalo_gpu[i]) ++halo_px0;
+                            }
+                            // Frame 1: pocket glass ball #6 and opaque ball #0 at (0,-0.35,0) -> must NOT cast false center halo!
+                            Balls bpocket = bb;
+                            bpocket.c[glass_ball_slot] = {0.f, -0.35f, 0.f};
+                            bpocket.c[0] = {0.f, -0.35f, 0.f};
+                            const auto gp1 = acg_svgf_cuda::build_gpu_stamp_gbuf_params(
+                                gbuf_gpu.data(), sgbuf.data(), &bpocket, bpocket, sw, sh, fp_g, 2,
+                                cr0, cr1, true, 2, 2, bhalo_gpu.data(), hr0, hr1, true, 1.f);
+                            acg_svgf_cuda::emu_stamp_gbuf_gpu(gp1);
+                            const size_t center_i = static_cast<size_t>((sh / 2) * sw + (sw / 2));
+                            if (gbuf_gpu[center_i].is_glass || gbuf_gpu[center_i].mesh_id >= 100 || bhalo_gpu[center_i]) {
+                                std::fprintf(stderr, "W10 gpu_stamp_gbuf pocketed ball leaked false halo at center!\n");
+                                return 1;
+                            }
+                            int ball_px1 = 0;
+                            for (size_t i = 0; i < sn; ++i) {
+                                if (gbuf_gpu[i].mesh_id >= 100) ++ball_px1;
+                                if (gbuf_gpu[i].mesh_id == 0 && gbuf_gpu[i].depth != 1.25f) {
+                                    std::fprintf(stderr, "W10 gpu_stamp_gbuf failed to restore static felt at %zu\n", i);
+                                    return 1;
+                                }
+                            }
+                            if (!(ball_px0 > 10 && glass_px0 > 0 && halo_px0 > 0 && ball_px1 > 10)) {
+                                std::fprintf(stderr, "W10 gpu_stamp_gbuf stamped too few pixels: b0=%d g0=%d h0=%d b1=%d\n",
+                                             ball_px0, glass_px0, halo_px0, ball_px1);
+                                return 1;
+                            }
+                        }
+#endif
+                        // End-to-end trace_extended SSS exit-NEE MIS unbiasedness check (cue ball #0)
+                        {
+                            const Vec c0 = b_sss.c[0];
+                            const Ray sss_ray = {{c0.x, c0.y + 0.35f, c0.z}, {0.f, -1.f, 0.f}};
+                            double m_mis = 0.0, m_bsdf = 0.0, m_nee = 0.0;
+                            constexpr int Ns = 1024;
+                            for (int mode = 0; mode < 3; ++mode) {
+                                acg_extras::ExtrasConfig sc{};
+                                sc.sss = 1;
+                                sc.light_mask = 2;
+                                sc.mis_ablate = mode;
+                                Rng rs{0x55aa1234u + static_cast<uint32_t>(mode * 7919)};
+                                double acc = 0.0;
+                                for (int k = 0; k < Ns; ++k) {
+                                    acc += double(acg_extras::luma(
+                                        acg_extras::trace_extended(sss_ray, b_sss, 2, 0.002f, 0.f, sc, rs, k, Ns)));
+                                }
+                                if (mode == 0) m_mis = acc / double(Ns);
+                                else if (mode == 1) m_bsdf = acc / double(Ns);
+                                else m_nee = acc / double(Ns);
+                            }
+                            if (!(m_mis > 0.05 && std::fabs(m_mis - m_nee) / m_mis < 0.15 &&
+                                  std::fabs(m_mis - m_bsdf) / m_mis < 0.20)) {
+                                std::fprintf(stderr, "W10 SSS exit-NEE MIS bias: MIS=%.5f NEE=%.5f BSDF=%.5f\n",
+                                             m_mis, m_nee, m_bsdf);
+                                return 1;
+                            }
+                            // Mono SSS (sss=2) and non-cue ball (#1) finiteness & positive radiance check
+                            {
+                                acg_extras::ExtrasConfig sc2{};
+                                sc2.sss = 2;
+                                sc2.light_mask = 2;
+                                Rng rs2{0x77cc4321u};
+                                const Vec c1 = b_sss.c[1];
+                                const Ray r1 = {{c1.x, c1.y + 0.35f, c1.z}, {0.f, -1.f, 0.f}};
+                                double acc1 = 0.0;
+                                for (int k = 0; k < 64; ++k) {
+                                    const Vec rad = acg_extras::trace_extended(r1, b_sss, 2, 0.002f, 0.f, sc2, rs2, k, 64);
+                                    if (!(std::isfinite(rad.x) && std::isfinite(rad.y) && std::isfinite(rad.z) &&
+                                          rad.x >= 0.f && rad.y >= 0.f && rad.z >= 0.f)) {
+                                        std::fprintf(stderr, "W10 SSS mono (#1) non-finite/negative radiance\n");
+                                        return 1;
+                                    }
+                                    acc1 += double(acg_extras::luma(rad));
+                                }
+                                if (!(acc1 > 0.0)) {
+                                    std::fprintf(stderr, "W10 SSS mono (#1) produced zero radiance\n");
+                                    return 1;
+                                }
+                            }
+                        }
+                        // Domain-warped 3D fBM inhomo_density bounds & zero-outside-box check
+                        {
+                            const float d_out_lo = acg_extras::inhomo_density({0.f, -0.5f, 0.f});
+                            const float d_out_hi = acg_extras::inhomo_density({0.f, 3.0f, 0.f});
+                            const float d_out_xz = acg_extras::inhomo_density({5.0f, 0.5f, 5.0f});
+                            if (d_out_lo != 0.f || d_out_hi != 0.f || d_out_xz != 0.f) {
+                                std::fprintf(stderr, "W10 inhomo_density leaked outside volume box\n");
+                                return 1;
+                            }
+                            float max_d = 0.f;
+                            for (int ix = -4; ix <= 4; ++ix) {
+                                for (int iy = 0; iy <= 5; ++iy) {
+                                    for (int iz = -4; iz <= 4; ++iz) {
+                                        const Vec p = {ix * 0.25f, 0.08f + iy * 0.14f, iz * 0.14f};
+                                        const float d = acg_extras::inhomo_density(p);
+                                        if (!(std::isfinite(d) && d >= 0.f && d <= 1.0f + 1e-5f)) {
+                                            std::fprintf(stderr, "W10 inhomo_density out of [0,1] bound: %.5f\n", d);
+                                            return 1;
+                                        }
+                                        if (d > max_d) max_d = d;
+                                    }
+                                }
+                            }
+                            if (!(max_d > 0.05f)) {
+                                std::fprintf(stderr, "W10 inhomo_density interior max too small: %.5f\n", max_d);
+                                return 1;
+                            }
+                        }
+                        // SAH BVH non-finite coordinate graceful fallback (must still yield a valid 31-node tree)
+                        {
+                            Balls b_nan = b_sss;
+                            b_nan.c[15] = {std::numeric_limits<float>::quiet_NaN(), 0.f, 0.f};
+                            BallBVH sah_nan{};
+                            build_ball_bvh_sah(sah_nan, b_nan);
+                            uint32_t seen_slots = 0u;
+                            for (int ni = 0; ni < BallBVH::node_count; ++ni) {
+                                if (sah_nan.tag[ni] >= 0) {
+                                    seen_slots |= (1u << sah_nan.tag[ni]);
+                                }
+                            }
+                            if (seen_slots != 0xFFFFu) {
+                                std::fprintf(stderr, "W10 SAH non-finite fallback lost leaf slots: 0x%x\n", seen_slots);
+                                return 1;
+                            }
+                        }
+                        std::puts("Wave-10 regressions (place_balls_xyz, interpolate_balls, warp-amort bijection, Topic-1 fixes, SSS exit-NEE MIS, inhomo fBM bounds, SAH NaN fallback, GPU static_safe & gbuf pocket-halo parity) passed.");
+                    }
                 }
             }
     std::puts("Wave-5E CUDA GPU-resident shadow-wake disocclusion, wake SVGF clamp, and adaptive_levels=3 parity passed.");

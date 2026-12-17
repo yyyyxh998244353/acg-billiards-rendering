@@ -248,7 +248,7 @@ inline PenumbraStats update_penumbra_balls(PenumbraCell* cells, int gx, int gy,
         return true;
     };
     int sc = 0, pc = 0, uc = 0, fc = 0;
-#if defined(_OPENMP) && !defined(__CUDACC__)
+#if defined(_OPENMP) && !defined(__CUDA_ARCH__)
     #pragma omp parallel for schedule(dynamic, 64) reduction(+:sc,pc,uc,fc) if(stats.total_cells >= 2048)
 #endif
     for (int idx = 0; idx < stats.total_cells; ++idx) {
