@@ -2,9 +2,12 @@
 // Add -DACG_LENS_LUT to exercise the optional lens interpolation and seeded camera rays.
 // Add -DACG_SOBOL_PREFIX to exercise the lookup across sample blocks.
 #include "felt_pyramid.h"
+#include "adaptive_sampling.h"
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <utility>
+#include <vector>
 
 int main() {
     using namespace acg_scene_detail;
@@ -1349,6 +1352,205 @@ int main() {
             }
         }
     }
+    {
+        // Oracle check for penumbra_grid conservative classification and relief-normal control variate.
+        float scattered[32]={
+            -0.65f, 0.12f, -0.20f, -0.35f,  0.15f,  0.08f,  0.42f, -0.18f,
+             0.78f, 0.25f, -0.88f, -0.40f,  0.05f,  0.44f,  0.30f,  0.31f,
+            -0.45f, 0.38f,  0.60f, -0.42f, -0.10f, -0.05f,  0.95f,  0.02f,
+            -0.30f,-0.15f,  0.22f, -0.28f,  0.52f,  0.11f, -0.02f,  0.19f
+        };
+        Balls balls{};
+        place_balls(balls,0,scattered);
+        for(const auto dims:std::array<std::pair<int,int>,2>{{{320,180},{317,179}}}) {
+            const int w=dims.first, h=dims.second, cell_px=8;
+            const float pitch=camera_pixel_width(w,h);
+            const int gx=(w+cell_px-1)/cell_px, gy=(h+cell_px-1)/cell_px;
+            std::vector<PenumbraCell> cells(size_t(gx)*gy);
+            init_penumbra_static(cells.data(),w,h,cell_px,pitch);
+            const PenumbraStats st=update_penumbra_balls(cells.data(),gx,gy,balls);
+            if(st.static_clear_cells<=0 || st.penumbra_cells<=0 || st.unoccluded_cells<=0) {
+                std::fputs("Penumbra grid failed to classify clear, penumbra, and unoccluded cells.\n",stderr);
+                return 1;
+            }
+            const PenumbraGridView grid{cells.data(),gx,gy,cell_px,AnalyticMode::Hybrid};
+            Rng rng={0x9e3779b9u ^ uint32_t(w)};
+            int unoccluded_checked=0, penumbra_checked=0;
+            for(int k=0;k<1200;++k) {
+                const int px=int(rng.next()*w), py=int(rng.next()*h);
+                const Ray r=camera(px,py,w,h,2,pitch,rng);
+                Hit hit;
+                if(!intersect_primary(r,balls,2,eps,far_t,hit)) continue;
+                const Vec p=r.o+r.d*hit.t;
+                if(hit.mat!=Felt || hit.normal.y!=1 || fabsf(p.y)>.25f*eps) continue;
+                const PenumbraHint hint=lookup_penumbra_hint(grid,px,py);
+                if(!hint.certified_cell) continue;
+                if(!(p.x>=hint.rx0 && p.x<=hint.rx1 && p.z>=hint.rz0 && p.z<=hint.rz1)) {
+                    std::fputs("Primary felt hit escaped conservative penumbra cell bounds.\n",stderr);
+                    return 1;
+                }
+                const Vec org=p+Vec{0,eps,0};
+                if(hint.blocker_mask==0 && hint.contact_mask==0) {
+                    ++unoccluded_checked;
+                    for(int iz=0;iz<4;++iz) for(int ix=0;ix<8;++ix) {
+                        const float u=(ix+0.5f)/8.f, v=(iz+0.5f)/4.f;
+                        const Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
+                        if(visibility_to_light(org,q,balls,2)!=1.f) {
+                            std::fputs("Penumbra grid certified unoccluded cell leaked a shadow!\n",stderr);
+                            return 1;
+                        }
+                    }
+                } else if(hint.contact_mask==0 || soft_contact_clear(org,balls.c,hint.contact_mask)) {
+                    ++penumbra_checked;
+                    for(int iz=0;iz<3;++iz) {
+                        const double z=double(light_z)+(double(iz)-1.0)*0.7*double(light_hz);
+                        SoftSlice full_s, masked_s;
+                        const bool ok0=soft_slice<true>(p,balls.c,z,full_s,soft_lamp,radius,eps,0xffffu);
+                        const bool ok1=soft_slice<true>(p,balls.c,z,masked_s,soft_lamp,radius,eps,hint.blocker_mask);
+                        if(ok0!=ok1 || full_s.count!=masked_s.count || full_s.geometry!=masked_s.geometry) {
+                            std::fputs("Penumbra blocker_mask missed an occluding sphere.\n",stderr);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            if(unoccluded_checked<20 || penumbra_checked<10) {
+                std::fputs("Insufficient felt hits exercised during penumbra oracle test.\n",stderr);
+                return 1;
+            }
+        }
+        // Unbiasedness check for generalized control variate with tilted cloth relief normals.
+        const Vec p={0.11f,0.f,0.12f}; // Inside penumbra of ball 2 at (0.15, r, 0.08).
+        const Vec wo=unit({-0.08f,0.96f,0.26f});
+        const Vec org=p+Vec{0,eps,0};
+        const Material m={{0.03f,0.24f,0.14f},grey(0.022f),0.78f};
+        for(const Vec n_raw:std::array<Vec,3>{{{0,1,0},{0.08f,1.f,-0.06f},{0.35f,1.f,0.20f}}}) {
+            const Vec n=unit(n_raw);
+            const BrdfView view=prepare_brdf_view(m,n,wo);
+            constexpr int N=32768;
+            double sum_ref=0, sum_ana=0, sq_diff=0, sq_ref=0, sq_ana=0;
+            for(int k=0;k<N;++k) {
+                Rng rng={hash32(uint32_t(k)+0x51a7c3d9u)};
+                const float u=rng.next(), v=rng.next();
+                const Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
+                const Vec ref=direct_sample(p,n,wo,org,q,emission(),true,m,view,balls,2,-1.f,true,{0,1,0});
+                Vec ana{};
+                if(!analytic_area_sample(p,n,wo,q,m,view,balls,ana,true,0xffffu)) {
+                    std::fputs("analytic_area_sample failed inside certified penumbra.\n",stderr);
+                    return 1;
+                }
+                sum_ref+=ref.y; sum_ana+=ana.y;
+                sq_ref+=double(ref.y)*ref.y; sq_ana+=double(ana.y)*ana.y;
+                const double d=double(ana.y)-double(ref.y);
+                sq_diff+=d*d;
+            }
+            const double mean_diff=(sum_ana-sum_ref)/N;
+            const double se=sqrt(fmax(0.0,sq_diff/N-mean_diff*mean_diff)/N);
+            if(fabs(mean_diff)>4.5*se+1.e-5) {
+                std::fprintf(stderr,"Relief analytic CV bias detected: diff=%.6g se=%.6g\n",mean_diff,se);
+                return 1;
+            }
+        }
+    }
+    {
+        // Unit tests for independent pilot luminance vs variance adaptive sampling allocation.
+        // Construct 4 tiles: (0) bright smooth felt, (1) dark noisy shadow edge,
+        // (2) bright noisy glass/specular, (3) dark smooth background.
+        std::vector<acg_adaptive::TileStats> base_tiles = {
+            {0.65, 0.0004, 256, 0}, // bright smooth
+            {0.12, 0.0400, 256, 0}, // dark noisy shadow edge!
+            {0.70, 0.0900, 256, 0}, // bright noisy glass
+            {0.08, 0.0001, 256, 0}, // dark quiet background
+        };
+        auto t_lum = base_tiles;
+        auto t_var = base_tiles;
+        const auto s_lum = acg_adaptive::allocate_tile_spp(t_lum, acg_adaptive::Mode::Luminance, 16, 2);
+        const auto s_var = acg_adaptive::allocate_tile_spp(t_var, acg_adaptive::Mode::Variance, 16, 2);
+        // Budget conservation: total avg spp (including pilot_spp=2) must match target_spp=16.
+        if (std::fabs(s_lum.avg_total_spp - 16.0) > 0.25 || std::fabs(s_var.avg_total_spp - 16.0) > 0.25) {
+            std::fputs("Adaptive sampler failed total sample budget conservation.\n", stderr);
+            return 1;
+        }
+        // Dark noisy shadow edge (tile 1) must be starved by luminance allocation
+        // but heavily prioritized by variance allocation.
+        if (!(t_lum[1].allocated_spp < t_lum[0].allocated_spp &&
+              t_var[1].allocated_spp > t_var[0].allocated_spp &&
+              t_var[1].allocated_spp > t_lum[1].allocated_spp * 2)) {
+            std::fputs("Adaptive variance allocation failed to prioritize dark noisy shadow tile.\n", stderr);
+            return 1;
+        }
+        // Check expected MSE under Neyman variance allocation beats uniform and luminance.
+        double mse_unif = 0, mse_lum = 0, mse_var = 0;
+        for (size_t i = 0; i < base_tiles.size(); ++i) {
+            mse_unif += base_tiles[i].mean_var / 14.0;
+            mse_lum  += base_tiles[i].mean_var / double(t_lum[i].allocated_spp);
+            mse_var  += base_tiles[i].mean_var / double(t_var[i].allocated_spp);
+        }
+        if (!(mse_var < mse_unif && mse_var < mse_lum)) {
+            std::fputs("Neyman variance allocation failed to beat uniform and luminance MSE.\n", stderr);
+            return 1;
+        }
+    }
+    {
+        // Unit tests for conservative swept-bounds temporal shadow visibility reuse.
+        float pose0[32], pose1[32];
+        for(int i=0;i<16;++i) {
+            pose0[2*i]=-0.85f+0.11f*i; pose0[2*i+1]=(i&1)?0.22f:-0.22f;
+            pose1[2*i]=pose0[2*i]; pose1[2*i+1]=pose0[2*i+1];
+        }
+        // Move only ball 0 and ball 7 across the center of the table.
+        pose1[0]=0.05f; pose1[1]=0.04f;
+        pose1[14]=-0.10f; pose1[15]=-0.08f;
+        Balls b0{}, b1{};
+        place_balls(b0,0,pose0);
+        place_balls(b1,0,pose1);
+        TemporalShadowState st{};
+        temporal_shadow_begin_epoch(st,b0,1);
+        if(st.moved_mask!=0 || !st.store_frame || !st.active) {
+            std::fputs("Temporal shadow epoch init failed.\n",stderr);
+            return 1;
+        }
+        // Stationary frame must clear every ray.
+        st.store_frame=false;
+        if(!temporal_shadow_ray_clear({0,eps,0},point_light_position,st)) {
+            std::fputs("Stationary temporal shadow state unexpectedly rejected a ray.\n",stderr);
+            return 1;
+        }
+        // Extend with moved balls 0 and 7.
+        temporal_shadow_extend_motion(st,b0,b1);
+        if(st.moved_mask!=((1u<<0)|(1u<<7))) {
+            std::fputs("Temporal shadow moved_mask mismatch.\n",stderr);
+            return 1;
+        }
+        // Brute-force check: whenever temporal_shadow_ray_clear returns true,
+        // visibility_to_light(b0) and visibility_to_light(b1) must be bit-identical.
+        Rng rng={0x31415926u};
+        int cleared=0, rejected=0;
+        for(int k=0;k<2000;++k) {
+            const Vec org={-1.15f+2.30f*rng.next(),eps,-0.55f+1.10f*rng.next()};
+            const Vec src=(k%3==0)?point_light_position:
+                Vec{(2*rng.next()-1)*light_hx,light_y,light_z+(2*rng.next()-1)*light_hz};
+            const bool ok=temporal_shadow_ray_clear(org,src,st);
+            if(ok) {
+                ++cleared;
+                const float v0=visibility_to_light(org,src,b0,2);
+                const float v1=visibility_to_light(org,src,b1,2);
+                if(v0!=v1) {
+                    std::fprintf(stderr,"Temporal shadow false clear: v0=%.6g v1=%.6g\n",v0,v1);
+                    return 1;
+                }
+            } else {
+                ++rejected;
+            }
+        }
+        if(cleared<500 || rejected<20) {
+            std::fputs("Temporal shadow oracle did not exercise both clear and rejected rays.\n",stderr);
+            return 1;
+        }
+    }
+    std::puts("Swept-bounds temporal shadow reuse oracle passed.");
+    std::puts("Independent pilot luminance/variance adaptive allocation passed.");
+    std::puts("Penumbra grid oracle and relief-normal analytic CV passed.");
     std::puts("Adaptive sibling-overlap BVH rebuild passed.");
     std::puts("Felt pyramid support and linear lighting split passed.");
     std::puts("Open mouths, slate shelf, recessed liner and timber bevels passed.");

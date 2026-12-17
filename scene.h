@@ -1739,6 +1739,7 @@ ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls
 static_assert((ACG_AREA_SAMPLES)==1 || (ACG_AREA_SAMPLES)==2,
               "Expected one or two area-light samples");
 constexpr int area_samples=ACG_AREA_SAMPLES;
+#include "temporal_shadow.h"
 
 enum class FeltPass { Full, Basis, Residual };
 
@@ -1758,11 +1759,37 @@ ACG_HD inline Vec area_brdf(Vec f,Material m) {
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intensity,bool area,
                                 Material m,const BrdfView& view,const Balls &balls,int stage,float cached,bool compete,
-                                Vec geometric={}) {
+                                Vec geometric={},uint8_t* temporal_packed=nullptr,int temporal_light_idx=0,
+                                const TemporalShadowState* temporal_state=nullptr,
+                                const TemporalCellMask* temporal_cell=nullptr,
+                                uint64_t* temporal_hits=nullptr,uint64_t* temporal_misses=nullptr,
+                                uint64_t* temporal_stores=nullptr) {
     Vec delta=source-p; float d2=dot(delta,delta),dist=sqrtf(d2); Vec wi=delta*(1/dist);
     float c=dot(n,wi); if(c<=0 || dot(geometric,wi)<0 || (area && wi.y<=0)) return grey(0);
     // Aim from the offset origin to the actual sample (including near grazing).
-    float vis=cached>=0?cached:visibility_to_light(org,source,balls,stage); if(vis==0) return grey(0);
+    float vis=cached;
+    if(vis<0.f) {
+        if(temporal_packed && temporal_state && temporal_state->active) {
+            if(temporal_state->store_frame) {
+                vis=visibility_to_light(org,source,balls,stage);
+                temporal_vis_store(*temporal_packed,temporal_light_idx,vis);
+                if(temporal_stores) ++(*temporal_stores);
+            } else {
+                float saved=0.f;
+                if(temporal_vis_decode(*temporal_packed,temporal_light_idx,saved) &&
+                   temporal_shadow_ray_clear_fast(p,org,source,area,*temporal_state,temporal_cell)) {
+                    vis=saved;
+                    if(temporal_hits) ++(*temporal_hits);
+                } else {
+                    vis=visibility_to_light(org,source,balls,stage);
+                    if(temporal_misses) ++(*temporal_misses);
+                }
+            }
+        } else {
+            vis=visibility_to_light(org,source,balls,stage);
+        }
+    }
+    if(vis==0) return grey(0);
     float pdf; const Vec f=brdf(m,n,wo,wi,c,view,pdf);
     if(!area) return f*intensity*(vis*c/d2); // radiant intensity, inverse square
     float lp=d2/(wi.y*light_area);
@@ -1773,16 +1800,24 @@ ACG_HD __noinline__
 #else
 inline
 #endif
-bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,Material m,const BrdfView& view,const Balls& balls,Vec& result,bool compete) {
+bool analytic_area_sample(Vec p,Vec n,Vec wo,Vec q,Material m,const BrdfView& view,const Balls& balls,Vec& result,bool compete,
+                          uint32_t blocker_mask=0xffffu) {
     SoftSlice slice;
-    if(!soft_slice<true>(p,balls.c,q.z,slice,soft_lamp,radius,eps)) return false;
-    Vec c=m.diffuse*(1/pi);
+    if(!soft_slice<true>(p,balls.c,q.z,slice,soft_lamp,radius,eps,blocker_mask)) return false;
+    const Vec c=m.diffuse*(n.y/pi);
     Vec sum=c*float(slice.geometry);
     if(soft_visible(slice,q.x)) {
         Vec d=q-p; float d2=dot(d,d); Vec wi=d*(1/sqrtf(d2));
-        float pdf; Vec f=brdf(m,n,wo,wi,dot(n,wi),view,pdf);
-        float lp=d2/(wi.y*light_area);
-        sum=sum+(f*(compete?power_weight(area_samples*lp,pdf):1.f)-c)*(2*light_hx*wi.y*wi.y/d2);
+        const float cos_n=dot(n,wi);
+        float pdf=0.f;
+        Vec weighted_f=cos_n>0.f?brdf(m,n,wo,wi,cos_n,view,pdf):grey(0);
+        if(cos_n>0.f && compete) {
+            const float lp=d2/(wi.y*light_area);
+            weighted_f=weighted_f*power_weight(area_samples*lp,pdf);
+        }
+        // Control variate cancels exactly because E[V * c * wi.y^2 / d2 * 2*hx] = c * slice.geometry.
+        const Vec residual=weighted_f*(cos_n*wi.y/d2)-c*(wi.y*wi.y/d2);
+        sum=sum+residual*(2*light_hx);
     }
     result=emission()*sum*(2*light_hz/area_samples);
     return true;
@@ -1799,15 +1834,53 @@ ACG_HD inline Vec first_light_r2(FirstSample first) {
 template<FeltPass Pass=FeltPass::Full>
 ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,const Balls &balls,int stage,
                            Rng &rng,const Hit& hit,Vec geometric,Vec origin,bool analytic,float cached,bool compete,
-                           FirstSample first={}) {
+                           FirstSample first={},PenumbraHint penumbra={},TemporalShadowAccess temporal={}) {
     // Stage 2 uses a large key over the table and a weak fill. Stage 0/1
     // retain the unmodified point-light diagnostic.
     Vec I=stage==2?Vec{.36f,.326f,.304f}:Vec{8.05f,7.35f,6.37f};
+    const bool temporal_felt=Pass==FeltPass::Full && temporal.packed_sample && temporal.state && temporal.state->active &&
+        stage==2 && hit.mat==Felt && hit.normal.y==1 &&
+        geometric.x==0 && geometric.y==1 && geometric.z==0 && fabsf(p.y)<=.25f*eps;
     Vec out{};
     if constexpr (Pass!=FeltPass::Basis)
-        out=direct_sample(p,n,wo,origin,point_light_position,I,false,m,view,balls,stage,cached,false,geometric);
+        out=direct_sample(p,n,wo,origin,point_light_position,I,false,m,view,balls,stage,cached,false,geometric,
+                          temporal_felt?temporal.packed_sample:nullptr,0,temporal.state,temporal.cell,
+                          temporal.hits,temporal.misses,temporal.stores);
     if(stage==2 && p.y<light_y) {
-        const bool eligible=Pass==FeltPass::Full && analytic && soft_eligible(stage,hit,p,n,balls.c);
+        const AnalyticMode mode=penumbra.mode!=AnalyticMode::Off?penumbra.mode:
+            (analytic?AnalyticMode::All:AnalyticMode::Off);
+        bool eligible=false;
+        bool certified_unoccluded=false;
+        uint32_t blocker_mask=0xffffu;
+        if constexpr (Pass==FeltPass::Full) {
+            if(mode!=AnalyticMode::Off && hit.mat==Felt && hit.normal.y==1 &&
+               geometric.x==0 && geometric.y==1 && geometric.z==0 &&
+               fabsf(p.y)<=.25f*eps && n.y>=0.7f) {
+                const bool in_cell=penumbra.certified_cell &&
+                    p.x>=penumbra.rx0 && p.x<=penumbra.rx1 &&
+                    p.z>=penumbra.rz0 && p.z<=penumbra.rz1;
+                if(in_cell) {
+                    if(penumbra.blocker_mask==0 && penumbra.contact_mask==0) {
+                        if(mode==AnalyticMode::Hybrid) {
+                            certified_unoccluded=true;
+                        } else if(mode==AnalyticMode::All) {
+                            eligible=true;
+                            blocker_mask=0u;
+                        }
+                        // AnalyticMode::Penumbra leaves unoccluded cells on standard shadow rays.
+                    } else {
+                        const bool contact_ok=penumbra.contact_mask==0 ||
+                            soft_contact_clear(origin,balls.c,penumbra.contact_mask);
+                        if(contact_ok) {
+                            eligible=true;
+                            blocker_mask=penumbra.blocker_mask;
+                        }
+                    }
+                } else if(mode==AnalyticMode::All) {
+                    eligible=soft_eligible_relief(stage,hit,p,geometric,n,balls.c);
+                }
+            }
+        }
         const bool r2=first.sample!=~0u;
         const Vec stratum=first.sobol?Vec{primary_sobol(first,EmitterX),0,primary_sobol(first,EmitterZ)}:
             (r2?first_light_r2(first):Vec{});
@@ -1842,13 +1915,15 @@ ACG_HD inline Vec lighting(Vec p,Vec n,Vec wo,Material m,const BrdfView& view,co
             const float u=eligible?jx:(i+jx)/area_samples;
             Vec q={(2*u-1)*light_hx,light_y,light_z+(2*v-1)*light_hz};
             Vec contribution;
-            if(eligible && analytic_area_sample(p,n,wo,q,m,view,balls,contribution,compete)) {
+            if(eligible && analytic_area_sample(p,n,wo,q,m,view,balls,contribution,compete,blocker_mask)) {
                 out=out+contribution;
                 continue;
             }
-            // Only the certified felt passes may reuse full lamp visibility.
-            constexpr float vis=Pass==FeltPass::Full?-1.f:1.f;
-            out=out+direct_sample<Pass>(p,n,wo,origin,q,emission(),true,m,view,balls,stage,vis,compete,geometric);
+            // Only the certified felt passes or certified unoccluded cells may reuse full lamp visibility.
+            const float vis=(Pass!=FeltPass::Full || certified_unoccluded)?1.f:-1.f;
+            out=out+direct_sample<Pass>(p,n,wo,origin,q,emission(),true,m,view,balls,stage,vis,compete,geometric,
+                                        temporal_felt?temporal.packed_sample:nullptr,1+i,temporal.state,temporal.cell,
+                                        temporal.hits,temporal.misses,temporal.stores);
         }
     }
     return out;
@@ -1884,7 +1959,7 @@ ACG_HD inline bool glass_bounce(Vec d,Vec n,bool entering,float ior,float choice
 template<FeltPass Pass,int FixedStage=-1>
 ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage,float t,Rng &rng,
                                   bool analytic=false,float cached=-1,Vec irradiance={},float pixel_width=0,
-                                  FirstSample first={}) {
+                                  FirstSample first={},PenumbraHint penumbra={},TemporalShadowAccess temporal={}) {
     const int stage=FixedStage<0?requested_stage:FixedStage;
     Vec out={},beta=grey(1),prev={};
     float prev_pdf=0,eta_scale=1;
@@ -2038,7 +2113,9 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                        false,-1.f,continue_path,first);
             else
                 out=out+beta*lighting(p,n,wo,m,view,balls,stage,rng,hit,geometric,next_origin,
-                                      analytic,vis,continue_path,use_emitter_sample?first:FirstSample{});
+                                      analytic,vis,continue_path,use_emitter_sample?first:FirstSample{},
+                                      depth==0?penumbra:PenumbraHint{penumbra.mode},
+                                      depth==0?temporal:TemporalShadowAccess{});
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
             if(!continue_path) break;
@@ -2139,6 +2216,7 @@ ACG_HD inline Ray camera(int x,int y,int w,int h,int stage,float pitch,Rng &rng,
     return {guide.o+lens,unit(guide.d*focus-lens)};
 #endif
 }
+#include "penumbra_grid.h"
 } // namespace acg_scene_detail
 
 // One independent, untonemapped radiance sample; pixel (0,0) is top-left.
