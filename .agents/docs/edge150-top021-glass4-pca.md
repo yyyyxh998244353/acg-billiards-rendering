@@ -11,3 +11,13 @@
 - PCA 处理后图：`outputs/edge150-top021-glass4/frame30-pca-k040-s60.png`（640×360）
 - 成功/失败分布图：`outputs/edge150-top021-glass4/pca-fallback-map-k040-s60.png`
 - 左右对照图：`outputs/edge150-top021-glass4/compare-rt-vs-pca-k040-s60.png`
+
+## 自适应四叉树细分（20×20 → 10×10 → 暴力光追）
+
+- 规则：20×20 格先按 `k=40`、60 采样点（阈值 0.08）判定；失败的 151 个 20×20 格拆为 604 个 10×10 子格，将父格局部光源基限制到 10×10 后 SVD 正交化，按 `k=20`、30 采样点（同阈值 0.08）再判定，仍失败则暴力路径追踪。
+- 结果：
+  - 20×20 PCA 通过：118 格（占候选面积 **43.87%**）
+  - 10×10 PCA 细分救回：123 子格（占候选面积 **+11.43%**）
+  - 10×10 暴力回退：481 子格（占候选面积 **44.70%**）
+  - **总 PCA 覆盖面积**：**55.30%**（较不细分 +11.43%），通过区域显示 relL2 **4.985%**（全候选区 relL2 **3.523%**）。
+- 交付：`frame30-pca-quadtree.png`、`pca-quadtree-map-1280x720.png`、`compare-rt-vs-pca-quadtree.png`、`pca_quadtree_stats.json`。
