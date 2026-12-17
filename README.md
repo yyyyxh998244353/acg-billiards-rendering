@@ -163,7 +163,7 @@ ffmpeg -v error -xerror -nostdin -i outputs/break-hevc444-encode.mp4 \
 
 - [`physics.py`](physics.py)：可重复的开球模拟，输出各帧的球心坐标。
 - [`scene.h`](scene.h)：球桌、球袋、球体、程序材质、相机和路径积分。渲染器根据球的位置估算纹理转动，并计算镜面反射和阴影。
-- [`render.cu`](render.cu) 和 [`ball_bvh.h`](ball_bvh.h)：CPU/CUDA 渲染入口，球体相交加速，以及输出计时。可用 `ACG_BVH=scan|rebuild|refit|auto` 对比线扫、逐帧建树、仅更新包围盒与基于兄弟包围盒重叠度的自适应重建（`ACG_BVH_OVERLAP_THRESHOLD` 默认 `0.30`）。可用 `ACG_ANALYTIC_MODE=off|all|penumbra|hybrid` 对比普通阴影射线、全合格台布解析软阴影、仅半影网格门控解析软阴影与“无遮挡区免阴影射线 + 半影区解析区间”混合模式（`ACG_PENUMBRA_GRID` 默认 `8` 像素）。可用 `ACG_ADAPTIVE_MODE=luminance|variance` 启用独立 pilot 驱动的 tile 级均值亮度/方差自适应采样（`ACG_ADAPTIVE_PILOT_SPP` 默认 `2`，`ACG_ADAPTIVE_TILE` 默认 `16`，总平均采样数包含 pilot 预算）。序列渲染可用 `ACG_TEMPORAL_SHADOW_WINDOW=W`（`W>1`）启用基于保守球运动包络的跨帧台布直接阴影可见性复用（可选 `ACG_TEMPORAL_SHADOW_BATCH=1` 预计算批次包络，`ACG_TEMPORAL_SEED_ROTATE=1` 对照重复样本的持久噪声）。
+- [`render.cu`](render.cu) 和 [`ball_bvh.h`](ball_bvh.h)：CPU/CUDA 渲染入口，球体相交加速，以及输出计时。可用 `ACG_BVH=scan|rebuild|refit|auto` 对比线扫、逐帧建树、仅更新包围盒与基于兄弟包围盒重叠度的自适应重建（`ACG_BVH_OVERLAP_THRESHOLD` 默认 `0.30`）。可用 `ACG_ANALYTIC_MODE=off|all|penumbra|hybrid` 对比普通阴影射线、全合格台布解析软阴影、仅半影网格门控解析软阴影与“无遮挡区免阴影射线 + 半影区解析区间”混合模式（`ACG_PENUMBRA_GRID` 默认 `8` 像素）。可用 `ACG_ADAPTIVE_MODE=luminance|variance` 启用独立 pilot 驱动的 tile 级均值亮度/方差自适应采样（`ACG_ADAPTIVE_PILOT_SPP` 默认 `2`，`ACG_ADAPTIVE_TILE` 默认 `16`，总平均采样数包含 pilot 预算）。序列渲染可用 `ACG_TEMPORAL_SHADOW_WINDOW=W`（`W>1`）启用基于保守球运动包络的跨帧台布直接阴影可见性复用（可选 `ACG_TEMPORAL_SHADOW_BATCH=1` 预计算批次包络，`ACG_TEMPORAL_SEED_ROTATE=1` 对照重复样本的持久噪声）。降噪对照可用 `ACG_SVGF=1`（标准 Schied 2017 SVGF）或 `ACG_SVGF=2`（带 3×3 同材质方差裁剪抑制移动阴影拖影），`ACG_SVGF_LEVELS` 默认 `4`，`ACG_SVGF_KERNEL` 可选 `5`（默认 5×5 B3-spline）或 `3`（紧凑 3×3 核，滤波耗时再降约一半且误差更低）。
 - [`check_soft_intervals.cpp`](check_soft_intervals.cpp)：几何和光照回归，覆盖袋口、木轨接缝、遮挡和软阴影积分。
 
 ## 实测结果
@@ -172,6 +172,6 @@ ffmpeg -v error -xerror -nostdin -i outputs/break-hevc444-encode.mp4 \
 - 两帧同场景对照中，48 spp 相比 24 spp 的全图 sRGB RMSE 约低 **21%**，参考为独立随机种子的 128 spp 图像；试过的轻量双边滤波使全图误差略升，未用于成片。
 - 在较早的 H100 高采样对照中，逐帧重建球体 BVH 比线扫的配对整帧耗时低约 **9–12%**（1080p、8 spp），两种方法的对照帧逐字节一致。这个对照与成片使用的是不同版本。
 
-详见 [H100 实验与成片记录](.agents/docs/h100-hybrid-sampling.md)、[早期基线](EXPERIMENTS.md) 和 [项目设计计划](PLAN.md)。实验记录中的 `outputs/` 是本地生成目录，不随仓库分发。
+详见 [中期蓝图算法优化与消融报告](.agents/docs/blueprint-optimizations.md)、[H100 实验与成片记录](.agents/docs/h100-hybrid-sampling.md)、[早期基线](EXPERIMENTS.md) 和 [项目设计计划](PLAN.md)。实验记录中的 `outputs/` 是本地生成目录，不随仓库分发。
 
 本仓库公开供查看，未附带开源许可证。
