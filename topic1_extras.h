@@ -33,6 +33,18 @@
 
 #include "scene.h"
 
+#ifdef ACG_NO_FAST_HOTPATH
+namespace acg_scene_detail {
+struct BrdfEval { Vec f; float pdf; };
+template<bool NeedPdf = true>
+ACG_HD inline BrdfEval brdf_eval(const Material& m, Vec n, Vec wo, const Vec& wi, float b, const BrdfView& view) {
+    float pdf = 0.f;
+    const Vec f = brdf(m, n, wo, wi, b, view, pdf);
+    return {f, NeedPdf ? pdf : 0.f};
+}
+} // namespace acg_scene_detail
+#endif
+
 namespace acg_extras {
 
 using namespace acg_scene_detail;
@@ -751,9 +763,9 @@ inline constexpr float kHomoSigmaA = 0.015f;
 inline constexpr float kHomoSigmaT = kHomoSigmaS + kHomoSigmaA;
 inline constexpr float kHomoG = 0.55f;
 
-inline constexpr float kInhomoSigmaMax = 0.52f;
-inline constexpr float kInhomoAlbedo = 0.92f;
-inline constexpr float kInhomoG = 0.50f;
+inline constexpr float kInhomoSigmaMax = 0.88f;
+inline constexpr float kInhomoAlbedo = 0.95f;
+inline constexpr float kInhomoG = 0.58f;
 
 inline bool intersect_box_span(Ray r, Box b, float t_min, float t_max, float& ta, float& tb) noexcept {
     float t0 = t_min, t1 = t_max;
@@ -807,23 +819,32 @@ inline float value_noise_3d(Vec p) noexcept {
     return lerp(lerp(x00, x10, uy), lerp(x01, x11, uy), uz);
 }
 
-// Spatially varying normalized density in [0, 1] for rising turbulent billiard-chalk plume under lamp.
+// Spatially varying normalized density in [0, 1] for rising turbulent billiard-chalk plumes under lamp.
 inline float inhomo_density(Vec p) noexcept {
     if (p.x < kVolumeBox.a.x || p.x > kVolumeBox.b.x ||
         p.y < kVolumeBox.a.y || p.y > kVolumeBox.b.y ||
         p.z < kVolumeBox.a.z || p.z > kVolumeBox.b.z) return 0.f;
-    // Softly tapered plume concentrated around the rack & lamp cone
-    const float rx = (p.x - 0.35f) / 1.15f;
-    const float rz = (p.z + 0.12f) / 0.72f;
-    const float radial = std::exp(-0.85f * (rx * rx + rz * rz));
-    const float height_env = smoothstep(0.01f, 0.18f, p.y) * smoothstep(1.36f, 0.38f, p.y);
-    // 3-octave smooth fBM turbulence forming swirling wisps
-    const Vec q = {p.x * 2.6f, p.y * 3.0f, p.z * 2.6f};
-    const float fbm = 0.55f * value_noise_3d(q)
-                    + 0.30f * value_noise_3d(q * 2.05f + Vec{4.3f, 1.7f, 2.9f})
-                    + 0.15f * value_noise_3d(q * 4.10f + Vec{9.1f, 5.4f, 6.2f});
-    const float wisps = smoothstep(0.32f, 0.74f, fbm);
-    return clampf(radial * height_env * (0.18f + 0.82f * wisps), 0.f, 1.f);
+    // Envelope covering the table, rack, and overhead lamp cone (tapered below lamp to prevent near-lamp spikes)
+    const float rx = (p.x - 0.55f) / 1.25f;
+    const float rz = (p.z + 0.22f) / 0.82f;
+    const float radial = std::exp(-0.48f * (rx * rx + rz * rz));
+    const float height_env = smoothstep(0.005f, 0.06f, p.y) * smoothstep(1.18f, 0.42f, p.y);
+    // Coherent rising turbulent plume structure: domain-warped 3-octave smooth fBM + billowing shafts
+    const Vec q = {p.x * 1.90f, p.y * 2.35f, p.z * 1.90f};
+    const Vec warp = {
+        value_noise_3d(q * 0.95f + Vec{1.7f, 3.1f, 5.2f}) - 0.5f,
+        value_noise_3d(q * 0.95f + Vec{7.3f, 2.4f, 1.9f}) - 0.5f,
+        value_noise_3d(q * 0.95f + Vec{3.8f, 6.5f, 8.1f}) - 0.5f
+    };
+    const Vec qw = q + warp * 1.35f;
+    const float fbm = 0.58f * value_noise_3d(qw)
+                    + 0.28f * value_noise_3d(qw * 2.05f + Vec{4.3f, 1.7f, 2.9f})
+                    + 0.14f * value_noise_3d(qw * 4.10f + Vec{9.1f, 5.4f, 6.2f});
+    // Rising billowing column modulation creates unmistakable alternating dense smoke plumes & clear air lanes
+    const float swirl = 0.5f + 0.5f * std::sin(p.x * 4.6f - p.z * 2.4f + p.y * 1.8f + 3.2f * warp.x);
+    const float field = 0.62f * fbm + 0.38f * swirl;
+    const float wisps = smoothstep(0.49f, 0.65f, field);
+    return clampf(radial * height_env * wisps, 0.f, 1.f);
 }
 
 inline float hg_phase(float cos_theta, float g) noexcept {
@@ -924,23 +945,24 @@ inline SssProfile sss_profile_for_ball(int slot, int sss_mode) noexcept {
     if (sss_mode == 0) return {false, {}, {}, 0.f, 1.45f};
     // Translucent showcase balls: #0 ivory cue ball, #14 emerald jade, #1 alabaster, #7 ruby-amber wax
     if (slot == 0) {
-        if (sss_mode == 2) return {true, {115.f, 115.f, 115.f}, {0.88f, 0.85f, 0.78f}, 0.25f, 1.45f};
-        // Channel-independent RGB: red penetrates ~19 mm, green ~8.5 mm, blue ~4.5 mm -> warm crimson-orange rim glow!
-        return {true, {52.f, 118.f, 225.f}, {0.96f, 0.88f, 0.72f}, 0.25f, 1.45f};
+        if (sss_mode == 2) return {true, {110.f, 110.f, 110.f}, {0.972f, 0.962f, 0.942f}, 0.25f, 1.45f};
+        // Channel-independent RGB ivory: red penetrates ~18 mm, green ~9.8 mm, blue ~5.7 mm -> creamy ivory + warm amber-peach rim!
+        return {true, {56.f, 102.f, 175.f}, {0.990f, 0.964f, 0.905f}, 0.25f, 1.45f};
     }
     if (slot == 14) {
-        if (sss_mode == 2) return {true, {110.f, 110.f, 110.f}, {0.42f, 0.85f, 0.56f}, 0.25f, 1.50f};
-        // Channel-independent jade: green penetrates ~21 mm while red/blue absorb fast -> translucent emerald glow!
-        return {true, {185.f, 46.f, 150.f}, {0.52f, 0.95f, 0.68f}, 0.25f, 1.50f};
+        if (sss_mode == 2) return {true, {110.f, 110.f, 110.f}, {0.78f, 0.970f, 0.86f}, 0.25f, 1.50f};
+        // Channel-independent jade: green penetrates ~17 mm while red/blue attenuate -> luminous translucent emerald jade!
+        return {true, {155.f, 58.f, 128.f}, {0.82f, 0.986f, 0.915f}, 0.25f, 1.50f};
     }
     if (slot == 1) {
-        if (sss_mode == 2) return {true, {120.f, 120.f, 120.f}, {0.90f, 0.82f, 0.66f}, 0.20f, 1.45f};
-        return {true, {58.f, 108.f, 210.f}, {0.96f, 0.88f, 0.70f}, 0.20f, 1.45f};
+        if (sss_mode == 2) return {true, {115.f, 115.f, 115.f}, {0.965f, 0.945f, 0.895f}, 0.20f, 1.45f};
+        // Warm translucent alabaster
+        return {true, {68.f, 102.f, 162.f}, {0.988f, 0.970f, 0.918f}, 0.20f, 1.45f};
     }
     if (slot == 7) {
-        if (sss_mode == 2) return {true, {120.f, 120.f, 120.f}, {0.85f, 0.35f, 0.25f}, 0.25f, 1.48f};
-        // Warm translucent ruby/amber resin
-        return {true, {45.f, 175.f, 240.f}, {0.95f, 0.62f, 0.45f}, 0.25f, 1.48f};
+        if (sss_mode == 2) return {true, {115.f, 115.f, 115.f}, {0.970f, 0.80f, 0.74f}, 0.25f, 1.48f};
+        // Warm translucent ruby/carnelian resin
+        return {true, {54.f, 145.f, 188.f}, {0.988f, 0.875f, 0.805f}, 0.25f, 1.48f};
     }
     return {false, {}, {}, 0.f, 1.45f};
 }
@@ -958,40 +980,56 @@ inline bool sphere_exit_t(Vec o, Vec d, Vec center, float r, float& out_t) noexc
     return true;
 }
 
-// Perform Hero-Channel MIS Random Walk inside an analytic sphere with consistent smooth dielectric shell.
-// Returns true if the ray exits the sphere back into air along the Snell-transmitted ray (out_ray).
-inline bool random_walk_sss_sphere(Vec entry_p, Vec entry_dir, int slot, const Balls& balls,
-                                   const SssProfile& prof, Rng& rng, Vec& beta,
-                                   Ray& out_ray) noexcept {
+// Shared unbiased per-step Hero-Channel MIS 3D random walk inside an analytic sphere.
+// Throughput-weighted channel probabilities p_c = beta_c / sum(beta) are strictly unbiased
+// (identical expectation to uniform 1/3) while bounding sum(beta) <= sum(beta_init) at every step.
+inline bool random_walk_sss_core(Vec entry_p, Vec entry_dir, int slot, const Balls& balls,
+                                 const SssProfile& prof, Rng& rng, Vec& beta,
+                                 Vec& out_exit_p, Vec& out_exit_n, Vec& out_snell_dir,
+                                 float& out_walk_dist) noexcept {
     const Vec center = balls.c[slot];
     const float rad = acg_scene_detail::radius;
     Vec p = entry_p;
     Vec d = entry_dir;
-    const float st[3] = {prof.sigma_t.x, prof.sigma_t.y, prof.sigma_t.z};
-    const float ss[3] = {prof.sigma_t.x * prof.albedo.x, prof.sigma_t.y * prof.albedo.y, prof.sigma_t.z * prof.albedo.z};
+    float walk_dist = 0.f;
+    beta = finite_nonneg(beta);
+    const float init_sum = beta.x + beta.y + beta.z;
+    if (!(init_sum > 1e-12f && std::isfinite(init_sum))) return false;
+    const float st[3] = {std::max(1e-3f, prof.sigma_t.x),
+                         std::max(1e-3f, prof.sigma_t.y),
+                         std::max(1e-3f, prof.sigma_t.z)};
+    const float ss[3] = {st[0] * prof.albedo.x, st[1] * prof.albedo.y, st[2] * prof.albedo.z};
 
-    for (int step = 0; step < 128; ++step) {
+    for (int step = 0; step < 256; ++step) {
         float t_exit = 0.f;
         if (!sphere_exit_t(p, d, center, rad, t_exit)) return false;
-        // Per-step uniform hero channel selection makes per-step 3-channel mixture normalization strictly unbiased.
-        const int ch = std::min(2, static_cast<int>(rng.next() * 3.f));
+        const float s_beta = beta.x + beta.y + beta.z;
+        if (!(s_beta > 1e-12f && std::isfinite(s_beta))) return false;
+        const float inv_s = 1.f / s_beta;
+        const float p0 = clampf(beta.x * inv_s, 0.f, 1.f);
+        const float p1 = clampf(beta.y * inv_s, 0.f, 1.f - p0);
+        const float p2 = std::max(0.f, 1.f - p0 - p1);
+        const float u_ch = rng.next();
+        const int ch = (u_ch < p0) ? 0 : ((u_ch < p0 + p1) ? 1 : 2);
         const float u = std::max(1e-6f, 1.f - rng.next());
-        const float t_walk = -std::log(u) / std::max(1e-3f, st[ch]);
+        const float t_walk = -std::log(u) / st[ch];
 
         if (t_walk < t_exit) {
             const float Tr0 = std::exp(-st[0] * t_walk);
             const float Tr1 = std::exp(-st[1] * t_walk);
             const float Tr2 = std::exp(-st[2] * t_walk);
-            const float pdf = (st[0] * Tr0 + st[1] * Tr1 + st[2] * Tr2) * (1.f / 3.f);
-            if (!(pdf > 1e-12f)) return false;
+            const float pdf = p0 * st[0] * Tr0 + p1 * st[1] * Tr1 + p2 * st[2] * Tr2;
+            if (!(pdf > 1e-20f && std::isfinite(pdf))) return false;
             const float inv_p = 1.f / pdf;
-            beta = {beta.x * (ss[0] * Tr0 * inv_p),
-                    beta.y * (ss[1] * Tr1 * inv_p),
-                    beta.z * (ss[2] * Tr2 * inv_p)};
+            beta = finite_nonneg({beta.x * (ss[0] * Tr0 * inv_p),
+                                  beta.y * (ss[1] * Tr1 * inv_p),
+                                  beta.z * (ss[2] * Tr2 * inv_p)});
+            walk_dist += t_walk;
             p = p + d * t_walk;
             d = sample_hg(d, prof.g, rng);
-            if (step >= 8) {
-                const float surv = clampf(acg_scene_detail::peak(beta), 0.05f, 0.95f);
+            if (step >= 64) {
+                const float cur_sum = beta.x + beta.y + beta.z;
+                const float surv = clampf(cur_sum / init_sum, 0.05f, 0.98f);
                 if (rng.next() >= surv) return false;
                 beta = beta * (1.f / surv);
             }
@@ -999,10 +1037,13 @@ inline bool random_walk_sss_sphere(Vec entry_p, Vec entry_dir, int slot, const B
             const float Tr0 = std::exp(-st[0] * t_exit);
             const float Tr1 = std::exp(-st[1] * t_exit);
             const float Tr2 = std::exp(-st[2] * t_exit);
-            const float pdf = (Tr0 + Tr1 + Tr2) * (1.f / 3.f);
-            if (!(pdf > 1e-12f)) return false;
+            const float pdf = p0 * Tr0 + p1 * Tr1 + p2 * Tr2;
+            if (!(pdf > 1e-20f && std::isfinite(pdf))) return false;
             const float inv_p = 1.f / pdf;
-            beta = {beta.x * (Tr0 * inv_p), beta.y * (Tr1 * inv_p), beta.z * (Tr2 * inv_p)};
+            beta = finite_nonneg({beta.x * (Tr0 * inv_p),
+                                  beta.y * (Tr1 * inv_p),
+                                  beta.z * (Tr2 * inv_p)});
+            walk_dist += t_exit;
             p = p + d * t_exit;
             const Vec outward_n = acg_scene_detail::unit(p - center);
             const Vec inward_n = -outward_n;
@@ -1011,13 +1052,41 @@ inline bool random_walk_sss_sphere(Vec entry_p, Vec entry_dir, int slot, const B
                 d = acg_scene_detail::unit(d + inward_n * (2.f * optics.incident_cosine));
                 p = p + inward_n * acg_scene_detail::eps;
             } else {
-                const Vec wi = acg_scene_detail::glass_transmission_direction(d, inward_n, optics);
-                out_ray = {p + outward_n * acg_scene_detail::eps, wi};
+                out_exit_p = p + outward_n * acg_scene_detail::eps;
+                out_exit_n = outward_n;
+                out_snell_dir = acg_scene_detail::glass_transmission_direction(d, inward_n, optics);
+                out_walk_dist = walk_dist;
                 return true;
             }
         }
     }
     return false;
+}
+
+// Perform Hero-Channel MIS Random Walk inside an analytic sphere with consistent smooth dielectric shell.
+// Returns true if the ray exits the sphere back into air along the Snell-transmitted ray (out_ray).
+inline bool random_walk_sss_sphere(Vec entry_p, Vec entry_dir, int slot, const Balls& balls,
+                                   const SssProfile& prof, Rng& rng, Vec& beta,
+                                   Ray& out_ray) noexcept {
+    Vec exit_p{}, exit_n{}, snell_dir{};
+    float walk_dist = 0.f;
+    if (!random_walk_sss_core(entry_p, entry_dir, slot, balls, prof, rng, beta,
+                              exit_p, exit_n, snell_dir, walk_dist)) {
+        return false;
+    }
+    out_ray = {exit_p, snell_dir};
+    return true;
+}
+
+// Perform unbiased Hero-Channel MIS Random Walk inside an analytic sphere and return exit position,
+// outward surface normal, and walked distance for direct exit NEE + cosine-hemisphere continuation.
+inline bool random_walk_sss_exit(Vec entry_p, Vec entry_dir, int slot, const Balls& balls,
+                                 const SssProfile& prof, Rng& rng, Vec& beta,
+                                 Vec& out_exit_p, Vec& out_exit_n,
+                                 float& out_walk_dist) noexcept {
+    Vec snell_dir{};
+    return random_walk_sss_core(entry_p, entry_dir, slot, balls, prof, rng, beta,
+                                out_exit_p, out_exit_n, snell_dir, out_walk_dist);
 }
 
 // ============================================================================
@@ -1034,9 +1103,18 @@ inline bool intersect_scene_extras(Ray r, const Balls& balls, int stage, const E
             out_escaped_to_sky = (cfg.hdr_env > 0);
             return false;
         }
-        if (cfg.hdr_env > 0 && (h.mat == Surface::Wall || h.mat == Surface::Ceiling || h.mat == Surface::Lamp)) {
-            out_escaped_to_sky = true;
-            return false;
+        if (cfg.hdr_env > 0) {
+            if (h.mat == Surface::Wall || h.mat == Surface::Ceiling || h.mat == Surface::Lamp) {
+                out_escaped_to_sky = true;
+                return false;
+            }
+            if (h.mat == Surface::Floor) {
+                const Vec hp = r.o + r.d * h.t;
+                if (std::fabs(hp.x) > 1.78f || std::fabs(hp.z) > 1.18f) {
+                    out_escaped_to_sky = true;
+                    return false;
+                }
+            }
         }
         if (h.mat == Surface::Grille && !cfg.opaque_mask) {
             const float cov = acg_scene_detail::coverage(r.o + r.d * h.t);
@@ -1071,8 +1149,16 @@ inline float visibility_extras(Vec origin, Vec target, const Balls& balls, int s
     for (int step = 0; step < 8; ++step) {
         Hit h{};
         if (!acg_scene_detail::intersect(shadow_ray, balls, stage, t0, limit, h)) break;
-        if (cfg.hdr_env > 0 && (h.mat == Surface::Wall || h.mat == Surface::Ceiling || h.mat == Surface::Lamp)) {
-            break;
+        if (cfg.hdr_env > 0) {
+            if (h.mat == Surface::Wall || h.mat == Surface::Ceiling || h.mat == Surface::Lamp) {
+                break;
+            }
+            if (h.mat == Surface::Floor) {
+                const Vec hp = origin + d * h.t;
+                if (std::fabs(hp.x) > 1.78f || std::fabs(hp.z) > 1.18f) {
+                    break;
+                }
+            }
         }
         if (h.mat == Surface::Grille && !cfg.opaque_mask) {
             const float cov = acg_scene_detail::coverage(origin + d * h.t);
@@ -1116,7 +1202,7 @@ inline Vec eval_volume_nee(Vec p, Vec dir_in, float g, const Balls& balls, int s
         }
     }
     // 2) Point fill light (matches scene.h stage intensities exactly)
-    if ((cfg.light_mask & 1) && cfg.hdr_env == 0) {
+    if ((cfg.light_mask & 1) && cfg.hdr_env == 0 && cfg.mis_ablate != 1) {
         const Vec q = acg_scene_detail::point_light_position;
         const Vec delta = q - p;
         const float d2 = acg_scene_detail::dot(delta, delta);
@@ -1154,6 +1240,92 @@ struct ToonGBuf {
     float spec_peak = 0.f;
     int obj_id = -1;
 };
+
+inline float compute_toon_spec_peak(Vec p, Vec n, Vec wo, int stage, const ExtrasConfig& cfg) noexcept {
+    Vec key_dir{};
+    if (cfg.hdr_env > 0) {
+        key_dir = acg_scene_detail::unit({-0.56f, 0.54f, -0.63f});
+    } else if (stage == 2 && (cfg.light_mask & 2)) {
+        const Vec lamp_center = {0.f, acg_scene_detail::light_y, acg_scene_detail::light_z};
+        key_dir = acg_scene_detail::unit(lamp_center - p);
+    } else {
+        key_dir = acg_scene_detail::unit(acg_scene_detail::point_light_position - p);
+    }
+    if (acg_scene_detail::dot(n, key_dir) <= 0.f) return 0.f;
+    const Vec h_raw = wo + key_dir;
+    const float h2 = acg_scene_detail::dot(h_raw, h_raw);
+    if (!(h2 > 1e-12f)) return 0.f;
+    const Vec h_v = h_raw * (1.f / std::sqrt(h2));
+    const float spec_align = std::max(0.f, acg_scene_detail::dot(n, h_v));
+    return std::pow(spec_align, 28.f);
+}
+
+inline ToonGBuf capture_toon_gbuf(Ray ray, const Balls& balls, int stage, float pitch,
+                                  float pixel_angle, const ExtrasConfig& cfg, Rng& rng) noexcept {
+    ToonGBuf gb{};
+    Hit hit{};
+    bool escaped_sky = false;
+    if (!intersect_scene_extras(ray, balls, stage, cfg, rng, hit, escaped_sky)) {
+        return gb;
+    }
+    const Vec p = ray.o + ray.d * hit.t;
+    const Vec wo = -ray.d;
+    const float ndo = acg_scene_detail::dot(wo, hit.normal);
+    const bool front = ndo > 0.f;
+    const Vec geometric = front ? hit.normal : -hit.normal;
+
+    if (hit.mat == Surface::Lamp) {
+        return gb;
+    }
+    if (stage == 2 && hit.mat == Surface::Ball && acg_scene_detail::is_glass_ball(hit.id)) {
+        gb.albedo = (hit.id == acg_scene_detail::amber_ball_slot)
+            ? Vec{0.86f, 0.56f, 0.16f}
+            : Vec{0.72f, 0.85f, 0.90f};
+        gb.normal = geometric;
+        gb.depth = hit.t;
+        gb.obj_id = 100 + hit.id;
+        gb.spec_peak = compute_toon_spec_peak(p, geometric, wo, stage, cfg);
+        return gb;
+    }
+    if (stage == 2 && cfg.sss > 0 && hit.mat == Surface::Ball) {
+        const SssProfile prof = sss_profile_for_ball(hit.id, cfg.sss);
+        if (prof.enabled && front) {
+            gb.albedo = prof.albedo;
+            gb.normal = geometric;
+            gb.depth = hit.t;
+            gb.obj_id = 100 + hit.id;
+            gb.spec_peak = compute_toon_spec_peak(p, geometric, wo, stage, cfg);
+            return gb;
+        }
+    }
+
+    const float base_fp = (pixel_angle > 0.f) ? (hit.t * pixel_angle) : (0.5f * pitch);
+    const float footprint = base_fp / std::max(0.06f, std::fabs(ndo));
+    const float ball_fp = (hit.mat == Surface::Ball) ? std::min(0.30f, footprint / acg_scene_detail::radius) : 0.f;
+
+    Material m = acg_scene_detail::material(hit, p, balls, 0.f, stage, footprint, ball_fp);
+    if ((cfg.mipmap > 0 || cfg.mipmap_l0 > 0) && (hit.mat == Surface::Felt || hit.mat == Surface::Floor)) {
+        const float tile_m = (hit.mat == Surface::Felt) ? 0.36f : 0.72f;
+        const float u = p.x / tile_m;
+        const float v = p.z / tile_m;
+        m.diffuse = cfg.mipmap_l0
+            ? shared_mipmap().sample_level0_nearest(u, v)
+            : shared_mipmap().sample_trilinear(u, v, footprint, tile_m, nullptr);
+    }
+
+    const Vec n = cfg.flat_surfaces
+        ? geometric
+        : acg_scene_detail::relief_normal(geometric, wo, m.gradient, front);
+
+    gb.albedo = (luma(m.diffuse) > 1e-4f) ? m.diffuse : m.f0;
+    gb.normal = geometric;
+    gb.depth = hit.t;
+    gb.obj_id = (hit.mat == Surface::Ball) ? (100 + hit.id) : static_cast<int>(hit.mat);
+    if (m.rough < 0.45f) {
+        gb.spec_peak = compute_toon_spec_peak(p, n, wo, stage, cfg);
+    }
+    return gb;
+}
 
 inline Vec trace_extended(Ray ray, const Balls& balls, int stage, float pitch, float pixel_angle,
                           const ExtrasConfig& cfg, Rng& rng, int sample_idx, int total_spp,
@@ -1241,10 +1413,13 @@ inline Vec trace_extended(Ray ray, const Balls& balls, int stage, float pitch, f
         // Glass balls (#6 clear, #9 amber) with optional Cauchy chromatic dispersion
         if (stage == 2 && hit.mat == Surface::Ball && acg_scene_detail::is_glass_ball(hit.id)) {
             if (out_toon && depth == 0 && !recorded_toon) {
-                out_toon->albedo = {0.72f, 0.85f, 0.90f};
+                out_toon->albedo = (hit.id == acg_scene_detail::amber_ball_slot)
+                    ? Vec{0.86f, 0.56f, 0.16f}
+                    : Vec{0.72f, 0.85f, 0.90f};
                 out_toon->normal = geometric;
                 out_toon->depth = hit.t;
                 out_toon->obj_id = 100 + hit.id;
+                out_toon->spec_peak = compute_toon_spec_peak(p, geometric, wo, stage, cfg);
                 recorded_toon = true;
             }
             if (cfg.no_refract) {
@@ -1276,7 +1451,7 @@ inline Vec trace_extended(Ray ray, const Balls& balls, int stage, float pitch, f
             continue;
         }
 
-        // Random-Walk Volumetric Subsurface Scattering balls (#0, #14, #1, #7) with smooth dielectric shell
+        // Random-Walk Volumetric Subsurface Scattering balls (#0, #14, #1, #7) with direct exit NEE + MIS
         if (stage == 2 && cfg.sss > 0 && hit.mat == Surface::Ball) {
             const SssProfile prof = sss_profile_for_ball(hit.id, cfg.sss);
             if (prof.enabled && front) {
@@ -1285,6 +1460,7 @@ inline Vec trace_extended(Ray ray, const Balls& balls, int stage, float pitch, f
                     out_toon->normal = geometric;
                     out_toon->depth = hit.t;
                     out_toon->obj_id = 100 + hit.id;
+                    out_toon->spec_peak = compute_toon_spec_peak(p, geometric, wo, stage, cfg);
                     recorded_toon = true;
                 }
                 const auto optics = acg_scene_detail::glass_interface(ray.d, geometric, true, prof.ior);
@@ -1294,14 +1470,93 @@ inline Vec trace_extended(Ray ray, const Balls& balls, int stage, float pitch, f
                     delta_bounce = true;
                     continue;
                 }
-                // Enter sphere and run unbiased 3D random walk; exit via consistent Snell boundary (eta^2 cancels symmetrically)
+                // Enter sphere and run unbiased 3D random walk; exit via rough/diffuse cosine interface with direct NEE + MIS
                 const Vec wi_in = acg_scene_detail::glass_transmission_direction(ray.d, geometric, optics);
-                Ray exit_ray{};
-                if (!random_walk_sss_sphere(p - geometric * acg_scene_detail::eps, wi_in, hit.id, balls, prof, rng, beta, exit_ray)) {
+                Vec exit_p{}, exit_n{};
+                float walk_dist = 0.f;
+                if (!random_walk_sss_exit(p - geometric * acg_scene_detail::eps, wi_in, hit.id, balls, prof, rng, beta,
+                                          exit_p, exit_n, walk_dist)) {
                     break;
                 }
-                ray = exit_ray;
-                delta_bounce = true;
+                beta = finite_nonneg(beta);
+                path_dist += walk_dist;
+                if (!(acg_scene_detail::peak(beta) > 0.f)) break;
+
+                // Direct NEE at subsurface exit (Lambertian cosine transmission: f_exit = 1/pi, pdf_exit = cos(theta)/pi)
+                if (cfg.hdr_env == 1 && cfg.mis_ablate != 1) {
+                    Vec env_rad{};
+                    float env_pdf = 0.f;
+                    const Vec wi = shared_hdr_env().sample(rng.next(), rng.next(), env_rad, env_pdf);
+                    const float cn = acg_scene_detail::dot(exit_n, wi);
+                    if (env_pdf > 1e-6f && cn > 0.f) {
+                        const float vis = visibility_extras(exit_p, wi, balls, stage, cfg, rng, true);
+                        if (vis > 0.f) {
+                            const float w_mis = (can_continue && cfg.mis_ablate == 0) ? power_mis(env_pdf, cn * kInvPi) : 1.f;
+                            out = out + beta * env_rad * (kInvPi * vis * cn * w_mis / env_pdf);
+                        }
+                    }
+                } else if (cfg.hdr_env == 0) {
+                    if (stage == 2 && (cfg.light_mask & 2) && cfg.mis_ablate != 1) {
+                        const float lx = (2.f * rng.next() - 1.f) * acg_scene_detail::light_hx;
+                        const float lz = acg_scene_detail::light_z + (2.f * rng.next() - 1.f) * acg_scene_detail::light_hz;
+                        const Vec q = {lx, acg_scene_detail::light_y, lz};
+                        const Vec delta = q - exit_p;
+                        const float d2 = acg_scene_detail::dot(delta, delta);
+                        if (d2 > 1e-8f) {
+                            const Vec wi = delta * (1.f / std::sqrt(d2));
+                            const float cn = acg_scene_detail::dot(exit_n, wi);
+                            const float cl = wi.y;
+                            if (cn > 0.f && cl > 1e-6f) {
+                                const float vis = visibility_extras(exit_p, q, balls, stage, cfg, rng, false);
+                                if (vis > 0.f) {
+                                    const float area = 4.f * acg_scene_detail::light_hx * acg_scene_detail::light_hz;
+                                    const float lp = d2 / (cl * area);
+                                    const float w_mis = (can_continue && cfg.mis_ablate == 0) ? power_mis(lp, cn * kInvPi) : 1.f;
+                                    out = out + beta * acg_scene_detail::emission() * (kInvPi * vis * cn * w_mis / lp);
+                                }
+                            }
+                        }
+                    }
+                    if ((cfg.light_mask & 1) && cfg.mis_ablate != 1) {
+                        const Vec q = acg_scene_detail::point_light_position;
+                        const Vec delta = q - exit_p;
+                        const float d2 = acg_scene_detail::dot(delta, delta);
+                        if (d2 > 1e-8f) {
+                            const Vec wi = delta * (1.f / std::sqrt(d2));
+                            const float cn = acg_scene_detail::dot(exit_n, wi);
+                            if (cn > 0.f) {
+                                const float vis = visibility_extras(exit_p, q, balls, stage, cfg, rng, false);
+                                if (vis > 0.f) {
+                                    const Vec I = (stage == 2) ? Vec{0.36f, 0.326f, 0.304f} : Vec{8.05f, 7.35f, 6.37f};
+                                    out = out + beta * I * (kInvPi * vis * cn / d2);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!can_continue) break;
+
+                // Cosine-weighted hemisphere continuation around exit_n (f_exit * cn / pdf_exit == 1)
+                const Frame fr = make_frame(exit_n);
+                const float u1 = clampf(rng.next(), 1e-6f, 1.f - 1e-6f);
+                const float phi = 2.f * kPi * rng.next();
+                const float r_c = std::sqrt(u1);
+                const float z_c = std::sqrt(std::max(0.f, 1.f - u1));
+                const Vec wi = acg_scene_detail::unit(fr.x * (r_c * std::cos(phi)) +
+                                                      fr.y * (r_c * std::sin(phi)) +
+                                                      fr.z * z_c);
+                const float cn = acg_scene_detail::dot(exit_n, wi);
+                if (!(cn > 0.f)) break;
+                prev_bsdf_pdf = cn * kInvPi;
+                delta_bounce = false;
+                ray = {exit_p, wi};
+
+                if (depth >= 3) {
+                    const float surv = clampf(acg_scene_detail::peak(beta), 0.05f, 0.95f);
+                    if (rng.next() >= surv) break;
+                    beta = beta * (1.f / surv);
+                }
                 continue;
             }
         }
@@ -1342,20 +1597,7 @@ inline Vec trace_extended(Ray ray, const Balls& balls, int stage, float pitch, f
             out_toon->obj_id = (hit.mat == Surface::Ball) ? (100 + hit.id) : static_cast<int>(hit.mat);
             // Deterministic cel specular peak from primary key light direction (noise-free across all modes)
             if (m.rough < 0.45f) {
-                Vec key_dir{};
-                if (cfg.hdr_env > 0) {
-                    key_dir = acg_scene_detail::unit({-0.56f, 0.54f, -0.63f});
-                } else if (stage == 2 && (cfg.light_mask & 2)) {
-                    const Vec lamp_center = {0.f, acg_scene_detail::light_y, acg_scene_detail::light_z};
-                    key_dir = acg_scene_detail::unit(lamp_center - p);
-                } else {
-                    key_dir = acg_scene_detail::unit(acg_scene_detail::point_light_position - p);
-                }
-                if (acg_scene_detail::dot(n, key_dir) > 0.f) {
-                    const Vec h_v = acg_scene_detail::unit(wo + key_dir);
-                    const float spec_align = std::max(0.f, acg_scene_detail::dot(n, h_v));
-                    out_toon->spec_peak = std::pow(spec_align, 28.f);
-                }
+                out_toon->spec_peak = compute_toon_spec_peak(p, n, wo, stage, cfg);
             }
             recorded_toon = true;
         }
@@ -1416,7 +1658,7 @@ inline Vec trace_extended(Ray ray, const Balls& balls, int stage, float pitch, f
                 }
             }
             // 2) Point Fill Light NEE (matches scene.h stage intensities exactly)
-            if (cfg.light_mask & 1) {
+            if ((cfg.light_mask & 1) && cfg.mis_ablate != 1) {
                 const Vec q = acg_scene_detail::point_light_position;
                 const Vec delta = q - next_origin;
                 const float d2 = acg_scene_detail::dot(delta, delta);
@@ -1487,7 +1729,7 @@ inline void apply_toon_stylization(int w, int h, const std::vector<Vec>& linear_
                 continue;
             }
             // 1) Quantize shading irradiance into 4 clean cel bands with anti-aliased transitions
-            const float alb_l = std::max(0.06f, luma(g.albedo));
+            const float alb_l = std::max(0.025f, luma(g.albedo));
             const float illum = luma(rad) / alb_l;
             float q_illum = 0.28f;
             q_illum += 0.30f * smoothstep(0.32f, 0.38f, illum);
@@ -1512,12 +1754,15 @@ inline void apply_toon_stylization(int w, int h, const std::vector<Vec>& linear_
                 for (int dx = -1; dx <= 1; ++dx) {
                     const ToonGBuf& nb = gbuf[idx(x + dx, y + dy)];
                     if ((dx == 0 || dy == 0) && nb.obj_id != g.obj_id) id_edge = true;
+                    const bool nb_sky = (nb.obj_id < 0 || nb.depth > 1e4f);
+                    const Vec nb_n = nb_sky ? g.normal : nb.normal;
+                    const float nb_z = nb_sky ? g.depth : nb.depth;
                     const float wx = kx[dy + 1][dx + 1];
                     const float wy = ky[dy + 1][dx + 1];
-                    nx_g = nx_g + nb.normal * wx;
-                    ny_g = ny_g + nb.normal * wy;
-                    zx_g += nb.depth * wx;
-                    zy_g += nb.depth * wy;
+                    nx_g = nx_g + nb_n * wx;
+                    ny_g = ny_g + nb_n * wy;
+                    zx_g += nb_z * wx;
+                    zy_g += nb_z * wy;
                 }
             }
             if (id_edge) {
