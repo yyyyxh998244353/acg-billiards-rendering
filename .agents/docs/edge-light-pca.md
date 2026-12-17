@@ -1,5 +1,7 @@
 # 四边光下的 PCA 自适应回退试验
 
+> 后续修正：本版的四个边光只在主表面做直接 NEE，二次反弹没有边光，因此金属球反射到的台面偏暗、看起来不反光。该物理缺口已由 `edge-light-pca-trace.md`（v10）修正；本页结果保留为历史记录。
+
 - 日期：2026-12-17
 - 分支：`feat/4k-static-precision`（起始提交 `ddbd97d`）
 - 产物目录：`outputs/edge-light-pca/`（`outputs/` 被忽略，未提交）

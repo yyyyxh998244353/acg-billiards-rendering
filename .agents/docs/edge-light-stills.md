@@ -1,5 +1,7 @@
 # 四边光源试验（球不发光，只出图）
 
+> 后续修正：本版的四个边光只在主表面做直接 NEE，二次反弹没有边光，因此金属球环境反射偏暗；v10 已补上二次漫反射边光 NEE，见 `edge-light-pca-trace.md`。
+
 - 日期：2026-12-17
 - 分支：`feat/4k-static-precision`（起始提交 `50e7ed8`）
 - 产物目录：`outputs/edge-light-stills/`（`outputs/` 被忽略，未提交）
