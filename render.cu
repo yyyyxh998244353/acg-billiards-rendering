@@ -40,6 +40,9 @@ static_assert(std::is_trivially_copyable<acg_scene_detail::PathControl>::value,
 #include "adaptive_sampling.h"
 #include "svgf.h"
 #include "launch_map.h"
+#ifndef __CUDACC__
+#include "topic1_extras.h"
+#endif
 #ifdef __CUDACC__
 #include "svgf_cuda.cuh"
 #endif
@@ -3937,6 +3940,54 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_BVH_OVERLAP_THRESHOLD requires ACG_BVH=auto");
         bvh_overlap_threshold=nonnegative_float(thresh,"bvh overlap threshold");
     }
+    bool bvh_sah=false;
+    if(const char* sah_env=std::getenv("ACG_BVH_SAH")) {
+        bvh_sah=integer(sah_env,0,1,"BVH SAH builder")!=0;
+        if(bvh_sah && !use_tree)
+            throw std::runtime_error("ACG_BVH_SAH requires ACG_BVH=rebuild, refit, or auto");
+    }
+#ifndef __CUDACC__
+    acg_extras::ExtrasConfig extras_cfg{};
+    if(const char* s=std::getenv("ACG_CAMERA_VIEW")) extras_cfg.camera_view=integer(s,0,6,"camera view preset");
+    if(const char* s=std::getenv("ACG_DOF_PINHOLE")) extras_cfg.dof_pinhole=integer(s,0,1,"perspective pinhole")!=0;
+    if(const char* s=std::getenv("ACG_DOF_APERTURE")) {
+        extras_cfg.dof_aperture=nonnegative_float(s,"perspective DoF aperture");
+        if(extras_cfg.dof_aperture>0.15f) throw std::runtime_error("ACG_DOF_APERTURE must be <= 0.15 m");
+    }
+    if(const char* s=std::getenv("ACG_EXTRAS_NO_AA")) extras_cfg.no_aa=integer(s,0,1,"extras no-AA")!=0;
+    if(const char* s=std::getenv("ACG_EXTRAS_OPAQUE_MASK")) extras_cfg.opaque_mask=integer(s,0,1,"extras opaque mask")!=0;
+    if(const char* s=std::getenv("ACG_EXTRAS_FLAT")) extras_cfg.flat_surfaces=integer(s,0,1,"extras flat surfaces")!=0;
+    if(const char* s=std::getenv("ACG_EXTRAS_NO_REFRACT")) extras_cfg.no_refract=integer(s,0,1,"extras no refraction")!=0;
+    if(const char* s=std::getenv("ACG_LIGHT_MASK")) extras_cfg.light_mask=integer(s,1,3,"light mask (1=pt,2=area,3=both)");
+    if(const char* s=std::getenv("ACG_PRINCIPLED")) extras_cfg.principled=integer(s,0,1,"Disney Principled BSDF");
+    if(const char* s=std::getenv("ACG_MIPMAP")) extras_cfg.mipmap=integer(s,0,2,"adaptive mipmap (1=trilinear,2=LOD heatmap)");
+    if(const char* s=std::getenv("ACG_MIPMAP_L0")) extras_cfg.mipmap_l0=integer(s,0,1,"mipmap Level-0 aliasing control");
+    if(const char* s=std::getenv("ACG_MIS_ABLATE")) extras_cfg.mis_ablate=integer(s,0,2,"MIS ablation (0=MIS,1=BSDF,2=NEE)");
+    if(const char* s=std::getenv("ACG_VOL_HOMO")) extras_cfg.vol_homo=integer(s,0,1,"homogeneous volume");
+    if(const char* s=std::getenv("ACG_VOL_INHOMO")) extras_cfg.vol_inhomo=integer(s,0,1,"inhomogeneous volume");
+    if(const char* s=std::getenv("ACG_SSS")) extras_cfg.sss=integer(s,0,2,"random-walk SSS (1=RGB,2=mono)");
+    if(const char* s=std::getenv("ACG_DISPERSION")) extras_cfg.dispersion=integer(s,0,1,"Cauchy chromatic dispersion");
+    if(const char* s=std::getenv("ACG_HDR_ENV")) extras_cfg.hdr_env=integer(s,0,2,"HDR environment skybox (1=CDF IS,2=BSDF)");
+    if(const char* s=std::getenv("ACG_TOON")) extras_cfg.toon=integer(s,0,1,"cartoon cel-shading");
+    if(extras_cfg.vol_homo && extras_cfg.vol_inhomo)
+        throw std::runtime_error("ACG_VOL_HOMO and ACG_VOL_INHOMO are mutually exclusive");
+    if(extras_cfg.any_enabled() && (svgf_mode || filter_preview || sampling.far_rail_filter ||
+                                    adaptive_mode!=acg_adaptive::Mode::Off || temporal_window>1 ||
+                                    std::getenv("ACG_INTERPOLATE")))
+        throw std::runtime_error("Topic 1 extras switches cannot be combined with SVGF/preview/adaptive/temporal/interpolate flags");
+#else
+    auto env_nonzero=[](const char* name,double def_val=0.0) {
+        const char* s=std::getenv(name);
+        return s && *s && std::strtod(s,nullptr)!=def_val;
+    };
+    if(env_nonzero("ACG_CAMERA_VIEW") || env_nonzero("ACG_PRINCIPLED") || env_nonzero("ACG_MIPMAP") ||
+       env_nonzero("ACG_MIPMAP_L0") || env_nonzero("ACG_MIS_ABLATE") || env_nonzero("ACG_VOL_HOMO") ||
+       env_nonzero("ACG_VOL_INHOMO") || env_nonzero("ACG_SSS") || env_nonzero("ACG_DISPERSION") ||
+       env_nonzero("ACG_HDR_ENV") || env_nonzero("ACG_TOON") || env_nonzero("ACG_LIGHT_MASK",3) ||
+       env_nonzero("ACG_DOF_PINHOLE") || env_nonzero("ACG_DOF_APERTURE") || env_nonzero("ACG_EXTRAS_NO_AA") ||
+       env_nonzero("ACG_EXTRAS_OPAQUE_MASK") || env_nonzero("ACG_EXTRAS_FLAT") || env_nonzero("ACG_EXTRAS_NO_REFRACT"))
+        throw std::runtime_error("Topic 1 extras switches require CPU build");
+#endif
     BallBVH trees[64];
     const std::uint64_t count64 = static_cast<std::uint64_t>(w) * h;
     if (count64 > std::numeric_limits<size_t>::max() / sizeof(RGB8) ||
@@ -4228,12 +4279,14 @@ int main(int argc, char** argv) try {
                 bvh_decide_ms+=elapsed_ms(decide_start);
                 bvh_overlap_before=overlap;
                 if(need_rebuild) {
-                    build_ball_bvh(trees[i],state);
+                    if(bvh_sah) acg_scene_detail::build_ball_bvh_sah(trees[i],state);
+                    else build_ball_bvh(trees[i],state);
                     ++bvh_rebuilds;
                 }
             } else refit_ball_bvh(trees[i],state);
         } else {
-            build_ball_bvh(trees[i],state);
+            if(bvh_sah) acg_scene_detail::build_ball_bvh_sah(trees[i],state);
+            else build_ball_bvh(trees[i],state);
             if(auto_bvh) ++bvh_rebuilds;
         }
         state.tree=trees+i;
@@ -5473,9 +5526,68 @@ int main(int argc, char** argv) try {
         }
     };
     using DynamicStage=std::integral_constant<int,-1>;
-    if(stage==2 && poses==1) render_rows(std::true_type{},std::integral_constant<int,2>{});
-    else if(poses==1) render_rows(std::true_type{},DynamicStage{});
-    else render_rows(std::false_type{},DynamicStage{});
+    if(extras_cfg.any_enabled()) {
+        if(extras_cfg.mipmap || extras_cfg.mipmap_l0) (void)acg_extras::shared_mipmap();
+        if(extras_cfg.dispersion) (void)acg_extras::shared_spectral_table();
+        if(extras_cfg.hdr_env) (void)acg_extras::shared_hdr_env();
+        std::vector<Vec> extras_lin(extras_cfg.toon ? count : 0u);
+        std::vector<acg_extras::ToonGBuf> extras_toon(extras_cfg.toon ? count : 0u);
+        acg_extras::ExtrasConfig toon_guide_cfg = extras_cfg;
+        toon_guide_cfg.no_aa = true;
+        toon_guide_cfg.dof_pinhole = true;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 4)
+#endif
+        for(int y=0;y<h;++y) {
+            const size_t offset=static_cast<size_t>(y)*static_cast<size_t>(w);
+            RGB8* const row=pixels+offset;
+            const RowSeed rseed=row_seed(y,frame_seed);
+            for(int x=0;x<w;++x) {
+                const auto column=static_cast<u32>(x);
+                const u32 first=mix_bits(rseed.sample_key^column);
+                const u32 path_key=rseed.path_key^acg_scene_detail::hash32(column+0x9e3779b9u);
+                if(extras_cfg.toon) {
+                    acg_scene_detail::Rng grng={acg_scene_detail::hash32((first?first:base_seed)^path_key)};
+                    float gpa=0.f;
+                    const acg_scene_detail::Ray gray=acg_extras::sample_extras_camera(
+                        x,y,w,h,footprint,stage,toon_guide_cfg,grng,gpa);
+                    acg_extras::ToonGBuf gb{};
+                    (void)acg_extras::trace_extended(gray,prepared[0],stage,footprint,gpa,toon_guide_cfg,grng,0,1,&gb);
+                    extras_toon[offset+static_cast<size_t>(x)]=gb;
+                }
+                float r=0.f,g=0.f,b=0.f;
+                for(int s=0;s<spp;++s) {
+                    const u32 seed=mix_bits(first+static_cast<u32>(s));
+                    const unsigned pose=(poses==1u)?0u:
+                        static_cast<unsigned>((static_cast<std::uint64_t>(mix_bits(seed^0xba7c19u))*poses)>>32);
+                    acg_scene_detail::Rng rng={acg_scene_detail::hash32((seed?seed:base_seed)^path_key)};
+                    float pa=0.f;
+                    const acg_scene_detail::Ray ray=acg_extras::sample_extras_camera(
+                        x,y,w,h,footprint,stage,extras_cfg,rng,pa);
+                    const Vec v=acg_extras::trace_extended(
+                        ray,prepared[pose],stage,footprint,pa,extras_cfg,rng,s,spp,nullptr);
+                    r+=v.x; g+=v.y; b+=v.z;
+                }
+                const float inv=1.f/float(spp);
+                if(extras_cfg.toon) {
+                    extras_lin[offset+static_cast<size_t>(x)]={r*inv,g*inv,b*inv};
+                } else {
+                    row[x]={display_byte(r*inv),display_byte(g*inv),display_byte(b*inv)};
+                }
+            }
+        }
+        if(extras_cfg.toon) {
+            std::vector<Vec> toon_out;
+            acg_extras::apply_toon_stylization(w,h,extras_lin,extras_toon,toon_out);
+            for(size_t i=0;i<count;++i) {
+                pixels[i]={display_byte(toon_out[i].x),display_byte(toon_out[i].y),display_byte(toon_out[i].z)};
+            }
+        }
+    } else {
+        if(stage==2 && poses==1) render_rows(std::true_type{},std::integral_constant<int,2>{});
+        else if(poses==1) render_rows(std::true_type{},DynamicStage{});
+        else render_rows(std::false_type{},DynamicStage{});
+    }
 #ifdef _OPENMP
     if (use_lpt_work) {
         std::fill(lpt_prev_row_us.begin(), lpt_prev_row_us.end(), 0u);
