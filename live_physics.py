@@ -89,16 +89,37 @@ CUSHION_COLLIDERS = tuple((
 ) for polygon in CUSHIONS)
 
 
-def geometry():
-    return dict(length=LENGTH, width=WIDTH, radius=R, rail_width=RAIL_WIDTH, cushions=CUSHIONS,
+VALID_TABLE_MODES = ('auto', 'pocketed', 'box')
+
+
+def _resolve_table_mode(table_mode, ball_scale):
+    if table_mode not in VALID_TABLE_MODES:
+        raise ValueError(f'table_mode must be one of {VALID_TABLE_MODES}')
+    if table_mode == 'auto':
+        return 'pocketed' if ball_scale == 1.0 else 'box'
+    if table_mode == 'pocketed' and ball_scale != 1.0:
+        raise ValueError('pocketed table_mode requires canonical ball_scale=1.0')
+    return table_mode
+
+
+def geometry(ball_scale=1.0, table_mode='auto'):
+    scale = float(ball_scale)
+    if not math.isfinite(scale) or not (0.5 <= scale <= 2.0):
+        raise ValueError('ball_scale must be in [0.5, 2.0]')
+    resolved_mode = _resolve_table_mode(table_mode, scale)
+    ball_r = R if scale == 1.0 else R * scale
+    return dict(length=LENGTH, width=WIDTH, radius=ball_r, nominal_radius=R,
+                ball_scale=scale, table_mode=resolved_mode,
+                pockets_enabled=(resolved_mode == 'pocketed'),
+                rail_width=RAIL_WIDTH, cushions=CUSHIONS,
                 pockets=[dict(x=p.x, y=p.y, dx=p.dx, dy=p.dy, shelf=p.shelf,
                               opening=POCKET_OPENING, depth=POCKET_FLOOR) for p in POCKETS])
 
 
 class LiveBall(Ball):
-    def __init__(self, x, y):
+    def __init__(self, x, y, z=R):
         super().__init__(x, y)
-        self.z = R
+        self.z = z
         self.vz = 0.
         self.pocket = None
         self.removed = False
@@ -106,6 +127,42 @@ class LiveBall(Ball):
     @property
     def rolling(self):
         return not self.removed and self.pocket is None
+
+
+def _scaled_rack(ball_r):
+    balls = [None] * 16
+    balls[0] = LiveBall(-LENGTH / 4.0, 0.0, z=ball_r)
+    rows = ((1,), (11, 4), (3, 8, 14), (9, 5, 13, 7), (2, 15, 6, 10, 12))
+    for row, numbers in enumerate(rows):
+        for col, number in enumerate(numbers):
+            balls[number] = LiveBall(
+                LENGTH / 4.0 + math.sqrt(3.0) * ball_r * row,
+                (2 * col - row) * ball_r,
+                z=ball_r,
+            )
+    return balls
+
+
+def _box_cushion_hit(ball, horizon, xmax, ymax):
+    best, normal = horizon, None
+    x, y, vx, vy = ball.x, ball.y, ball.vx, ball.vy
+    if vx > EPS:
+        time = max(0., (xmax - x) / vx)
+        if time < best:
+            best, normal = time, (-1., 0.)
+    elif vx < -EPS:
+        time = max(0., (-xmax - x) / vx)
+        if time < best:
+            best, normal = time, (1., 0.)
+    if vy > EPS:
+        time = max(0., (ymax - y) / vy)
+        if time < best:
+            best, normal = time, (0., -1.)
+    elif vy < -EPS:
+        time = max(0., (-ymax - y) / vy)
+        if time < best:
+            best, normal = time, (0., 1.)
+    return best, normal
 
 
 def _swept_circle(x, y, vx, vy, radius, horizon):
@@ -169,7 +226,7 @@ VALID_MODES = ('continuous', 'break_replay')
 class Simulation:
     def __init__(self, seed=42, shot_interval=3.0, mode='continuous',
                  replay_duration=5.5, pre_break_delay=0.55,
-                 min_roll_time=2.8, settle_speed=0.18):
+                 min_roll_time=2.8, settle_speed=0.18, ball_scale=1.0, table_mode='auto'):
         if not math.isfinite(shot_interval) or shot_interval < STEP:
             raise ValueError('shot interval must be at least one simulation step')
         if mode not in VALID_MODES:
@@ -182,6 +239,8 @@ class Simulation:
             raise ValueError('min_roll_time must be finite and nonnegative')
         if not math.isfinite(settle_speed) or settle_speed < 0:
             raise ValueError('settle_speed must be finite and nonnegative')
+        if not math.isfinite(ball_scale) or not (0.5 <= float(ball_scale) <= 2.0):
+            raise ValueError('ball_scale must be in [0.5, 2.0]')
         self.random = random.Random(seed)
         self.shot_interval = shot_interval
         self.mode = mode
@@ -189,6 +248,14 @@ class Simulation:
         self.pre_break_delay = pre_break_delay
         self.min_roll_time = min_roll_time
         self.settle_speed = settle_speed
+        self.ball_scale = float(ball_scale)
+        self.table_mode = _resolve_table_mode(table_mode, self.ball_scale)
+        self._use_canonical_table = (self.table_mode == 'pocketed')
+        self.pockets_enabled = self._use_canonical_table
+        self.ball_r = R if self._use_canonical_table else R * self.ball_scale
+        self.ball_d = D if self._use_canonical_table else 2.0 * self.ball_r
+        self._box_xmax = LENGTH / 2.0 - self.ball_r
+        self._box_ymax = WIDTH / 2.0 - self.ball_r
         self.time = 0.
         self.shots = 0
         self.break_count = 0
@@ -201,7 +268,10 @@ class Simulation:
         self.next_shot = self.pre_break_delay if mode == 'break_replay' else .5
 
     def _reset_rack(self):
-        self.balls = [LiveBall(ball.x, ball.y) for ball in rack()]
+        if self._use_canonical_table:
+            self.balls = [LiveBall(ball.x, ball.y) for ball in rack()]
+        else:
+            self.balls = _scaled_rack(self.ball_r)
         self.pocketed.clear()
         self.break_pending = True
         self.phase = 'ready'
@@ -271,38 +341,40 @@ class Simulation:
         length2 = dx*dx + dy*dy
         if length2 <= EPS:
             return False
+        clear_d2 = (self.ball_d + 1e-4) ** 2
         for i, ball in enumerate(self.balls):
             if i in ignored or not ball.rolling:
                 continue
             u = max(0., min(1., ((ball.x-x)*dx + (ball.y-y)*dy) / length2))
-            if (x+dx*u-ball.x)**2 + (y+dy*u-ball.y)**2 < (D+1e-4)**2:
+            if (x+dx*u-ball.x)**2 + (y+dy*u-ball.y)**2 < clear_d2:
                 return False
         return True
 
     def _target(self, cue):
         targets = [(i, b) for i, b in enumerate(self.balls) if i and b.rolling]
-        best = None
-        for i, ball in targets:
-            for pocket in POCKETS:
-                dx, dy = pocket.x-ball.x, pocket.y-ball.y
-                reach = math.hypot(dx, dy)
-                if reach <= EPS:
-                    continue
-                nx, ny = dx/reach, dy/reach
-                tx, ty = ball.x-D*nx, ball.y-D*ny
-                cx, cy = tx-cue.x, ty-cue.y
-                run = math.hypot(cx, cy)
-                if run <= EPS or abs(tx) >= LENGTH/2-R or abs(ty) >= WIDTH/2-R:
-                    continue
-                alignment = (cx*nx + cy*ny)/run
-                if (alignment < .42 or not self._clear_line(cue.x, cue.y, tx, ty, 0, i) or
-                        not self._clear_line(ball.x, ball.y, pocket.x, pocket.y, 0, i)):
-                    continue
-                score = (run + reach) / alignment
-                if best is None or score < best[0]:
-                    best = score, tx, ty
-        if best is not None:
-            return best[1], best[2]
+        if self.pockets_enabled:
+            best = None
+            for i, ball in targets:
+                for pocket in POCKETS:
+                    dx, dy = pocket.x-ball.x, pocket.y-ball.y
+                    reach = math.hypot(dx, dy)
+                    if reach <= EPS:
+                        continue
+                    nx, ny = dx/reach, dy/reach
+                    tx, ty = ball.x-self.ball_d*nx, ball.y-self.ball_d*ny
+                    cx, cy = tx-cue.x, ty-cue.y
+                    run = math.hypot(cx, cy)
+                    if run <= EPS or abs(tx) >= LENGTH/2-self.ball_r or abs(ty) >= WIDTH/2-self.ball_r:
+                        continue
+                    alignment = (cx*nx + cy*ny)/run
+                    if (alignment < .42 or not self._clear_line(cue.x, cue.y, tx, ty, 0, i) or
+                            not self._clear_line(ball.x, ball.y, pocket.x, pocket.y, 0, i)):
+                        continue
+                    score = (run + reach) / alignment
+                    if best is None or score < best[0]:
+                        best = score, tx, ty
+            if best is not None:
+                return best[1], best[2]
         if targets:
             _, ball = min(targets, key=lambda target: (target[1].x-cue.x)**2 + (target[1].y-cue.y)**2)
             return ball.x, ball.y
@@ -318,11 +390,11 @@ class Simulation:
             return
         if cue.removed:
             # Try the head spot first, then nearby unoccupied points on the cloth.
-            spots = ((dx*D, dy*D) for dx in range(-20, 21) for dy in range(-9, 10))
+            spots = ((dx*self.ball_d, dy*self.ball_d) for dx in range(-20, 21) for dy in range(-9, 10))
             for x, y in ((-LENGTH/4, 0.), *spots):
-                if all(b.removed or b.z <= -R or math.hypot(b.x-x, b.y-y) > D+1e-4
+                if all(b.removed or b.z <= -self.ball_r or math.hypot(b.x-x, b.y-y) > self.ball_d+1e-4
                        for b in self.balls[1:]):
-                    cue = self.balls[0] = LiveBall(x, y)
+                    cue = self.balls[0] = LiveBall(x, y, z=self.ball_r)
                     break
             else:
                 return
@@ -357,7 +429,7 @@ class Simulation:
     def _fall(self, index, ball, dt):
         ball.z += (ball.vz - .5*GRAVITY*dt)*dt
         ball.vz -= GRAVITY*dt
-        if ball.z <= R-POCKET_FLOOR:
+        if ball.z <= self.ball_r-POCKET_FLOOR:
             ball.removed = True
             self.pocketed.append(index)
 
@@ -373,33 +445,44 @@ class Simulation:
                 speed_x = max(speed_x, abs(ball.vx))
                 speed_y = max(speed_y, abs(ball.vy))
         remaining = dt
+        ball_r = self.ball_r
+        ball_d = self.ball_d
+        canonical_table = self._use_canonical_table
+        box_xmax = self._box_xmax
+        box_ymax = self._box_ymax
         # A falling ball occupies a shrinking horizontal cross-section as
         # seen by balls on the cloth. Its centre stays inside the opening.
-        falling = [(b, math.sqrt(D*D - (R-b.z)**2)) for b in self.balls
-                   if b.pocket is not None and not b.removed and b.z > -R]
+        falling = [(b, math.sqrt(ball_d*ball_d - (ball_r-b.z)**2)) for b in self.balls
+                   if b.pocket is not None and not b.removed and b.z > -ball_r]
         for _ in range(512):
             if remaining <= EPS:
                 return
             best, event = remaining, None
             # Two balls can close by at most twice the speed bound on
             # each axis. Contacts can raise the bound during this step.
-            max_x = D + 2*remaining*speed_x + EPS
-            max_y = D + 2*remaining*speed_y + EPS
+            max_x = ball_d + 2*remaining*speed_x + EPS
+            max_y = ball_d + 2*remaining*speed_y + EPS
             earlier = []
             moving_earlier = []
             for index, b in rolling:
                 x, y, vx, vy = b.x, b.y, b.vx, b.vy
                 moving = vx != 0. or vy != 0.
                 reach_y = abs(y) + abs(vy)*best
-                if moving and (reach_y >= CUSHION_CLEAR_Y or abs(x) + abs(vx)*best >= CUSHION_CLEAR_X):
-                    time, normal = _cushion_hit(b, best)
-                    if time < best:
-                        best, event = time, (index, 'rail', normal)
-                if reach_y >= POCKET_CLEAR_Y:
-                    for pocket in POCKETS:
-                        time = pocket.entry(b, best)
+                if canonical_table:
+                    if moving and (reach_y >= CUSHION_CLEAR_Y or abs(x) + abs(vx)*best >= CUSHION_CLEAR_X):
+                        time, normal = _cushion_hit(b, best)
                         if time < best:
-                            best, event = time, (index, 'pocket', pocket)
+                            best, event = time, (index, 'rail', normal)
+                    if reach_y >= POCKET_CLEAR_Y:
+                        for pocket in POCKETS:
+                            time = pocket.entry(b, best)
+                            if time < best:
+                                best, event = time, (index, 'pocket', pocket)
+                else:
+                    if moving and (reach_y >= box_ymax - EPS or abs(x) + abs(vx)*best >= box_xmax - EPS):
+                        time, normal = _box_cushion_hit(b, best, box_xmax, box_ymax)
+                        if time < best:
+                            best, event = time, (index, 'rail', normal)
                 if moving:
                     for other, radius in falling:
                         time = _swept_circle(x-other.x, y-other.y, vx, vy, radius, best)
@@ -415,7 +498,7 @@ class Simulation:
                     ay = a.y
                     if ay < bottom or ay > top:
                         continue
-                    time = _swept_circle(x-ax, y-ay, vx-a.vx, vy-a.vy, D, best)
+                    time = _swept_circle(x-ax, y-ay, vx-a.vx, vy-a.vy, ball_d, best)
                     if time < best:
                         best, event = time, (index, 'ball', a)
                 earlier.append(b)
@@ -438,7 +521,7 @@ class Simulation:
                 rolling.remove((index, ball))
                 ball.pocket = detail
                 ball.vx = ball.vy = 0.
-                falling.append((ball, D))
+                falling.append((ball, ball_d))
             elif kind == 'falling':
                 dx, dy = ball.x-detail.x, ball.y-detail.y
                 distance = math.hypot(dx, dy)

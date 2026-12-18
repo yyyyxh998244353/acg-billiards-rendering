@@ -540,7 +540,7 @@ inline GpuMovingRings build_gpu_moving_rings(
             (prc.x0 > prc.x1 || prc.y0 > prc.y1) &&
             (drc.x0 > drc.x1 || drc.y0 > drc.y1)) continue;
         const std::uint8_t is_glass =
-            (b == acg_scene_detail::glass_ball_slot || b == acg_scene_detail::amber_ball_slot) ? 1u : 0u;
+            acg_scene_detail::is_glass_ball(b) ? 1u : 0u;
         out.mrings[out.n_mrings++] = {bdx, bdy, spd, cx, cy_s, cy_f, pcx, pcy_s, pcy_f,
                                       r_sil, r_out, r_dec, crc, prc, drc, is_glass, {0u, 0u, 0u}};
     }
@@ -1336,10 +1336,10 @@ struct alignas(16) GpuStampGbufParams {
     acg_svgf::BallStampRect cur_rects[16]{};
     acg_svgf::BallStampRect prev_halo_rects[16]{};
     acg_svgf::BallStampRect cur_halo_rects[16]{};
-    acg_svgf::BallStampRect glass_halo_rects[2]{};
-    float glass_halo_cx[2]{};
-    float glass_halo_cy[2]{};
-    float glass_halo_r2[2]{};
+    acg_svgf::BallStampRect glass_halo_rects[acg_scene_detail::kGlassSlotCount]{};
+    float glass_halo_cx[acg_scene_detail::kGlassSlotCount]{};
+    float glass_halo_cy[acg_scene_detail::kGlassSlotCount]{};
+    float glass_halo_r2[acg_scene_detail::kGlassSlotCount]{};
     float ball_halo_cx[16]{};
     float ball_halo_cy[16]{};
     float ball_halo_r2[16]{};
@@ -1430,12 +1430,10 @@ inline GpuStampGbufParams build_gpu_stamp_gbuf_params(
         }
         if (out_cur_ball_halo_rects) out_cur_ball_halo_rects[slot] = p.cur_halo_rects[slot];
     }
-    p.glass_halo_rects[0] = {1, 0, 1, 0};
-    p.glass_halo_rects[1] = {1, 0, 1, 0};
+    for (int k = 0; k < kGlassSlotCount; ++k) p.glass_halo_rects[k] = {1, 0, 1, 0};
     if (p.glass_halo > 0) {
-        constexpr int gslots[2] = {glass_ball_slot, amber_ball_slot};
-        for (int k = 0; k < 2; ++k) {
-            const int slot = gslots[k];
+        for (int k = 0; k < kGlassSlotCount; ++k) {
+            const int slot = glass_slot_at(k);
             const Vec c = host_balls.c[slot];
             const float r_surf = ball_surface_radius(slot, stage);
             if (!(std::isfinite(c.x) && std::isfinite(c.y) && std::isfinite(c.z)) || (c.y + r_surf <= 0.f)) continue;
@@ -1482,7 +1480,7 @@ ACG_HD inline void gpu_stamp_gbuf_pixel(int x, int y, const GpuStampGbufParams& 
     }
     bool in_ghalo = false;
     if (p.glass_halo > 0) {
-        for (int k = 0; k < 2; ++k) {
+        for (int k = 0; k < kGlassSlotCount; ++k) {
             const acg_svgf::BallStampRect& rc = p.glass_halo_rects[k];
             if (x >= rc.x0 && x <= rc.x1 && y >= rc.y0 && y <= rc.y1) { in_ghalo = true; break; }
         }
@@ -1542,7 +1540,7 @@ ACG_HD inline void gpu_stamp_gbuf_pixel(int x, int y, const GpuStampGbufParams& 
     }
     if (in_ghalo) {
         const float px_c = float(x) + 0.5f, py_c = float(y) + 0.5f;
-        for (int k = 0; k < 2; ++k) {
+        for (int k = 0; k < kGlassSlotCount; ++k) {
             const acg_svgf::BallStampRect& rc = p.glass_halo_rects[k];
             if (x < rc.x0 || x > rc.x1 || y < rc.y0 || y > rc.y1) continue;
             const float dx = px_c - p.glass_halo_cx[k];
@@ -1747,14 +1745,14 @@ ACG_HD inline void gpu_rt_adaptive_budget(
         int g_spp = rt_glass_spp;
         if (rt_ball_spp_table && mid >= 100 && mid < 116) {
             const int tbl = static_cast<int>(rt_ball_spp_table[mid - 100]);
-            if (mid == 106 || mid == 109) {
+            if (acg_scene_detail::is_glass_mesh_id(mid)) {
                 if (tbl > 0) g_spp = tbl;
             } else if (tbl > g_spp) {
                 g_spp = tbl;
             }
         }
         if (g_spp > px_spp) px_spp = g_spp;
-        if (!rt_ball_spp_table && rt_ball_spp > px_spp && mid >= 100 && mid != 106 && mid != 109) px_spp = rt_ball_spp;
+        if (!rt_ball_spp_table && rt_ball_spp > px_spp && mid >= 100 && !acg_scene_detail::is_glass_mesh_id(mid)) px_spp = rt_ball_spp;
         px_sobol = !random_light;
         px_pc = PathControl{3, 0, 0, base_pc.glass_split, base_pc.area_stratify, 0,
                             base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify,
@@ -2409,6 +2407,14 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
         int gcap = 1;
         if (mid == 106) gcap = glass_cap0;
         else if (mid == 109) gcap = glass_cap1;
+        else if (acg_scene_detail::is_glass_mesh_id(mid)) {
+            gcap = glass_halo_cap;
+            if (ball_temporal && mid >= 100 && mid < 116) {
+                const int bc = (ball_temporal_cap && ball_temporal_cap[mid - 100] > 1)
+                    ? ball_temporal_cap[mid - 100] : 1;
+                gcap = (bc < gcap) ? bc : gcap;
+            }
+        }
         else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
         else if (ball_temporal && mid >= 100 && mid < 116) {
             const int bc = (ball_temporal_cap && ball_temporal_cap[mid - 100] > 1)
@@ -2418,7 +2424,7 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
         glass_halo_gcap = gcap;
         bool glass_ok = false;
         bool try_glass_stationary = true;
-        if (ball_reproj >= 2 && has_prev && prev_mesh_id && prev_geom && prev_hist && (mid == 106 || mid == 109)) {
+        if (ball_reproj >= 2 && has_prev && prev_mesh_id && prev_geom && prev_hist && acg_scene_detail::is_glass_mesh_id(mid)) {
             const int gslot = mid - 100;
             const float dx = ball_dx ? ball_dx[gslot] : 0.f;
             const float dy = ball_dy ? ball_dy[gslot] : 0.f;
@@ -3191,7 +3197,7 @@ ACG_HD inline void gpu_eval_ball_glass_micro_filter(
     float& out_r, float& out_g, float& out_b) {
     const acg_svgf::HistoryPixel nh = nhist[i];
     out_r = nh.r; out_g = nh.g; out_b = nh.b;
-    if (mid != 106 && mid != 109) return;
+    if (!acg_scene_detail::is_glass_mesh_id(mid)) return;
     const float hlen = -nh.history_len;
     if (!(hlen > 0.f && hlen <= 2.1f)) return;
     if (!gpu_isfinite(nh.r) || !gpu_isfinite(nh.g) || !gpu_isfinite(nh.b)) return;
@@ -3470,7 +3476,7 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
                               (ball_temporal && mid >= 100 && (flg & 2u) == 0u))) {
                 float out_r = 0.f, out_g = 0.f, out_b = 0.f;
                 if (ball_reproj >= 4 && glass_temporal && (flg & 2u) != 0u &&
-                    (mid == 106 || mid == 109) && geom != nullptr) {
+                    acg_scene_detail::is_glass_mesh_id(mid) && geom != nullptr) {
                     gpu_eval_ball_glass_micro_filter(
                         x, y, w, h, i, mid, next_hist, geom, mesh_id, flags, out_r, out_g, out_b);
                 } else if (ball_reproj >= 5 && ball_temporal && (flg & 2u) == 0u &&
@@ -3596,7 +3602,7 @@ ACG_HD inline void gpu_svgf_remod_pixel(
             (ball_temporal && cmid >= 100 && (flg & 2u) == 0u)) {
             float out_r = 0.f, out_g = 0.f, out_b = 0.f;
             if (ball_reproj >= 4 && glass_temporal && (flg & 2u) != 0u &&
-                (cmid == 106 || cmid == 109) && geom != nullptr && h > 0) {
+                acg_scene_detail::is_glass_mesh_id(cmid) && geom != nullptr && h > 0) {
                 gpu_eval_ball_glass_micro_filter(
                     x, y, w, h, i, cmid, next_hist, geom, mesh_id, flags, out_r, out_g, out_b);
             } else if (ball_reproj >= 5 && ball_temporal && (flg & 2u) == 0u &&

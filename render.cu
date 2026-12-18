@@ -39,6 +39,13 @@ static_assert(std::is_trivially_copyable<acg_scene_detail::PathControl>::value,
 #include "interpolate.h"
 #include "adaptive_sampling.h"
 #include "svgf.h"
+static_assert(acg_svgf::kDefaultGlassBallMask == static_cast<std::uint16_t>(acg_scene_detail::kGlassSlotMask),
+              "svgf.h glass mask must stay synced with scene.h");
+static_assert(acg_svgf::is_glass_mesh_id(101) == acg_scene_detail::is_glass_ball(1) &&
+              acg_svgf::is_glass_mesh_id(106) == acg_scene_detail::is_glass_ball(6) &&
+              acg_svgf::is_glass_mesh_id(109) == acg_scene_detail::is_glass_ball(9) &&
+              acg_svgf::is_glass_mesh_id(114) == acg_scene_detail::is_glass_ball(14),
+              "svgf.h is_glass_mesh_id must stay synced with scene.h");
 #include "launch_map.h"
 #ifndef __CUDACC__
 #include "topic1_extras.h"
@@ -741,9 +748,9 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
         if(sampling.glass_spp) {
             const float core=glass_screen_support(w,h,footprint);
             const float halo=sampling.glass_halo_spp?glass_screen_support(w,h,footprint,false):core;
-            constexpr int glass_slots[]={glass_ball_slot,amber_ball_slot};
             int glass_budget=0;
-            for(int slot:glass_slots) {
+            for(int k=0;k<kGlassSlotCount;++k) {
+                const int slot=glass_slot_at(k);
                 const Vec center=balls->c[slot];
                 const float dx=point.x-center.x,dz=point.z-camera_screen_z(center);
                 const float distance2=dx*dx+dz*dz;
@@ -1236,14 +1243,14 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         int g_spp=rt_glass_spp;
                         if(rt_ball_spp_table && mid>=100 && mid<116) {
                             const int tbl=static_cast<int>(rt_ball_spp_table[mid-100]);
-                            if(mid==106 || mid==109) {
+                            if(is_glass_mesh_id(mid)) {
                                 if(tbl>0) g_spp=tbl;
                             } else if(tbl>g_spp) {
                                 g_spp=tbl;
                             }
                         }
                         if(g_spp>px_spp) px_spp=g_spp;
-                        if(!rt_ball_spp_table && rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
+                        if(!rt_ball_spp_table && rt_ball_spp>px_spp && mid>=100 && !is_glass_mesh_id(mid)) px_spp=rt_ball_spp;
                         px_sobol=!random_light;
                         px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0,path_control.analytic_area_cv,path_control.unocc_floor};
                     } else if(rt_ball_spp>0 && ((mid>=100 && !is_glass_px) || is_ball_halo)) {
@@ -1404,14 +1411,14 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     int g_spp=rt_glass_spp;
                     if(rt_ball_spp_table && mid>=100 && mid<116) {
                         const int tbl=static_cast<int>(rt_ball_spp_table[mid-100]);
-                        if(mid==106 || mid==109) {
+                        if(is_glass_mesh_id(mid)) {
                             if(tbl>0) g_spp=tbl;
                         } else if(tbl>g_spp) {
                             g_spp=tbl;
                         }
                     }
                     if(g_spp>px_spp) px_spp=g_spp;
-                    if(!rt_ball_spp_table && rt_ball_spp>px_spp && mid>=100 && mid!=106 && mid!=109) px_spp=rt_ball_spp;
+                    if(!rt_ball_spp_table && rt_ball_spp>px_spp && mid>=100 && !is_glass_mesh_id(mid)) px_spp=rt_ball_spp;
                     px_sobol=!random_light;
                     px_pc=PathControl{3,0,0,path_control.glass_split,path_control.area_stratify,0,path_control.unocc_area_spp,path_control.unocc_timber,path_control.analytic_stratify,path_control.bounce_stbn,path_control.rr_mode,path_control.unocc_cushion,path_control.indirect_cv?1:0,path_control.analytic_area_cv,path_control.unocc_floor};
                 } else if(rt_ball_spp>0 && ((mid>=100 && !gb.is_glass) || is_ball_halo)) {
@@ -2002,7 +2009,7 @@ void render_pixels_split_fast(const ACG_GRID_CONSTANT acg_launch::CudaFrameParam
     bool is_glass = false;
     if (fp.gbuf) {
         const acg_svgf::GBufferPixel& gb = fp.gbuf[i];
-        is_glass = (gb.is_glass != 0u) || (gb.mesh_id == 106) || (gb.mesh_id == 109);
+        is_glass = (gb.is_glass != 0u) || acg_scene_detail::is_glass_mesh_id(gb.mesh_id);
         if (fp.direct_hdr) {
             constexpr std::int16_t kMeshTimber =
                 static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Timber));
@@ -2021,10 +2028,10 @@ void render_pixels_split_fast(const ACG_GRID_CONSTANT acg_launch::CudaFrameParam
         const float py_c = static_cast<float>(y) + 0.5f;
         const float half_w = 0.5f * static_cast<float>(fp.w);
         const float half_h = 0.5f * static_cast<float>(fp.h);
-        constexpr int gslots[2] = {acg_scene_detail::glass_ball_slot, acg_scene_detail::amber_ball_slot};
-        for (int k = 0; k < 2; ++k) {
-            const Vec gc = device_balls->c[gslots[k]];
-            const float gr = acg_scene_detail::ball_surface_radius(gslots[k], 2);
+        for (int k = 0; k < acg_scene_detail::kGlassSlotCount; ++k) {
+            const int gslot = acg_scene_detail::glass_slot_at(k);
+            const Vec gc = device_balls->c[gslot];
+            const float gr = acg_scene_detail::ball_surface_radius(gslot, 2);
             if (gc.y + gr <= 0.f) continue;
             const float gcx = gc.x * inv_fp + half_w;
             const float gcy = acg_scene_detail::camera_screen_z(gc) * inv_fp + half_h;
@@ -2574,7 +2581,7 @@ using acg_svgf::DisoccludeDirtyRects;
         acg_svgf::disocclude_restore_rects(gbuf, static_gbuf, w, prev_rects, dis);
     }
     const float inv_fp = 1.f / footprint;
-    bool glass_stamped[2] = {false, false};
+    bool glass_stamped[kGlassSlotCount]{};
     bool opaque_stamped[16]{};
     for (int slot = 0; slot < 16; ++slot) {
         const Vec c = balls.c[slot];
@@ -2619,16 +2626,17 @@ using acg_svgf::DisoccludeDirtyRects;
                 gp.mesh_id = static_cast<std::int16_t>(100 + slot);
                 gp.demodulate = 0u;
                 gp.is_glass = glass;
-                if (glass) glass_stamped[slot == amber_ball_slot ? 1 : 0] = true;
-                else opaque_stamped[slot] = true;
+                if (glass) {
+                    const int gi = glass_slot_index(slot);
+                    if (gi >= 0) glass_stamped[gi] = true;
+                } else opaque_stamped[slot] = true;
             }
         }
     }
     if (stage == 2 && glass_halo > 0) {
-        constexpr int glass_slots[2] = {glass_ball_slot, amber_ball_slot};
-        for (int k = 0; k < 2; ++k) {
+        for (int k = 0; k < kGlassSlotCount; ++k) {
             if (!glass_stamped[k]) continue;
-            const int slot = glass_slots[k];
+            const int slot = glass_slot_at(k);
             const Vec c = balls.c[slot];
             const float r_surf = ball_surface_radius(slot, stage);
             const float cx_px = c.x * inv_fp + 0.5f * float(w);
@@ -3173,16 +3181,15 @@ void update_svgf_gbuffer_cpu(
     }
 
     // Precompute halo geometry descriptors (needed after Phase 1 stamped mask is known).
-    constexpr int glass_slots[2] = {glass_ball_slot, amber_ball_slot};
     struct HaloDesc {
         float cx_px, cy_px, r_halo2;
         BallStampRect rc;
         bool valid;
     };
-    HaloDesc glass_halo_desc[2]{};
+    HaloDesc glass_halo_desc[kGlassSlotCount]{};
     if (stage == 2 && glass_halo > 0) {
-        for (int k = 0; k < 2; ++k) {
-            const int slot = glass_slots[k];
+        for (int k = 0; k < kGlassSlotCount; ++k) {
+            const int slot = glass_slot_at(k);
             const Vec c = curr_balls.c[slot];
             const float cx_px = c.x * inv_fp + half_w;
             const float cy_px = camera_screen_z(c) * inv_fp + half_h;
@@ -3213,7 +3220,7 @@ void update_svgf_gbuffer_cpu(
     std::atomic<std::uint32_t> g_stamped_mask{0u};
     std::atomic<size_t> g_uncover_cnt{0};
     std::atomic<size_t> g_wake_cnt{0};
-    bool glass_stamped[2] = {false, false};
+    bool glass_stamped[kGlassSlotCount]{};
     bool opaque_stamped[16]{};
     const bool has_pen = (cur_penumbra != nullptr && prev_penumbra_unocc != nullptr &&
                           pen_cell_px > 0 && pen_gx > 0 && pen_gy > 0);
@@ -3365,8 +3372,10 @@ void update_svgf_gbuffer_cpu(
                     gp.mesh_id = static_cast<std::int16_t>(100 + slot);
                     gp.demodulate = 0u;
                     gp.is_glass = glass;
-                    if (glass) l_stamped |= (1u << (16 + (slot == amber_ball_slot ? 1 : 0)));
-                    else       l_stamped |= (1u << slot);
+                    if (glass) {
+                        const int gi = glass_slot_index(slot);
+                        if (gi >= 0) l_stamped |= (1u << (16 + gi));
+                    } else l_stamped |= (1u << slot);
                 }
             }
         }
@@ -3377,16 +3386,15 @@ void update_svgf_gbuffer_cpu(
 #endif
         {
             const std::uint32_t sm = g_stamped_mask.load(std::memory_order_relaxed);
-            glass_stamped[0] = (sm & (1u << 16)) != 0u;
-            glass_stamped[1] = (sm & (1u << 17)) != 0u;
+            for (int k = 0; k < kGlassSlotCount; ++k) glass_stamped[k] = (sm & (1u << (16 + k))) != 0u;
             for (int s = 0; s < 16; ++s) {
                 opaque_stamped[s] = (sm & (1u << s)) != 0u;
                 prev_rects[s] = curr_rects[s];
             }
             if (stage == 2 && glass_halo > 0) {
-                for (int k = 0; k < 2; ++k) {
+                for (int k = 0; k < kGlassSlotCount; ++k) {
                     if (!glass_stamped[k] || !glass_halo_desc[k].valid) continue;
-                    const int slot = glass_slots[k];
+                    const int slot = glass_slot_at(k);
                     const BallStampRect& hr = glass_halo_desc[k].rc;
                     if (prev_rects[slot].x0 > prev_rects[slot].x1 || prev_rects[slot].y0 > prev_rects[slot].y1) {
                         prev_rects[slot] = hr;
@@ -3476,7 +3484,7 @@ void update_svgf_gbuffer_cpu(
                                     // on-table opaque moving balls (excluding refractive glass balls), so cells
                                     // whose remaining blockers are unchanged and stationary stay clamp-free (mode 3).
                                     constexpr std::uint16_t kGlassMask =
-                                        static_cast<std::uint16_t>((1u << glass_ball_slot) | (1u << amber_ball_slot));
+                                        static_cast<std::uint16_t>(kGlassSlotMask);
                                     const std::uint16_t wake_mov = static_cast<std::uint16_t>(
                                         moving_ball_mask & wake_on_table_mask & ~kGlassMask);
                                     const std::uint16_t non_wake_mov = static_cast<std::uint16_t>(moving_ball_mask & ~wake_mov);
@@ -3600,7 +3608,7 @@ void update_svgf_gbuffer_cpu(
                 for (int y = y0; y <= y1; ++y) rmask[y] |= bit;
             };
             if (stage == 2 && glass_halo > 0) {
-                for (int k = 0; k < 2; ++k) {
+                for (int k = 0; k < kGlassSlotCount; ++k) {
                     if (glass_stamped[k] && glass_halo_desc[k].valid) mark_rect_p2(glass_halo_desc[k].rc, kP2GlassHalo);
                 }
             }
@@ -3678,7 +3686,7 @@ void update_svgf_gbuffer_cpu(
 
             // 2a. Glass halo
             if (p2f & kP2GlassHalo) {
-                for (int k = 0; k < 2; ++k) {
+                for (int k = 0; k < kGlassSlotCount; ++k) {
                     if (!glass_stamped[k] || !glass_halo_desc[k].valid) continue;
                     const HaloDesc& hd = glass_halo_desc[k];
                     if (y < hd.rc.y0 || y > hd.rc.y1) continue;
@@ -3946,10 +3954,87 @@ void update_svgf_gbuffer_cpu(
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::strcmp(argv[1], "--print-build-info") == 0) {
+#ifdef __CUDACC__
+        const char* const build_backend = "cuda";
+#  ifdef ACG_CUDA_ARCH_STR
+        const char* const cuda_arch = ACG_CUDA_ARCH_STR;
+#  else
+        const char* const cuda_arch = "cuda";
+#  endif
+#  ifdef ACG_CUDA_MIN_BLOCKS
+        constexpr int cuda_min_blocks = ACG_CUDA_MIN_BLOCKS;
+#  else
+        constexpr int cuda_min_blocks = 0;
+#  endif
+#  if defined(ACG_CUDA_FAST_MATH) && ACG_CUDA_FAST_MATH
+        constexpr bool fast_math = true;
+#  else
+        constexpr bool fast_math = false;
+#  endif
+#else
+        const char* const build_backend = "cpu";
+        const char* const cuda_arch = "cpu";
+        constexpr int cuda_min_blocks = 0;
+#  ifdef __FAST_MATH__
+        constexpr bool fast_math = true;
+#  else
+        constexpr bool fast_math = false;
+#  endif
+#endif
+#if defined(_OPENMP)
+        const bool has_openmp = true;
+#else
+        const bool has_openmp = false;
+#endif
+#ifdef ACG_GIT_SHA
+        const char* const build_git_sha = ACG_GIT_SHA;
+#else
+        const char* const build_git_sha = "unknown";
+#endif
+#if defined(ACG_GIT_DIRTY) && ACG_GIT_DIRTY
+        constexpr bool build_git_dirty = true;
+#else
+        constexpr bool build_git_dirty = false;
+#endif
+        const bool is_lhf_scene =
+            (acg_scene_detail::ball_radius_scale != 1.0f) ||
+            (acg_scene_detail::kGlassSlotCount != 2) ||
+            (acg_scene_detail::edge_light_gain > 0.f) ||
+            (acg_scene_detail::main_light_gain != 1.0f) ||
+            (acg_scene_detail::felt_background_gain != 1.0f);
+        const char* const table_mode =
+            (acg_scene_detail::ball_radius_scale == 1.0f) ? "pocketed" : "box";
+        std::cout << "{\"backend\":\"" << build_backend << "\""
+                  << ",\"openmp\":" << (has_openmp ? "true" : "false")
+                  << ",\"cuda_arch\":\"" << cuda_arch << "\""
+                  << ",\"cuda_min_blocks\":" << cuda_min_blocks
+                  << ",\"fast_math\":" << (fast_math ? "true" : "false")
+                  << ",\"git_sha\":\"" << build_git_sha << "\""
+                  << ",\"git_dirty\":" << (build_git_dirty ? "true" : "false")
+                  << ",\"scene\":\"" << (is_lhf_scene ? "lhf" : "canonical") << "\""
+                  << ",\"table_mode\":\"" << table_mode << "\""
+                  << std::fixed << std::setprecision(7)
+                  << ",\"ball_radius_m\":" << acg_scene_detail::radius
+                  << ",\"nominal_radius_m\":" << acg_scene_detail::nominal_radius
+                  << std::setprecision(4)
+                  << ",\"ball_scale\":" << acg_scene_detail::ball_radius_scale
+                  << ",\"glass_slots\":[";
+        for (int k = 0; k < acg_scene_detail::kGlassSlotCount; ++k) {
+            if (k > 0) std::cout << ',';
+            std::cout << acg_scene_detail::glass_slot_at(k);
+        }
+        std::cout << "],\"main_light_gain\":" << acg_scene_detail::main_light_gain
+                  << ",\"edge_light_gain\":" << acg_scene_detail::edge_light_gain
+                  << ",\"felt_bg_gain\":" << acg_scene_detail::felt_background_gain
+                  << "}\n";
+        return 0;
+    }
     const bool live_pipe_mode = (argc == 5 && std::strcmp(argv[1], "--live-pipe") == 0);
     if (!live_pipe_mode && (argc < 8 || argc > 71)) {
         std::cerr << "Usage: " << argv[0] << " stage(0..2) width height spp output.ppm time snapshot.txt [shutter_snapshot.txt ...]\n"
-                  << "       " << argv[0] << " --live-pipe width height spp\n";
+                  << "       " << argv[0] << " --live-pipe width height spp\n"
+                  << "       " << argv[0] << " --print-build-info\n";
         return 2;
     }
     const int imax = std::numeric_limits<int>::max();
@@ -5420,8 +5505,7 @@ int main(int argc, char** argv) try {
     }
     if (cuda_svgf && svgf_have_prev && rt_ball_adapt > 0) {
         const std::uint16_t rt_glass_mask = (stage == 2)
-            ? static_cast<std::uint16_t>((1u << acg_scene_detail::glass_ball_slot) |
-                                         (1u << acg_scene_detail::amber_ball_slot))
+            ? static_cast<std::uint16_t>(acg_scene_detail::kGlassSlotMask)
             : 0u;
         acg_svgf::compute_rt_ball_spp_table(
             cuda_rt_ball_spp_table, svgf_ball_dx, svgf_ball_dy,
@@ -5714,7 +5798,7 @@ int main(int argc, char** argv) try {
         }
         if(rt_ball_adapt>0) {
             const std::uint16_t rt_glass_mask=(stage==2)
-                ? static_cast<std::uint16_t>((1u<<acg_scene_detail::glass_ball_slot)|(1u<<acg_scene_detail::amber_ball_slot))
+                ? static_cast<std::uint16_t>(acg_scene_detail::kGlassSlotMask)
                 : 0u;
             acg_svgf::compute_rt_ball_spp_table(
                 rt_ball_spp_table_buf,svgf_ball_dx,svgf_ball_dy,
@@ -5815,8 +5899,7 @@ int main(int argc, char** argv) try {
         bool ball_is_hot[16]{};
         std::uint8_t ball_hot_tier[16]{};
         constexpr uint16_t kGlassMask =
-            static_cast<uint16_t>((1u << acg_scene_detail::glass_ball_slot) |
-                                  (1u << acg_scene_detail::amber_ball_slot));
+            static_cast<uint16_t>(acg_scene_detail::kGlassSlotMask);
         uint16_t hot_ball_mask = (stage == 2) ? kGlassMask : 0u;
         if (svgf_have_prev_ball_rects) {
             for (int b = 0; b < 16; ++b) {
@@ -6475,7 +6558,7 @@ int main(int argc, char** argv) try {
             if(svgf_ball_temporal) {
                 int stat_balls=0;
                 for(int b=0;b<16;++b) {
-                    if(b!=acg_scene_detail::glass_ball_slot && b!=acg_scene_detail::amber_ball_slot && cuda_ball_cap[b]>1)
+                    if(!acg_scene_detail::is_glass_ball(b) && cuda_ball_cap[b]>1)
                         ++stat_balls;
                 }
                 std::cerr << " ball_temp=" << stat_balls;
@@ -6703,7 +6786,7 @@ int main(int argc, char** argv) try {
             if(svgf_ball_temporal) {
                 int stat_balls=0;
                 for(int b=0;b<16;++b) {
-                    if(b!=acg_scene_detail::glass_ball_slot && b!=acg_scene_detail::amber_ball_slot && svgf_ball_cap[b]>1)
+                    if(!acg_scene_detail::is_glass_ball(b) && svgf_ball_cap[b]>1)
                         ++stat_balls;
                 }
                 cerr_line << " ball_temp=" << stat_balls;

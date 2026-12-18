@@ -79,9 +79,56 @@
 
 struct Vec { float x, y, z; };
 
+// Compile-time scene profile selection (default 0 = canonical Wave-10 9-ft official scene;
+// 1 = Haifeng's v15 presentation profile: 1.5x balls, 4 glass balls, 0.24 m edge line lights,
+// weak overhead lamp, lifted felt background). Individual macros override defaults cleanly.
+#ifndef ACG_SCENE_LHF
+#  define ACG_SCENE_LHF 0
+#endif
+#ifndef ACG_BALL_RADIUS_SCALE
+#  if ACG_SCENE_LHF
+#    define ACG_BALL_RADIUS_SCALE 1.5f
+#  else
+#    define ACG_BALL_RADIUS_SCALE 1.0f
+#  endif
+#endif
+#ifndef ACG_EXTRA_GLASS_BALLS
+#  if ACG_SCENE_LHF
+#    define ACG_EXTRA_GLASS_BALLS 1
+#  else
+#    define ACG_EXTRA_GLASS_BALLS 0
+#  endif
+#endif
+#ifndef ACG_MAIN_LIGHT_GAIN
+#  if ACG_SCENE_LHF
+#    define ACG_MAIN_LIGHT_GAIN 0.21f
+#  else
+#    define ACG_MAIN_LIGHT_GAIN 1.0f
+#  endif
+#endif
+#ifndef ACG_EDGE_LIGHT_GAIN
+#  if ACG_SCENE_LHF
+#    define ACG_EDGE_LIGHT_GAIN 1.50f
+#  else
+#    define ACG_EDGE_LIGHT_GAIN 0.0f
+#  endif
+#endif
+#ifndef ACG_FELT_BG_GAIN
+#  if ACG_SCENE_LHF
+#    define ACG_FELT_BG_GAIN 2.0f
+#  else
+#    define ACG_FELT_BG_GAIN 1.0f
+#  endif
+#endif
+
 namespace acg_scene_detail {
 constexpr float pi = 3.14159265358979323846f;
-constexpr float radius = .028575f; // metres; world Y is up
+constexpr float nominal_radius = .028575f; // standard 2.25-in pool ball radius (metres)
+constexpr float ball_radius_scale = float(ACG_BALL_RADIUS_SCALE);
+constexpr float radius = (ball_radius_scale == 1.0f) ? nominal_radius : (nominal_radius * ball_radius_scale); // metres; world Y is up
+constexpr float main_light_gain = float(ACG_MAIN_LIGHT_GAIN);
+constexpr float edge_light_gain = float(ACG_EDGE_LIGHT_GAIN);
+constexpr float felt_background_gain = float(ACG_FELT_BG_GAIN);
 constexpr float eps = .000012f;
 constexpr float far_t = 1.e19f;
 constexpr float camera_sin=.207911691f,camera_cos=.978147601f; // 12 degrees from overhead.
@@ -361,15 +408,53 @@ constexpr float pocket_neck_y=-.030f,pocket_neck_radius=.047f;
 constexpr float pocket_lower_slope=(pocket_neck_radius-pocket_floor_radius)/(pocket_neck_y-pocket_floor_y);
 constexpr float pocket_upper_slope=(pocket_throat-pocket_neck_radius)/(pocket_seam-pocket_neck_y);
 constexpr float pocket_top=rail_top;
-constexpr float cushion_nose_y=.635f*(2*radius),cushion_nose_round=.004f;
+constexpr float cushion_nose_y=.635f*(2*nominal_radius),cushion_nose_round=.004f;
 constexpr float cushion_shoulder=.0025f;
 constexpr float cushion_rise=(rail_top-cushion_nose_y-cushion_shoulder)/featherstrip;
 constexpr float side_mouth_half=.064f,corner_jaw_setback=.082f;
 constexpr float cushion_bound_span=.642f;
 constexpr float table_clear_x=1.20f,table_clear_z=.55f;
 constexpr int glass_ball_slot=6,amber_ball_slot=9;
+#if ACG_EXTRA_GLASS_BALLS
+constexpr int clear_ball_slot_a=1,clear_ball_slot_b=14;
+constexpr int kGlassSlotCount=4;
+constexpr int kGlassSlots[kGlassSlotCount]={clear_ball_slot_a,glass_ball_slot,amber_ball_slot,clear_ball_slot_b};
+constexpr uint32_t kGlassSlotMask=(1u<<clear_ball_slot_a)|(1u<<glass_ball_slot)|(1u<<amber_ball_slot)|(1u<<clear_ball_slot_b);
+ACG_HD constexpr int glass_slot_at(int k) {
+    return k==0 ? clear_ball_slot_a :
+           k==1 ? glass_ball_slot :
+           k==2 ? amber_ball_slot : clear_ball_slot_b;
+}
+ACG_HD constexpr bool is_glass_ball(int slot) {
+    return slot==glass_ball_slot || slot==amber_ball_slot ||
+           slot==clear_ball_slot_a || slot==clear_ball_slot_b;
+}
+ACG_HD constexpr int glass_slot_index(int slot) {
+    return slot==clear_ball_slot_a ? 0 :
+           slot==glass_ball_slot   ? 1 :
+           slot==amber_ball_slot   ? 2 :
+           slot==clear_ball_slot_b ? 3 : -1;
+}
+ACG_HD constexpr float glass_ior(int slot) {
+    return (slot==clear_ball_slot_a || slot==clear_ball_slot_b)?1.45f:
+           (slot==amber_ball_slot?1.47f:1.52f);
+}
+ACG_HD constexpr Vec glass_absorption(int slot) {
+    return (slot==clear_ball_slot_a || slot==clear_ball_slot_b)?Vec{.06f,.04f,.06f}:
+           (slot==amber_ball_slot?Vec{.18f,6.f,45.f}:Vec{.35f,.12f,.28f});
+}
+#else
+constexpr int kGlassSlotCount=2;
+constexpr int kGlassSlots[kGlassSlotCount]={glass_ball_slot,amber_ball_slot};
+constexpr uint32_t kGlassSlotMask=(1u<<glass_ball_slot)|(1u<<amber_ball_slot);
+ACG_HD constexpr int glass_slot_at(int k) {
+    return k==0 ? glass_ball_slot : amber_ball_slot;
+}
 ACG_HD constexpr bool is_glass_ball(int slot) {
     return slot==glass_ball_slot || slot==amber_ball_slot;
+}
+ACG_HD constexpr int glass_slot_index(int slot) {
+    return slot==glass_ball_slot ? 0 : (slot==amber_ball_slot ? 1 : -1);
 }
 ACG_HD constexpr float glass_ior(int slot) {
     return slot==amber_ball_slot?1.47f:1.52f;
@@ -377,9 +462,13 @@ ACG_HD constexpr float glass_ior(int slot) {
 ACG_HD constexpr Vec glass_absorption(int slot) {
     return slot==amber_ball_slot?Vec{.18f,6.f,45.f}:Vec{.35f,.12f,.28f};
 }
+#endif
+ACG_HD constexpr bool is_glass_mesh_id(int mid) {
+    return mid>=100 && mid<116 && is_glass_ball(mid-100);
+}
 #ifdef ACG_GLASS_SHORT_ABSORPTION
 constexpr float glass_short_absorption_limit=.0625f;
-static_assert(2*radius<glass_short_absorption_limit);
+static_assert(2*nominal_radius<glass_short_absorption_limit);
 static_assert(peak(glass_absorption(glass_ball_slot))*glass_short_absorption_limit<.025f);
 static_assert(glass_absorption(amber_ball_slot).x*glass_short_absorption_limit<.025f);
 #endif
@@ -400,7 +489,7 @@ ACG_HD ACG_CPU_NOINLINE inline Vec glass_attenuation(int slot,float distance) {
 // Keep a numerical interface gap at the slate. Slot 6 retains its legacy
 // radius in the diagnostic stages. Physics and broad phase use the nominal radius.
 ACG_HD constexpr float ball_surface_radius(int slot,int stage) {
-    return (slot==glass_ball_slot || (stage==2 && slot==amber_ball_slot))?radius-4*eps:radius;
+    return (slot==glass_ball_slot || (stage==2 && is_glass_ball(slot)))?radius-4*eps:radius;
 }
 #ifdef ACG_FLAT_SURFACES
 constexpr bool surface_relief_enabled=false;
@@ -2424,8 +2513,8 @@ inline void certify_glass_exits(Balls& balls) {
     for(Vec c:balls.c)
         if(!(c.y==radius && fabsf(c.x)<=4 && fabsf(c.z)<=4)) return;
     constexpr float room_clearance=radius+.001f;
-    constexpr int glass_slots[]={glass_ball_slot,amber_ball_slot};
-    for(int slot:glass_slots) {
+    for(int k=0;k<kGlassSlotCount;++k) {
+        const int slot=glass_slot_at(k);
         const Vec c=balls.c[slot];
         if(!(fabsf(c.x)<table_clear_x-room_clearance &&
              fabsf(c.z)<table_clear_z-room_clearance)) continue;
@@ -2455,7 +2544,9 @@ ACG_HD inline bool intersect_glass_exit(Ray ray,const Balls& balls,int slot,Hit&
 }
 #endif
 constexpr float light_area=4*light_hx*light_hz;
-ACG_HD constexpr Vec emission() { return {6.7f,6.1f,5.3f}; }
+ACG_HD constexpr Vec emission() {
+    return main_light_gain==1.f ? Vec{6.7f,6.1f,5.3f} : Vec{6.7f,6.1f,5.3f}*main_light_gain;
+}
 #include "soft_intervals.h"
 struct ScalarSlabs {
     Ray ray;
@@ -4092,6 +4183,15 @@ ACG_HD ACG_NOINLINE inline Material material_detail(const Hit& h,Vec p,float foo
     return varnish(leather*(tone*(1-.25f*seam)),.76f+.07f*pebble.height,pebble.gradient+stipple.gradient);
 }
 
+ACG_HD constexpr Vec felt_slate_diffuse(float tone) {
+    return felt_background_gain==1.f
+        ? Vec{.026f,.236f,.139f}*tone
+        : Vec{.026f,.236f,.139f}*(tone*felt_background_gain);
+}
+ACG_HD constexpr Vec felt_slate_f0() {
+    return felt_background_gain==1.f ? grey(.022f) : grey(.022f*felt_background_gain);
+}
+
 ACG_HD ACG_NOINLINE inline Material material_cloth_far(Vec p,Vec normal,bool cushion,bool end,float footprint) {
     const Vec yarn=end?Vec{p.z,p.y,p.x}:p;
     const Vec yn=end?Vec{normal.z,normal.y,normal.x}:normal;
@@ -4103,8 +4203,8 @@ ACG_HD ACG_NOINLINE inline Material material_cloth_far(Vec p,Vec normal,bool cus
     const float tone=.94f+nap+(cushion?.15f:.16f)*weave.height;
     const float across=end?fabsf(p.x)-table_nose_x:fabsf(p.z)-table_nose_z;
     const float binding=cushion?1-.16f*hi(0,1-fabsf(across-featherstrip)/.002f):1;
-    const Vec base=cushion?Vec{.029f,.205f,.112f}:Vec{.026f,.236f,.139f};
-    return {base*(tone*binding),grey(.022f),.78f+.10f*weave.height,weave.gradient};
+    const Vec base=cushion?Vec{.029f,.205f,.112f}:(felt_background_gain==1.f?Vec{.026f,.236f,.139f}:Vec{.026f,.236f,.139f}*felt_background_gain);
+    return {base*(tone*binding),cushion?grey(.022f):felt_slate_f0(),.78f+.10f*weave.height,weave.gradient};
 }
 
 #if (defined(ACG_PACKED_ROOM) || defined(__CUDA_ARCH__)) && !defined(ACG_NO_INLINE_TRIG) && !defined(ACG_NO_FAST_HOTPATH)
@@ -4285,8 +4385,8 @@ ACG_HD inline Material material(const Hit& h,Vec p,const Balls &balls,float t,in
             const float tone=.94f+nap+(cushion?.15f:.16f)*weave.height;
             const float across=end?fabsf(p.x)-table_nose_x:fabsf(p.z)-table_nose_z;
             const float binding=cushion?1-.16f*hi(0,1-fabsf(across-featherstrip)/.002f):1;
-            const Vec base=cushion?Vec{.029f,.205f,.112f}:Vec{.026f,.236f,.139f};
-            return {base*(tone*binding),grey(.022f),.78f+.10f*weave.height,weave.gradient};
+            const Vec base=cushion?Vec{.029f,.205f,.112f}:(felt_background_gain==1.f?Vec{.026f,.236f,.139f}:Vec{.026f,.236f,.139f}*felt_background_gain);
+            return {base*(tone*binding),cushion?grey(.022f):felt_slate_f0(),.78f+.10f*weave.height,weave.gradient};
         }
         case Wall: {
             Vec c;
@@ -5486,6 +5586,46 @@ ACG_HD inline Vec direct_sample(Vec p,Vec n,Vec wo,Vec org,Vec source,Vec intens
     return direct_sample_typed<Pass,false>(p,n,wo,org,source,intensity,m,view,balls,stage,
                                            cached,compete,geometric,tptr,temporal_light_idx);
 }
+// Optional rail-midpoint short line lights (0.24 m, active only when ACG_EDGE_LIGHT_GAIN > 0).
+constexpr float edge_line_half_z = .12f;
+constexpr float edge_line_half_x = .12f;
+ACG_HD inline Vec edge_line_sample(int i, float u) {
+    const float s = 2.f * u - 1.f;
+    return i==0?Vec{rail_x, rail_top+.05f, s*edge_line_half_z}:
+           i==1?Vec{-rail_x, rail_top+.05f, s*edge_line_half_z}:
+           i==2?Vec{s*edge_line_half_x, rail_top+.05f, rail_z}:
+                Vec{s*edge_line_half_x, rail_top+.05f, -rail_z};
+}
+ACG_HD constexpr Vec edge_light_color() {
+    return {1.f,.93f,.82f};
+}
+ACG_HD inline Vec edge_light_direct(Vec p,Vec n,Vec wo,Vec geometric,const Material& m,
+                                    const BrdfView& view,const Balls& balls,int stage,Rng& rng) {
+    Vec out{};
+    const Vec origin=p+geometric*eps;
+    for(int i=0;i<4;++i) {
+        const Vec lp=edge_line_sample(i, rng.next());
+        const Vec delta=lp-p;
+        const float distance=sqrtf(dot(delta,delta));
+        if(!(distance>1e-4f)) continue;
+        const Ray ray{origin,delta*(1.f/distance)};
+        const float limit=distance-2.f*eps;
+        if(!(limit>eps)) continue;
+        const float vis=visibility_with_inverse(ray,invdir(ray.d),limit,balls,stage,false,false,false,false);
+        if(vis==0.f) continue;
+        const Vec intensity=edge_light_color()*edge_light_gain;
+        out=out+direct_sample(p,n,wo,origin,lp,intensity,false,m,view,balls,stage,vis,false,geometric);
+    }
+    return out;
+}
+// Secondary-bounce diffuse-only edge NEE prevents low-roughness metal ball fireflies on felt.
+ACG_HD inline Vec edge_light_direct_diffuse(Vec p,Vec n,Vec wo,Vec geometric,const Material& m,
+                                            const Balls& balls,int stage,Rng& rng) {
+    if(peak(m.diffuse)<=0.f) return {};
+    const Material dm{m.diffuse,grey(0.f),1.f};
+    const BrdfView dv=prepare_brdf_view(dm,n,wo);
+    return edge_light_direct(p,n,wo,geometric,dm,dv,balls,stage,rng);
+}
 #if defined(__CUDACC__) || !defined(ACG_NO_FAST_HOTPATH)
 ACG_HD ACG_NOINLINE inline
 #else
@@ -5551,7 +5691,8 @@ ACG_HD inline float area_light_irradiance_proxy(const ShadePoint& sp,bool& area_
     const float min_nd=nd_c-r_n;
     const float avg_nd=(min_nd>=0.f)?nd_c:(.5f*max_nd*(max_nd/(max_nd-min_nd)));
     const float d2_a=hi(dot(dc,dc),1.e-6f);
-    constexpr float L_area_luma=(0.2126f*6.7f+0.7152f*6.1f+0.0722f*5.3f)*light_area;
+    constexpr Vec E_area=emission();
+    constexpr float L_area_luma=(0.2126f*E_area.x+0.7152f*E_area.y+0.0722f*E_area.z)*light_area;
     return L_area_luma*avg_nd*dc.y/(d2_a*d2_a);
 }
 
@@ -7332,6 +7473,10 @@ ACG_HD ACG_NOINLINE inline Vec trace_glass_reflection_branch(
                                      secondary_penumbra,empty_temporal,
                                      control.indirect_nee,&next_area_scale,
                                      control.area_stratify,control.flux_nee);
+            if constexpr (edge_light_gain > 0.f) {
+                if(stage==2)
+                    out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
+            }
             if(!continue_path) break;
             if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
                 if(!(depth==1 && control.rr_mode>=1)) {
@@ -7568,7 +7713,7 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
             } else if(stage!=0 && hit.mat==Felt && hit.normal.x==0.f && hit.normal.y==1.f && hit.normal.z==0.f &&
                       fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f) {
                 const FeltSlateEval fe=eval_felt_slate(p,footprint);
-                m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+                m={felt_slate_diffuse(fe.tone),felt_slate_f0(),fe.rough,{fe.gx,0.f,fe.gz}};
                 n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
             } else {
                 m=material(hit,p,balls,t,stage,footprint,ball_footprint);
@@ -7618,6 +7763,10 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
                                                      analytic,continue_path,
                                                      use_emitter_sample?&first:nullptr,
                                                      penumbra_mode,control,&next_area_scale,bounce_fs);
+            }
+            if constexpr (edge_light_gain > 0.f) {
+                if(stage==2)
+                    out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
             }
             if(!continue_path) break;
 #if !defined(__CUDA_ARCH__)
@@ -7831,7 +7980,7 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry(
         } else if(stage!=0 && hit.mat==Felt && hit.normal.x==0.f && hit.normal.y==1.f && hit.normal.z==0.f &&
                   fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f) {
             const FeltSlateEval fe=eval_felt_slate(p,footprint);
-            m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+            m={felt_slate_diffuse(fe.tone),felt_slate_f0(),fe.rough,{fe.gx,0.f,fe.gz}};
             n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
         } else {
             m=material(hit,p,balls,t,stage,footprint,ball_footprint);
@@ -7874,6 +8023,10 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry(
             out=out+beta*lighting_sp_bounce_cold(sp,m,view,balls,stage,rng,hit,
                                                  analytic,continue_path,
                                                  nullptr,penumbra_mode,control,&next_area_scale,bounce_fs);
+        }
+        if constexpr (edge_light_gain > 0.f) {
+            if(stage==2)
+                out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
         }
         if(!continue_path) break;
         if(control.rr_start<3 && depth>=control.rr_start && depth<3) {
@@ -8013,7 +8166,7 @@ ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry_cv(
         } else if(stage!=0 && hit.mat==Felt && hit.normal.x==0.f && hit.normal.y==1.f && hit.normal.z==0.f &&
                   fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f) {
             const FeltSlateEval fe=eval_felt_slate(p,footprint);
-            m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+            m={felt_slate_diffuse(fe.tone),felt_slate_f0(),fe.rough,{fe.gx,0.f,fe.gz}};
             n=surface_relief_enabled?relief_normal(geometric,wo,m.gradient,front):geometric;
         } else {
             m=material(hit,p,balls,t,stage,footprint,ball_footprint);
@@ -8056,6 +8209,10 @@ ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry_cv(
             out=out+beta*lighting_sp_bounce_cold(sp,m,view,balls,stage,rng,hit,
                                                  analytic,continue_path,
                                                  nullptr,penumbra_mode,control,&next_area_scale,bounce_fs);
+        }
+        if constexpr (edge_light_gain > 0.f) {
+            if(stage==2)
+                out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
         }
         if(!continue_path) return out;
         constexpr bool kRoomOnlyFast = (!AllowCv2 && (ACG_INDIRECT_CV_D1_ROOM_ONLY != 0));
@@ -8448,7 +8605,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         const float half_pixel=hi(.5f*pixel_width,0.f);
         const float footprint=half_pixel/wo.y;
         const FeltSlateEval fe=eval_felt_slate(p,footprint);
-        m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+        m={felt_slate_diffuse(fe.tone),felt_slate_f0(),fe.rough,{fe.gx,0.f,fe.gz}};
         if constexpr(surface_relief_enabled) {
             if(fe.gx*fe.gx+fe.gz*fe.gz==0.f) n={0,1,0};
             else {
@@ -8492,7 +8649,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         if(stage!=0 && hit.mat==Felt && hit.normal.x==0.f && hit.normal.y==1.f && hit.normal.z==0.f &&
            fabsf(p.x)<=16.f && fabsf(p.y)<=16.f && fabsf(p.z)<=16.f) {
             const FeltSlateEval fe=eval_felt_slate(p,footprint);
-            m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+            m={felt_slate_diffuse(fe.tone),felt_slate_f0(),fe.rough,{fe.gx,0.f,fe.gz}};
         } else
 #endif
             m=material(hit,p,balls,t,stage,footprint,ball_footprint);
@@ -8520,6 +8677,10 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         out=lighting_primary_sp_cold(sp,m,view,balls,stage,rng,hit,
                                      analytic,vis,continue_path,first,
                                      penumbra,temporal,&next_area_scale,control);
+    }
+    if constexpr (edge_light_gain > 0.f) {
+        if(stage==2 && Pass==FeltPass::Full)
+            out=out+edge_light_direct(p,n,wo,geometric,m,view,balls,stage,rng);
     }
     if(out_direct && Pass==FeltPass::Full &&
        (direct_all_static
@@ -8774,6 +8935,14 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                          depth==0?control.analytic_area_cv:0,
                                          depth==0?control.unocc_floor:0);
             }
+            if constexpr (edge_light_gain > 0.f) {
+                if(stage==2 && Pass==FeltPass::Full) {
+                    if(depth==0)
+                        out=out+beta*edge_light_direct(p,n,wo,geometric,m,view,balls,stage,rng);
+                    else
+                        out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
+                }
+            }
             if(out_direct && depth==0 && Pass==FeltPass::Full &&
                (direct_all_static
                    ? (hit.mat!=Lamp && hit.mat!=Ball)
@@ -8990,7 +9159,7 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
     Vec* out_direct=nullptr) {
     const Vec p=ray.o+ray.d*direct_depth, wo=-ray.d;
     const Vec geometric={0,1,0};
-    const Material m={Vec{.026f,.236f,.139f}*fe.tone,grey(.022f),fe.rough,{fe.gx,0.f,fe.gz}};
+    const Material m={felt_slate_diffuse(fe.tone),felt_slate_f0(),fe.rough,{fe.gx,0.f,fe.gz}};
     Vec n;
     if constexpr(surface_relief_enabled) {
         if(fe.gx*fe.gx+fe.gz*fe.gz==0.f) n={0,1,0};
@@ -9079,6 +9248,9 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
     } else {
         out=lighting_primary_felt_cold(sp,m,view,balls,rng,direct_depth,analytic,vis,continue_path,
                                        first,penumbra,temporal,control,&next_area_scale);
+    }
+    if constexpr (edge_light_gain > 0.f) {
+        out=out+edge_light_direct(p,n,wo,geometric,m,view,balls,2,rng);
     }
     if(out_direct) *out_direct=out;
     if(!continue_path) return out;

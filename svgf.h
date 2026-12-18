@@ -49,6 +49,21 @@
 
 namespace acg_svgf {
 
+#if (defined(ACG_EXTRA_GLASS_BALLS) && ACG_EXTRA_GLASS_BALLS) || \
+    (!defined(ACG_EXTRA_GLASS_BALLS) && defined(ACG_SCENE_LHF) && ACG_SCENE_LHF)
+constexpr std::uint16_t kDefaultGlassBallMask =
+    static_cast<std::uint16_t>((1u << 1) | (1u << 6) | (1u << 9) | (1u << 14));
+ACG_SVGF_HD constexpr bool is_glass_mesh_id(int mid) noexcept {
+    return mid == 101 || mid == 106 || mid == 109 || mid == 114;
+}
+#else
+constexpr std::uint16_t kDefaultGlassBallMask =
+    static_cast<std::uint16_t>((1u << 6) | (1u << 9));
+ACG_SVGF_HD constexpr bool is_glass_mesh_id(int mid) noexcept {
+    return mid == 106 || mid == 109;
+}
+#endif
+
 struct GBufferPixel {
     float nx = 0.f, ny = 0.f, nz = 0.f;
     float depth = 0.f;
@@ -715,7 +730,7 @@ inline void compute_rt_ball_spp_table(
     const int ball_cap[16], bool has_prev, int mode, int base_spp,
     int rt_ball_spp, int rt_static_ball_spp, int rt_glass_spp,
     bool ball_temporal, int ball_reproj,
-    std::uint16_t glass_ball_mask = static_cast<std::uint16_t>((1u << 6) | (1u << 9)),
+    std::uint16_t glass_ball_mask = kDefaultGlassBallMask,
     const std::uint8_t* ball_mat_class = nullptr) {
     const int b_base = std::max(1, base_spp);
     const int max_opq = (rt_ball_spp > 0) ? std::min(65535, std::max(rt_ball_spp, 64)) : 0;
@@ -1722,7 +1737,7 @@ private:
                 if ((crc.x0 > crc.x1 || crc.y0 > crc.y1) &&
                     (prc.x0 > prc.x1 || prc.y0 > prc.y1) &&
                     (drc.x0 > drc.x1 || drc.y0 > drc.y1)) continue;
-                mrings[n_mrings++] = {bdx, bdy, spd, cx, cy_s, cy_f, pcx, pcy_s, pcy_f, rb, r_sil, r_out, r_dec, (b == 6 || b == 9), crc, prc, drc};
+                mrings[n_mrings++] = {bdx, bdy, spd, cx, cy_s, cy_f, pcx, pcy_s, pcy_f, rb, r_sil, r_out, r_dec, is_glass_mesh_id(100 + b), crc, prc, drc};
             }
         }
         const bool ring_active = (n_mrings > 0) || (n_srings > 0);
@@ -3594,13 +3609,18 @@ private:
                         int gcap = 1;
                         if (mid == 106) gcap = glass_cap0;
                         else if (mid == 109) gcap = glass_cap1;
+                        else if (is_glass_mesh_id(mid)) {
+                            gcap = glass_halo_cap;
+                            if (ball_temporal && mid >= 100 && mid < 116)
+                                gcap = std::min(ball_cap[mid - 100], gcap);
+                        }
                         else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
                         else if (ball_temporal && mid >= 100 && mid < 116)
                             gcap = std::min(ball_cap[mid - 100], glass_halo_cap);
                         glass_halo_gcap = gcap;
                         bool glass_ok = false;
                         bool try_glass_stationary = true;
-                        if (ball_reproj >= 2 && has_prev_ && (mid == 106 || mid == 109)) {
+                        if (ball_reproj >= 2 && has_prev_ && is_glass_mesh_id(mid)) {
                             const int gslot = mid - 100;
                             const float dx = ball_dx ? ball_dx[gslot] : 0.f;
                             const float dy = ball_dy ? ball_dy[gslot] : 0.f;
@@ -4539,7 +4559,7 @@ private:
                         if ((glass_temporal && (flg & 2u)) || (ball_temporal && mesh_id_[i] >= 100 && !(flg & 2u))) {
                             float br, bg, bb;
                             const std::int16_t cmid = mesh_id_[i];
-                            if (ball_glass_micro_filter_ && (flg & 2u) && (cmid == 106 || cmid == 109)) {
+                            if (ball_glass_micro_filter_ && (flg & 2u) && is_glass_mesh_id(cmid)) {
                                 eval_ball_glass_micro_filter(x, y, i, cmid, hist_out_all, br, bg, bb);
                             } else if (ball_opaque_micro_filter_ && !(flg & 2u) && cmid >= 100) {
                                 eval_ball_opaque_micro_filter(x, y, i, cmid, hist_out_all, gbuf, br, bg, bb);
@@ -4625,7 +4645,7 @@ private:
                                              float& out_r, float& out_g, float& out_b) const noexcept {
         const HistoryPixel& nh = nhist[i];
         out_r = nh.r; out_g = nh.g; out_b = nh.b;
-        if (mid != 106 && mid != 109) return;
+        if (!is_glass_mesh_id(mid)) return;
         const float hlen = -nh.history_len;
         if (!(hlen > 0.f && hlen <= 2.1f)) return;
         if (!std::isfinite(nh.r) || !std::isfinite(nh.g) || !std::isfinite(nh.b)) return;
@@ -5145,7 +5165,7 @@ private:
                         if ((glass_temporal && (flg & 2u)) ||
                             (ball_temporal && mid >= 100 && !(flg & 2u))) {
                             float br, bg, bb;
-                            if (ball_glass_micro_filter_ && (flg & 2u) && (mid == 106 || mid == 109)) {
+                            if (ball_glass_micro_filter_ && (flg & 2u) && is_glass_mesh_id(mid)) {
                                 eval_ball_glass_micro_filter(x, y, i, mid, nhist, br, bg, bb);
                             } else if (ball_opaque_micro_filter_ && !(flg & 2u) && mid >= 100) {
                                 eval_ball_opaque_micro_filter(x, y, i, mid, nhist, gbuf, br, bg, bb);
@@ -5986,7 +6006,7 @@ private:
                         if ((glass_temporal && (flg & 2u)) ||
                             (ball_temporal && mid >= 100 && !(flg & 2u))) {
                             float br, bg, bb;
-                            if (ball_glass_micro_filter_ && (flg & 2u) && (mid == 106 || mid == 109)) {
+                            if (ball_glass_micro_filter_ && (flg & 2u) && is_glass_mesh_id(mid)) {
                                 eval_ball_glass_micro_filter(x, y, i, mid, nhist, br, bg, bb);
                             } else if (ball_opaque_micro_filter_ && !(flg & 2u) && mid >= 100) {
                                 eval_ball_opaque_micro_filter(x, y, i, mid, nhist, gbuf, br, bg, bb);

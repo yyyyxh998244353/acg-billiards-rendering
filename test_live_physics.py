@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest import mock
 
+import live_physics
 import live_server
 from live_physics import CONTACT_RADIUS, POCKET_FLOOR, POCKETS, STEP, LiveBall, Simulation
 from live_server import (
@@ -1086,10 +1087,184 @@ class PathTraceLiveServerTest(unittest.TestCase):
         self.assertEqual(st, 503)
         self.assertFalse(body['ok'])
 
+    def test_ball_scale_150_simulation_and_geometry(self):
+        g = live_physics.geometry(ball_scale=1.5)
+        self.assertAlmostEqual(g['radius'], live_physics.R * 1.5, places=9)
+        self.assertEqual(g['ball_scale'], 1.5)
+        self.assertFalse(g['pockets_enabled'])
+
+        # Canonical 1.0x must stay bit-exact with default Simulation().
+        s_def = live_physics.Simulation(seed=42, mode='break_replay')
+        s_one = live_physics.Simulation(seed=42, mode='break_replay', ball_scale=1.0)
+        s_def.advance(1.5)
+        s_one.advance(1.5)
+        self.assertEqual(s_def.snapshot()['balls'], s_one.snapshot()['balls'])
+
+        # 1.5x scaled balls (Haifeng LHF scene) must break cleanly with zero NaNs,
+        # zero pocket-radius glitches, and zero rail/ball penetration.
+        sim = live_physics.Simulation(seed=42, mode='break_replay', ball_scale=1.5)
+        sim.advance(3.5)
+        snap = sim.snapshot()
+        self.assertEqual(len(snap['balls']), 16)
+        self.assertEqual(snap['pocketed'], [])
+        self.assertGreaterEqual(snap['shots'], 1)
+        r = live_physics.R * 1.5
+        xmax = live_physics.LENGTH / 2.0 - r + 1e-5
+        ymax = live_physics.WIDTH / 2.0 - r + 1e-5
+        for idx, x, y, z, vx, vy in snap['balls']:
+            self.assertTrue(all(math.isfinite(v) for v in (x, y, z, vx, vy)), f'ball {idx} non-finite')
+            self.assertAlmostEqual(z, r, places=7)
+            self.assertLessEqual(abs(x), xmax)
+            self.assertLessEqual(abs(y), ymax)
+        for i in range(len(snap['balls'])):
+            for j in range(i + 1, len(snap['balls'])):
+                dx = snap['balls'][i][1] - snap['balls'][j][1]
+                dy = snap['balls'][i][2] - snap['balls'][j][2]
+                self.assertGreaterEqual(math.hypot(dx, dy), 2.0 * r - 1e-4)
+
+    def test_pt_denoise_bvh_env_validation_and_strict_engine(self):
+        # Validate --pt-env whitelist parsing (including trailing newline & compile-time macro rejection).
+        parsed = live_server.parse_pt_env_overrides(['ACG_RT_AMORTIZE=0', 'ACG_SVGF_LEVELS=1'])
+        self.assertEqual(parsed, {'ACG_RT_AMORTIZE': '0', 'ACG_SVGF_LEVELS': '1'})
+        for bad in (
+            ['FOO=1'],
+            ['ACG_lower=1'],
+            ['ACG_BVH\n=scan'],
+            ['ACG_SCENE_LHF=1'],
+            ['ACG_SVGF=0'],
+            ['NO_EQUALS'],
+            ['ACG_OK=line1\nline2'],
+        ):
+            with self.assertRaises(ValueError):
+                live_server.parse_pt_env_overrides(bad)
+
+        # Explicit table_mode validation.
+        with self.assertRaises(ValueError):
+            live_physics.Simulation(ball_scale=1.5, table_mode='pocketed')
+        self.assertEqual(live_physics.geometry(ball_scale=1.5, table_mode='box')['table_mode'], 'box')
+
+        # Strict --engine pt must fail fast if PT binary is unavailable (no silent WebGL fallback).
+        sim = live_physics.Simulation(seed=42, mode='break_replay')
+        with self.assertRaises(RuntimeError):
+            live_server.LiveServer(('127.0.0.1', 0), sim.snapshot(), simulation=sim, pt_bin=None, engine='pt')
+
+        # Inspect worker env under denoise=True vs False, bvh=sah vs scan, and --pt-env overrides.
+        env_log = Path(self.tmpdir.name) / 'env_log.json'
+        env_probe_bin = Path(self.tmpdir.name) / 'env_probe_pt.py'
+        env_probe_bin.write_text(f"""#!{sys.executable}
+import json, os, struct, sys
+if len(sys.argv) == 2 and sys.argv[1] == '--print-build-info':
+    print(json.dumps({{"backend": "cpu", "openmp": True, "cuda_arch": "cpu", "cuda_min_blocks": 0, "git_sha": "abc1234", "git_dirty": False, "scene": "lhf", "table_mode": "box", "ball_scale": 1.5, "glass_slots": [1, 6, 9, 14]}}))
+    sys.exit(0)
+REQ = struct.Struct('<IIIQII48f')
+RESP = struct.Struct('<IIIIQfff')
+w, h = int(sys.argv[2]), int(sys.argv[3])
+with open({str(env_log)!r}, 'w', encoding='utf-8') as f:
+    json.dump({{k: v for k, v in os.environ.items() if k.startswith('ACG_')}}, f)
+raw = sys.stdin.buffer.read(REQ.size)
+if len(raw) == REQ.size:
+    magic, fid, flags, ts, stage, spp, *coords = REQ.unpack(raw)
+    svgf_ms = 0.0 if os.environ.get('ACG_SVGF') == '0' else 1.5
+    sys.stdout.buffer.write(RESP.pack(0x41434752, fid, w, h, ts, 4.0, svgf_ms, 4.0 + svgf_ms))
+    sys.stdout.buffer.write(bytes([64, 160, 96]) * (w * h))
+    sys.stdout.buffer.flush()
+""", encoding='utf-8')
+        os.chmod(env_probe_bin, 0o755)
+
+        sim2 = live_physics.Simulation(seed=42, mode='break_replay', ball_scale=1.5, table_mode='box')
+        server = live_server.LiveServer(
+            ('127.0.0.1', 0), sim2.snapshot(), simulation=sim2,
+            pt_bin=str(env_probe_bin), pt_width=16, pt_height=12, pt_spp=2,
+            pt_bvh='sah', pt_denoise=True, pt_env=['ACG_RT_AMORTIZE=0'], engine='pt',
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        host, port = server.server_address
+        try:
+            st = server.pt_stats()
+            self.assertEqual(st['default_engine'], 'pathtrace')
+            self.assertTrue(st['strict_pt'])
+            self.assertEqual(st['backend'], 'cpu')
+            self.assertEqual(st['git_sha'], 'abc1234')
+            self.assertEqual(st['scene'], 'lhf')
+            self.assertEqual(st['table_mode'], 'box')
+            self.assertEqual(st['ball_scale'], 1.5)
+            self.assertEqual(st['glass_slots'], [1, 6, 9, 14])
+            self.assertEqual(st['bvh'], 'sah')
+            self.assertTrue(st['denoise'])
+            self.assertEqual(st['pt_env'], {'ACG_RT_AMORTIZE': '0'})
+
+            # Strict --engine pt rejects switching to webgl raster preview with 403.
+            code_forbid, body_forbid = self._post_control(host, port, {'action': 'set_renderer', 'renderer': 'webgl'})
+            self.assertEqual(code_forbid, 403)
+            self.assertFalse(body_forbid['ok'])
+
+            # Stream delivery deduplication: duplicate seq from multiple clients counted once.
+            server.pt_worker.record_stream_delivery(seq=1)
+            server.pt_worker.record_stream_delivery(seq=1)
+            server.pt_worker.record_stream_delivery(seq=2)
+            self.assertEqual(len(server.pt_worker._delivered_window), 2)
+
+            # Render one denoised frame and check env.
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            conn.request('GET', '/pt/frame')
+            resp = conn.getresponse()
+            _assert_valid_encoded_image(self, resp.read(), resp.getheader('Content-Type'))
+            self.assertEqual(resp.status, 200)
+            env_on = json.loads(env_log.read_text(encoding='utf-8'))
+            self.assertEqual(env_on['ACG_SVGF'], '2')
+            self.assertEqual(env_on['ACG_BVH'], 'auto')
+            self.assertEqual(env_on['ACG_BVH_SAH'], '1')
+            self.assertEqual(env_on['ACG_RT_AMORTIZE'], '0')
+            st_on = server.pt_stats()
+            self.assertGreater(st_on['render_fps'], 0.0)
+            self.assertIn('delivered_fps', st_on)
+
+            # Invalid non-bool set_pt_denoise must return 400.
+            code, err = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': 'off'})
+            self.assertEqual(code, 400)
+            self.assertFalse(err['ok'])
+
+            # Rapid repeated set_pt_denoise toggles must reap every prior process cleanly (zero leaks).
+            for step in range(12):
+                want = (step % 2 == 1)
+                c_step, b_step = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': want})
+                self.assertEqual(c_step, 200)
+                self.assertEqual(b_step['denoise'], want)
+                self.assertIsNone(server.pt_worker._proc)
+
+            # Toggle live to raw un-denoised MC (denoise=False) and verify ACG_SVGF=0.
+            code, body = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': False})
+            self.assertEqual(code, 200)
+            self.assertTrue(body['ok'])
+            self.assertFalse(body['denoise'])
+            self.assertFalse(body['pt']['denoise'])
+            conn.request('GET', '/pt/frame')
+            resp2 = conn.getresponse()
+            _assert_valid_encoded_image(self, resp2.read(), resp2.getheader('Content-Type'))
+            self.assertEqual(resp2.status, 200)
+            env_off = json.loads(env_log.read_text(encoding='utf-8'))
+            self.assertEqual(env_off['ACG_SVGF'], '0')
+            self.assertEqual(env_off['ACG_RT_ADAPTIVE'], '0')
+            self.assertEqual(env_off['ACG_BVH'], 'auto')
+            self.assertEqual(env_off['ACG_BVH_SAH'], '1')
+            self.assertEqual(server.pt_stats()['svgf_ms'], 0.0)
+            conn.close()
+        finally:
+            server.close_streams()
+            server.shutdown()
+            server.server_close()
+            t.join(timeout=2)
+
     def test_real_live_pipe_binary_if_configured(self):
         real_bin = os.environ.get('ACG_LIVE_PT_BIN')
         if not real_bin or not os.path.isfile(real_bin):
             self.skipTest('ACG_LIVE_PT_BIN not set')
+        info = live_server.probe_pt_build_info(real_bin)
+        self.assertIn(info.get('backend'), ('cpu', 'cuda'))
+        self.assertIn(info.get('scene'), ('canonical', 'lhf'))
+        self.assertGreater(info.get('ball_radius_m', 0.0), 0.02)
+
         _, server, host, port = self._start_server(pt_bin=real_bin, width=64, height=36, spp=1)
         conn = http.client.HTTPConnection(host, port, timeout=15)
         conn.request('GET', '/pt/frame')
@@ -1100,6 +1275,23 @@ class PathTraceLiveServerTest(unittest.TestCase):
         st = server.pt_stats()
         self.assertEqual(st['frames_rendered'], 1)
         self.assertGreater(st['cpp_total_ms'], 0.0)
+        self.assertGreater(st['render_fps'], 0.0)
+        self.assertTrue(st['denoise'])
+
+        # Live toggle to raw un-denoised Monte Carlo and back to Wave-10 SVGF on the real binary.
+        code, res = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': False})
+        self.assertEqual(code, 200)
+        self.assertFalse(res['denoise'])
+        conn.request('GET', '/pt/frame')
+        resp_raw = conn.getresponse()
+        body_raw = resp_raw.read()
+        self.assertEqual(resp_raw.status, 200)
+        _assert_valid_encoded_image(self, body_raw, resp_raw.getheader('Content-Type'))
+        self.assertEqual(server.pt_stats()['svgf_ms'], 0.0)
+
+        code2, res2 = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': True})
+        self.assertEqual(code2, 200)
+        self.assertTrue(res2['denoise'])
         conn.close()
 
 

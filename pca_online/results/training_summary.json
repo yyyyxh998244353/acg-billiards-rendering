@@ -1,0 +1,15 @@
+{
+  "tile_count": 308,
+  "lights_per_tile": 413,
+  "k": 20,
+  "aa_mode": "2x2 Box AA + static rail occlusion + exact camera_receiver(camera_guide) + footprint=0.5*pitch/camera_cos",
+  "weights": {
+    "edge_12_points": 4.0,
+    "other_401_local_lights": 0.5
+  },
+  "timing_seconds": {
+    "sampling": 16.06,
+    "svd": 109.64,
+    "total": 125.7
+  }
+}

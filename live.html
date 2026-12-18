@@ -109,6 +109,58 @@
       background: #13251dec;
       border-color: #4f8f6bcc;
     }
+    .webgl-banner {
+      position: absolute;
+      left: 12px;
+      top: 10px;
+      z-index: 3;
+      display: inline-flex;
+      align-items: center;
+      gap: .4rem;
+      padding: .28rem .72rem;
+      border-radius: 999px;
+      font-size: .75rem;
+      font-weight: 600;
+      color: #ffdfad;
+      background: #2f1f0de6;
+      border: 1px solid #c58234cc;
+      backdrop-filter: blur(6px);
+      pointer-events: none;
+      user-select: none;
+    }
+    .pt-error-banner {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 5;
+      width: min(92%, 560px);
+      padding: 1rem 1.25rem;
+      border-radius: 10px;
+      background: #2b1315f2;
+      border: 1px solid #d96b6b;
+      color: #ffecec;
+      box-shadow: 0 12px 32px #00000088;
+      display: flex;
+      flex-direction: column;
+      gap: .55rem;
+      text-align: left;
+    }
+    .pt-error-banner strong { font-size: .92rem; color: #ffb3b3; }
+    .pt-error-banner p { margin: 0; font-size: .8rem; line-height: 1.5; color: #f6d5d5; white-space: pre-wrap; word-break: break-word; }
+    .pt-error-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .2rem; }
+    #btn-pt-denoise[data-denoise="on"] {
+      background: var(--accent-bg);
+      border-color: #6db38b;
+      color: #e8ffed;
+      font-weight: 600;
+    }
+    #btn-pt-denoise[data-denoise="off"] {
+      background: var(--gold-bg);
+      border-color: var(--gold);
+      color: #ffebbf;
+      font-weight: 600;
+    }
     .canvas-hint {
       position: absolute;
       left: 12px;
@@ -346,7 +398,16 @@
     <section class="view" aria-label="实时三维球台">
       <canvas id="table" aria-label="三维台球实时渲染画布，支持拖拽旋转与滚轮缩放"></canvas>
       <img id="pt-stream" alt="Wave-10 C++/CUDA 实时路径追踪画面" hidden>
-      <div id="pt-telemetry" class="pt-telemetry" role="status" hidden>Wave-10 路径追踪 | 启动渲染管线…</div>
+      <div id="pt-telemetry" class="pt-telemetry" role="status" hidden>真路径追踪 | 启动渲染管线…</div>
+      <div id="webgl-banner" class="webgl-banner" hidden>WebGL 2 光栅混合预览（非全路径追踪 · 仅作自由视角/光源交互对照）</div>
+      <div id="pt-error-banner" class="pt-error-banner" role="alert" hidden>
+        <strong id="pt-error-title">真路径追踪后端未就绪（不静默降级为光栅）</strong>
+        <p id="pt-error-msg"></p>
+        <div class="pt-error-actions">
+          <button id="btn-pt-retry" type="button" class="primary">重试连接路径追踪</button>
+          <button id="btn-pt-fallback-webgl" type="button">手动切到 WebGL 2 光栅预览</button>
+        </div>
+      </div>
       <p id="notice" class="notice" role="status">加载球台中</p>
       <p id="pt-toast" class="pt-toast" role="status" hidden></p>
       <div id="canvas-hint" class="canvas-hint">拖拽旋转 · 滚轮缩放 · 双击复位视角</div>
@@ -378,14 +439,15 @@
       <div class="engine-group" aria-label="渲染引擎切换">
         <span class="muted-label">渲染引擎</span>
         <div class="segmented" id="engine-switch" role="group" aria-label="渲染引擎切换">
-          <button id="btn-engine-webgl" type="button" data-engine="webgl" class="active">WebGL 2 交互自由视角</button>
-          <button id="btn-engine-pt" type="button" data-engine="pathtrace" title="切换到 Wave-10 C++/CUDA SVGF 实时路径追踪">Wave-10 实时路径追踪</button>
+          <button id="btn-engine-pt" type="button" data-engine="pathtrace" class="active" title="Wave-10 C++/CUDA 实时全路径追踪">Wave-10 真路径追踪</button>
+          <button id="btn-engine-webgl" type="button" data-engine="webgl" title="仅用于浏览器自由视角与光源交互预览，非全路径追踪">WebGL 2 光栅预览（非光追）</button>
         </div>
         <div class="segmented" id="pt-preset-group" role="group" aria-label="路径追踪画质预设" hidden>
           <button type="button" data-pt-preset="fast">极速 1spp</button>
           <button type="button" data-pt-preset="balanced" class="active">均衡 2spp</button>
           <button type="button" data-pt-preset="hq">精修 HQ</button>
         </div>
+        <button id="btn-pt-denoise" type="button" data-denoise="on" hidden title="一键切换 Wave-10 SVGF 时空降噪 vs 原始未降噪 Monte Carlo 噪点（快捷键 D）">降噪: Wave-10 SVGF</button>
       </div>
       <div class="stats-group">
         <dl class="stats">
@@ -400,10 +462,10 @@
       </div>
     </section>
 
-    <details class="controls-shell" open>
+    <details class="controls-shell">
       <summary>
-        <span>镜头 · 可移动光源 · Topic 1 实时渲染对照</span>
-        <span class="summary-hint">点击展开 / 收起控制面板</span>
+        <span>WebGL 2 光栅预览控制 · 镜头 / 可移动光源 / Topic 1 特性开关</span>
+        <span class="summary-hint">仅作用于 WebGL 2 光栅预览 · 点击展开 / 收起</span>
       </summary>
       <div class="controls-grid">
         <section class="card" aria-label="镜头与特性开关">
