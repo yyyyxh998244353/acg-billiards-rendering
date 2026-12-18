@@ -10,3 +10,10 @@
 - 渲染器：`outputs/_msvc_src_v17/render_live_v17_glasscore.exe`（MSVC `/O2 /std:c++17 /EHsc /utf-8 /TP /DACG_EDGE_LIGHT_GAIN=1.50f /DACG_MAIN_LIGHT_GAIN=0.21f /DACG_GLASS_CORE_SLOT=1 /DACG_GLASS_CORE_GAIN=0.22f`）。
 - 渲染耗时：715.90 s（1280×720，32 spp，种子 1675113877），平均亮度 78.81/255。
 - 交付：`outputs/glass-center-pointlight/glass1-pointlight-1280x720-32spp.png`（全图）、`glass1-pointlight-closeup.png`（局部放大）。
+
+## 发光球周围 PCA 泛化测试（复用原基，未重训）
+
+- 在 640×360、32 spp 源帧上直接复用已有的 308 个局部枚举光源 PCA 基（`outputs/final-pca-video/bases/`，完全未针对新发光球重训），运行严格在线重建（`k=20`，56 点，`th=0.06`，`Ridge=2e-3`，无去块）：
+  - **全桌桌内通过率**：**134 / 205（65.37%）**，通过格显示 relL2 **2.843%**；
+  - **发光球周围 ±3 格（共 22 个候选格）**：**7 / 22（31.8%）** 通过 PCA（发光球正下方光晕最亮的 `(20,13),(21,13),(22,13)` 全部通过，真实误差 2.77%–4.02%），而白球后方的锐利放射阴影格与最陡 `1/r²` 梯度边界格自动回退光追，4× 局部放大对照几乎与直接光追无肉眼差异。
+- 交付：`outputs/glass-center-pointlight/pca-map-1280x720.png`、`compare-glowing-ball-zoom.png`、`pca-online-k20-s56.png`。
