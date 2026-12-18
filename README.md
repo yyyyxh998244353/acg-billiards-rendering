@@ -23,14 +23,14 @@ All benchmarks use canonical deterministic break physics (`--seed 42`) and indep
 |---|---|---|---:|---|
 | **C0 Raw Baseline** (2 spp, no SVGF) | NVIDIA H100 PCIe | 1280×720 · 2 spp | 29.21 ms (**34.2 FPS**) | NF-RMSE `0.02186` |
 | **Wave-10 Fast (`C4`)** | NVIDIA H100 PCIe | 1280×720 · 1 spp | 7.03 ms (**142.2 FPS**, peak **144.1 FPS**) | NF-RMSE `0.00334` (**MSE −97.7%**) |
-| **Wave-10 Main (`C3`, Frozen Ref)** | NVIDIA H100 PCIe | 1280×720 · 2 spp | 8.15 ms (**122.7 FPS**) | NF-RMSE `0.00301` (**MSE −98.1%**, Flicker `0.00248`) |
-| **Wave-10 Main + SAH BVH (`L04`)** | NVIDIA H100 PCIe | 1280×720 · 2 spp | 7.88 ms (**127.0 FPS**, **−3.4% time**) | NF-RMSE `0.00301` (**+0.0% lossless**) |
-| **Wave-10 HQ (`C5`, No Amortize)** | NVIDIA H100 PCIe | 1280×720 · 2 spp | 10.93 ms (**91.5 FPS**) | NF-RMSE **`0.00260`** (**MSE −98.6%**, record) |
+| **Wave-10 Main (`C3`, Frozen Ref)** | NVIDIA H100 PCIe | 1280×720 · nominal 2 spp (`avg ~1.20/frame`) | 8.15 ms (**122.7 FPS**) | NF-RMSE `0.00301` (**MSE −98.1%**, Flicker `0.00248`) |
+| **Wave-10 Main + SAH BVH (`L04`)** | NVIDIA H100 PCIe | 1280×720 · nominal 2 spp (`avg ~1.20/frame`) | 7.88 ms (**127.0 FPS**, **−3.4% time**) | NF-RMSE `0.00301` (**+0.0% lossless**) |
+| **Wave-10 HQ (`C5`, No Amortize)** | NVIDIA H100 PCIe | 1280×720 · nominal 2 spp | 10.93 ms (**91.5 FPS**) | NF-RMSE **`0.00260`** (**MSE −98.6%**, record; `0.999×` efficiency parity vs `C3`) |
 | **Wave-10 1080p Real-Time** | NVIDIA H100 PCIe | 1920×1080 · 1–2 spp | 14.10–16.21 ms (**61.7–70.9 FPS**) | Real-time 1080p60 path tracing |
-| **Live Studio `--live-pipe` (H100)** | NVIDIA H100 PCIe | 1280×720 · 1 spp (Fast) | 9.09 ms (**110.1 FPS**) | Persistent binary pipe + 60 FPS WebGL 2 |
+| **Live Studio `--live-pipe` (H100)** | NVIDIA H100 PCIe | 1280×720 · 1 spp (Fast) | 9.09 ms (**110.1 FPS**) | Persistent binary pipe + 60 FPS WebGL 2 hybrid preview |
 | **Live Studio `--live-pipe` (CPU)** | Apple M5 Pro | 960×540 · 1 spp (Fast) | 11.75 ms p50 (**86.6 FPS** mean) | ARM64 NEON + 2D Strip LPT live stream |
-| **Offline 4K Hero Still** | NVIDIA H100 PCIe | 3840×2160 · 2048 spp | Unbiased full-path reference | Crisp glass caustics, wood grain, felt weave |
-| **Offline 1080p30 Cinema Replay** | NVIDIA H100 PCIe | 1920×1080 · 48 spp · 180f | 1.19 s/frame · H.264 BT.709 | Full 6-second tournament break sequence |
+| **Offline 4K Hero Still** | NVIDIA H100 PCIe | 3840×2160 · 2048 spp | **281.59 s** (17B primary paths) | Unbiased full-path reference (glass caustics, wood grain, felt weave) |
+| **Offline 1080p30 Cinema Replay** | NVIDIA H100 PCIe | 1920×1080 · 48 spp · 180f | **1.727 s/frame** (`310.6 s` total) · H.264 BT.709 | Full-material 6-second tournament break sequence |
 
 ### 19-Configuration Leave-One-Out Ablation on H100 (`92ed6c9`, 720p, `--seed 42`)
 
@@ -40,10 +40,10 @@ Removing each Wave-10 subsystem individually from the frozen main checkpoint **`
 |---|---|---:|---:|---:|---:|---:|---|
 | `C0_raw_2spp` | Raw 2-spp baseline (no SVGF) | 29.21 | +258.4% | 34.2 | 21.86 | +627.0% | Unfiltered MC baseline |
 | `C1_def_svgf_2spp` | Raw 2-spp + default GPU-SVGF | 29.89 | +266.6% | 33.5 | 17.95 | +496.9% | Default SVGF (MSE −32.6% vs C0) |
-| **`C3_w10_main_2spp`** | **Frozen Main Checkpoint (2 spp)** | **8.15** | **0.0%** | **122.7** | **3.01** | **0.0%** | Felt `1.86` · Timber `2.85` · Floor `2.71` · Ball `4.98` |
-| `C4_w10_fast_1spp` | Wave-10 Fast preset (1 spp) | 7.03 | −13.7% | 142.2 | 3.34 | +10.9% | MSE −97.7% vs C0 (peak 144.1 FPS) |
+| **`C3_w10_main_2spp`** | **Frozen Main Checkpoint (nominal 2 spp, `avg ~1.20`)** | **8.15** | **0.0%** | **122.7** | **3.01** | **0.0%** | Felt `1.86` · Timber `2.85` · Floor `2.71` · Ball `4.98` |
+| `C4_w10_fast_1spp` | Wave-10 Fast preset (1 spp) | 7.03 | −13.7% | 142.2 | 3.34 | +10.9% | MSE −97.7% vs C0 (`t60` peak `6.94 ms / 144.1 FPS`) |
 | `C5_w10_hq_2spp` | Wave-10 HQ preset (no amortize) | 10.93 | +34.0% | 91.5 | **2.60** | **−13.4%** | Record MSE −98.6% vs C0, Flicker `0.00232` |
-| `L01_no_sample_split` | Disable Dual-Stream Split | 13.57 | **+66.5%** | 73.7 | 3.01 | **+0.0%** | 100% lossless H100 warp-coherence speedup |
+| `L01_no_sample_split` | Disable Dual-Stream Split | 13.57 | **+66.5%** | 73.7 | 3.01 | **−0.005%** | Statistically equivalent H100 warp-coherence speedup |
 | `L02_no_amortize` | Disable 4-Phase Amortize | 9.78 | **+20.0%** | 102.3 | 2.74 | −9.0% | Saves 20% time with small bias trade-off |
 | `L03_no_rt_adaptive` | Disable RT-Adaptive SPP | 14.24 | **+74.7%** | 70.2 | 4.37 | **+45.5%** | #1 Win-Win: Ball `9.50`, Flicker `+117.0%` |
 | `L04_sah_bvh` | Enable `auto` + Exact SAH BVH | **7.88** | **−3.4%** | **127.0** | **3.01** | **+0.0%** | Optional H100 traversal speedup (`+3.5%` FPS) |
@@ -56,7 +56,7 @@ Removing each Wave-10 subsystem individually from the frozen main checkpoint **`
 | `L11_no_stbn` | Disable Primary/Bounce STBN | 7.97 | −2.2% | 125.5 | 3.45 | **+14.8%** | Blue-noise error-to-high-freq shaping |
 | `L12_no_sp4` | Disable `sp=4` Wake/Halo | 8.10 | −0.7% | 123.5 | 3.21 | **+6.8%** | Flicker `+15.6%` |
 | `L13_no_ball_reproj` | Disable Ball Motion Reproj | 8.12 | −0.4% | 123.2 | 3.22 | **+6.9%** | Flicker `+19.2%` |
-| `L14_no_svgf` | Disable GPU SVGF | 14.30 | +75.4% | 69.9 | 16.38 | **+444.9%** | Flicker `+823.0%` |
+| `L14_no_svgf` | Disable GPU SVGF (+ dependent RT-adaptive & amortize) | 14.30 | +75.4% | 69.9 | 16.38 | **+444.9%** | Tears down `prev_hist` temporal scaffold; Flicker `+823.0%` |
 
 Full data & methodology: [`.agents/docs/blueprint-optimizations.md` (Section 17)](.agents/docs/blueprint-optimizations.md).
 
@@ -154,7 +154,7 @@ This repository was developed collaboratively by **Xinhe Yang** and **Haifeng Li
 | `feat/03-realtime-svgf-and-cpu-neon` | **Xinhe Yang** (`yyyyxh329@outlook.com`) | Zero-redundancy spatiotemporal SVGF (`svgf.h`: `ds=4`, `sp=4`, `br=5`, `amort=5`), ARM64 NEON SIMD & 2D Strip LPT scheduling, Arvo-Stokes & `RoomAnalyticCell` control variates (`indirect_cv.h`), certified Timber/Cushion/Floor visibility oracles |
 | `feat/04-topic1-rendering-and-sah` | **Xinhe Yang** (`yyyyxh329@outlook.com`) | Exact sweep SAH BVH (`ball_bvh.h`), Disney Principled BSDF, 10-level Mipmap, HDR 2D-CDF Skybox, and MIS ablation core (`topic1_extras.h`) |
 | `feat/05-topic1-optics-and-stylization` | **Haifeng Liu** (`lhf25@mails.tsinghua.edu.cn`) | 3D Random-Walk RGB SSS (Exit-NEE Hero-MIS), homogeneous & 3D domain-warped fBM inhomogeneous volumes, Cauchy `380–700 nm` spectral dispersion, Toon + Sobel ink, continuous-shutter `ACG_MOTION_INTERP` |
-| `feat/06-cuda-h100-wave10` | **Xinhe Yang** (`yyyyxh329@outlook.com`) | H100 `sm_90` dual-stream sample splitting (`ACG_CUDA_SAMPLE_SPLIT=1`), wait-free warp-aggregated 64-bit queue (`device_warp_atomic_add_u64`), GPU-resident G-Buffer/StaticSafe & `svgf_cuda.cuh`, `launch_map.h`, `ACG_CUDA_MIN_BLOCKS=3` |
+| `feat/06-cuda-h100-wave10` | **Xinhe Yang** (`yyyyxh329@outlook.com`) | H100 `sm_90` dual-stream sample splitting (`ACG_CUDA_SAMPLE_SPLIT=1`), spin-free warp-aggregated 64-bit queue (`device_warp_atomic_add_u64`), GPU-resident G-Buffer/StaticSafe & `svgf_cuda.cuh`, `launch_map.h`, `ACG_CUDA_MIN_BLOCKS=3` |
 | `feat/07-live-dual-engine-studio` | **Haifeng Liu** (`lhf25@mails.tsinghua.edu.cn`) | Dual-Engine Live Studio (`live_physics.py`, `live_server.py`, `live.html`, `live.js`), persistent `--live-pipe` binary streaming integration, `test_live_physics.py`, final README & 19-config ablation report |
 
 ---
