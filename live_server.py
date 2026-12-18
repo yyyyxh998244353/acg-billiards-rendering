@@ -52,6 +52,10 @@ PT_MAX_DIMENSION = 8192
 PT_MAX_SPP = 256
 PT_STREAM_BOUNDARY = b'acgframe'
 PT_TELEMETRY_WINDOW = 60
+# H100 720p encoding A/B (v1.0-oral): q=88 4:4:4 gives 138.6 KB / sRGB RMSE 0.00036
+# (19.5x smaller than 2700.1 KB BMP), whereas 4:2:0 degrades saturated ball edges to RMSE 0.00523.
+PT_JPEG_QUALITY = 88
+PT_JPEG_SUBSAMPLING = 0
 PT_BVH_MODES = ('scan', 'sah')
 PT_ENGINE_MODES = ('auto', 'pt', 'webgl')
 PT_ENV_KEY_RE = re.compile(r'^ACG_[A-Z0-9_]+\Z')
@@ -321,7 +325,7 @@ def encode_rgb8(raw, width, height, use_pillow=True):
     if use_pillow and _PILImage is not None:
         img = _PILImage.frombytes('RGB', (width, height), raw)
         buf = io.BytesIO()
-        img.save(buf, format='JPEG', quality=88, subsampling=0)
+        img.save(buf, format='JPEG', quality=PT_JPEG_QUALITY, subsampling=PT_JPEG_SUBSAMPLING)
         return buf.getvalue(), 'image/jpeg'
     return encode_rgb8_bmp(raw, width, height), 'image/bmp'
 
@@ -666,6 +670,7 @@ class PathTraceWorker:
                 _finite_float(cpp_total_ms),
                 _finite_float(encode_ms),
                 _finite_float(e2e_ms),
+                len(encoded),
             )
             with self._state_lock:
                 self._frames_rendered += 1
@@ -754,6 +759,7 @@ class PathTraceWorker:
             cpp_total_ms = sum(s[3] for s in window) / n
             encode_ms = sum(s[4] for s in window) / n
             pose_to_display_ms = sum(s[5] for s in window) / n
+            avg_frame_kb = (sum(s[6] for s in window) / n) / 1024.0
             e2e_sorted = sorted(s[5] for s in window)
             p50_e2e_ms = _percentile(e2e_sorted, 0.50)
             p95_e2e_ms = _percentile(e2e_sorted, 0.95)
@@ -767,7 +773,7 @@ class PathTraceWorker:
             else:
                 pump_fps = 1000.0 / window[0][5] if window[0][5] > 0.01 else 0.0
         else:
-            render_ms = svgf_ms = cpp_total_ms = encode_ms = pose_to_display_ms = 0.0
+            render_ms = svgf_ms = cpp_total_ms = encode_ms = pose_to_display_ms = avg_frame_kb = 0.0
             p50_e2e_ms = p95_e2e_ms = render_fps = pump_fps = 0.0
 
         if stream_clients > 0 and len(delivered_window) >= 2:
@@ -801,6 +807,7 @@ class PathTraceWorker:
             'git_sha': self._git_sha,
             'git_dirty': self._git_dirty,
             'encoding': 'jpeg' if _PILImage is not None else 'bmp',
+            'avg_frame_kb': round(_finite_float(avg_frame_kb), 1),
             'stream_clients': stream_clients,
             'frames_rendered': frames_rendered,
             'fps': round(_finite_float(delivered_fps), 2),
@@ -1419,11 +1426,19 @@ def main():
             pt_status = server.pt_worker._pt_bin or 'unavailable'
             backend = build_info.get('backend', 'unknown')
             scene = build_info.get('scene', 'canonical')
+            if resolved_pt_bin and _PILImage is None:
+                print(
+                    '[live_server] WARNING: Pillow (PIL) is not installed; streaming uncompressed BMP '
+                    '(~2.7 MB/frame at 720p). Install pillow or run via ./scripts/run_live_pt.sh for ~140 KB JPEG.',
+                    file=sys.stderr,
+                    flush=True,
+                )
             print(
                 f'Serving http://{host}:{port} '
                 f'(engine={args.engine}, mode={args.mode}, backend={backend}, scene={scene}, '
                 f'ball_scale={ball_scale:.2f}, preset={server.pt_worker.preset}, '
-                f'denoise={args.pt_denoise}, bvh={args.pt_bvh}, pt={pt_status})',
+                f'denoise={args.pt_denoise}, bvh={args.pt_bvh}, enc={server.pt_worker.stats()["encoding"]}, '
+                f'pt={pt_status})',
                 flush=True,
             )
             run_clock(server, simulation)

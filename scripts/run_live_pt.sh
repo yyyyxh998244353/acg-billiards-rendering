@@ -26,7 +26,7 @@ Options:
   --host ADDR               HTTP bind address (default: 127.0.0.1)
   --port N                  HTTP port (default: 8765)
   --pt-env ACG_KEY=VAL      [debug] Repeatable runtime ACG_* env override forwarded to live_server.py
-  --bootstrap-cuda          (h100 only) Auto-download official NVIDIA CUDA 12.8 redist toolkit if nvcc is absent
+  --bootstrap-cuda          (h100 only) Auto-download official NVIDIA CUDA 12.8 redist + Pillow JPEG wheel if absent
   --build-only              Compile and verify --print-build-info, then exit without starting HTTP server
   --rebuild                 Force recompilation even if cached binary is up to date
   -h, --help                Show this help message
@@ -162,6 +162,9 @@ fi
 SAFE_USER="$(id -un 2>/dev/null | tr -cd 'A-Za-z0-9_-' || echo user)"
 CUDA_ARCH="${ACG_CUDA_ARCH:-sm_90}"
 CUDA_MIN_BLOCKS="${ACG_CUDA_MIN_BLOCKS:-3}"
+CUDA_CACHE="${ACG_CUDA_CACHE:-${HOME}/.cache/acg-cuda12}"
+PY_TAG="$(python3 -c 'import platform, sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}-{platform.machine().lower()}")' 2>/dev/null || echo py)"
+PYDEPS_CACHE="${CUDA_CACHE}/pydeps/${PY_TAG}"
 if [[ "$TARGET" == "h100" ]]; then
   CACHE_TAG="${CUDA_ARCH}_mb${CUDA_MIN_BLOCKS}_${GIT_SHA}_d${GIT_DIRTY}"
 else
@@ -223,7 +226,6 @@ if needs_build; then
       -x c++ "${REPO_ROOT}/render.cu" -o "$TMP_BIN"
   else
     NVCC_BIN="${NVCC:-$(command -v nvcc || true)}"
-    CUDA_CACHE="${ACG_CUDA_CACHE:-${HOME}/.cache/acg-cuda12}"
     if [[ -z "$NVCC_BIN" ]]; then
       for cand in \
         "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" \
@@ -284,8 +286,106 @@ BUILD_INFO="$("$BIN_PATH" --print-build-info)"
 echo "[run_live_pt] Binary ready: ${BIN_PATH}"
 echo "[run_live_pt] Build info:   ${BUILD_INFO}"
 
+if [[ "$TARGET" == "h100" && "$BOOTSTRAP_CUDA" -eq 1 ]] && ! python3 -c "from PIL import Image" >/dev/null 2>&1; then
+  if [[ ! -d "${PYDEPS_CACHE}/PIL" ]] || ! PYTHONPATH="${PYDEPS_CACHE}${PYTHONPATH:+:${PYTHONPATH}}" python3 -c "from PIL import Image" >/dev/null 2>&1; then
+    echo "[run_live_pt] Bootstrapping official Pillow (${PY_TAG}) manylinux wheel into ${PYDEPS_CACHE}..."
+    mkdir -p "$(dirname "$PYDEPS_CACHE")"
+    if ! python3 - "$PYDEPS_CACHE" <<'PY'
+import hashlib, io, json, os, platform, shutil, stat, subprocess, sys, urllib.request, zipfile
+from pathlib import Path
+
+target = Path(sys.argv[1])
+tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
+arch = platform.machine().lower()
+data = json.loads(urllib.request.urlopen("https://pypi.org/pypi/pillow/json", timeout=15).read())
+cands = [
+    u for u in data["urls"]
+    if f"{tag}-{tag}-manylinux" in u["filename"] and f"{arch}.whl" in u["filename"]
+]
+if not cands:
+    raise RuntimeError(f"no {tag} {arch} manylinux wheel found for pillow")
+# Prefer widest glibc compatibility (manylinux_2_17 / manylinux2014) before newer baselines.
+cands.sort(key=lambda u: (0 if ("manylinux_2_17" in u["filename"] or "manylinux2014" in u["filename"]) else 1, u["filename"]))
+pick = cands[0]
+raw = urllib.request.urlopen(pick["url"], timeout=30).read()
+expected_sha = (pick.get("digests") or {}).get("sha256", "")
+if expected_sha and hashlib.sha256(raw).hexdigest().lower() != expected_sha.lower():
+    raise RuntimeError("pillow wheel sha256 mismatch")
+
+stage = target.parent / f".{target.name}.tmp.{os.getpid()}"
+if stage.exists():
+    shutil.rmtree(stage)
+stage.mkdir(parents=True, exist_ok=True)
+try:
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        stage_real = stage.resolve()
+        for info in zf.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == stat.S_IFLNK:
+                raise RuntimeError(f"refusing symlink entry in wheel: {info.filename}")
+            rel = Path(info.filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise RuntimeError(f"unsafe path in wheel: {info.filename}")
+            dest = (stage_real / rel).resolve()
+            if stage_real != dest and stage_real not in dest.parents:
+                raise RuntimeError(f"path escapes staging dir: {info.filename}")
+        zf.extractall(stage_real)
+    # Verify compiled _imaging extension loads cleanly before atomic publish.
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(stage_real) + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    subprocess.run([sys.executable, "-c", "from PIL import Image"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if target.exists():
+        old = target.parent / f".{target.name}.old.{os.getpid()}"
+        if old.exists():
+            shutil.rmtree(old)
+        try:
+            target.rename(old)
+            stage.rename(target)
+            shutil.rmtree(old, ignore_errors=True)
+        except Exception:
+            if not target.exists() and old.exists():
+                old.rename(target)
+            raise
+    else:
+        stage.rename(target)
+finally:
+    if stage.exists():
+        shutil.rmtree(stage, ignore_errors=True)
+PY
+    then
+      echo "[run_live_pt] WARNING: Pillow bootstrap failed; BMP fallback (~2.7 MB/frame) will be used." >&2
+    fi
+  fi
+fi
+
 if [[ "$BUILD_ONLY" -eq 1 ]]; then
   exit 0
+fi
+
+# Ensure Pillow (PIL.Image) is available for ~140 KB JPEG frames instead of 2.7 MB BMP fallback.
+PY_RUNNER=(python3)
+if python3 -c "from PIL import Image" >/dev/null 2>&1; then
+  echo "[run_live_pt] Transport: JPEG (system Pillow)"
+elif [[ -d "${PYDEPS_CACHE}/PIL" ]] && PYTHONPATH="${PYDEPS_CACHE}${PYTHONPATH:+:${PYTHONPATH}}" python3 -c "from PIL import Image" >/dev/null 2>&1; then
+  export PYTHONPATH="${PYDEPS_CACHE}${PYTHONPATH:+:${PYTHONPATH}}"
+  echo "[run_live_pt] Transport: JPEG (cached Pillow in ${PYDEPS_CACHE})"
+else
+  UV_BIN="$(command -v uv || true)"
+  if [[ -z "$UV_BIN" ]]; then
+    for cand in /opt/homebrew/bin/uv /usr/local/bin/uv "${HOME}/.local/bin/uv"; do
+      if [[ -x "$cand" ]]; then
+        UV_BIN="$cand"
+        break
+      fi
+    done
+  fi
+  if [[ -n "$UV_BIN" ]] && "$UV_BIN" run --no-project --quiet --with pillow python3 -c "from PIL import Image" >/dev/null 2>&1; then
+    PY_RUNNER=("$UV_BIN" run --no-project --quiet --with pillow python3)
+    echo "[run_live_pt] Transport: JPEG (auto Pillow via ${UV_BIN})"
+  else
+    echo "[run_live_pt] WARNING: Pillow (PIL.Image) not available; falling back to uncompressed BMP (~2.7 MB/frame at 720p, slow over SSH tunnels)." >&2
+    echo "[run_live_pt]          Install pillow (or pass --bootstrap-cuda on h100 / ensure uv online on mac) for ~140 KB JPEG streaming." >&2
+  fi
 fi
 
 if [[ "$TARGET" == "h100" ]]; then
@@ -299,7 +399,7 @@ else
 fi
 
 CMD=(
-  python3 "${REPO_ROOT}/live_server.py"
+  "${PY_RUNNER[@]}" "${REPO_ROOT}/live_server.py"
   --engine pt
   --host "$HOST"
   --port "$PORT"
