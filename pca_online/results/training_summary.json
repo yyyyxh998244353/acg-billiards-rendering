@@ -8,8 +8,8 @@
     "other_401_local_lights": 0.5
   },
   "timing_seconds": {
-    "sampling": 70.38,
-    "svd": 357.95,
-    "total": 428.33
+    "sampling": 16.06,
+    "svd": 109.64,
+    "total": 125.7
   }
 }

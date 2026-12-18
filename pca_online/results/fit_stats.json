@@ -11,14 +11,14 @@
   "threshold": 0.06,
   "ridge_lambda": 0.002,
   "interior_cand_total": 9434,
-  "accepted_total": 7027,
-  "fallback_total": 2407,
-  "mean_interior_accept_rate_percent": 74.49,
-  "accepted_disp_relL2_percent": 2.834,
-  "interior_ray_savings_percent": 64.06,
-  "interior_speedup_x": 2.78,
+  "accepted_total": 7043,
+  "fallback_total": 2391,
+  "mean_interior_accept_rate_percent": 74.66,
+  "accepted_disp_relL2_percent": 2.794,
+  "interior_ray_savings_percent": 64.2,
+  "interior_speedup_x": 2.79,
   "whole_frame_speedup_x": 1.3,
   "mean_interior_rt_ms": 55515.5,
-  "mean_interior_pca_ms": 19953.45,
-  "offline_fit_seconds": 56.59
+  "mean_interior_pca_ms": 19872.48,
+  "offline_fit_seconds": 13.9
 }

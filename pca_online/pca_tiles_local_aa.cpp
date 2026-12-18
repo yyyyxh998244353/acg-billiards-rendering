@@ -64,7 +64,15 @@ std::vector<Vec> build_local_lights(float cx, float cz) {
             const float y = s.ys[yi];
             for (int ai = 0; ai < s.n_ang; ++ai) {
                 const float ang = (2.f * pi * static_cast<float>(ai)) / static_cast<float>(s.n_ang);
-                lights.push_back(Vec{cx + s.r * std::cos(ang), y, cz + s.r * std::sin(ang)});
+                float lx = cx + s.r * std::cos(ang);
+                float lz = cz + s.r * std::sin(ang);
+                // Ball/indirect local sources below rail_top+0.1 cannot sit inside or behind the solid rails;
+                // clamping them inside the playing bed prevents bogus hard cushion-shadow steps in interior tiles.
+                if (y < 0.25f) {
+                    lx = std::clamp(lx, -(table_nose_x - 0.02f), table_nose_x - 0.02f);
+                    lz = std::clamp(lz, -(table_nose_z - 0.02f), table_nose_z - 0.02f);
+                }
+                lights.push_back(Vec{lx, y, lz});
             }
         }
     }
