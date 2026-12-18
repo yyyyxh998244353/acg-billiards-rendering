@@ -167,11 +167,14 @@ PY_TAG="$(python3 -c 'import platform, sys; print(f"cp{sys.version_info.major}{s
 PYDEPS_CACHE="${CUDA_CACHE}/pydeps/${PY_TAG}"
 if [[ "$TARGET" == "h100" ]]; then
   CACHE_TAG="${CUDA_ARCH}_mb${CUDA_MIN_BLOCKS}_${GIT_SHA}_d${GIT_DIRTY}"
+  BIN_CACHE_DIR="${CUDA_CACHE}/bin_cache"
+  mkdir -p "$BIN_CACHE_DIR"
+  BIN_PATH="${BIN_CACHE_DIR}/render_live_${SAFE_USER}_${TARGET}_${SCENE}_${CACHE_TAG}"
 else
   HOST_ARCH="$(uname -m | tr -cd 'A-Za-z0-9_-')"
   CACHE_TAG="${HOST_ARCH}_${GIT_SHA}_d${GIT_DIRTY}"
+  BIN_PATH="/tmp/render_live_${SAFE_USER}_${TARGET}_${SCENE}_${CACHE_TAG}"
 fi
-BIN_PATH="/tmp/render_live_${SAFE_USER}_${TARGET}_${SCENE}_${CACHE_TAG}"
 
 needs_build() {
   if [[ "$REBUILD" -eq 1 || ! -x "$BIN_PATH" ]]; then

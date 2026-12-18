@@ -113,10 +113,12 @@ The live server defaults to **genuine Wave-10 C++/CUDA Monte Carlo Path Tracing 
 ```
 Then open `http://127.0.0.1:8765/`.
 
-#### Remote NVIDIA H100 (`sm_90`, measured 720p JPEG `--live-pipe` `bvh=sah`: Canonical **119.7–142.1 render / 69.9–77.2 delivered FPS @ 139 KB JPEG**; LHF 4-glass **43.1–49.0 render / 33.6–37.3 delivered FPS @ 222 KB JPEG**, `sRGB RMSE 0.0175` = **−91.9% MSE** vs Raw MC `0.0614`)
+#### Remote NVIDIA H100 (`sm_90`, measured 720p JPEG `--live-pipe` `bvh=sah`: Canonical **119.7–142.1 render / 64.2–77.2 delivered FPS @ 140 KB JPEG / 8.8 MB/s**; LHF 4-glass **43.1–49.0 render / 33.6–37.3 delivered FPS @ 222 KB JPEG**, `sRGB RMSE 0.0175` = **−91.9% MSE** vs Raw MC `0.0614`)
 ```sh
-# 1. On the H100 node (e.g. inside `srun -p compute -w i5 --gres=gpu:h100:1 --cpus-per-task=8 --pty bash`):
-#    --bootstrap-cuda auto-downloads official CUDA 12.8.93 + SHA-256-verified Pillow manylinux wheel (19.5x smaller than BMP!)
+# 0. (Optional on Slurm login node i1 — 0 GPU sec!) Pre-cache CUDA 12.8 + sm_90 binary + Pillow wheel in shared NFS:
+./scripts/run_live_pt.sh h100 --bootstrap-cuda --build-only --res 1280x720 --bvh sah
+
+# 1. On the H100 node (e.g. inside `srun -p compute -w i5 --gres=gpu:h100:1 --cpus-per-task=8 --pty bash`, starts in 0.26 s when pre-cached!):
 ./scripts/run_live_pt.sh h100 --bootstrap-cuda --res 1280x720 --bvh sah
 
 #    Or Haifeng's v15 LHF scene (1.5x balls, 4 glass balls, 4 rail-midpoint edge line lights):
