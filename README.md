@@ -103,20 +103,20 @@ ACG_BOUNCE_STBN=1 ACG_TEMPORAL_SEED_ROTATE=1 ACG_RR_START=0 ACG_RR_MODE=4 \
 
 The live server defaults to **genuine Wave-10 C++/CUDA Monte Carlo Path Tracing (`--engine pt`)** with **zero silent fallback to WebGL 2 raster**. Inside the UI, click **`降噪: Wave-10 SVGF`** (or press `D`) to toggle live between **raw un-denoised 1–2 spp Monte Carlo noise** and **Wave-10 SVGF**, or switch between `极速 1spp` / `均衡 2spp` / `精修 HQ`.
 
-#### Local Apple Silicon / Linux CPU (auto-detects Homebrew `libomp` for multi-core OpenMP)
+#### Local Apple Silicon / Linux CPU (auto-detects Homebrew `libomp` OpenMP + `uv` Pillow ~75 KB JPEG transport)
 ```sh
-# Canonical 9-ft official Wave-10 scene (960x540, ~86.6 FPS Fast on M5 Pro)
-./scripts/run_live_pt.sh mac
+# Canonical 9-ft official Wave-10 scene (960x540, ~122–126 render / 92–98 delivered FPS JPEG on M5 Pro)
+./scripts/run_live_pt.sh mac --preset fast
 
 # Haifeng's v15 LHF presentation scene (1.5x balls, 4 glass balls, 0.24 m edge line lights)
 ./scripts/run_live_pt.sh mac --scene lhf
 ```
 Then open `http://127.0.0.1:8765/`.
 
-#### Remote NVIDIA H100 (`sm_90`, measured 720p `--live-pipe`: Canonical **115.9–139.4 render FPS / 79.8–90.1 delivered FPS**, LHF 4-glass **40.8–47.2 render FPS / 35.1–39.8 delivered FPS**)
+#### Remote NVIDIA H100 (`sm_90`, measured 720p JPEG `--live-pipe` `bvh=sah`: Canonical **119.7–142.1 render / 69.9–77.2 delivered FPS @ 139 KB JPEG**; LHF 4-glass **43.1–49.0 render / 33.6–37.3 delivered FPS @ 222 KB JPEG**, `sRGB RMSE 0.0175` = **−91.9% MSE** vs Raw MC `0.0614`)
 ```sh
 # 1. On the H100 node (e.g. inside `srun -p compute -w i5 --gres=gpu:h100:1 --cpus-per-task=8 --pty bash`):
-#    Add --bootstrap-cuda once if nvcc is not preinstalled on the cluster node.
+#    --bootstrap-cuda auto-downloads official CUDA 12.8.93 + SHA-256-verified Pillow manylinux wheel (19.5x smaller than BMP!)
 ./scripts/run_live_pt.sh h100 --bootstrap-cuda --res 1280x720 --bvh sah
 
 #    Or Haifeng's v15 LHF scene (1.5x balls, 4 glass balls, 4 rail-midpoint edge line lights):
@@ -129,8 +129,8 @@ ssh -N -J i1 -L 8765:127.0.0.1:8765 i5
 > **Open Live Interfaces** (`live_server.py` + `render.cu`):
 > - `render --print-build-info` exposes compile-time `backend`, `openmp`, `scene`, `ball_radius_m`, `ball_scale`, `glass_slots`, and light gains as JSON (single source of truth; `live_server.py` auto-syncs `live_physics.Simulation(ball_scale=...)`).
 > - CLI knobs: `--engine auto|pt|webgl`, `--pt-preset fast|balanced|hq`, `--pt-bvh scan|sah`, `--pt-denoise on|off`, `--pt-width`, `--pt-height`, `--pt-spp`, `--pt-env ACG_KEY=VAL`.
-> - HTTP/JSON endpoints: `GET /pt/stats` (separating `render_fps` and `delivered_fps`), `GET /pt/stream` (MJPEG), `GET /pt/frame` (single snapshot), `POST /control` (`set_pt_preset`, `set_pt_denoise`, `break_now`, `toggle_pause`, `set_mode`, `set_speed`).
-> - Explicit WebGL 2 raster hybrid preview remains available via `?engine=webgl` or the UI toggle (`WebGL 2 光栅预览（非光追）`) for free-camera / movable-light comparison.
+> - HTTP/JSON endpoints: `GET /pt/stats` (separating `render_fps`, `delivered_fps`, `encoding`, and `avg_frame_kb`), `GET /pt/stream` (MJPEG), `GET /pt/frame` (single snapshot), `POST /control` (`set_pt_preset`, `set_pt_denoise`, `break_now`, `toggle_pause`, `set_mode`, `set_speed`).
+> - Explicit WebGL 2 raster hybrid preview remains available via `?engine=webgl` or the UI toggle (`WebGL 2 光栅预览（非光追）`, hidden under strict `--engine pt`) for free-camera / movable-light comparison.
 
 ### 4. Haifeng's LHF Presentation Profile (`-DACG_SCENE_LHF=1`) & Strict Online PCA (`pca_online/`, Experimental)
 

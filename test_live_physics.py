@@ -1182,6 +1182,7 @@ if len(raw) == REQ.size:
         host, port = server.server_address
         try:
             st = server.pt_stats()
+            self.assertEqual(st['avg_frame_kb'], 0.0)
             self.assertEqual(st['default_engine'], 'pathtrace')
             self.assertTrue(st['strict_pt'])
             self.assertEqual(st['backend'], 'cpu')
@@ -1219,6 +1220,14 @@ if len(raw) == REQ.size:
             st_on = server.pt_stats()
             self.assertGreater(st_on['render_fps'], 0.0)
             self.assertIn('delivered_fps', st_on)
+            self.assertGreater(st_on['avg_frame_kb'], 0.0)
+            self.assertIn(st_on['encoding'], ('jpeg', 'bmp'))
+
+            # Verify live.html uses semantic mode gating for WebGL-only controls.
+            html_text = (Path(__file__).resolve().parent / 'live.html').read_text(encoding='utf-8')
+            self.assertIn('body[data-engine="pathtrace"] .webgl-only', html_text)
+            self.assertIn('class="controls-shell webgl-only"', html_text)
+            self.assertIn('class="inline-field webgl-only"', html_text)
 
             # Invalid non-bool set_pt_denoise must return 400.
             code, err = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': 'off'})
@@ -1239,6 +1248,7 @@ if len(raw) == REQ.size:
             self.assertTrue(body['ok'])
             self.assertFalse(body['denoise'])
             self.assertFalse(body['pt']['denoise'])
+            self.assertEqual(body['pt']['avg_frame_kb'], 0.0)
             conn.request('GET', '/pt/frame')
             resp2 = conn.getresponse()
             _assert_valid_encoded_image(self, resp2.read(), resp2.getheader('Content-Type'))

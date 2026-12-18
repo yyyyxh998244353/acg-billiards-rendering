@@ -89,7 +89,7 @@
     .pt-toast {
       position: absolute;
       left: 50%;
-      top: 12px;
+      bottom: 14px;
       transform: translateX(-50%);
       z-index: 4;
       margin: 0;
@@ -194,6 +194,7 @@
     }
     .notice { position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: max-content; max-width: 90%; border-radius: 8px; margin: 0; padding: .75rem 1.2rem; background: #101715eb; border: 1px solid var(--line-strong); text-align: center; }
     [hidden] { display: none !important; }
+    body[data-engine="pathtrace"] .webgl-only { display: none !important; }
 
     .action-strip {
       display: flex;
@@ -462,7 +463,7 @@
       </div>
     </section>
 
-    <details class="controls-shell">
+    <details id="webgl-controls" class="controls-shell webgl-only">
       <summary>
         <span>WebGL 2 光栅预览控制 · 镜头 / 可移动光源 / Topic 1 特性开关</span>
         <span class="summary-hint">仅作用于 WebGL 2 光栅预览 · 点击展开 / 收起</span>
@@ -526,7 +527,7 @@
     </details>
 
     <footer>
-      <label class="inline-field" for="quality">渲染精度 (DPR)
+      <label id="webgl-dpr-field" class="inline-field webgl-only" for="quality">渲染精度 (DPR)
         <select id="quality">
           <option value="0.65">节能 · 0.65×</option>
           <option value="1" selected>原生 · 1×</option>

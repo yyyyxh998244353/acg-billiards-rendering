@@ -2117,6 +2117,7 @@ async function start() {
 
   let engineMode = 'pathtrace';
   let engineSwitchSeq = 0;
+  let resetRequestSeq = 0;
   let ptAvailable = false;
   let ptStrict = false;
   let ptPreset = 'balanced';
@@ -2197,7 +2198,12 @@ async function start() {
     const rfps = Number(stats.render_fps || 0).toFixed(1);
     const dfps = Number(stats.delivered_fps != null ? stats.delivered_fps : (stats.fps || 0)).toFixed(1);
     const dim = (stats.width && stats.height) ? `${stats.width}×${stats.height}` : '';
-    const extra = [bvhTag, shaTag].filter(Boolean).join(' · ');
+    const kb = Number(stats.avg_frame_kb || 0);
+    const sizeText = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : (kb > 0 ? `${Math.round(kb)} KB` : '');
+    const encTag = stats.encoding === 'bmp'
+      ? `BMP${sizeText ? ` ${sizeText}` : ''}`
+      : sizeText;
+    const extra = [bvhTag, encTag, shaTag].filter(Boolean).join(' · ');
     return `真路径追踪 · ${tag} · ${sceneTag} · ${dim} ${sppTag} · 渲染 ${rfps} FPS (推流 ${dfps} FPS) · ${denoiseTag} · 光追 ${r}ms + SVGF ${s}ms${extra ? ' · ' + extra : ''}`;
   }
 
@@ -2262,6 +2268,7 @@ async function start() {
     const reqSeq = ++engineSwitchSeq;
     if (mode === 'pathtrace') {
       engineMode = 'pathtrace';
+      document.body.dataset.engine = 'pathtrace';
       setActiveButton('engine-switch', 'button[data-engine="pathtrace"]');
       webglBanner.hidden = true;
       canvasHint.hidden = true;
@@ -2306,6 +2313,7 @@ async function start() {
       return;
     }
     engineMode = 'webgl';
+    document.body.dataset.engine = 'webgl';
     hidePtError();
     stopPtPolling();
     ptImg.hidden = true;
@@ -2397,7 +2405,34 @@ async function start() {
   }
   btnPtDenoise.addEventListener('click', togglePtDenoise);
 
-  function resetDemoState() {
+  async function resetDemoState() {
+    if (engineMode === 'pathtrace') {
+      const startEngine = engineMode;
+      const reqSeq = ++resetRequestSeq;
+      try {
+        const resBreak = await sendControl({ action: 'break_now' });
+        if (engineMode !== startEngine || reqSeq !== resetRequestSeq) return;
+        if (!resBreak || !resBreak.ok) {
+          showToast('重置失败：无法重开球，请检查后端连接', 'warn', 3200);
+          return;
+        }
+        if (!ptDenoise && ptAvailable) {
+          const resDen = await sendControl({ action: 'set_pt_denoise', denoise: true });
+          if (engineMode !== startEngine || reqSeq !== resetRequestSeq) return;
+          if (!resDen || !resDen.ok) {
+            showToast('已重开球，但恢复 SVGF 降噪失败', 'warn', 3200);
+            return;
+          }
+          if (resDen.pt) syncPtAvailability(resDen.pt);
+        }
+        showToast('已重开球并恢复默认 Wave-10 SVGF 真路径追踪状态', 'info', 2600);
+      } catch (err) {
+        if (engineMode === startEngine && reqSeq === resetRequestSeq) {
+          showToast('重置失败，请检查路径追踪后端连接', 'warn', 3200);
+        }
+      }
+      return;
+    }
     selectCameraPreset('overview');
     renderState.orbitPhase = 0;
     renderState.lightMask = 3;
