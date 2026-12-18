@@ -1886,8 +1886,8 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
 #define ACG_CUDA_MIN_BLOCKS 3
 #endif
 
-// Wait-free warp-aggregated 64-bit queue reservation: collapses up to 32 active lanes into a
-// single hardware atomicAdd (eliminating L2 CAS spin-loop contention and 32-bit wraparound).
+// Spin-free warp-aggregated 64-bit queue reservation: collapses up to 32 active lanes into a
+// single hardware atomicAdd (eliminating L2 atomicCAS contention serialization and 32-bit wraparound).
 __device__ inline unsigned long long device_warp_atomic_add_u64(
     unsigned long long* cnt, std::uint32_t need) {
     const unsigned mask = __activemask();

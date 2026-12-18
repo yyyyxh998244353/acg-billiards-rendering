@@ -17,11 +17,11 @@ struct BallBVH {
 
 namespace ball_bvh_detail {
 #ifdef ACG_PACKED_ROOM
-inline PackedNode store_box(Box b) {
+ACG_HD inline PackedNode store_box(Box b) {
     return {{b.a.x,b.a.y,b.a.z,0.f},{b.b.x,b.b.y,b.b.z,0.f}};
 }
 
-inline Box load_box(const PackedNode& b) {
+ACG_HD inline Box load_box(const PackedNode& b) {
     return {{b.lower[0],b.lower[1],b.lower[2]},{b.upper[0],b.upper[1],b.upper[2]}};
 }
 

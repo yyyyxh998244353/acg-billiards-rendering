@@ -40,7 +40,7 @@ struct HistoryPixel;
 
 namespace acg_launch {
 
-constexpr int kTileBlockThreads = 128; // 4 warps/block -> >= 25% occupancy on H100 at 128 regs/thread.
+constexpr int kTileBlockThreads = 128; // 4 warps/block -> 25% occupancy on H100 at 4 blocks/SM (128 regs/thread), or 18.75% at ACG_CUDA_MIN_BLOCKS=3 (168 regs/thread, -89.7% spill).
 constexpr int kTileBlockW = 16;
 constexpr int kTileBlockH = 8;
 constexpr int kWarpTileW = 8;
