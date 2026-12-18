@@ -109,6 +109,25 @@
       background: #13251dec;
       border-color: #4f8f6bcc;
     }
+    .webgl-honest-banner {
+      position: absolute;
+      left: 12px;
+      top: 10px;
+      z-index: 4;
+      display: inline-flex;
+      align-items: center;
+      gap: .4rem;
+      padding: .28rem .74rem;
+      border-radius: 999px;
+      font-size: .74rem;
+      font-weight: 600;
+      color: #ffdfad;
+      background: #2f1f0de8;
+      border: 1px solid #c58234cc;
+      backdrop-filter: blur(6px);
+      pointer-events: none;
+      user-select: none;
+    }
     .canvas-hint {
       position: absolute;
       left: 12px;
@@ -350,6 +369,7 @@
 
     <section class="view" aria-label="实时三维球台">
       <canvas id="table" aria-label="三维台球实时渲染画布，支持拖拽旋转与滚轮缩放"></canvas>
+      <div class="webgl-honest-banner">WebGL 2 光栅混合预览（非全路径追踪）· 真路径追踪请运行 ./scripts/run_live_pt.sh mac 或 h100</div>
       <video id="webgl-fallback" hidden controls muted playsinline loop preload="none" poster="assets/media/poster_rt.jpg" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#0c1412;"><source src="assets/media/billiards_rt_720p60_2spp_h100.mp4" type="video/mp4"></video>
       <img id="pt-stream" alt="Wave-10 C++/CUDA 实时路径追踪画面" hidden>
       <div id="pt-telemetry" class="pt-telemetry" role="status" hidden>Wave-10 路径追踪 | 启动渲染管线…</div>
@@ -383,7 +403,7 @@
       </div>
       <div class="engine-group" aria-label="纯前端运行模式">
         <span class="muted-label">运行引擎</span>
-        <span class="status live" title="物理求解器已逐位对齐 live_physics.py (480步误差 3.5e-15 m)">WebGL 2 + JS 物理 (零后端 · 60 FPS)</span>
+        <span class="status live" title="纯前端光栅混合预览（非全路径追踪）；物理求解器已逐位对齐 live_physics.py (480步误差 3.5e-15 m)">WebGL 2 光栅混合预览（非光追 · 60 FPS）</span>
       </div>
       <div class="stats-group">
         <dl class="stats">

@@ -10,12 +10,30 @@
   const SLIDER_CASES = [
     {
       id: 'w10',
-      label: 'Wave-10 实时降噪 (2 spp)',
+      label: 'Canonical 降噪 (2 spp)',
       leftSrc: 'assets/sliders/raw_2spp.jpg',
       rightSrc: 'assets/sliders/w10_2spp.jpg',
       leftTag: 'Raw 2-spp 基线 (34.2 FPS · NF-RMSE 0.02186)',
       rightTag: 'Wave-10 Main 2-spp (122.7 FPS · MSE −98.1%)',
-      desc: '同一帧 960×540 2-spp 路径追踪：左为裸蒙特卡洛基线，右为 Wave-10（双流拆分 + 历史感知 SVGF ds=4 + Arvo-Stokes CV + 几何认证可见性快速路径）。',
+      desc: '同一帧 Canonical 2-spp 路径追踪：左为裸蒙特卡洛基线，右为 Wave-10（双流拆分 + 历史感知 SVGF ds=4 + Arvo-Stokes CV + 几何认证可见性快速路径）。现场按 D 键可实时切换。',
+    },
+    {
+      id: 'lhf_svgf',
+      label: 'LHF 4 玻璃球降噪 (2 spp)',
+      leftSrc: 'assets/sliders/lhf_raw_2spp.jpg',
+      rightSrc: 'assets/sliders/lhf_w10_2spp.jpg',
+      leftTag: 'LHF Raw 2-spp (31.3 FPS · sRGB RMSE 0.0614)',
+      rightTag: 'LHF Wave-10 SVGF (43.1 FPS · MSE −91.9%)',
+      desc: '独立展示场景（-DACG_SCENE_LHF=1，1.5× 球径 + 4 颗玻璃球 {1,6,9,14} + 4 条 0.24 m 库边短线光）：H100 720p 实测 Wave-10 SVGF 将 MSE 压降 91.9% 且帧率反超 +38%。',
+    },
+    {
+      id: 'canon_vs_lhf',
+      label: 'Canonical vs LHF 场景 (256 spp)',
+      leftSrc: 'assets/sliders/canon_gt_256.jpg',
+      rightSrc: 'assets/sliders/lhf_gt_256.jpg',
+      leftTag: 'Canonical 官方 9 尺球台 (ACG_SCENE_LHF=0 · 256 spp)',
+      rightTag: '刘海峰 LHF 4 玻璃+4 边灯 (ACG_SCENE_LHF=1 · 256 spp)',
+      desc: '同一套冻结内核（v1.0.2-oral）编译期零开销切换：左为 0 字节回归的官方 9 尺规范基准，右为 1.5× 球径 + 4 玻璃球 + 四边中点短线光展示配置。',
     },
     {
       id: 'sss',

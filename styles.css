@@ -416,6 +416,9 @@ section.block {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1.2rem;
 }
+.video-grid.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
 .media-card {
   background: var(--bg-card);
   border: 1px solid var(--border);
@@ -686,7 +689,7 @@ footer {
 
 @media (max-width: 960px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .video-grid, .fig-grid, .fig-grid.three, .two-col { grid-template-columns: 1fr; }
+  .video-grid, .video-grid.three, .fig-grid, .fig-grid.three, .two-col { grid-template-columns: 1fr; }
   .branch-item { grid-template-columns: 1fr; gap: 0.35rem; }
   .sim-iframe { height: 640px; }
 }
