@@ -15,7 +15,7 @@
       rightSrc: 'assets/sliders/w10_2spp.jpg',
       leftTag: 'Raw 2-spp 基线 (34.2 FPS · NF-RMSE 0.02186)',
       rightTag: 'Wave-10 Main 2-spp (122.7 FPS · MSE −98.1%)',
-      desc: '同一帧 960×540 2-spp 路径追踪：左为裸蒙特卡洛基线，右为 Wave-10（双流拆分 + 零冗余 SVGF ds=4 + Arvo-Stokes CV + 认证可见性神谕）。',
+      desc: '同一帧 960×540 2-spp 路径追踪：左为裸蒙特卡洛基线，右为 Wave-10（双流拆分 + 历史感知 SVGF ds=4 + Arvo-Stokes CV + 几何认证可见性快速路径）。',
     },
     {
       id: 'sss',

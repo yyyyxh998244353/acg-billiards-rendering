@@ -30,7 +30,7 @@
         <div class="hero-kicker">Tsinghua ACG 2026 · Topic 1 (Image Rendering) · Wave-10 Final Checkpoint</div>
         <h1>从 34 FPS 噪点基线到 144 FPS 零网格实时路径追踪</h1>
         <p class="hero-sub">
-          全解析几何、零外部贴图、零网格资产的 9 英尺标准台球路径追踪引擎（C++17 / CUDA <code>sm_90</code>），集齐全部 10 项必做与 15 项 Topic-1 选做光学特效，在单张 NVIDIA H100 上跑出 <strong>720p60 144.1 FPS / 1080p60 70.9 FPS</strong> 与 <strong>MSE −98.6%</strong> 无偏参考画质，并内置零后端 <strong>60 FPS WebGL 2</strong> 交互台球模拟器。
+          全解析几何、零外部贴图、零网格资产的 9 英尺标准台球路径追踪引擎（C++17 / CUDA <code>sm_90</code>），集齐全部 10 项必做与 15 项 Topic-1 选做光学特效，在单张 NVIDIA H100 上跑出 <strong>720p60 144.1 FPS / 1080p60 70.9 FPS</strong> 与 <strong>MSE −98.6%</strong> 无偏参考画质，并内置零后端 <strong>60 FPS WebGL 2 混合实时交互台球模拟器</strong>（光栅化 + 1–2 跳解析反射/折射）。
         </p>
         <div class="authors-line">
           <div><strong>杨鑫和 (Xinhe Yang)</strong> <span>· 渲染内核 / BVH / CV / 神谕 / SVGF / H100 CUDA</span></div>
@@ -139,7 +139,7 @@
             </video>
             <div class="media-body">
               <h3>1080p30 离线影院成片（48 spp · 180 帧 · 6 秒完整开球）</h3>
-              <p>H100 单帧中位耗时 1.19 秒，完整呈现 16 球碰撞散射、滚动程序材质、球袋跌落、透明/琥珀双玻璃焦散与软阴影。</p>
+              <p>H100 全材质单帧中位耗时 1.727 秒（总计 310.6 秒），完整呈现 16 球碰撞散射、滚动程序材质、球袋跌落、透明/琥珀双玻璃焦散与软阴影。</p>
             </div>
           </article>
           <article class="media-card">
@@ -147,8 +147,8 @@
               <source src="assets/media/billiards_rt_720p60_2spp_h100.mp4" type="video/mp4">
             </video>
             <div class="media-body">
-              <h3>720p60 Wave-10 实时路径追踪实录（2 spp · 122.7–144.1 FPS）</h3>
-              <p>双流样本拆分 + 无锁 Warp 聚合队列 + GPU 驻留零冗余 SVGF（<code>ds=4/sp=4/br=5</code>），在高速移动球下零拖影、零闪烁稳定超 120 FPS。</p>
+              <h3>720p60 Wave-10 实时路径追踪实录（名义 2 spp · 122.7–144.1 FPS）</h3>
+              <p>双流样本拆分 + 无自旋 Warp 聚合 64 位队列 + GPU 驻留历史感知 SVGF（<code>ds=4/sp=4/br=5</code>），名义 2-spp 预算（实测均摊 ~1.20/帧）在高速移动球下稳定超 120 FPS。</p>
             </div>
           </article>
         </div>
@@ -202,11 +202,11 @@
             </div>
           </article>
           <article class="fig-card contain">
-            <img src="assets/figures/fig_h100_bench.jpg" alt="H100 实卡性能阶梯与 Live PT 实测" loading="lazy" data-zoom="assets/figures/fig_h100_bench.jpg" data-caption="NVIDIA H100 sm_90 全档位性能分解（含 CAS 活锁根因修复前后对比与 1080p60 70.9 FPS）">
+            <img src="assets/figures/fig_h100_bench.jpg" alt="H100 实卡性能阶梯与 Live PT 实测" loading="lazy" data-zoom="assets/figures/fig_h100_bench.jpg" data-caption="NVIDIA H100 sm_90 全档位性能分解（含 atomicCAS 原子争用串行化塌陷修复前后对比与 1080p60 70.9 FPS）">
             <div class="fig-meta">
               <div class="tag-line">H100 sm_90 Profiling</div>
-              <h3>H100 实卡性能分解与 CAS 活锁修复</h3>
-              <p>将 atomicCAS 自旋队列替换为无锁 Warp 聚合 64 位原子加法后，移动帧耗时从 44.27 ms 骤降至 7.32 ms（6.0× 加速）。</p>
+              <h3>H100 实卡性能分解与 atomicCAS 争用塌陷修复</h3>
+              <p>将 atomicCAS 自旋队列替换为无自旋 Warp 聚合 64 位原子加法后，移动帧耗时从 44.27 ms 骤降至 7.32 ms（6.05× 加速）。</p>
             </div>
           </article>
         </div>
@@ -362,7 +362,7 @@
           <div class="branch-item">
             <a class="branch-name" href="https://github.com/yyyyxh998244353/acg-billiards-rendering/tree/feat/06-cuda-h100-wave10" target="_blank" rel="noopener">feat/06-cuda-h100-wave10</a>
             <span class="branch-author xinhe">Xinhe Yang</span>
-            <span>Wave-10 H100 双流拆分 144 FPS、无锁 Warp 队列、GPU G-Buffer、<code>--live-pipe</code> 后端与 19 组消融报告</span>
+            <span>Wave-10 H100 双流拆分 144.1 FPS、无自旋 Warp 聚合队列、GPU 驻留 G-Buffer、<code>--live-pipe</code> 后端与 19 组消融报告</span>
           </div>
           <div class="branch-item">
             <a class="branch-name" href="https://github.com/yyyyxh998244353/acg-billiards-rendering/tree/feat/07-live-dual-engine-studio" target="_blank" rel="noopener">feat/07-live-dual-engine-studio</a>
