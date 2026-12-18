@@ -21,8 +21,8 @@ FRAMES, FPS = 46, 30
 R = 0.0428625
 K = 20
 NSAMP = 56  # 8x7 border-inclusive uniform grid
-TH = 0.08
-LAM = 1e-3
+TH = 0.06
+LAM = 2e-3
 
 
 def d2l(s):
@@ -135,6 +135,7 @@ def main():
     X, Z = np.meshgrid(xs, zs)
 
     tiles = [tuple(map(int, l.split())) for l in (BASES / "tiles.txt").read_text().splitlines() if l.strip()]
+    tiles_set = set(tiles)
     tx_min, tx_max = min(t[0] for t in tiles), max(t[0] for t in tiles)
     ty_min, ty_max = min(t[1] for t in tiles), max(t[1] for t in tiles)
 
@@ -211,16 +212,26 @@ def main():
         deb_lin = out_lin.copy()
         for tx, ty in accepted:
             y0, x0 = ty * 20, tx * 20
-            if (tx + 1, ty) in cand_set:
+            if (tx + 1, ty) in tiles_set and not bm[y0:y0 + 20, (tx + 1) * 20:(tx + 2) * 20].any():
                 x = x0 + 19
                 a0 = deb_lin[y0:y0 + 20, x].copy(); b0 = deb_lin[y0:y0 + 20, x + 1].copy()
                 deb_lin[y0:y0 + 20, x] = 0.70 * a0 + 0.30 * b0
                 deb_lin[y0:y0 + 20, x + 1] = 0.70 * b0 + 0.30 * a0
-            if (tx, ty + 1) in cand_set:
+            if (tx - 1, ty) in tiles_set and (tx - 1, ty) not in cand_set and not bm[y0:y0 + 20, (tx - 1) * 20:tx * 20].any():
+                x = x0
+                a0 = deb_lin[y0:y0 + 20, x].copy(); b0 = deb_lin[y0:y0 + 20, x - 1].copy()
+                deb_lin[y0:y0 + 20, x] = 0.70 * a0 + 0.30 * b0
+                deb_lin[y0:y0 + 20, x - 1] = 0.70 * b0 + 0.30 * a0
+            if (tx, ty + 1) in tiles_set and not bm[(ty + 1) * 20:(ty + 2) * 20, x0:x0 + 20].any():
                 y = y0 + 19
                 a0 = deb_lin[y, x0:x0 + 20].copy(); b0 = deb_lin[y + 1, x0:x0 + 20].copy()
                 deb_lin[y, x0:x0 + 20] = 0.70 * a0 + 0.30 * b0
                 deb_lin[y + 1, x0:x0 + 20] = 0.70 * b0 + 0.30 * a0
+            if (tx, ty - 1) in tiles_set and (tx, ty - 1) not in cand_set and not bm[(ty - 1) * 20:ty * 20, x0:x0 + 20].any():
+                y = y0
+                a0 = deb_lin[y, x0:x0 + 20].copy(); b0 = deb_lin[y - 1, x0:x0 + 20].copy()
+                deb_lin[y, x0:x0 + 20] = 0.70 * a0 + 0.30 * b0
+                deb_lin[y - 1, x0:x0 + 20] = 0.70 * b0 + 0.30 * a0
 
         pred_disp = l2d(deb_lin)
         d2 = f2 = 0.0
