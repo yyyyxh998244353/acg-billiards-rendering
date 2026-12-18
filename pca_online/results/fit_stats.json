@@ -1,0 +1,24 @@
+{
+  "frames": 46,
+  "resolution": [
+    640,
+    360
+  ],
+  "fps": 30,
+  "duration_sum_ms": 1533,
+  "k": 20,
+  "samples_per_tile": 56,
+  "threshold": 0.08,
+  "ridge_lambda": 0.001,
+  "interior_cand_total": 9434,
+  "accepted_total": 8438,
+  "fallback_total": 996,
+  "mean_interior_accept_rate_percent": 89.44,
+  "accepted_disp_relL2_percent": 3.067,
+  "interior_ray_savings_percent": 76.92,
+  "interior_speedup_x": 4.33,
+  "whole_frame_speedup_x": 1.38,
+  "mean_interior_rt_ms": 55515.5,
+  "mean_interior_pca_ms": 12812.7,
+  "offline_fit_seconds": 7.88
+}

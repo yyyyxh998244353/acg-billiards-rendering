@@ -1,0 +1,23 @@
+# Strict Online Local-Light PCA Pipeline (`pca_online/`)
+
+This directory contains the final per-tile local-light PCA training, strict online reconstruction, and 46-frame video evaluation code + results (companion to the updated root `scene.h`).
+
+## Scene Changes in `scene.h`
+- Four short edge line lights (`0.24 m` centered on the four rail midpoints, `ACG_EDGE_LIGHT_GAIN=1.50f` at compile time), full-BRDF primary NEE + diffuse secondary NEE.
+- Weak overhead main area light (`ACG_MAIN_LIGHT_GAIN=0.21f` at compile time).
+- 1.5× ball diameter (`radius = 0.0428625 m`, table cushion nose kept at `nominal_radius = 0.028575 m`).
+- Four glass balls: slots `1, 6, 9, 14` (slots 1 and 14 use high-transparency clear glass `ior=1.45, absorption={0.06, 0.04, 0.06}`).
+
+## Files
+- `pca_tiles_local_aa.cpp`: Per-tile local-light sampler (413 lights/tile, 2×2 Box AA, static rail occlusion, exact `camera_receiver(camera_guide(..., 2))` ray alignment).
+- `physics_ball150.py`: 1.5× ball diameter physics simulator (`R = 0.0428625 m`).
+- `render_source.py`: 8-worker parallel source frame renderer (640×360, 32 spp, 46 frames).
+- `train_bases.py`: Edge-weighted (`4×` edge lights, `0.5×` local lights) per-channel SVD trainer (`k = 20`).
+- `fit_and_chart.py`: Strict online PCA (`k = 20`, 56 border-inclusive 8×7 uniform samples, Ridge `λ = 1e-3`, 2-px seam deblocking, skipping outermost rail ring), WebP video encoder, and efficiency chart generator.
+- `results/`: Final 46-frame WebP videos (`pca-online-k20-s56.webp`, `source-rt.webp`), `efficiency-comparison.png`, `fit_stats.json`, `fit_per_frame.csv`, `training_summary.json`.
+
+## Summary Metrics (46 frames, 640×360, 32 spp)
+- Interior felt PCA accept rate: **89.44%** (8,438 / 9,434 tile-frames)
+- Accepted display relL2: **3.067%**
+- Interior felt ray savings: **76.92%** (**4.33×** interior speedup, **1.38×** whole-frame speedup)
+- Full report: `.agents/docs/final-pca-video-report.md`
