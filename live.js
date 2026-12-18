@@ -2005,7 +2005,6 @@ function cloneCamera(preset) {
 
 async function start() {
   const gl = canvas.getContext('webgl2', { alpha: false, antialias: true, depth: true, powerPreference: 'high-performance' });
-  if (!gl) { status('无法绘制', 'error'); notice('此浏览器未启用 WebGL 2'); return; }
   let g;
   try {
     const response = await fetch('/geometry', { cache: 'no-store' });
@@ -2015,7 +2014,14 @@ async function start() {
     console.error(error); status('连接失败', 'error'); notice('未能读取球台，请刷新重试'); return;
   }
 
-  let renderer = createRenderer(gl, g);
+  let renderer = null;
+  if (gl) {
+    try {
+      renderer = createRenderer(gl, g);
+    } catch (err) {
+      console.warn('WebGL 2 renderer unavailable (PT streaming still works):', err);
+    }
+  }
   const playback = new Playback(g.radius);
 
   let activeCamKey = 'overview';
@@ -2092,20 +2098,29 @@ async function start() {
   $('mode-select').addEventListener('change', e => sendControl({ action: 'set_mode', mode: e.target.value }));
   $('speed-select').addEventListener('change', e => sendControl({ action: 'set_speed', speed: Number(e.target.value) }));
 
-  // Dual-Engine Studio State (WebGL 2 vs Wave-10 C++/CUDA Path Tracer)
+  // Dual-Engine Studio State (Wave-10 Real-Time Path Tracing first; explicit WebGL 2 raster preview)
   const ptImg = $('pt-stream');
   const ptTelemetry = $('pt-telemetry');
   const ptToast = $('pt-toast');
+  const webglBanner = $('webgl-banner');
+  const ptErrorBanner = $('pt-error-banner');
+  const ptErrorMsg = $('pt-error-msg');
+  const btnPtRetry = $('btn-pt-retry');
+  const btnPtFallbackWebgl = $('btn-pt-fallback-webgl');
   const ptPresetGroup = $('pt-preset-group');
+  const btnPtDenoise = $('btn-pt-denoise');
   const btnEnginePt = $('btn-engine-pt');
+  const btnEngineWebgl = $('btn-engine-webgl');
   const canvasHint = $('canvas-hint');
   const canvasReadout = $('canvas-readout');
-  const PT_UNAVAILABLE_HINT = '未检测到 C++ 路径追踪程序：请先编译 ./render_live，或在启动 live_server.py 时传入 --pt-bin <路径>。';
+  const PT_UNAVAILABLE_HINT = '未检测到 C++/CUDA 路径追踪二进制。\n请运行 `./scripts/run_live_pt.sh mac`（本机 15 核 OpenMP 真光追）或在 H100 上运行 `./scripts/run_live_pt.sh h100`。';
 
-  let engineMode = 'webgl';
+  let engineMode = 'pathtrace';
   let engineSwitchSeq = 0;
   let ptAvailable = false;
+  let ptStrict = false;
   let ptPreset = 'balanced';
+  let ptDenoise = true;
   let ptPollTimer = null;
   let ptPollInFlight = false;
   let ptToastTimer = null;
@@ -2129,6 +2144,16 @@ async function start() {
     }
   }
 
+  function showPtError(message) {
+    ptErrorMsg.textContent = message || PT_UNAVAILABLE_HINT;
+    btnPtFallbackWebgl.hidden = ptStrict || !renderer;
+    ptErrorBanner.hidden = false;
+  }
+
+  function hidePtError() {
+    ptErrorBanner.hidden = true;
+  }
+
   async function fetchPtStats() {
     try {
       const resp = await fetch('/pt/stats', { cache: 'no-store' });
@@ -2140,27 +2165,59 @@ async function start() {
     }
   }
 
+  function syncPtDenoiseButton(denoise) {
+    ptDenoise = !!denoise;
+    btnPtDenoise.dataset.denoise = ptDenoise ? 'on' : 'off';
+    btnPtDenoise.textContent = ptDenoise ? '降噪: Wave-10 SVGF' : '原始 MC 噪点 (无降噪)';
+  }
+
+  function formatBackendTag(stats) {
+    if (!stats) return 'PT';
+    if (stats.backend === 'cuda') {
+      const mb = stats.cuda_min_blocks ? ` mb=${stats.cuda_min_blocks}` : '';
+      return `CUDA${mb}`;
+    }
+    if (stats.backend === 'cpu') return stats.openmp ? 'CPU+OMP' : 'CPU';
+    return 'PT';
+  }
+
   function formatPtTelemetry(stats) {
+    const tag = formatBackendTag(stats);
+    const sceneTag = stats && stats.scene && stats.scene !== 'unknown' ? stats.scene : 'canonical';
+    const sppTag = stats && stats.spp ? `${stats.spp}spp` : '';
+    const denoiseTag = (stats && stats.denoise === false) ? '原始 MC (无降噪)' : 'SVGF 开';
+    const bvhTag = stats && stats.bvh ? `bvh=${stats.bvh}` : '';
+    const shaTag = stats && stats.git_sha && stats.git_sha !== 'unknown'
+      ? `${stats.git_sha}${stats.git_dirty ? '*' : ''}` : '';
     if (!stats || !stats.frames_rendered) {
-      return 'Wave-10 路径追踪 | 启动渲染管线…';
+      return `真路径追踪 · ${tag} · ${sceneTag} · ${sppTag} · ${denoiseTag} | 启动管线…`;
     }
     const r = Number(stats.render_ms || 0).toFixed(1);
     const s = Number(stats.svgf_ms || 0).toFixed(1);
-    const e = Number(stats.pose_to_display_ms || 0).toFixed(1);
-    const f = Number(stats.fps || 0).toFixed(1);
-    return `Wave-10 路径追踪 | 渲染 ${r} ms | SVGF ${s} ms | 端到端 ${e} ms | ${f} FPS`;
+    const rfps = Number(stats.render_fps || 0).toFixed(1);
+    const dfps = Number(stats.delivered_fps != null ? stats.delivered_fps : (stats.fps || 0)).toFixed(1);
+    const dim = (stats.width && stats.height) ? `${stats.width}×${stats.height}` : '';
+    const extra = [bvhTag, shaTag].filter(Boolean).join(' · ');
+    return `真路径追踪 · ${tag} · ${sceneTag} · ${dim} ${sppTag} · 渲染 ${rfps} FPS (推流 ${dfps} FPS) · ${denoiseTag} · 光追 ${r}ms + SVGF ${s}ms${extra ? ' · ' + extra : ''}`;
   }
 
   function syncPtAvailability(stats) {
     ptAvailable = !!(stats && stats.available);
+    ptStrict = !!(stats && stats.strict_pt);
     if (stats && stats.preset) {
       ptPreset = stats.preset;
       setActiveButton('pt-preset-group', `button[data-pt-preset="${ptPreset}"]`);
     }
+    if (stats && typeof stats.denoise === 'boolean') {
+      syncPtDenoiseButton(stats.denoise);
+    }
     btnEnginePt.dataset.unavailable = ptAvailable ? 'false' : 'true';
     btnEnginePt.title = ptAvailable
-      ? '切换到 Wave-10 C++/CUDA SVGF 实时路径追踪流'
+      ? 'Wave-10 C++/CUDA 实时全路径追踪流'
       : PT_UNAVAILABLE_HINT;
+    if (btnEngineWebgl) {
+      btnEngineWebgl.hidden = ptStrict;
+    }
   }
 
   function stopPtPolling() {
@@ -2180,13 +2237,17 @@ async function start() {
       syncPtAvailability(stats);
       ptTelemetry.textContent = formatPtTelemetry(stats);
       if (stats.width && stats.height) {
-        $('resolution').textContent = `${stats.width} × ${stats.height} (PT)`;
+        $('resolution').textContent = `${stats.width} × ${stats.height} (${formatBackendTag(stats)} PT)`;
       }
       if (stats.frames_rendered > 0) {
-        $('fps').textContent = `${Number(stats.fps || 0).toFixed(1)} FPS`;
+        const rfps = Number(stats.render_fps || 0).toFixed(1);
+        const dfps = Number(stats.delivered_fps != null ? stats.delivered_fps : (stats.fps || 0)).toFixed(1);
+        $('fps').textContent = `${rfps} / ${dfps} FPS`;
       }
       if (stats.last_error) {
-        showToast(`路径追踪异常：${stats.last_error}`, 'warn', 6000);
+        showPtError(`路径追踪运行错误（不静默降级为光栅）：\n${stats.last_error}`);
+      } else if (stats.available && stats.frames_rendered > 0) {
+        hidePtError();
       }
     });
   }
@@ -2200,52 +2261,92 @@ async function start() {
   async function setEngineMode(mode) {
     const reqSeq = ++engineSwitchSeq;
     if (mode === 'pathtrace') {
+      engineMode = 'pathtrace';
+      setActiveButton('engine-switch', 'button[data-engine="pathtrace"]');
+      webglBanner.hidden = true;
+      canvasHint.hidden = true;
+      canvasReadout.hidden = true;
       const stats = await fetchPtStats();
       if (reqSeq !== engineSwitchSeq) return;
       syncPtAvailability(stats);
       if (!stats || !stats.available) {
-        engineMode = 'webgl';
-        setActiveButton('engine-switch', 'button[data-engine="webgl"]');
-        showToast(PT_UNAVAILABLE_HINT, 'warn', 6500);
+        stopPtPolling();
+        ptImg.hidden = true;
+        ptImg.removeAttribute('src');
+        ptTelemetry.hidden = true;
+        ptPresetGroup.hidden = true;
+        btnPtDenoise.hidden = true;
+        status('真路径追踪未就绪', 'error');
+        notice('');
+        showPtError(PT_UNAVAILABLE_HINT);
         return;
       }
-      engineMode = 'pathtrace';
-      setActiveButton('engine-switch', 'button[data-engine="pathtrace"]');
+      hidePtError();
+      notice('');
+      status('真路径追踪运行中', 'live');
       ptPresetGroup.hidden = false;
+      btnPtDenoise.hidden = false;
       ptTelemetry.hidden = false;
       ptTelemetry.textContent = formatPtTelemetry(stats);
-      canvasHint.hidden = true;
-      canvasReadout.hidden = true;
       ptImg.hidden = false;
       ptImg.src = `/pt/stream?t=${Date.now()}`;
       if (stats.width && stats.height) {
-        $('resolution').textContent = `${stats.width} × ${stats.height} (PT)`;
+        $('resolution').textContent = `${stats.width} × ${stats.height} (${formatBackendTag(stats)} PT)`;
       }
       startPtPolling();
       return;
     }
 
+    if (ptStrict) {
+      showToast('当前服务以 --engine pt 强制模式启动，禁止切回 WebGL 2 光栅预览。', 'warn', 4000);
+      return;
+    }
+    if (!renderer) {
+      showToast('当前浏览器不支持 WebGL 2，仅可使用 Wave-10 真路径追踪。', 'warn', 4500);
+      return;
+    }
     engineMode = 'webgl';
+    hidePtError();
     stopPtPolling();
     ptImg.hidden = true;
     ptImg.removeAttribute('src');
     ptTelemetry.hidden = true;
     ptPresetGroup.hidden = true;
+    btnPtDenoise.hidden = true;
+    webglBanner.hidden = false;
     canvasHint.hidden = false;
     canvasReadout.hidden = false;
     setActiveButton('engine-switch', 'button[data-engine="webgl"]');
     resetMeter();
-    if (renderer) {
-      $('resolution').textContent = `${gl.drawingBufferWidth} × ${gl.drawingBufferHeight}`;
+    if (connected) {
+      status('WebGL 2 预览运行中', 'live');
+      notice('');
     }
+    $('resolution').textContent = `${gl.drawingBufferWidth} × ${gl.drawingBufferHeight} (WebGL 2)`;
     forceDraw = true;
     markDirty();
   }
 
+  ptImg.addEventListener('load', () => {
+    if (engineMode === 'pathtrace') {
+      hidePtError();
+      notice('');
+      status('真路径追踪运行中', 'live');
+    }
+  });
+
   ptImg.addEventListener('error', () => {
     if (engineMode !== 'pathtrace') return;
     pollPtStatsOnce();
+    fetchPtStats().then(stats => {
+      if (engineMode !== 'pathtrace') return;
+      const errDetail = (stats && stats.last_error) ? stats.last_error : 'MJPEG 流连接中断或子进程退出';
+      showPtError(`真路径追踪流中断（不静默降级为光栅）：\n${errDetail}`);
+    });
   });
+
+  btnPtRetry.addEventListener('click', () => setEngineMode('pathtrace'));
+  btnPtFallbackWebgl.addEventListener('click', () => setEngineMode('webgl'));
 
   $('engine-switch').addEventListener('click', e => {
     const btn = e.target.closest('button[data-engine]');
@@ -2258,16 +2359,43 @@ async function start() {
   ptPresetGroup.addEventListener('click', async e => {
     const btn = e.target.closest('button[data-pt-preset]');
     if (!btn) return;
+    const prevPreset = ptPreset;
     const preset = btn.dataset.ptPreset;
     ptPreset = preset;
     setActiveButton('pt-preset-group', `button[data-pt-preset="${preset}"]`);
-    ptTelemetry.textContent = 'Wave-10 路径追踪 | 切换预设中…';
+    ptTelemetry.textContent = '真路径追踪 | 切换预设中…';
     const res = await sendControl({ action: 'set_pt_preset', preset });
     if (res && res.ok && res.pt) {
       syncPtAvailability(res.pt);
-      showToast(`已切换路径追踪预设：${btn.textContent}`, 'info', 2500);
+      showToast(`已切换真路径追踪预设：${btn.textContent}`, 'info', 2500);
+    } else {
+      ptPreset = prevPreset;
+      setActiveButton('pt-preset-group', `button[data-pt-preset="${prevPreset}"]`);
+      showToast('切换路径追踪预设失败', 'warn', 3200);
     }
   });
+
+  async function togglePtDenoise() {
+    if (engineMode !== 'pathtrace' || !ptAvailable) return;
+    const nextDenoise = !ptDenoise;
+    syncPtDenoiseButton(nextDenoise);
+    ptTelemetry.textContent = nextDenoise
+      ? '真路径追踪 | 切换到 Wave-10 SVGF 时空降噪…'
+      : '真路径追踪 | 切换到原始未降噪 Monte Carlo 路径追踪…';
+    const res = await sendControl({ action: 'set_pt_denoise', denoise: nextDenoise });
+    if (res && res.ok && res.pt) {
+      syncPtAvailability(res.pt);
+      showToast(
+        nextDenoise ? '已开启 Wave-10 SVGF 时空降噪' : '已关闭降噪：正在展示原始 1–2 spp Monte Carlo 真路径追踪噪点',
+        'info',
+        3200
+      );
+    } else {
+      syncPtDenoiseButton(!nextDenoise);
+      showToast('切换降噪状态失败', 'warn', 3000);
+    }
+  }
+  btnPtDenoise.addEventListener('click', togglePtDenoise);
 
   function resetDemoState() {
     selectCameraPreset('overview');
@@ -2355,11 +2483,24 @@ async function start() {
   window.addEventListener('pagehide', () => {
     stopPtPolling();
     if (ptImg.getAttribute('src')) {
-      ptImg.src = '';
       ptImg.removeAttribute('src');
     }
   });
-  fetchPtStats().then(stats => { if (stats) syncPtAvailability(stats); });
+  const initialStats = await fetchPtStats();
+  if (initialStats) syncPtAvailability(initialStats);
+  const urlEngine = (new URLSearchParams(window.location.search).get('engine') || '').toLowerCase();
+  const bootIntoPt =
+    (!initialStats) ||
+    (urlEngine === 'pathtrace' || urlEngine === 'pt') ||
+    initialStats.strict_pt ||
+    (urlEngine !== 'webgl' && initialStats.default_engine === 'pathtrace');
+  if (bootIntoPt) {
+    setEngineMode('pathtrace');
+  } else if (renderer) {
+    setEngineMode('webgl');
+  } else {
+    setEngineMode('pathtrace');
+  }
 
   // Bind Camera Presets
   $('cam-presets').addEventListener('click', e => {
@@ -2467,6 +2608,7 @@ async function start() {
     if (e.target && ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(e.target.tagName)) return;
     if (e.code === 'Space') { e.preventDefault(); sendControl({ action: 'toggle_pause' }); }
     else if (e.key === 'r' || e.key === 'R') sendControl({ action: 'break_now' });
+    else if ((e.key === 'd' || e.key === 'D') && engineMode === 'pathtrace') togglePtDenoise();
     else if (e.key === '1') selectCameraPreset('overview');
     else if (e.key === '2') selectCameraPreset('closeup');
     else if (e.key === '3') selectCameraPreset('glass');
@@ -2478,11 +2620,11 @@ async function start() {
   const source = new EventSource('/events');
   function disconnected(text) {
     connected = false; resetMeter();
-    if (!renderer) return;
+    if (!renderer && engineMode !== 'pathtrace') return;
     status(text, 'error');
-    if (!playback.queue.length) notice(text);
+    if (engineMode !== 'pathtrace' && !playback.queue.length) notice(text);
   }
-  notice('等待球台状态');
+  if (engineMode !== 'pathtrace') notice('等待球台状态');
   source.onmessage = event => {
     let s;
     try {
@@ -2490,7 +2632,10 @@ async function start() {
       if (!Number.isFinite(s.time) || !Array.isArray(s.balls) || !Array.isArray(s.pocketed)) throw Error('无效的球台状态');
     } catch (error) { console.error(error); disconnected('状态数据异常'); return; }
     playback.push(s, !connected);
-    if (!connected && renderer) { status('运行中', 'live'); notice(''); }
+    if (!connected && (renderer || engineMode === 'pathtrace')) {
+      status(engineMode === 'pathtrace' ? '真路径追踪运行中' : 'WebGL 2 预览运行中', 'live');
+      notice('');
+    }
     connected = true; lastMessage = performance.now();
   };
   source.onerror = () => disconnected(source.readyState === EventSource.CLOSED ? '连接已关闭' : '连接中断，正在重连');

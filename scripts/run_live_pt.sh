@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One-command real-time Wave-10 path-tracing builder & live server launcher.
+# Supports:
+#   ./scripts/run_live_pt.sh mac  [--scene canonical|lhf] [--preset fast|balanced|hq] [--res WxH] [--bvh scan|sah] [--denoise on|off] [--port N]
+#   ./scripts/run_live_pt.sh h100 [--scene canonical|lhf] [--preset fast|balanced|hq] [--res WxH] [--bvh scan|sah] [--denoise on|off] [--port N]
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/run_live_pt.sh <mac|h100> [options]
+
+Targets:
+  mac         Build multi-core CPU OpenMP Wave-10 path tracer (default 960x540; works on macOS & Linux CPU)
+  h100        Build CUDA sm_90 Wave-10 path tracer matching benchmark flags (-DACG_CUDA_MIN_BLOCKS=3 -Xcompiler -fopenmp)
+
+Options:
+  --scene canonical|lhf     Scene profile (default: canonical; lhf = Haifeng v15 1.5x/4-glass/edge-lights)
+  --preset fast|balanced|hq Quality preset (default: balanced)
+  --res WxH                 Output resolution (default: 960x540 on mac, 1280x720 on h100)
+  --bvh scan|sah            Ball intersection traversal (default: scan; sah = H100 L04 SAH BVH)
+  --denoise on|off          Initial denoiser state (default: on = Wave-10 SVGF; off = raw MC noise)
+  --host ADDR               HTTP bind address (default: 127.0.0.1)
+  --port N                  HTTP port (default: 8765)
+  --pt-env ACG_KEY=VAL      [debug] Repeatable runtime ACG_* env override forwarded to live_server.py
+  --bootstrap-cuda          (h100 only) Auto-download official NVIDIA CUDA 12.8 redist toolkit if nvcc is absent
+  --build-only              Compile and verify --print-build-info, then exit without starting HTTP server
+  --rebuild                 Force recompilation even if cached binary is up to date
+  -h, --help                Show this help message
+EOF
+}
+
+if [[ $# -lt 1 ]]; then
+  usage >&2
+  exit 2
+fi
+
+TARGET="$1"
+shift
+if [[ "$TARGET" == "-h" || "$TARGET" == "--help" ]]; then
+  usage
+  exit 0
+fi
+if [[ "$TARGET" != "mac" && "$TARGET" != "h100" ]]; then
+  echo "ERROR: first argument must be 'mac' or 'h100' (got '$TARGET')" >&2
+  usage >&2
+  exit 2
+fi
+
+SCENE="canonical"
+PRESET="balanced"
+RES=""
+BVH="scan"
+DENOISE="on"
+HOST="127.0.0.1"
+PORT="8765"
+BUILD_ONLY=0
+REBUILD=0
+BOOTSTRAP_CUDA=0
+PT_ENV_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --scene)
+      SCENE="${2:-}"
+      shift 2
+      ;;
+    --preset)
+      PRESET="${2:-}"
+      shift 2
+      ;;
+    --res)
+      RES="${2:-}"
+      shift 2
+      ;;
+    --bvh)
+      BVH="${2:-}"
+      shift 2
+      ;;
+    --denoise)
+      DENOISE="${2:-}"
+      shift 2
+      ;;
+    --host)
+      HOST="${2:-}"
+      shift 2
+      ;;
+    --port)
+      PORT="${2:-}"
+      shift 2
+      ;;
+    --pt-env)
+      PT_ENV_ARGS+=("--pt-env" "${2:-}")
+      shift 2
+      ;;
+    --bootstrap-cuda)
+      BOOTSTRAP_CUDA=1
+      shift
+      ;;
+    --build-only)
+      BUILD_ONLY=1
+      shift
+      ;;
+    --rebuild)
+      REBUILD=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown option '$1'" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$SCENE" in
+  canonical) LHF_FLAG=0 ;;
+  lhf)       LHF_FLAG=1 ;;
+  *) echo "ERROR: --scene must be 'canonical' or 'lhf'" >&2; exit 2 ;;
+esac
+case "$PRESET" in
+  fast|balanced|hq) ;;
+  *) echo "ERROR: --preset must be 'fast', 'balanced', or 'hq'" >&2; exit 2 ;;
+esac
+case "$BVH" in
+  scan|sah) ;;
+  *) echo "ERROR: --bvh must be 'scan' or 'sah'" >&2; exit 2 ;;
+esac
+case "$DENOISE" in
+  on|off) ;;
+  *) echo "ERROR: --denoise must be 'on' or 'off'" >&2; exit 2 ;;
+esac
+
+if [[ -z "$RES" ]]; then
+  if [[ "$TARGET" == "h100" ]]; then
+    RES="1280x720"
+  else
+    RES="960x540"
+  fi
+fi
+if [[ ! "$RES" =~ ^([0-9]+)x([0-9]+)$ ]]; then
+  echo "ERROR: --res must have format WxH (e.g. 960x540 or 1280x720), got '$RES'" >&2
+  exit 2
+fi
+WIDTH="${BASH_REMATCH[1]}"
+HEIGHT="${BASH_REMATCH[2]}"
+
+GIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if git -C "$REPO_ROOT" status --porcelain --untracked-files=no 2>/dev/null | grep -q .; then
+  GIT_DIRTY=1
+else
+  GIT_DIRTY=0
+fi
+
+SAFE_USER="$(id -un 2>/dev/null | tr -cd 'A-Za-z0-9_-' || echo user)"
+CUDA_ARCH="${ACG_CUDA_ARCH:-sm_90}"
+CUDA_MIN_BLOCKS="${ACG_CUDA_MIN_BLOCKS:-3}"
+if [[ "$TARGET" == "h100" ]]; then
+  CACHE_TAG="${CUDA_ARCH}_mb${CUDA_MIN_BLOCKS}_${GIT_SHA}_d${GIT_DIRTY}"
+else
+  HOST_ARCH="$(uname -m | tr -cd 'A-Za-z0-9_-')"
+  CACHE_TAG="${HOST_ARCH}_${GIT_SHA}_d${GIT_DIRTY}"
+fi
+BIN_PATH="/tmp/render_live_${SAFE_USER}_${TARGET}_${SCENE}_${CACHE_TAG}"
+
+needs_build() {
+  if [[ "$REBUILD" -eq 1 || ! -x "$BIN_PATH" ]]; then
+    return 0
+  fi
+  local src
+  for src in "${REPO_ROOT}/render.cu" "${REPO_ROOT}"/*.h "${REPO_ROOT}"/*.cuh; do
+    if [[ -f "$src" && "$src" -nt "$BIN_PATH" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if needs_build; then
+  TMP_BIN="${BIN_PATH}.tmp.$$"
+  trap 'rm -f "$TMP_BIN"' EXIT
+  if [[ "$TARGET" == "mac" ]]; then
+    ARCH_FLAGS=()
+    OMP_FLAGS=()
+    CXX_BIN="clang++"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      if [[ "$(uname -m)" == "arm64" ]]; then
+        ARCH_FLAGS+=("-mcpu=native")
+      else
+        ARCH_FLAGS+=("-march=native")
+      fi
+      OMP_PREFIX=""
+      for cand in /opt/homebrew/opt/libomp /usr/local/opt/libomp; do
+        if [[ -f "${cand}/include/omp.h" && -d "${cand}/lib" ]]; then
+          OMP_PREFIX="$cand"
+          break
+        fi
+      done
+      if [[ -n "$OMP_PREFIX" ]]; then
+        OMP_FLAGS+=("-Xpreprocessor" "-fopenmp" "-I${OMP_PREFIX}/include" "-L${OMP_PREFIX}/lib" "-lomp" "-Wl,-rpath,${OMP_PREFIX}/lib")
+        echo "[run_live_pt] Building macOS OpenMP CPU path tracer (scene=${SCENE}, sha=${GIT_SHA}, libomp=${OMP_PREFIX})..."
+      else
+        echo "[run_live_pt] WARNING: Homebrew libomp not found; building single-threaded CPU binary. Run 'brew install libomp' for multi-core real-time FPS." >&2
+      fi
+    else
+      CXX_BIN="${CXX:-g++}"
+      ARCH_FLAGS+=("-march=native")
+      OMP_FLAGS+=("-fopenmp")
+      echo "[run_live_pt] Building Linux OpenMP CPU path tracer (scene=${SCENE}, sha=${GIT_SHA}, cxx=${CXX_BIN})..."
+    fi
+    "$CXX_BIN" -O3 -std=c++17 "${ARCH_FLAGS[@]}" \
+      "-DACG_SCENE_LHF=${LHF_FLAG}" \
+      "-DACG_GIT_SHA=\"${GIT_SHA}\"" \
+      "-DACG_GIT_DIRTY=${GIT_DIRTY}" \
+      "${OMP_FLAGS[@]}" \
+      -x c++ "${REPO_ROOT}/render.cu" -o "$TMP_BIN"
+  else
+    NVCC_BIN="${NVCC:-$(command -v nvcc || true)}"
+    CUDA_CACHE="${ACG_CUDA_CACHE:-${HOME}/.cache/acg-cuda12}"
+    if [[ -z "$NVCC_BIN" ]]; then
+      for cand in \
+        "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" \
+        "${CUDA_CACHE}/bin/nvcc" \
+        "/tmp/acg-cuda12-${SAFE_USER}/bin/nvcc" \
+        /usr/local/cuda/bin/nvcc \
+        /usr/local/cuda-*/bin/nvcc \
+        /opt/cuda/bin/nvcc; do
+        if [[ -x "$cand" ]]; then
+          NVCC_BIN="$cand"
+          break
+        fi
+      done
+    fi
+    if [[ -z "$NVCC_BIN" && "$BOOTSTRAP_CUDA" -eq 1 ]]; then
+      echo "[run_live_pt] Bootstrapping official NVIDIA CUDA 12.8.93 redist toolkit into ${CUDA_CACHE}..."
+      mkdir -p "$CUDA_CACHE"
+      REDIST_BASE="https://developer.download.nvidia.com/compute/cuda/redist"
+      for rel in \
+        cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.8.93-archive.tar.xz \
+        cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz \
+        cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.8.90-archive.tar.xz; do
+        echo "[run_live_pt]   fetching ${rel}..."
+        curl -fSL "${REDIST_BASE}/${rel}" | tar -xJf - --strip-components=1 -C "$CUDA_CACHE"
+      done
+      if [[ -x "${CUDA_CACHE}/bin/nvcc" ]]; then
+        NVCC_BIN="${CUDA_CACHE}/bin/nvcc"
+      fi
+    fi
+    if [[ -z "$NVCC_BIN" ]]; then
+      echo "ERROR: nvcc not found. Pass --bootstrap-cuda (downloads official CUDA 12.8 into ${CUDA_CACHE}) or set NVCC=/path/to/nvcc." >&2
+      exit 1
+    fi
+    CUDA_ROOT_DIR="$(cd "$(dirname "$NVCC_BIN")/.." && pwd)"
+    CUDA_INC_FLAGS=()
+    CUDA_LIB_FLAGS=()
+    [[ -d "${CUDA_ROOT_DIR}/include" ]] && CUDA_INC_FLAGS+=("-I${CUDA_ROOT_DIR}/include")
+    [[ -d "${CUDA_ROOT_DIR}/include/cccl" ]] && CUDA_INC_FLAGS+=("-I${CUDA_ROOT_DIR}/include/cccl")
+    [[ -d "${CUDA_ROOT_DIR}/lib64" ]] && CUDA_LIB_FLAGS+=("-L${CUDA_ROOT_DIR}/lib64")
+    [[ -d "${CUDA_ROOT_DIR}/lib" ]] && CUDA_LIB_FLAGS+=("-L${CUDA_ROOT_DIR}/lib")
+    echo "[run_live_pt] Building CUDA (${CUDA_ARCH}, mb=${CUDA_MIN_BLOCKS}, OpenMP host) Wave-10 path tracer (scene=${SCENE}, sha=${GIT_SHA}, nvcc=${NVCC_BIN})..."
+    "$NVCC_BIN" -O3 -std=c++17 "-arch=${CUDA_ARCH}" --use_fast_math \
+      -Xcompiler -fopenmp \
+      "${CUDA_INC_FLAGS[@]}" "${CUDA_LIB_FLAGS[@]}" \
+      "-DACG_CUDA_MIN_BLOCKS=${CUDA_MIN_BLOCKS}" \
+      "-DACG_CUDA_FAST_MATH=1" \
+      "-DACG_CUDA_ARCH_STR=\"${CUDA_ARCH}\"" \
+      "-DACG_GIT_SHA=\"${GIT_SHA}\"" \
+      "-DACG_GIT_DIRTY=${GIT_DIRTY}" \
+      "-DACG_SCENE_LHF=${LHF_FLAG}" \
+      "${REPO_ROOT}/render.cu" -o "$TMP_BIN"
+  fi
+  mv -f "$TMP_BIN" "$BIN_PATH"
+  trap - EXIT
+fi
+
+BUILD_INFO="$("$BIN_PATH" --print-build-info)"
+echo "[run_live_pt] Binary ready: ${BIN_PATH}"
+echo "[run_live_pt] Build info:   ${BUILD_INFO}"
+
+if [[ "$BUILD_ONLY" -eq 1 ]]; then
+  exit 0
+fi
+
+if [[ "$TARGET" == "h100" ]]; then
+  NODE_HOST="$(hostname -s 2>/dev/null || uname -n)"
+  echo "[run_live_pt] H100 SSH tunnel from your MacBook:"
+  echo "  ssh -N -L ${PORT}:127.0.0.1:${PORT} ${NODE_HOST}   # (or via jump host: ssh -N -J i1 -L ${PORT}:127.0.0.1:${PORT} ${NODE_HOST})"
+  echo "[run_live_pt] Then open: http://127.0.0.1:${PORT}/"
+else
+  echo "[run_live_pt] Open in browser: http://${HOST}:${PORT}/"
+  echo "[run_live_pt] Tip: press 'D' or click '降噪: Wave-10 SVGF' to toggle Raw MC noise <-> Wave-10 SVGF live."
+fi
+
+CMD=(
+  python3 "${REPO_ROOT}/live_server.py"
+  --engine pt
+  --host "$HOST"
+  --port "$PORT"
+  --pt-bin "$BIN_PATH"
+  --pt-preset "$PRESET"
+  --pt-width "$WIDTH"
+  --pt-height "$HEIGHT"
+  --pt-bvh "$BVH"
+  --pt-denoise "$DENOISE"
+)
+if [[ ${#PT_ENV_ARGS[@]} -gt 0 ]]; then
+  CMD+=("${PT_ENV_ARGS[@]}")
+fi
+exec "${CMD[@]}"

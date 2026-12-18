@@ -7,10 +7,12 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -50,6 +52,53 @@ PT_MAX_DIMENSION = 8192
 PT_MAX_SPP = 256
 PT_STREAM_BOUNDARY = b'acgframe'
 PT_TELEMETRY_WINDOW = 60
+PT_BVH_MODES = ('scan', 'sah')
+PT_ENGINE_MODES = ('auto', 'pt', 'webgl')
+PT_ENV_KEY_RE = re.compile(r'^ACG_[A-Z0-9_]+\Z')
+PT_FORBIDDEN_ENV_KEYS = frozenset({
+    # Compile-time macros: setting them at runtime has zero effect and would mislead /pt/stats.
+    'ACG_SCENE_LHF',
+    'ACG_BALL_RADIUS_SCALE',
+    'ACG_EXTRA_GLASS_BALLS',
+    'ACG_MAIN_LIGHT_GAIN',
+    'ACG_EDGE_LIGHT_GAIN',
+    'ACG_FELT_BG_GAIN',
+    'ACG_CUDA_MIN_BLOCKS',
+    'ACG_CUDA_ARCH_STR',
+    'ACG_CUDA_FAST_MATH',
+    'ACG_GIT_SHA',
+    'ACG_GIT_DIRTY',
+    'ACG_GLASS_SHORT_ABSORPTION',
+    'ACG_PACKED_ROOM',
+    'ACG_FLAT_SURFACES',
+    'ACG_NO_REFRACTION',
+    # Managed exclusively via --pt-denoise and live set_pt_denoise control.
+    'ACG_SVGF',
+})
+
+PT_RAW_MC_ENV = {
+    'ACG_SVGF': '0',
+    'ACG_RT_ADAPTIVE': '0',
+    'ACG_RT_AMORTIZE': '0',
+    'ACG_PRIMARY_NEE': '2',
+    'ACG_INDIRECT_NEE': '2',
+    'ACG_ANALYTIC_MODE': 'hybrid',
+    'ACG_PENUMBRA_CLIP': '1',
+    'ACG_UNOCC_AREA_SPP': '2',
+    'ACG_GLASS_SPLIT': '3',
+    'ACG_FLUX_NEE': '1',
+    'ACG_AREA_STRATIFY': '1',
+    'ACG_ANALYTIC_STRATIFY': '1',
+    'ACG_ANALYTIC_AREA_CV': '2',
+    'ACG_UNOCC_TIMBER': '6',
+    'ACG_UNOCC_CUSHION': '2',
+    'ACG_UNOCC_FLOOR': '2',
+    'ACG_STBN': '1',
+    'ACG_BOUNCE_STBN': '1',
+    'ACG_TEMPORAL_SEED_ROTATE': '1',
+    'ACG_RR_START': '0',
+    'ACG_RR_MODE': '4',
+}
 
 PT_COMMON_ENV = {
     'ACG_SVGF': '2',
@@ -158,6 +207,75 @@ def discover_pt_bin(explicit=_AUTO_PT_BIN):
     return None
 
 
+def parse_pt_env_overrides(items):
+    """Validate debug `--pt-env KEY=VAL` overrides (keys must match `^ACG_[A-Z0-9_]+$`)."""
+    if not items:
+        return {}
+    if isinstance(items, dict):
+        pairs = list(items.items())
+    else:
+        pairs = []
+        for raw in items:
+            if not isinstance(raw, str) or '=' not in raw:
+                raise ValueError(f'invalid --pt-env entry (expected KEY=VAL): {raw!r}')
+            k, v = raw.split('=', 1)
+            pairs.append((k, v))
+    out = {}
+    for k, v in pairs:
+        if not isinstance(k, str) or not PT_ENV_KEY_RE.fullmatch(k):
+            raise ValueError(f'invalid --pt-env key (must match ^ACG_[A-Z0-9_]+$): {k!r}')
+        if k in PT_FORBIDDEN_ENV_KEYS:
+            if k == 'ACG_SVGF':
+                raise ValueError('ACG_SVGF is controlled via --pt-denoise on|off and live set_pt_denoise')
+            raise ValueError(f'{k} is a compile-time macro and has no effect at runtime')
+        val = str(v)
+        if '\x00' in val or '\n' in val or '\r' in val:
+            raise ValueError(f'invalid control character in --pt-env value for {k}')
+        out[k] = val
+    return out
+
+
+def probe_pt_build_info(pt_bin):
+    """Query `<pt_bin> --print-build-info` once at startup (safe fallback for mock binaries)."""
+    if not pt_bin:
+        return {}
+    try:
+        proc = subprocess.run(
+            [str(pt_bin), '--print-build-info'],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return {}
+        data = json.loads(proc.stdout.decode('utf-8', errors='replace').strip())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def repo_git_sha():
+    try:
+        root = Path(__file__).resolve().parent
+        proc = subprocess.run(
+            ['git', '-C', str(root), 'rev-parse', '--short', 'HEAD'],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.decode('utf-8', errors='replace').strip()
+            if sha:
+                return sha
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return 'unknown'
+
+
 def pack_pt_balls(snapshot):
     """Map live_physics (bx, by, bz) with Z-up into scene.h (bx, bz, by) with Y-up."""
     rx, ry, rz = PT_REMOVED_BALL_XYZ
@@ -241,7 +359,9 @@ class PathTraceWorker:
     """Manages a persistent `--live-pipe` C++ path-tracing subprocess with lazy start."""
 
     def __init__(self, pose_provider, pt_bin=_AUTO_PT_BIN, width=PT_DEFAULT_WIDTH,
-                 height=PT_DEFAULT_HEIGHT, spp=PT_DEFAULT_SPP, preset=None, stage=PT_DEFAULT_STAGE):
+                 height=PT_DEFAULT_HEIGHT, spp=PT_DEFAULT_SPP, preset=None, stage=PT_DEFAULT_STAGE,
+                 bvh='scan', denoise=True, extra_env=None, build_info=None,
+                 default_engine=None, strict_pt=False, git_sha=None):
         self._pose_provider = pose_provider
         self._pt_bin = discover_pt_bin(pt_bin)
         self._width = int(width)
@@ -256,8 +376,22 @@ class PathTraceWorker:
             preset = 'fast' if self._spp == 1 else 'balanced'
         if preset not in PT_PRESETS:
             raise ValueError(f'preset must be one of {list(PT_PRESETS)}')
+        if bvh not in PT_BVH_MODES:
+            raise ValueError(f'bvh must be one of {list(PT_BVH_MODES)}')
         self._preset = preset
         self._stage = int(stage)
+        self._bvh = bvh
+        self._denoise = bool(denoise)
+        self._extra_env = parse_pt_env_overrides(extra_env)
+        self._build_info = dict(build_info) if isinstance(build_info, dict) else probe_pt_build_info(self._pt_bin)
+        self._default_engine = default_engine or ('pathtrace' if self._pt_bin else 'webgl')
+        self._strict_pt = bool(strict_pt)
+        bin_sha = self._build_info.get('git_sha')
+        self._git_sha = (
+            bin_sha if isinstance(bin_sha, str) and bin_sha and bin_sha != 'unknown'
+            else (git_sha or repo_git_sha())
+        )
+        self._git_dirty = bool(self._build_info.get('git_dirty', False))
 
         self._io_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -273,6 +407,8 @@ class PathTraceWorker:
 
         self._frames_rendered = 0
         self._window = deque(maxlen=PT_TELEMETRY_WINDOW)
+        self._delivered_window = deque(maxlen=PT_TELEMETRY_WINDOW)
+        self._delivered_last_seq = 0
         self._last_error = None
 
         self._stream_clients = 0
@@ -289,11 +425,30 @@ class PathTraceWorker:
     def preset(self):
         return self._preset
 
+    @property
+    def denoise(self):
+        return self._denoise
+
+    @property
+    def build_info(self):
+        return dict(self._build_info)
+
     def _build_env(self):
         # Scrub inherited ACG_* variables so ambient shell settings never contaminate live presets.
         env = {k: v for k, v in os.environ.items() if not k.startswith('ACG_')}
-        env.update(PT_COMMON_ENV)
-        env.update(PT_PRESETS[self._preset]['env'])
+        if self._denoise:
+            env.update(PT_COMMON_ENV)
+            env.update(PT_PRESETS[self._preset]['env'])
+        else:
+            env.update(PT_RAW_MC_ENV)
+        if self._bvh == 'sah':
+            env['ACG_BVH'] = 'auto'
+            env['ACG_BVH_SAH'] = '1'
+        else:
+            env['ACG_BVH'] = 'scan'
+            env.pop('ACG_BVH_SAH', None)
+        if self._extra_env:
+            env.update(self._extra_env)
         return env
 
     def _drain_stderr(self, pipe):
@@ -392,6 +547,8 @@ class PathTraceWorker:
                 self._spp = PT_PRESETS[preset]['spp']
                 if changed:
                     self._window.clear()
+                    self._delivered_window.clear()
+                    self._delivered_last_seq = 0
                 self._last_error = None
             self._reset_history = True
             if changed:
@@ -399,6 +556,36 @@ class PathTraceWorker:
                     self._latest_frame_bytes = None
                     self._latest_frame_ctype = None
         return self.stats()
+
+    def set_denoise(self, enabled):
+        if not isinstance(enabled, bool):
+            raise ValueError('denoise must be a boolean')
+        with self._io_lock:
+            changed = (enabled != self._denoise)
+            if changed:
+                self._stop_proc_locked()
+            with self._state_lock:
+                self._denoise = enabled
+                if changed:
+                    self._window.clear()
+                    self._delivered_window.clear()
+                    self._delivered_last_seq = 0
+                self._last_error = None
+            self._reset_history = True
+            if changed:
+                with self._frame_cond:
+                    self._latest_frame_bytes = None
+                    self._latest_frame_ctype = None
+        return self.stats()
+
+    def record_stream_delivery(self, seq=None):
+        now = time.monotonic()
+        with self._state_lock:
+            if seq is not None:
+                if seq <= self._delivered_last_seq:
+                    return
+                self._delivered_last_seq = seq
+            self._delivered_window.append(now)
 
     def render_frame(self):
         if not self.available:
@@ -514,7 +701,12 @@ class PathTraceWorker:
         with self._frame_cond:
             if self._closed or not self.available:
                 return False
+            first_client = (self._stream_clients == 0)
             self._stream_clients += 1
+            if first_client:
+                with self._state_lock:
+                    self._delivered_window.clear()
+                    self._delivered_last_seq = 0
             if self._pump_thread is None or not self._pump_thread.is_alive():
                 self._pump_thread = threading.Thread(
                     target=self._pump_loop,
@@ -544,10 +736,12 @@ class PathTraceWorker:
     def stats(self):
         with self._state_lock:
             window = list(self._window)
+            delivered_window = list(self._delivered_window)
             frames_rendered = self._frames_rendered
             last_error = self._last_error
             preset = self._preset
             spp = self._spp
+            denoise = self._denoise
         with self._frame_cond:
             stream_clients = self._stream_clients
         proc = self._proc
@@ -563,26 +757,55 @@ class PathTraceWorker:
             e2e_sorted = sorted(s[5] for s in window)
             p50_e2e_ms = _percentile(e2e_sorted, 0.50)
             p95_e2e_ms = _percentile(e2e_sorted, 0.95)
+            compute_ms = render_ms + svgf_ms
+            if compute_ms <= 0.01:
+                compute_ms = cpp_total_ms
+            render_fps = (1000.0 / compute_ms) if compute_ms > 0.01 else 0.0
             if n >= 2:
                 span = window[-1][0] - window[0][0]
-                fps = (n - 1) / span if span > 1e-6 else 0.0
+                pump_fps = (n - 1) / span if span > 1e-6 else 0.0
             else:
-                fps = 1000.0 / window[0][5] if window[0][5] > 0.01 else 0.0
+                pump_fps = 1000.0 / window[0][5] if window[0][5] > 0.01 else 0.0
         else:
             render_ms = svgf_ms = cpp_total_ms = encode_ms = pose_to_display_ms = 0.0
-            p50_e2e_ms = p95_e2e_ms = fps = 0.0
+            p50_e2e_ms = p95_e2e_ms = render_fps = pump_fps = 0.0
 
+        if stream_clients > 0 and len(delivered_window) >= 2:
+            d_span = delivered_window[-1] - delivered_window[0]
+            delivered_fps = (len(delivered_window) - 1) / d_span if d_span > 1e-6 else pump_fps
+        else:
+            delivered_fps = pump_fps
+
+        info = self._build_info
         return {
             'available': self.available,
             'active': bool(proc_alive or stream_clients > 0),
+            'default_engine': self._default_engine,
+            'strict_pt': self._strict_pt,
+            'backend': info.get('backend', 'unknown'),
+            'openmp': info.get('openmp'),
+            'cuda_arch': info.get('cuda_arch', 'unknown'),
+            'cuda_min_blocks': info.get('cuda_min_blocks', 0),
+            'fast_math': info.get('fast_math'),
+            'scene': info.get('scene', 'unknown'),
+            'table_mode': info.get('table_mode', 'pocketed' if info.get('ball_scale', 1.0) == 1.0 else 'box'),
+            'ball_scale': info.get('ball_scale', 1.0),
+            'glass_slots': info.get('glass_slots', [6, 9]),
             'preset': preset,
+            'denoise': denoise,
+            'bvh': self._bvh,
             'width': self._width,
             'height': self._height,
             'spp': spp,
+            'pt_env': dict(self._extra_env),
+            'git_sha': self._git_sha,
+            'git_dirty': self._git_dirty,
             'encoding': 'jpeg' if _PILImage is not None else 'bmp',
             'stream_clients': stream_clients,
             'frames_rendered': frames_rendered,
-            'fps': round(_finite_float(fps), 2),
+            'fps': round(_finite_float(delivered_fps), 2),
+            'render_fps': round(_finite_float(render_fps), 2),
+            'delivered_fps': round(_finite_float(delivered_fps), 2),
             'render_ms': round(_finite_float(render_ms), 2),
             'svgf_ms': round(_finite_float(svgf_ms), 2),
             'cpp_total_ms': round(_finite_float(cpp_total_ms), 2),
@@ -729,6 +952,7 @@ class LiveHandler(BaseHTTPRequestHandler):
                     )
                     self.wfile.write(part)
                     self.wfile.flush()
+                    worker.record_stream_delivery(last_seq)
             finally:
                 worker.release_stream()
             return
@@ -788,12 +1012,32 @@ class LiveServer(ThreadingHTTPServer):
 
     def __init__(self, address, initial_snapshot, simulation=None, sim_lock=None,
                  pt_bin=_AUTO_PT_BIN, pt_width=PT_DEFAULT_WIDTH,
-                 pt_height=PT_DEFAULT_HEIGHT, pt_spp=PT_DEFAULT_SPP, pt_preset=None):
+                 pt_height=PT_DEFAULT_HEIGHT, pt_spp=PT_DEFAULT_SPP, pt_preset=None,
+                 pt_bvh='scan', pt_denoise=True, pt_env=None, engine='auto',
+                 ball_scale=None, table_mode='auto', build_info=None):
+        if engine not in PT_ENGINE_MODES:
+            raise ValueError(f'engine must be one of {list(PT_ENGINE_MODES)}')
+        resolved_pt = discover_pt_bin(pt_bin)
+        if engine == 'pt' and not resolved_pt:
+            raise RuntimeError('strict --engine pt requested, but path-trace binary is unavailable')
+        probed_info = dict(build_info) if isinstance(build_info, dict) else probe_pt_build_info(resolved_pt)
+        if ball_scale is None:
+            if simulation is not None and hasattr(simulation, 'ball_scale'):
+                ball_scale = simulation.ball_scale
+            else:
+                raw_scale = probed_info.get('ball_scale', 1.0)
+                ball_scale = float(raw_scale) if isinstance(raw_scale, (int, float)) and 0.5 <= float(raw_scale) <= 2.0 else 1.0
+        if table_mode == 'auto':
+            if simulation is not None and hasattr(simulation, 'table_mode'):
+                table_mode = simulation.table_mode
+            elif probed_info.get('table_mode') in ('pocketed', 'box'):
+                table_mode = probed_info['table_mode']
+        default_engine = 'pathtrace' if (engine == 'pt' or (engine == 'auto' and resolved_pt)) else 'webgl'
         root = Path(__file__).resolve().parent
         self.assets = {
             '/': ('text/html; charset=utf-8', (root / 'live.html').read_bytes()),
             '/live.js': ('text/javascript; charset=utf-8', (root / 'live.js').read_bytes()),
-            '/geometry': ('application/json', json_bytes(geometry())),
+            '/geometry': ('application/json', json_bytes(geometry(ball_scale=ball_scale, table_mode=table_mode))),
         }
         self.simulation = simulation
         self.sim_lock = sim_lock if sim_lock is not None else threading.Lock()
@@ -812,11 +1056,17 @@ class LiveServer(ThreadingHTTPServer):
             self._publish_locked(snapshot)
         self.pt_worker = PathTraceWorker(
             pose_provider=self.snapshot_for_pt,
-            pt_bin=pt_bin,
+            pt_bin=resolved_pt if resolved_pt else None,
             width=pt_width,
             height=pt_height,
             spp=pt_spp,
             preset=pt_preset,
+            bvh=pt_bvh,
+            denoise=pt_denoise,
+            extra_env=pt_env,
+            build_info=probed_info,
+            default_engine=default_engine,
+            strict_pt=(engine == 'pt'),
         )
         super().__init__(address, LiveHandler)
 
@@ -897,10 +1147,29 @@ class LiveServer(ThreadingHTTPServer):
                 'server_id': self.server_id,
             }
 
+        if action == 'set_pt_denoise':
+            denoise = payload.get('denoise')
+            if not isinstance(denoise, bool):
+                return 400, {'ok': False, 'error': 'denoise must be a boolean'}
+            pt_info = self.pt_worker.set_denoise(denoise)
+            return 200, {
+                'ok': True,
+                'action': action,
+                'denoise': denoise,
+                'pt': pt_info,
+                'server_id': self.server_id,
+            }
+
         if action == 'set_renderer':
             renderer = payload.get('renderer')
             if renderer not in ('webgl', 'pathtrace'):
                 return 400, {'ok': False, 'error': 'renderer must be webgl or pathtrace'}
+            if renderer == 'webgl' and self.pt_worker._strict_pt:
+                return 403, {
+                    'ok': False,
+                    'error': 'webgl raster preview is disabled under strict --engine pt',
+                    'pt': self.pt_worker.stats(),
+                }
             if renderer == 'pathtrace':
                 if not self.pt_worker.available:
                     return 503, {
@@ -1062,14 +1331,24 @@ def main():
     parser.add_argument('--replay-duration', type=float, default=5.5,
                         help='循环开球模式下每次开球后的最长滚动秒数（默认 5.5）')
     parser.add_argument('--shot-interval', type=float, default=3.0, help='连续清台模式下两次击球间隔秒数（默认 3）')
+    parser.add_argument('--engine', default='auto', choices=PT_ENGINE_MODES,
+                        help='默认渲染引擎：auto（检测到 PT 二进制时默认真路径追踪）、pt（强制真路径追踪，缺失即报错退出）、webgl（光栅混合预览）')
     parser.add_argument('--pt-bin', default=None,
                         help='C++ 实时路径追踪可执行文件路径（默认自动检测 ./render_live 或 /tmp/render_live）')
+    parser.add_argument('--pt-preset', default=None, choices=tuple(PT_PRESETS),
+                        help='路径追踪默认画质预设：fast / balanced / hq')
+    parser.add_argument('--pt-bvh', default='scan', choices=PT_BVH_MODES,
+                        help='球体求交遍历方式：scan（默认基准）或 sah（H100 L04 SAH BVH）')
+    parser.add_argument('--pt-denoise', default='on', choices=('on', 'off'),
+                        help='路径追踪降噪初始状态：on（Wave-10 SVGF）或 off（原始 MC 噪点）')
     parser.add_argument('--pt-width', type=int, default=PT_DEFAULT_WIDTH,
                         help=f'路径追踪输出宽度（默认 {PT_DEFAULT_WIDTH}）')
     parser.add_argument('--pt-height', type=int, default=PT_DEFAULT_HEIGHT,
                         help=f'路径追踪输出高度（默认 {PT_DEFAULT_HEIGHT}）')
-    parser.add_argument('--pt-spp', type=int, default=PT_DEFAULT_SPP,
-                        help=f'路径追踪默认每像素采样数（默认 {PT_DEFAULT_SPP}）')
+    parser.add_argument('--pt-spp', type=int, default=None,
+                        help=f'路径追踪默认每像素采样数（默认由 --pt-preset 决定或 {PT_DEFAULT_SPP}）')
+    parser.add_argument('--pt-env', action='append', default=[], metavar='ACG_KEY=VAL',
+                        help='[debug] 覆盖路径追踪子进程 ACG_* 环境变量，可重复传入')
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error('端口必须在 0 到 65535 之间')
@@ -1079,8 +1358,33 @@ def main():
         parser.error('循环开球时长至少为一个物理步长（1/240 秒）')
     if args.pt_width <= 0 or args.pt_height <= 0 or args.pt_width > PT_MAX_DIMENSION or args.pt_height > PT_MAX_DIMENSION:
         parser.error(f'路径追踪分辨率宽高必须在 1 到 {PT_MAX_DIMENSION} 之间')
-    if args.pt_spp <= 0 or args.pt_spp > PT_MAX_SPP:
+    pt_spp = args.pt_spp
+    if pt_spp is None:
+        pt_spp = PT_PRESETS[args.pt_preset]['spp'] if args.pt_preset else PT_DEFAULT_SPP
+    if pt_spp <= 0 or pt_spp > PT_MAX_SPP:
         parser.error(f'路径追踪 spp 必须在 1 到 {PT_MAX_SPP} 之间')
+    try:
+        pt_env = parse_pt_env_overrides(args.pt_env)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    pt_bin_arg = _AUTO_PT_BIN if args.pt_bin is None else args.pt_bin
+    resolved_pt_bin = discover_pt_bin(pt_bin_arg)
+    if args.engine == 'pt' and not resolved_pt_bin:
+        print(
+            'ERROR: --engine pt requires an executable C++/CUDA path-tracing binary, but none was found.\n'
+            'Hint: run `./scripts/run_live_pt.sh mac` (local 15-core CPU) or pass `--pt-bin <path>`.',
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(2)
+
+    build_info = probe_pt_build_info(resolved_pt_bin)
+    raw_scale = build_info.get('ball_scale', 1.0)
+    ball_scale = float(raw_scale) if isinstance(raw_scale, (int, float)) and 0.5 <= float(raw_scale) <= 2.0 else 1.0
+    table_mode = build_info.get('table_mode', 'auto')
+    if table_mode not in ('auto', 'pocketed', 'box'):
+        table_mode = 'auto'
 
     sim_mode = CLI_MODE_MAP[args.mode]
     simulation = Simulation(
@@ -1088,23 +1392,40 @@ def main():
         shot_interval=args.shot_interval,
         mode=sim_mode,
         replay_duration=args.replay_duration,
+        ball_scale=ball_scale,
+        table_mode=table_mode,
     )
-    pt_bin_arg = _AUTO_PT_BIN if args.pt_bin is None else args.pt_bin
     with LiveServer(
         (args.host, args.port),
         simulation.snapshot(),
         simulation=simulation,
-        pt_bin=pt_bin_arg,
+        pt_bin=resolved_pt_bin if resolved_pt_bin else None,
         pt_width=args.pt_width,
         pt_height=args.pt_height,
-        pt_spp=args.pt_spp,
+        pt_spp=pt_spp,
+        pt_preset=args.pt_preset,
+        pt_bvh=args.pt_bvh,
+        pt_denoise=(args.pt_denoise == 'on'),
+        pt_env=pt_env,
+        engine=args.engine,
+        ball_scale=ball_scale,
+        table_mode=table_mode,
+        build_info=build_info,
     ) as server:
         listener = threading.Thread(target=server.serve_forever, name='live-http', daemon=True)
         try:
             listener.start()
             host, port = server.server_address
             pt_status = server.pt_worker._pt_bin or 'unavailable'
-            print(f'Serving http://{host}:{port} (mode={args.mode}, pt={pt_status})', flush=True)
+            backend = build_info.get('backend', 'unknown')
+            scene = build_info.get('scene', 'canonical')
+            print(
+                f'Serving http://{host}:{port} '
+                f'(engine={args.engine}, mode={args.mode}, backend={backend}, scene={scene}, '
+                f'ball_scale={ball_scale:.2f}, preset={server.pt_worker.preset}, '
+                f'denoise={args.pt_denoise}, bvh={args.pt_bvh}, pt={pt_status})',
+                flush=True,
+            )
             run_clock(server, simulation)
         except KeyboardInterrupt:
             pass

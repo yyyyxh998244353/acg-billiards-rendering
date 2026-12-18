@@ -99,19 +99,44 @@ ACG_BOUNCE_STBN=1 ACG_TEMPORAL_SEED_ROTATE=1 ACG_RR_START=0 ACG_RR_MODE=4 \
   ./render_gpu 2 1280 720 2 outputs/w10_rt.ppm 0 outputs/first-look/after.txt
 ```
 
-### 3. Launch Dual-Engine Live Studio (`WebGL 2` + `--live-pipe` Path Tracing)
+### 3. One-Command Real-Time Path Tracing Live Demo (MacBook CPU & H100 CUDA)
 
+The live server defaults to **genuine Wave-10 C++/CUDA Monte Carlo Path Tracing (`--engine pt`)** with **zero silent fallback to WebGL 2 raster**. Inside the UI, click **`降噪: Wave-10 SVGF`** (or press `D`) to toggle live between **raw un-denoised 1–2 spp Monte Carlo noise** and **Wave-10 SVGF**, or switch between `极速 1spp` / `均衡 2spp` / `精修 HQ`.
+
+#### Local Apple Silicon / Linux CPU (auto-detects Homebrew `libomp` for multi-core OpenMP)
 ```sh
-# Build the CPU (or CUDA) live worker binary as ./render_live
-c++ -O3 -std=c++17 -x c++ render.cu -o render_live
+# Canonical 9-ft official Wave-10 scene (960x540, ~86.6 FPS Fast on M5 Pro)
+./scripts/run_live_pt.sh mac
 
-# Start the Dual-Engine Studio server and open http://127.0.0.1:8765
-python3 live_server.py --pt-bin ./render_live --pt-width 960 --pt-height 540 --pt-spp 2
+# Haifeng's v15 LHF presentation scene (1.5x balls, 4 glass balls, 0.24 m edge line lights)
+./scripts/run_live_pt.sh mac --scene lhf
+```
+Then open `http://127.0.0.1:8765/`.
+
+#### Remote NVIDIA H100 (`sm_90`, measured 720p `--live-pipe`: Canonical **115.9–139.4 render FPS / 79.8–90.1 delivered FPS**, LHF 4-glass **40.8–47.2 render FPS / 35.1–39.8 delivered FPS**)
+```sh
+# 1. On the H100 node (e.g. inside `srun -p compute -w i5 --gres=gpu:h100:1 --cpus-per-task=8 --pty bash`):
+#    Add --bootstrap-cuda once if nvcc is not preinstalled on the cluster node.
+./scripts/run_live_pt.sh h100 --bootstrap-cuda --res 1280x720 --bvh sah
+
+#    Or Haifeng's v15 LHF scene (1.5x balls, 4 glass balls, 4 rail-midpoint edge line lights):
+./scripts/run_live_pt.sh h100 --scene lhf --res 1280x720 --bvh sah
+
+# 2. On your MacBook (open SSH tunnel, then visit http://127.0.0.1:8765/):
+ssh -N -J i1 -L 8765:127.0.0.1:8765 i5
 ```
 
-Inside the web UI you can switch seamlessly between **60 FPS WebGL 2 Free-Camera** (movable 6-axis lights, 3-state alpha screen, glass refraction, instant re-break) and **Wave-10 C++/CUDA Real-Time Path Tracing** (`Fast 1spp` / `Balanced 2spp` / `HQ`). Live Studio keeps the frozen `C3` `ACG_BVH=scan` default for cross-platform consistency across H100 and M5 Pro CPU.
+> **Open Live Interfaces** (`live_server.py` + `render.cu`):
+> - `render --print-build-info` exposes compile-time `backend`, `openmp`, `scene`, `ball_radius_m`, `ball_scale`, `glass_slots`, and light gains as JSON (single source of truth; `live_server.py` auto-syncs `live_physics.Simulation(ball_scale=...)`).
+> - CLI knobs: `--engine auto|pt|webgl`, `--pt-preset fast|balanced|hq`, `--pt-bvh scan|sah`, `--pt-denoise on|off`, `--pt-width`, `--pt-height`, `--pt-spp`, `--pt-env ACG_KEY=VAL`.
+> - HTTP/JSON endpoints: `GET /pt/stats` (separating `render_fps` and `delivered_fps`), `GET /pt/stream` (MJPEG), `GET /pt/frame` (single snapshot), `POST /control` (`set_pt_preset`, `set_pt_denoise`, `break_now`, `toggle_pause`, `set_mode`, `set_speed`).
+> - Explicit WebGL 2 raster hybrid preview remains available via `?engine=webgl` or the UI toggle (`WebGL 2 光栅预览（非光追）`) for free-camera / movable-light comparison.
 
-### 4. Opt-In Topic-1 Optical & Stylized Modes
+### 4. Haifeng's LHF Presentation Profile (`-DACG_SCENE_LHF=1`) & Strict Online PCA (`pca_online/`, Experimental)
+
+`scene.h` defaults to `ACG_SCENE_LHF=0` (0-byte identical to the canonical Wave-10 9-ft official benchmark). Compiling with `-DACG_SCENE_LHF=1` activates Haifeng Liu's v15 presentation scene (1.5× ball diameter `0.0428625 m`, pocketless `box` table physics matching `physics_ball150.py`, 4 glass balls `{1, 6, 9, 14}`, 4 × `0.24 m` rail-midpoint short line lights `ACG_EDGE_LIGHT_GAIN=1.50f`, overhead `ACG_MAIN_LIGHT_GAIN=0.21f`, lifted felt `ACG_FELT_BG_GAIN=2.0f`; recommended on H100 for high live FPS). See [`pca_online/README.md`](pca_online/README.md) for the experimental offline PCA trainer & 46-frame evaluation (`640×360, 32 spp`: `74.66%` accept rate, `2.794%` relL2, `2.79×` interior speedup — separate from canonical Wave-10 H100 benchmarks).
+
+### 5. Opt-In Topic-1 Optical & Stylized Modes
 
 All Topic-1 extras default to `0` so baseline rendering remains bit-exact (`0`-byte diff):
 
@@ -128,7 +153,7 @@ All Topic-1 extras default to `0` so baseline rendering remains bit-exact (`0`-b
 | Continuous-Shutter Motion Blur Interpolation | `ACG_MOTION_INTERP=1` | `render.cu`, `scene.h` |
 | Exact Sweep Surface Area Heuristic (SAH) Ball BVH | `ACG_BVH=auto ACG_BVH_SAH=1` | `ball_bvh.h` |
 
-### 5. Run Verification & Regression Tests
+### 6. Run Verification & Regression Tests
 
 ```sh
 # 1. C++17 + CUDA-Emu full regression suite (geometry, SVGF, CV, oracles, Topic-1, Wave-10)
