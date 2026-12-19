@@ -54,4 +54,4 @@ Outputs will be written to `outputs/final-glowing-glass-video/` (`pca-glowing-gl
 - `angle-up` (same untouched bases): **74.04%** accept rate, **2.848%** relL2, **2.75×** interior speedup
 - `angle-down` (same untouched bases): **77.67%** accept rate, **2.795%** relL2, **3.01×** interior speedup
 - Moving glowing glass ball 1 (same untouched bases, Robust Trim-3 `th = 0.040`): **62.91%** accept rate, **3.038%** relL2, **54.10%** ray savings (**2.18×** interior speedup, **1.24×** whole-frame speedup)
-- Full reports: `.agents/docs/final-pca-video-report.md`, `.agents/docs/final-glowing-glass-video.md`
+- Full reports: `.agents/docs/pca-complete-journey-report.md` (complete journey + 12 figures), `.agents/docs/final-pca-video-report.md`, `.agents/docs/final-glowing-glass-video.md`
