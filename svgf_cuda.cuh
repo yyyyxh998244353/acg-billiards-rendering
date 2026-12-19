@@ -423,6 +423,7 @@ struct GpuSvgfExtOptions {
     const float* direct_rgb = nullptr;  // optional depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on split static surfaces
     int direct_split_mode = 0;          // 0=off, 1=Felt L0 indirect, 2=Felt L0+L1 indirect, 3=certified table surfaces (Felt/Cushion/Timber_Top) L0+L1 indirect, 4=+wake-safe L2 indirect pass
     bool disocclude_has_wake = true;    // false when disocclude carries geometry-only flags without shadow-wake bits
+    int glass_temporal_cap_extra[2] = {0, 0}; // extra LHF glass slots: [0]=slot 1, [1]=slot 14 (unused in Canonical)
     std::uint32_t direct_split_mask = kGpuDirectSplitMaskDefault; // static mesh_id mask (<31) split under mode 3|4
     bool direct_split_timber_top_only = true; // when true under mode 3|4, split flat-top Timber (ny>0.99f) only
     int static_penumbra_mode = 0;       // 0..2=legacy, 3=+co-moving Felt indirect ring around moving balls & 5-tap wake DirectHist bilateral
@@ -2132,7 +2133,8 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     const GpuMovingRingDesc* mrings = nullptr,
     const std::uint8_t* ring_tag = nullptr,
     bool ring_active = false,
-    int static_penumbra_mode = 0) {
+    int static_penumbra_mode = 0,
+    const int* glass_temporal_cap_extra = nullptr) {
     const std::size_t sw = static_cast<std::size_t>(w);
     const std::size_t i = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
     const std::int16_t mid = mesh_id[i];
@@ -2403,16 +2405,33 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
         if (!glass_halo_comov_ok) {
         const int glass_cap0 = (glass_temporal_cap && glass_temporal_cap[0] > 1) ? glass_temporal_cap[0] : 1;
         const int glass_cap1 = (glass_temporal_cap && glass_temporal_cap[1] > 1) ? glass_temporal_cap[1] : 1;
-        const int glass_halo_cap = (glass_cap0 < glass_cap1) ? glass_cap0 : glass_cap1;
+        int glass_halo_cap = (glass_cap0 < glass_cap1) ? glass_cap0 : glass_cap1;
+        int glass_cap_ex0 = 1;
+        int glass_cap_ex1 = 1;
+        (void)glass_cap_ex0;
+        (void)glass_cap_ex1;
+        (void)glass_temporal_cap_extra;
+        if constexpr (acg_svgf::kHasExtraGlassBalls) {
+            glass_cap_ex0 = (glass_temporal_cap_extra && glass_temporal_cap_extra[0] > 0)
+                ? ((glass_temporal_cap_extra[0] > 1) ? glass_temporal_cap_extra[0] : 1)
+                : glass_halo_cap;
+            glass_cap_ex1 = (glass_temporal_cap_extra && glass_temporal_cap_extra[1] > 0)
+                ? ((glass_temporal_cap_extra[1] > 1) ? glass_temporal_cap_extra[1] : 1)
+                : glass_halo_cap;
+            const int ex_min = (glass_cap_ex0 < glass_cap_ex1) ? glass_cap_ex0 : glass_cap_ex1;
+            if (ex_min < glass_halo_cap) glass_halo_cap = ex_min;
+        }
         int gcap = 1;
         if (mid == 106) gcap = glass_cap0;
         else if (mid == 109) gcap = glass_cap1;
-        else if (acg_scene_detail::is_glass_mesh_id(mid)) {
-            gcap = glass_halo_cap;
-            if (ball_temporal && mid >= 100 && mid < 116) {
+        else if constexpr (acg_svgf::kHasExtraGlassBalls) {
+            if (mid == 101) gcap = glass_cap_ex0;
+            else if (mid == 114) gcap = glass_cap_ex1;
+            else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
+            else if (ball_temporal && mid >= 100 && mid < 116) {
                 const int bc = (ball_temporal_cap && ball_temporal_cap[mid - 100] > 1)
                     ? ball_temporal_cap[mid - 100] : 1;
-                gcap = (bc < gcap) ? bc : gcap;
+                gcap = (bc < glass_halo_cap) ? bc : glass_halo_cap;
             }
         }
         else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
@@ -3712,6 +3731,7 @@ struct alignas(16) CudaSvgfParams {
     std::uint32_t adaptive_lvl0_mask = 0u;
     std::uint32_t direct_mid_mask = 1u;
     int glass_temporal_cap[2] = {1, 1};
+    int glass_temporal_cap_extra[2] = {0, 0};
     int ball_temporal_cap[16] = {};
     float ball_dx[16] = {};
     float ball_dy[16] = {};
@@ -3777,7 +3797,8 @@ ACG_HD inline void kernel_body_temporal(int bx, int by, int tid,
         p.disocclude, p.ball_reproj, p.any_other_ball_moving_mask,
         p.direct_rgb, p.direct_hist, p.direct_split_mode, p.disocclude_has_wake,
         p.direct_mid_mask, p.direct_timber_top_only != 0u,
-        rings.mrings, p.ring_tag, p.ring_active != 0u, static_cast<int>(p.static_penumbra_mode));
+        rings.mrings, p.ring_tag, p.ring_active != 0u, static_cast<int>(p.static_penumbra_mode),
+        p.glass_temporal_cap_extra);
 }
 
 ACG_HD inline void kernel_body_wake_dir_bilat(int bx, int by, int tid, const CudaSvgfParams& p) {
@@ -4488,6 +4509,8 @@ private:
         p.adaptive_lvl0_mask = eff_lvl0_mask;
         p.glass_temporal_cap[0] = (ext.glass_temporal_cap[0] > 1) ? ext.glass_temporal_cap[0] : 1;
         p.glass_temporal_cap[1] = (ext.glass_temporal_cap[1] > 1) ? ext.glass_temporal_cap[1] : 1;
+        p.glass_temporal_cap_extra[0] = ext.glass_temporal_cap_extra[0];
+        p.glass_temporal_cap_extra[1] = ext.glass_temporal_cap_extra[1];
         for (int b = 0; b < 16; ++b) {
             p.ball_temporal_cap[b] = (ext.ball_temporal_cap[b] > 1) ? ext.ball_temporal_cap[b] : 1;
             p.ball_dx[b] = ball_dx ? ball_dx[b] : 0.f;
@@ -4944,6 +4967,8 @@ private:
         p.adaptive_lvl0_mask = eff_lvl0_mask;
         p.glass_temporal_cap[0] = (ext.glass_temporal_cap[0] > 1) ? ext.glass_temporal_cap[0] : 1;
         p.glass_temporal_cap[1] = (ext.glass_temporal_cap[1] > 1) ? ext.glass_temporal_cap[1] : 1;
+        p.glass_temporal_cap_extra[0] = ext.glass_temporal_cap_extra[0];
+        p.glass_temporal_cap_extra[1] = ext.glass_temporal_cap_extra[1];
         for (int b = 0; b < 16; ++b) {
             p.ball_temporal_cap[b] = (ext.ball_temporal_cap[b] > 1) ? ext.ball_temporal_cap[b] : 1;
             p.ball_dx[b] = ball_dx ? ball_dx[b] : 0.f;

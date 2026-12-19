@@ -4818,7 +4818,10 @@ int main(int argc, char** argv) try {
         hot_sample_capacity = static_cast<std::uint32_t>(std::min<std::size_t>(cap64, 16777216u));
         device_hot_samples.alloc(hot_sample_capacity);
         device_hot_count.alloc(1);
-        const std::size_t gcap64 = std::max<std::size_t>(262144u, count);
+        const std::size_t gcap_mult = (acg_scene_detail::kGlassSlotCount > 2)
+            ? static_cast<std::size_t>((acg_scene_detail::kGlassSlotCount + 1) / 2)
+            : 1u;
+        const std::size_t gcap64 = std::max<std::size_t>(262144u, count * gcap_mult);
         glass_sample_capacity = static_cast<std::uint32_t>(std::min<std::size_t>(gcap64, 8388608u));
         device_glass_samples.alloc(glass_sample_capacity);
         device_glass_count.alloc(1);
@@ -5469,6 +5472,7 @@ int main(int argc, char** argv) try {
                   << " avg_total_spp=" << adaptive_summary.avg_total_spp << '\n';
     }
     int cuda_glass_cap[2] = {0, 0};
+    int cuda_glass_cap_extra[2] = {0, 0};
     int cuda_ball_cap[16]{};
     std::uint16_t rt_static_ball_mask = 0u;
     std::uint16_t cuda_rt_ball_spp_table[16]{};
@@ -5488,6 +5492,11 @@ int main(int argc, char** argv) try {
             acg_svgf::compute_glass_temporal_caps(
                 cuda_glass_cap, curr_c, prev_c, svgf_have_prev, footprint,
                 8, 0.015f, 10.f * acg_scene_detail::radius);
+            if constexpr (acg_svgf::kHasExtraGlassBalls) {
+                acg_svgf::compute_extra_glass_temporal_caps(
+                    cuda_glass_cap_extra, curr_c, prev_c, svgf_have_prev, footprint,
+                    8, 0.015f, 10.f * acg_scene_detail::radius);
+            }
         }
         if (svgf_ball_temporal) {
             acg_svgf::compute_ball_temporal_caps(
@@ -5621,6 +5630,8 @@ int main(int argc, char** argv) try {
         gpu_ext.glass_temporal = (svgf_glass_temporal != 0);
         gpu_ext.glass_temporal_cap[0] = cuda_glass_cap[0];
         gpu_ext.glass_temporal_cap[1] = cuda_glass_cap[1];
+        gpu_ext.glass_temporal_cap_extra[0] = cuda_glass_cap_extra[0];
+        gpu_ext.glass_temporal_cap_extra[1] = cuda_glass_cap_extra[1];
         gpu_ext.ball_temporal = (svgf_ball_temporal != 0);
         if (svgf_ball_temporal) {
             std::memcpy(gpu_ext.ball_temporal_cap, cuda_ball_cap, sizeof(cuda_ball_cap));
@@ -6648,6 +6659,7 @@ int main(int argc, char** argv) try {
 #endif
             const auto sv_start=Clock::now();
             int svgf_glass_cap[2]={0,0};
+            int svgf_glass_cap_extra[2]={0,0};
             int svgf_ball_cap[16]{};
             if(svgf_glass_temporal || svgf_ball_temporal) {
                 float curr_c[16][3], prev_c[16][3];
@@ -6663,6 +6675,11 @@ int main(int argc, char** argv) try {
                     acg_svgf::compute_glass_temporal_caps(
                         svgf_glass_cap,curr_c,prev_c,svgf_have_prev,footprint,
                         8,0.015f,10.f*acg_scene_detail::radius);
+                    if constexpr (acg_svgf::kHasExtraGlassBalls) {
+                        acg_svgf::compute_extra_glass_temporal_caps(
+                            svgf_glass_cap_extra,curr_c,prev_c,svgf_have_prev,footprint,
+                            8,0.015f,10.f*acg_scene_detail::radius);
+                    }
                 }
                 if(svgf_ball_temporal) {
                     acg_svgf::compute_ball_temporal_caps(
@@ -6701,6 +6718,10 @@ int main(int argc, char** argv) try {
                 kDirectSplitMask,
                 true
             };
+            if(svgf_glass_temporal) {
+                sv_opts.glass_temporal_cap_extra[0]=svgf_glass_cap_extra[0];
+                sv_opts.glass_temporal_cap_extra[1]=svgf_glass_cap_extra[1];
+            }
             if(svgf_ball_temporal) {
                 std::memcpy(sv_opts.ball_temporal_cap,svgf_ball_cap,sizeof(svgf_ball_cap));
                 if(svgf_ball_reproj>=5 && have_ball_mat_class) {
@@ -6840,7 +6861,13 @@ int main(int argc, char** argv) try {
         const std::uint32_t resp_magic = 0x41434752u;
         const std::uint32_t rw = static_cast<std::uint32_t>(w);
         const std::uint32_t rh = static_cast<std::uint32_t>(h);
+#ifdef __CUDACC__
+        const float r_ms = cuda_svgf
+            ? std::max(0.0f, static_cast<float>(render_ms) - svgf_gpu_ms)
+            : static_cast<float>(render_ms);
+#else
         const float r_ms = static_cast<float>(render_ms);
+#endif
         const float s_ms = static_cast<float>(live_svgf_ms);
         const float t_ms = static_cast<float>(total_ms);
         std::memcpy(hdr + 0,  &resp_magic,      4);
