@@ -5603,28 +5603,38 @@ ACG_HD inline Vec edge_light_direct(Vec p,Vec n,Vec wo,Vec geometric,const Mater
                                     const BrdfView& view,const Balls& balls,int stage,Rng& rng) {
     Vec out{};
     const Vec origin=p+geometric*eps;
+    const Vec intensity=edge_light_color()*edge_light_gain;
     for(int i=0;i<4;++i) {
+        // Draw all 4 RNG samples before facing cull so downstream path RNG stays deterministic.
         const Vec lp=edge_line_sample(i, rng.next());
         const Vec delta=lp-p;
-        const float distance=sqrtf(dot(delta,delta));
-        if(!(distance>1e-4f)) continue;
-        const Ray ray{origin,delta*(1.f/distance)};
-        const float limit=distance-2.f*eps;
-        if(!(limit>eps)) continue;
-        const float vis=visibility_with_inverse(ray,invdir(ray.d),limit,balls,stage,false,false,false,false);
-        if(vis==0.f) continue;
-        const Vec intensity=edge_light_color()*edge_light_gain;
-        out=out+direct_sample(p,n,wo,origin,lp,intensity,false,m,view,balls,stage,vis,false,geometric);
+        if(dot(n,delta)<=0.f || dot(geometric,delta)<0.f) continue;
+        if(!(dot(delta,delta)>1e-8f)) continue;
+        out=out+direct_sample_typed<FeltPass::Full,false>(
+            p,n,wo,origin,lp,intensity,m,view,balls,stage,-1.f,false,geometric);
     }
     return out;
 }
 // Secondary-bounce diffuse-only edge NEE prevents low-roughness metal ball fireflies on felt.
+// Uses unbiased 1-of-4 stochastic edge-light selection (weight x4) on bounces depth>=1 to cut
+// secondary LHF shadow rays by 4x while keeping primary depth-0 edge shadows deterministic.
 ACG_HD inline Vec edge_light_direct_diffuse(Vec p,Vec n,Vec wo,Vec geometric,const Material& m,
                                             const Balls& balls,int stage,Rng& rng) {
     if(peak(m.diffuse)<=0.f) return {};
+    const float u = rng.next();
+    int i = 0;
+    if(u >= 1.f) i = 3;
+    else if(u > 0.f) i = static_cast<int>(u * 4.f);
+    const Vec lp = edge_line_sample(i, rng.next());
+    const Vec delta = lp - p;
+    if(dot(n, delta) <= 0.f || dot(geometric, delta) < 0.f) return {};
+    if(!(dot(delta, delta) > 1e-8f)) return {};
     const Material dm{m.diffuse,grey(0.f),1.f};
     const BrdfView dv=prepare_brdf_view(dm,n,wo);
-    return edge_light_direct(p,n,wo,geometric,dm,dv,balls,stage,rng);
+    const Vec origin=p+geometric*eps;
+    const Vec intensity=edge_light_color()*(edge_light_gain*4.f);
+    return direct_sample_typed<FeltPass::Full,false>(
+        p,n,wo,origin,lp,intensity,dm,dv,balls,stage,-1.f,false,geometric);
 }
 #if defined(__CUDACC__) || !defined(ACG_NO_FAST_HOTPATH)
 ACG_HD ACG_NOINLINE inline

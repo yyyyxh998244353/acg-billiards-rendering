@@ -1304,6 +1304,223 @@ if len(raw) == REQ.size:
         self.assertTrue(res2['denoise'])
         conn.close()
 
+    def test_pipeline_generation_cutover_and_reconnect_freshness(self):
+        sim = Simulation(seed=7)
+        worker = live_server.PathTraceWorker(
+            lambda: (sim.snapshot(), time.monotonic_ns()),
+            pt_bin=str(self.mock_bin),
+            width=32,
+            height=18,
+            spp=1,
+            preset='fast',
+        )
+        try:
+            self.assertTrue(worker.acquire_stream())
+            first = worker.next_stream_part(-1)
+            self.assertIsNotNone(first)
+            seq1, part1 = first
+            self.assertIn(b'Content-Length:', part1)
+
+            # Cutover generation via set_denoise: stale pre-cutover frames must not leak.
+            worker.set_denoise(False)
+            after_cut = worker.next_stream_part(seq1)
+            self.assertIsNotNone(after_cut)
+            seq2, _ = after_cut
+            self.assertGreater(seq2, seq1)
+            self.assertFalse(worker.stats()['denoise'])
+
+            # Release all clients, then reconnect: must receive a strictly newer frame.
+            worker.release_stream()
+            deadline = time.monotonic() + 2.0
+            while worker._pump_thread is not None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(worker.acquire_stream())
+            reconn = worker.next_stream_part(-1)
+            self.assertIsNotNone(reconn)
+            seq3, _ = reconn
+            self.assertGreater(seq3, seq2)
+            worker.release_stream()
+        finally:
+            worker.close()
+
+    def test_pipeline_slow_encoder_bounded_queue_and_clean_close(self):
+        sim = Simulation(seed=11)
+        orig_encode = live_server.encode_rgb8
+        encode_calls = []
+
+        def slow_encode(raw, w, h, use_pillow=True):
+            encode_calls.append(1)
+            time.sleep(0.04)
+            return orig_encode(raw, w, h, use_pillow=use_pillow)
+
+        worker = live_server.PathTraceWorker(
+            lambda: (sim.snapshot(), time.monotonic_ns()),
+            pt_bin=str(self.mock_bin),
+            width=32,
+            height=18,
+            spp=1,
+            preset='fast',
+        )
+        live_server.encode_rgb8 = slow_encode
+        try:
+            self.assertTrue(worker.acquire_stream())
+            item = worker.next_stream_part(-1)
+            self.assertIsNotNone(item)
+            time.sleep(0.12)
+            self.assertLessEqual(worker._raw_q.qsize(), 1)
+            self.assertGreaterEqual(len(encode_calls), 2)
+        finally:
+            try:
+                t0 = time.monotonic()
+                worker.close()
+                elapsed = time.monotonic() - t0
+            finally:
+                live_server.encode_rgb8 = orig_encode
+        self.assertLess(elapsed, 2.5)
+        self.assertFalse(worker.stats()['active'])
+
+    def test_run_clock_survives_physics_exception(self):
+        sim = Simulation(seed=5)
+        server = live_server.LiveServer(('127.0.0.1', 0), sim.snapshot(), simulation=sim, pt_bin=None)
+        stop = threading.Event()
+        calls = {'n': 0}
+
+        def boom(_dt):
+            calls['n'] += 1
+            raise RuntimeError('injected contact convergence failure')
+
+        sim.advance = boom
+        t = threading.Thread(target=live_server.run_clock, args=(server, sim, stop), daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 1.5
+            while calls['n'] == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.05)
+            self.assertTrue(t.is_alive())
+            self.assertTrue(sim.paused)
+            self.assertEqual(server.current_state().get('physics_error'), 'injected contact convergence failure')
+        finally:
+            stop.set()
+            server.close_streams()
+            server.server_close()
+            t.join(timeout=2)
+
+    def test_zero_distance_ball_collision_guard(self):
+        sim = Simulation(seed=3)
+        # Force near-zero separation with active approach velocity to exercise the fallback normal branch.
+        sim.balls[0].x = 0.0
+        sim.balls[0].y = 0.0
+        sim.balls[1].x = 5e-10
+        sim.balls[1].y = 0.0
+        sim.balls[0].vx = 5.0
+        sim.balls[1].vx = -5.0
+        for _ in range(3):
+            sim.advance(live_server.PHYSICS_STEP)
+        for b in sim.balls:
+            self.assertTrue(math.isfinite(b.x) and math.isfinite(b.y))
+            self.assertTrue(math.isfinite(b.vx) and math.isfinite(b.vy))
+        self.assertGreater(math.hypot(sim.balls[0].x - sim.balls[1].x, sim.balls[0].y - sim.balls[1].y), 1e-4)
+
+    def test_pipeline_stale_gen_encoder_error_does_not_kill_stream(self):
+        sim = Simulation(seed=19)
+        orig_encode = live_server.encode_rgb8
+        started = threading.Event()
+        release = threading.Event()
+        state = {'first': True}
+
+        def stale_failing_encode(raw, w, h, use_pillow=True):
+            if state['first']:
+                state['first'] = False
+                started.set()
+                release.wait(timeout=2.0)
+                raise RuntimeError('stale gen encode boom')
+            return orig_encode(raw, w, h, use_pillow=use_pillow)
+
+        worker = live_server.PathTraceWorker(
+            lambda: (sim.snapshot(), time.monotonic_ns()),
+            pt_bin=str(self.mock_bin),
+            width=32,
+            height=18,
+            spp=1,
+            preset='fast',
+        )
+        live_server.encode_rgb8 = stale_failing_encode
+        try:
+            self.assertTrue(worker.acquire_stream())
+            self.assertTrue(started.wait(timeout=2.0))
+            # Bump generation while stale encode is in flight, then let stale encode fail.
+            worker.set_denoise(False)
+            release.set()
+            item = worker.next_stream_part(-1)
+            self.assertIsNotNone(item)
+            self.assertIsNone(worker.stats()['last_error'])
+            self.assertFalse(worker.stats()['denoise'])
+            worker.release_stream()
+        finally:
+            try:
+                worker.close()
+            finally:
+                live_server.encode_rgb8 = orig_encode
+
+    def test_pipeline_encoder_failure_unblocks_stream(self):
+        sim = Simulation(seed=13)
+        orig_encode = live_server.encode_rgb8
+
+        def broken_encode(*_args, **_kwargs):
+            raise RuntimeError('injected pillow failure')
+
+        worker = live_server.PathTraceWorker(
+            lambda: (sim.snapshot(), time.monotonic_ns()),
+            pt_bin=str(self.mock_bin),
+            width=32,
+            height=18,
+            spp=1,
+            preset='fast',
+        )
+        live_server.encode_rgb8 = broken_encode
+        try:
+            self.assertTrue(worker.acquire_stream())
+            t0 = time.monotonic()
+            item = worker.next_stream_part(-1)
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(item)
+            self.assertLess(elapsed, 2.0)
+            self.assertIn('injected pillow failure', worker.stats()['last_error'] or '')
+        finally:
+            live_server.encode_rgb8 = orig_encode
+            worker.release_stream()
+            worker.close()
+
+    def test_serial_pipeline_disabled_streams_cleanly(self):
+        sim = Simulation(seed=17)
+        prev = os.environ.get('ACG_LIVE_PIPELINE')
+        os.environ['ACG_LIVE_PIPELINE'] = '0'
+        try:
+            worker = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(self.mock_bin),
+                width=32,
+                height=18,
+                spp=1,
+                preset='fast',
+            )
+            try:
+                self.assertTrue(worker.acquire_stream())
+                item = worker.next_stream_part(-1)
+                self.assertIsNotNone(item)
+                seq, part = item
+                self.assertGreater(seq, 0)
+                self.assertIn(b'Content-Length:', part)
+                worker.release_stream()
+            finally:
+                worker.close()
+        finally:
+            if prev is None:
+                os.environ.pop('ACG_LIVE_PIPELINE', None)
+            else:
+                os.environ['ACG_LIVE_PIPELINE'] = prev
+
 
 if __name__ == '__main__':
     unittest.main()

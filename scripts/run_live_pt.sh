@@ -172,7 +172,20 @@ if [[ "$TARGET" == "h100" ]]; then
   BIN_PATH="${BIN_CACHE_DIR}/render_live_${SAFE_USER}_${TARGET}_${SCENE}_${CACHE_TAG}"
 else
   HOST_ARCH="$(uname -m | tr -cd 'A-Za-z0-9_-')"
-  CACHE_TAG="${HOST_ARCH}_${GIT_SHA}_d${GIT_DIRTY}"
+  OMP_PREFIX=""
+  OMP_TAG="omp0"
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    for cand in /opt/homebrew/opt/libomp /usr/local/opt/libomp; do
+      if [[ -f "${cand}/include/omp.h" && -d "${cand}/lib" ]]; then
+        OMP_PREFIX="$cand"
+        OMP_TAG="omp1"
+        break
+      fi
+    done
+  else
+    OMP_TAG="omp1"
+  fi
+  CACHE_TAG="${HOST_ARCH}_${OMP_TAG}_${GIT_SHA}_d${GIT_DIRTY}"
   BIN_PATH="/tmp/render_live_${SAFE_USER}_${TARGET}_${SCENE}_${CACHE_TAG}"
 fi
 
@@ -190,7 +203,9 @@ needs_build() {
 }
 
 if needs_build; then
-  TMP_BIN="${BIN_PATH}.tmp.$$"
+  SAFE_HOST="$(hostname -s 2>/dev/null | tr -cd 'A-Za-z0-9_-' || true)"
+  SAFE_HOST="${SAFE_HOST:-host}"
+  TMP_BIN="${BIN_PATH}.tmp.${SAFE_HOST}.$$"
   trap 'rm -f "$TMP_BIN"' EXIT
   if [[ "$TARGET" == "mac" ]]; then
     ARCH_FLAGS=()
@@ -202,13 +217,6 @@ if needs_build; then
       else
         ARCH_FLAGS+=("-march=native")
       fi
-      OMP_PREFIX=""
-      for cand in /opt/homebrew/opt/libomp /usr/local/opt/libomp; do
-        if [[ -f "${cand}/include/omp.h" && -d "${cand}/lib" ]]; then
-          OMP_PREFIX="$cand"
-          break
-        fi
-      done
       if [[ -n "$OMP_PREFIX" ]]; then
         OMP_FLAGS+=("-Xpreprocessor" "-fopenmp" "-I${OMP_PREFIX}/include" "-L${OMP_PREFIX}/lib" "-lomp" "-Wl,-rpath,${OMP_PREFIX}/lib")
         echo "[run_live_pt] Building macOS OpenMP CPU path tracer (scene=${SCENE}, sha=${GIT_SHA}, libomp=${OMP_PREFIX})..."

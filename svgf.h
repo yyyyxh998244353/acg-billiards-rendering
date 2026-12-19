@@ -53,12 +53,14 @@ namespace acg_svgf {
     (!defined(ACG_EXTRA_GLASS_BALLS) && defined(ACG_SCENE_LHF) && ACG_SCENE_LHF)
 constexpr std::uint16_t kDefaultGlassBallMask =
     static_cast<std::uint16_t>((1u << 1) | (1u << 6) | (1u << 9) | (1u << 14));
+constexpr bool kHasExtraGlassBalls = true;
 ACG_SVGF_HD constexpr bool is_glass_mesh_id(int mid) noexcept {
     return mid == 101 || mid == 106 || mid == 109 || mid == 114;
 }
 #else
 constexpr std::uint16_t kDefaultGlassBallMask =
     static_cast<std::uint16_t>((1u << 6) | (1u << 9));
+constexpr bool kHasExtraGlassBalls = false;
 ACG_SVGF_HD constexpr bool is_glass_mesh_id(int mid) noexcept {
     return mid == 106 || mid == 109;
 }
@@ -403,6 +405,7 @@ struct Options {
     const float* ball_scr_r = nullptr;   // optional length-16 current ball screen-space radii (pixels)
     std::uint16_t ball_on_table_mask = 0xFFFFu; // bit b=1 iff ball b is on table (prev & curr y ~= R)
     float ball_micro_scale[16] = {};   // optional per-slot sigma scale for ball_reproj>=5 opaque 3x3 micro-filter (0 => default 1.0; <0 => disable slot)
+    int glass_temporal_cap_extra[2] = {0, 0}; // extra LHF glass slots: [0]=slot 1, [1]=slot 14 (unused in Canonical)
 };
 
 // Decide whether to amortize (skip path tracing and reuse previous converged SVGF history) at (x, y).
@@ -576,12 +579,12 @@ ACG_ALWAYS_INLINE int rt_amortize_tile4_state(
 // A glass ball accumulates up to `max_cap` frames only if `has_prev`, its own motion satisfies
 // u / footprint <= v_px_thresh, and no other moving ball passes within `r_infl` meters along
 // its swept segment [prev_c[j], curr_c[j]]; otherwise its cap is 1 (exact current frame).
-inline void compute_glass_temporal_caps(
-    int out_cap[2], const float curr_c[16][3], const float prev_c[16][3],
+inline void compute_glass_temporal_caps_slots(
+    int* out_cap, const int* glass_slots, int nslots,
+    const float curr_c[16][3], const float prev_c[16][3],
     bool has_prev, float footprint, int max_cap = 8,
     float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f) {
-    out_cap[0] = 1;
-    out_cap[1] = 1;
+    for (int g = 0; g < nslots; ++g) out_cap[g] = 1;
     if (!has_prev || max_cap <= 1 || !(footprint > 0.f) || !(v_px_thresh >= 0.f) || !(r_infl >= 0.f)) return;
     const float u_thresh = v_px_thresh * footprint;
     const float u2_thresh = u_thresh * u_thresh;
@@ -593,8 +596,7 @@ inline void compute_glass_temporal_caps(
         const float dz = curr_c[b][2] - prev_c[b][2];
         move2[b] = dx * dx + dy * dy + dz * dz;
     }
-    constexpr int glass_slots[2] = {6, 9};
-    for (int g = 0; g < 2; ++g) {
+    for (int g = 0; g < nslots; ++g) {
         const int s = glass_slots[g];
         if (!(move2[s] <= u2_thresh)) continue;
         bool blocked = false;
@@ -621,6 +623,22 @@ inline void compute_glass_temporal_caps(
         }
         if (!blocked) out_cap[g] = max_cap;
     }
+}
+
+inline void compute_glass_temporal_caps(
+    int out_cap[2], const float curr_c[16][3], const float prev_c[16][3],
+    bool has_prev, float footprint, int max_cap = 8,
+    float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f) {
+    constexpr int glass_slots[2] = {6, 9};
+    compute_glass_temporal_caps_slots(out_cap, glass_slots, 2, curr_c, prev_c, has_prev, footprint, max_cap, v_px_thresh, r_infl);
+}
+
+inline void compute_extra_glass_temporal_caps(
+    int out_cap[2], const float curr_c[16][3], const float prev_c[16][3],
+    bool has_prev, float footprint, int max_cap = 8,
+    float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f) {
+    constexpr int extra_slots[2] = {1, 14};
+    compute_glass_temporal_caps_slots(out_cap, extra_slots, 2, curr_c, prev_c, has_prev, footprint, max_cap, v_px_thresh, r_infl);
 }
 
 // Compute per-opaque-ball temporal accumulation caps for slots 0..15.
@@ -1403,7 +1421,15 @@ private:
         const bool glass_temporal = opts.glass_temporal;
         const int glass_cap0 = std::max(1, opts.glass_temporal_cap[0]);
         const int glass_cap1 = std::max(1, opts.glass_temporal_cap[1]);
-        const int glass_halo_cap = std::min(glass_cap0, glass_cap1);
+        const int glass_cap_ex0 = kHasExtraGlassBalls
+            ? ((opts.glass_temporal_cap_extra[0] > 0) ? std::max(1, opts.glass_temporal_cap_extra[0]) : std::min(glass_cap0, glass_cap1))
+            : 1;
+        const int glass_cap_ex1 = kHasExtraGlassBalls
+            ? ((opts.glass_temporal_cap_extra[1] > 0) ? std::max(1, opts.glass_temporal_cap_extra[1]) : std::min(glass_cap0, glass_cap1))
+            : 1;
+        const int glass_halo_cap = kHasExtraGlassBalls
+            ? std::min(std::min(glass_cap0, glass_cap1), std::min(glass_cap_ex0, glass_cap_ex1))
+            : std::min(glass_cap0, glass_cap1);
         const bool ball_temporal = opts.ball_temporal;
         int ball_cap[16];
         for (int b = 0; b < 16; ++b) ball_cap[b] = std::max(1, opts.ball_temporal_cap[b]);
@@ -3609,10 +3635,12 @@ private:
                         int gcap = 1;
                         if (mid == 106) gcap = glass_cap0;
                         else if (mid == 109) gcap = glass_cap1;
-                        else if (is_glass_mesh_id(mid)) {
-                            gcap = glass_halo_cap;
-                            if (ball_temporal && mid >= 100 && mid < 116)
-                                gcap = std::min(ball_cap[mid - 100], gcap);
+                        else if constexpr (kHasExtraGlassBalls) {
+                            if (mid == 101) gcap = glass_cap_ex0;
+                            else if (mid == 114) gcap = glass_cap_ex1;
+                            else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
+                            else if (ball_temporal && mid >= 100 && mid < 116)
+                                gcap = std::min(ball_cap[mid - 100], glass_halo_cap);
                         }
                         else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
                         else if (ball_temporal && mid >= 100 && mid < 116)

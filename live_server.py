@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import signal
 import socket
@@ -15,7 +16,13 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
 
 from live_physics import STEP, VALID_MODES, Simulation, geometry
 
@@ -323,11 +330,20 @@ def encode_rgb8_bmp(raw, width, height):
 
 def encode_rgb8(raw, width, height, use_pillow=True):
     if use_pillow and _PILImage is not None:
-        img = _PILImage.frombytes('RGB', (width, height), raw)
+        img = _PILImage.frombuffer('RGB', (width, height), raw, 'raw', 'RGB', 0, 1)
         buf = io.BytesIO()
         img.save(buf, format='JPEG', quality=PT_JPEG_QUALITY, subsampling=PT_JPEG_SUBSAMPLING)
         return buf.getvalue(), 'image/jpeg'
     return encode_rgb8_bmp(raw, width, height), 'image/bmp'
+
+
+def _build_mjpeg_part(frame_bytes, content_type):
+    return (
+        b'--' + PT_STREAM_BOUNDARY + b'\r\n'
+        b'Content-Type: ' + content_type.encode('ascii') + b'\r\n'
+        b'Content-Length: ' + str(len(frame_bytes)).encode('ascii') + b'\r\n\r\n'
+        + frame_bytes + b'\r\n'
+    )
 
 
 def _read_exact(stream, size):
@@ -402,6 +418,7 @@ class PathTraceWorker:
         self._frame_cond = threading.Condition()
 
         self._proc = None
+        self._proc_running = False
         self._stderr_thread = None
         self._stderr_tail = deque(maxlen=20)
         self._frame_id = 0
@@ -417,9 +434,17 @@ class PathTraceWorker:
 
         self._stream_clients = 0
         self._pump_thread = None
+        self._encode_thread = None
+        self._encode_inflight = False
+        self._encode_failed = False
+        self._gen = 1
+        self._pipeline_enabled = (os.environ.get('ACG_LIVE_PIPELINE', '1') != '0')
+        self._raw_q = queue.Queue(maxsize=1)
         self._latest_frame_seq = 0
         self._latest_frame_bytes = None
         self._latest_frame_ctype = None
+        self._latest_frame_part = None
+        self._latest_frame_gen = 0
 
     @property
     def available(self):
@@ -482,7 +507,17 @@ class PathTraceWorker:
             stderr=subprocess.PIPE,
             env=self._build_env(),
         )
+        if _fcntl is not None and sys.platform.startswith('linux') and proc.stdout is not None:
+            f_setpipe_sz = getattr(_fcntl, 'F_SETPIPE_SZ', 1031)
+            for pipe_sz in (4 * 1024 * 1024, 1024 * 1024):
+                try:
+                    _fcntl.fcntl(proc.stdout.fileno(), f_setpipe_sz, pipe_sz)
+                    break
+                except OSError:
+                    continue
         self._proc = proc
+        with self._state_lock:
+            self._proc_running = True
         self._reset_history = True
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
@@ -496,6 +531,8 @@ class PathTraceWorker:
     def _stop_proc_locked(self):
         proc = self._proc
         self._proc = None
+        with self._state_lock:
+            self._proc_running = False
         if proc is None:
             return
         try:
@@ -539,12 +576,41 @@ class PathTraceWorker:
             self._ensure_proc_locked()
             return True
 
+    def _drain_raw_queue(self):
+        while True:
+            try:
+                self._raw_q.get_nowait()
+            except queue.Empty:
+                return
+
+    def _enqueue_raw(self, item):
+        while True:
+            try:
+                self._raw_q.put_nowait(item)
+                return
+            except queue.Full:
+                try:
+                    self._raw_q.get_nowait()
+                except queue.Empty:
+                    pass
+
+    def _bump_generation_locked(self):
+        self._gen += 1
+        self._encode_failed = False
+        self._latest_frame_bytes = None
+        self._latest_frame_ctype = None
+        self._latest_frame_part = None
+        self._latest_frame_gen = self._gen
+        self._drain_raw_queue()
+
     def set_preset(self, preset):
         if preset not in PT_PRESETS:
             raise ValueError(f'preset must be one of {list(PT_PRESETS)}')
         with self._io_lock:
             changed = (preset != self._preset) or (self._spp != PT_PRESETS[preset]['spp'])
             if changed:
+                with self._frame_cond:
+                    self._bump_generation_locked()
                 self._stop_proc_locked()
             with self._state_lock:
                 self._preset = preset
@@ -555,10 +621,6 @@ class PathTraceWorker:
                     self._delivered_last_seq = 0
                 self._last_error = None
             self._reset_history = True
-            if changed:
-                with self._frame_cond:
-                    self._latest_frame_bytes = None
-                    self._latest_frame_ctype = None
         return self.stats()
 
     def set_denoise(self, enabled):
@@ -567,6 +629,8 @@ class PathTraceWorker:
         with self._io_lock:
             changed = (enabled != self._denoise)
             if changed:
+                with self._frame_cond:
+                    self._bump_generation_locked()
                 self._stop_proc_locked()
             with self._state_lock:
                 self._denoise = enabled
@@ -576,10 +640,6 @@ class PathTraceWorker:
                     self._delivered_last_seq = 0
                 self._last_error = None
             self._reset_history = True
-            if changed:
-                with self._frame_cond:
-                    self._latest_frame_bytes = None
-                    self._latest_frame_ctype = None
         return self.stats()
 
     def record_stream_delivery(self, seq=None):
@@ -591,111 +651,188 @@ class PathTraceWorker:
                 self._delivered_last_seq = seq
             self._delivered_window.append(now)
 
-    def render_frame(self):
-        if not self.available:
-            return None, None, 'path-trace binary unavailable'
-        with self._io_lock:
-            if self._closed:
-                return None, None, 'path-trace worker closed'
-            try:
-                proc = self._ensure_proc_locked()
-                snap, pose_ts_ns = self._pose_provider()
-                rack = snap.get('racks', 1)
-                reset = self._reset_history or (self._last_rack is None) or (rack != self._last_rack)
-                flags = PT_FLAG_HAS_3D_XYZ | (PT_FLAG_RESET_HISTORY if reset else 0)
-                self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
-                if self._frame_id == 0:
-                    self._frame_id = 1
-                frame_id = self._frame_id
-                balls = pack_pt_balls(snap)
-                req = PT_REQ_STRUCT.pack(
-                    PT_REQ_MAGIC,
-                    frame_id,
-                    flags,
-                    pose_ts_ns,
-                    self._stage,
-                    self._spp,
-                    *balls,
-                )
-                proc.stdin.write(req)
-                proc.stdin.flush()
-
-                raw_hdr = _read_exact(proc.stdout, PT_RESP_STRUCT.size)
-                (
-                    resp_magic,
-                    resp_frame_id,
-                    resp_w,
-                    resp_h,
-                    resp_pose_ts,
-                    render_ms,
-                    svgf_ms,
-                    cpp_total_ms,
-                ) = PT_RESP_STRUCT.unpack(raw_hdr)
-                if resp_magic != PT_RESP_MAGIC:
-                    raise ValueError(f'invalid response magic: 0x{resp_magic:08x}')
-                if resp_frame_id != frame_id:
-                    raise ValueError(f'response frame_id mismatch: got {resp_frame_id}, expected {frame_id}')
-                if resp_w != self._width or resp_h != self._height or resp_w <= 0 or resp_h <= 0 or resp_w > 8192 or resp_h > 8192:
-                    raise ValueError(f'invalid response dimensions: {resp_w}x{resp_h} (expected {self._width}x{self._height})')
-                raw_rgb = _read_exact(proc.stdout, resp_w * resp_h * 3)
-                self._reset_history = False
-                self._last_rack = rack
-            except Exception as exc:
-                self._stop_proc_locked()
-                self._reset_history = True
-                with self._state_lock:
-                    tail = self._stderr_tail[-1] if self._stderr_tail else ''
-                    self._last_error = f'{exc}' + (f' ({tail})' if tail else '')
-                    err = self._last_error
-                return None, None, err
-
-            try:
-                enc_start_ns = time.monotonic_ns()
-                encoded, ctype = encode_rgb8(raw_rgb, resp_w, resp_h)
-                enc_end_ns = time.monotonic_ns()
-            except Exception as exc:
-                with self._state_lock:
-                    self._last_error = f'encode failed: {exc}'
-                    err = self._last_error
-                return None, None, err
-
-            encode_ms = (enc_end_ns - enc_start_ns) / 1e6
-            pose_ref_ns = resp_pose_ts if resp_pose_ts else pose_ts_ns
-            # Server-side pose-to-encode latency (exposed as pose_to_display_ms for UI compatibility).
-            e2e_ms = max(0.0, (enc_end_ns - pose_ref_ns) / 1e6)
-            sample = (
-                time.monotonic(),
-                _finite_float(render_ms),
-                _finite_float(svgf_ms),
-                _finite_float(cpp_total_ms),
-                _finite_float(encode_ms),
-                _finite_float(e2e_ms),
-                len(encoded),
+    def _render_raw_locked(self):
+        if self._closed:
+            return None, 'path-trace worker closed'
+        try:
+            proc = self._ensure_proc_locked()
+            snap, pose_ts_ns = self._pose_provider()
+            rack = snap.get('racks', 1)
+            reset = self._reset_history or (self._last_rack is None) or (rack != self._last_rack)
+            flags = PT_FLAG_HAS_3D_XYZ | (PT_FLAG_RESET_HISTORY if reset else 0)
+            self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
+            if self._frame_id == 0:
+                self._frame_id = 1
+            frame_id = self._frame_id
+            balls = pack_pt_balls(snap)
+            req = PT_REQ_STRUCT.pack(
+                PT_REQ_MAGIC,
+                frame_id,
+                flags,
+                pose_ts_ns,
+                self._stage,
+                self._spp,
+                *balls,
             )
+            proc.stdin.write(req)
+            proc.stdin.flush()
+
+            raw_hdr = _read_exact(proc.stdout, PT_RESP_STRUCT.size)
+            (
+                resp_magic,
+                resp_frame_id,
+                resp_w,
+                resp_h,
+                resp_pose_ts,
+                render_ms,
+                svgf_ms,
+                cpp_total_ms,
+            ) = PT_RESP_STRUCT.unpack(raw_hdr)
+            if resp_magic != PT_RESP_MAGIC:
+                raise ValueError(f'invalid response magic: 0x{resp_magic:08x}')
+            if resp_frame_id != frame_id:
+                raise ValueError(f'response frame_id mismatch: got {resp_frame_id}, expected {frame_id}')
+            if resp_w != self._width or resp_h != self._height or resp_w <= 0 or resp_h <= 0 or resp_w > 8192 or resp_h > 8192:
+                raise ValueError(f'invalid response dimensions: {resp_w}x{resp_h} (expected {self._width}x{self._height})')
+            raw_rgb = _read_exact(proc.stdout, resp_w * resp_h * 3)
+            self._reset_history = False
+            self._last_rack = rack
+            pose_ref_ns = resp_pose_ts if resp_pose_ts else pose_ts_ns
+            return (raw_rgb, resp_w, resp_h, pose_ref_ns, render_ms, svgf_ms, cpp_total_ms), None
+        except Exception as exc:
+            self._stop_proc_locked()
+            self._reset_history = True
+            with self._state_lock:
+                tail = self._stderr_tail[-1] if self._stderr_tail else ''
+                self._last_error = f'{exc}' + (f' ({tail})' if tail else '')
+                err = self._last_error
+            return None, err
+
+    def _encode_and_publish(self, gen, payload, force_return=False):
+        raw_rgb, resp_w, resp_h, pose_ref_ns, render_ms, svgf_ms, cpp_total_ms = payload
+        try:
+            enc_start_ns = time.monotonic_ns()
+            encoded, ctype = encode_rgb8(raw_rgb, resp_w, resp_h)
+            part = _build_mjpeg_part(encoded, ctype)
+            enc_end_ns = time.monotonic_ns()
+        except Exception as exc:
+            err = f'encode failed: {exc}'
+            with self._frame_cond:
+                if not self._closed and gen == self._gen:
+                    with self._state_lock:
+                        self._last_error = err
+            return None, None, err
+
+        encode_ms = (enc_end_ns - enc_start_ns) / 1e6
+        # Server-side pose-to-encode latency (exposed as pose_to_display_ms for UI compatibility).
+        e2e_ms = max(0.0, (enc_end_ns - pose_ref_ns) / 1e6)
+        sample = (
+            time.monotonic(),
+            _finite_float(render_ms),
+            _finite_float(svgf_ms),
+            _finite_float(cpp_total_ms),
+            _finite_float(encode_ms),
+            _finite_float(e2e_ms),
+            len(encoded),
+        )
+        with self._frame_cond:
+            if self._closed or gen != self._gen:
+                if force_return:
+                    return encoded, ctype, None
+                return None, None, None
             with self._state_lock:
                 self._frames_rendered += 1
                 self._window.append(sample)
                 self._last_error = None
+            self._latest_frame_seq += 1
+            self._latest_frame_bytes = encoded
+            self._latest_frame_ctype = ctype
+            self._latest_frame_part = part
+            self._latest_frame_gen = gen
+            self._frame_cond.notify_all()
+        return encoded, ctype, None
+
+    def render_frame(self):
+        if not self.available:
+            return None, None, 'path-trace binary unavailable'
+        with self._io_lock:
             with self._frame_cond:
-                self._latest_frame_seq += 1
-                self._latest_frame_bytes = encoded
-                self._latest_frame_ctype = ctype
+                gen = self._gen
+            payload, err = self._render_raw_locked()
+        if payload is None:
+            return None, None, err
+        return self._encode_and_publish(gen, payload, force_return=True)
+
+    def _encode_loop(self):
+        me = threading.current_thread()
+        try:
+            while True:
+                try:
+                    item = self._raw_q.get(timeout=0.25)
+                except queue.Empty:
+                    with self._frame_cond:
+                        pump_alive = self._pump_thread is not None and self._pump_thread.is_alive()
+                        if self._closed or (self._stream_clients <= 0 and not pump_alive and self._raw_q.empty()):
+                            if self._encode_thread is me:
+                                self._encode_thread = None
+                            self._frame_cond.notify_all()
+                            return
+                    continue
+                if item is None:
+                    return
+                gen, payload = item
+                with self._frame_cond:
+                    if self._closed or gen != self._gen:
+                        continue
+                    self._encode_inflight = True
+                encoded = None
+                enc_err = None
+                failed_current = False
+                try:
+                    encoded, _, enc_err = self._encode_and_publish(gen, payload, force_return=False)
+                finally:
+                    with self._frame_cond:
+                        self._encode_inflight = False
+                        if encoded is None and enc_err is not None and not self._closed and gen == self._gen:
+                            self._encode_failed = True
+                            failed_current = True
+                        self._frame_cond.notify_all()
+                if failed_current:
+                    return
+        finally:
+            with self._frame_cond:
+                if self._encode_thread is me:
+                    self._encode_thread = None
                 self._frame_cond.notify_all()
-            return encoded, ctype, None
 
     def _pump_loop(self):
         me = threading.current_thread()
         try:
             while True:
                 with self._frame_cond:
-                    if self._closed or self._stream_clients <= 0:
+                    if self._closed or self._stream_clients <= 0 or self._encode_failed:
                         if self._pump_thread is me:
                             self._pump_thread = None
                         self._frame_cond.notify_all()
                         return
-                frame_bytes, _, _ = self.render_frame()
-                if frame_bytes is None:
+                    pipeline = self._pipeline_enabled
+                if not pipeline:
+                    frame_bytes, _, _ = self.render_frame()
+                    if frame_bytes is None:
+                        return
+                    continue
+                with self._io_lock:
+                    with self._frame_cond:
+                        gen = self._gen
+                    payload, err = self._render_raw_locked()
+                if payload is None:
                     return
+                with self._frame_cond:
+                    if self._closed or self._stream_clients <= 0:
+                        continue
+                    if gen != self._gen:
+                        continue
+                self._enqueue_raw((gen, payload))
         finally:
             with self._frame_cond:
                 if self._pump_thread is me:
@@ -708,11 +845,21 @@ class PathTraceWorker:
                 return False
             first_client = (self._stream_clients == 0)
             self._stream_clients += 1
-            if first_client:
+            pump_alive = self._pump_thread is not None and self._pump_thread.is_alive()
+            enc_alive = self._encode_thread is not None and self._encode_thread.is_alive()
+            if first_client or (self._encode_failed and not pump_alive and not enc_alive):
+                self._bump_generation_locked()
                 with self._state_lock:
                     self._delivered_window.clear()
                     self._delivered_last_seq = 0
-            if self._pump_thread is None or not self._pump_thread.is_alive():
+            if self._pipeline_enabled and not enc_alive:
+                self._encode_thread = threading.Thread(
+                    target=self._encode_loop,
+                    name='pt-stream-encode',
+                    daemon=True,
+                )
+                self._encode_thread.start()
+            if not pump_alive:
                 self._pump_thread = threading.Thread(
                     target=self._pump_loop,
                     name='pt-stream-pump',
@@ -730,11 +877,30 @@ class PathTraceWorker:
     def next_stream_frame(self, last_seq):
         with self._frame_cond:
             while True:
-                if self._closed:
+                if self._closed or self._encode_failed:
                     return None
-                if self._latest_frame_seq != last_seq and self._latest_frame_bytes is not None:
+                if (self._latest_frame_seq != last_seq and
+                        self._latest_frame_bytes is not None and
+                        self._latest_frame_gen == self._gen):
                     return self._latest_frame_seq, self._latest_frame_bytes, self._latest_frame_ctype
-                if self._pump_thread is None or not self._pump_thread.is_alive():
+                pump_alive = self._pump_thread is not None and self._pump_thread.is_alive()
+                enc_alive = self._encode_thread is not None and self._encode_thread.is_alive()
+                if not pump_alive and not (enc_alive and (self._encode_inflight or not self._raw_q.empty())):
+                    return None
+                self._frame_cond.wait(timeout=0.5)
+
+    def next_stream_part(self, last_seq):
+        with self._frame_cond:
+            while True:
+                if self._closed or self._encode_failed:
+                    return None
+                if (self._latest_frame_seq != last_seq and
+                        self._latest_frame_part is not None and
+                        self._latest_frame_gen == self._gen):
+                    return self._latest_frame_seq, self._latest_frame_part
+                pump_alive = self._pump_thread is not None and self._pump_thread.is_alive()
+                enc_alive = self._encode_thread is not None and self._encode_thread.is_alive()
+                if not pump_alive and not (enc_alive and (self._encode_inflight or not self._raw_q.empty())):
                     return None
                 self._frame_cond.wait(timeout=0.5)
 
@@ -747,10 +913,18 @@ class PathTraceWorker:
             preset = self._preset
             spp = self._spp
             denoise = self._denoise
+            proc_alive = self._proc_running
+        if proc_alive and self._io_lock.acquire(blocking=False):
+            try:
+                proc = self._proc
+                proc_alive = proc is not None and proc.poll() is None
+                if not proc_alive:
+                    with self._state_lock:
+                        self._proc_running = False
+            finally:
+                self._io_lock.release()
         with self._frame_cond:
             stream_clients = self._stream_clients
-        proc = self._proc
-        proc_alive = proc is not None and proc.poll() is None
 
         if window:
             n = len(window)
@@ -827,8 +1001,11 @@ class PathTraceWorker:
         with self._frame_cond:
             self._closed = True
             self._stream_clients = 0
+            self._bump_generation_locked()
             pump = self._pump_thread
+            enc = self._encode_thread
             self._frame_cond.notify_all()
+        self._enqueue_raw(None)
         if pump is not None and pump.is_alive():
             pump.join(timeout=1.0)
         # Acquire _io_lock with bounded waits; if an in-flight /pt/frame or pump read
@@ -854,8 +1031,11 @@ class PathTraceWorker:
             self._stop_proc_locked()
         finally:
             self._io_lock.release()
+        self._enqueue_raw(None)
         if pump is not None and pump.is_alive():
             pump.join(timeout=1.0)
+        if enc is not None and enc.is_alive():
+            enc.join(timeout=1.0)
 
 
 class LiveHandler(BaseHTTPRequestHandler):
@@ -947,16 +1127,10 @@ class LiveHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 last_seq = -1
                 while not self.server.closed:
-                    item = worker.next_stream_frame(last_seq)
+                    item = worker.next_stream_part(last_seq)
                     if item is None:
                         return
-                    last_seq, frame_bytes, content_type = item
-                    part = (
-                        b'--' + PT_STREAM_BOUNDARY + b'\r\n'
-                        b'Content-Type: ' + content_type.encode('ascii') + b'\r\n'
-                        b'Content-Length: ' + str(len(frame_bytes)).encode('ascii') + b'\r\n\r\n'
-                        + frame_bytes + b'\r\n'
-                    )
+                    last_seq, part = item
                     self.wfile.write(part)
                     self.wfile.flush()
                     worker.record_stream_delivery(last_seq)
@@ -1057,6 +1231,7 @@ class LiveServer(ThreadingHTTPServer):
         self._clock_epoch = 0
         self.latest_snapshot = None
         self.frame = None
+        self.last_physics_error = None
         with self.sim_lock:
             snapshot = dict(initial_snapshot)
             snapshot.setdefault('speed', self.speed)
@@ -1134,6 +1309,8 @@ class LiveServer(ThreadingHTTPServer):
                 snap['speed'] = self.speed
                 snap['seq'] = self._seq
                 snap['server_id'] = self.server_id
+                if self.last_physics_error:
+                    snap['physics_error'] = self.last_physics_error
                 return snap
         with self.condition:
             return dict(self.latest_snapshot) if self.latest_snapshot is not None else {}
@@ -1321,8 +1498,21 @@ def run_clock(server, simulation, stop_event=None):
             sim_budget = min(sim_budget, 8 * FRAME_PERIOD * MAX_SPEED)
             steps = int(sim_budget / PHYSICS_STEP + 1e-9)
             sim_budget -= steps * PHYSICS_STEP
-            for _ in range(steps):
-                simulation.advance(PHYSICS_STEP)
+            try:
+                for _ in range(steps):
+                    simulation.advance(PHYSICS_STEP)
+                if steps > 0:
+                    server.last_physics_error = None
+            except Exception as exc:
+                traceback.print_exc(file=sys.stderr)
+                simulation.paused = True
+                sim_budget = 0.0
+                server.last_physics_error = str(exc)
+                snap = simulation.snapshot()
+                snap['speed'] = speed
+                snap['physics_error'] = str(exc)
+                server._publish_locked(snap)
+                continue
             snap = simulation.snapshot()
             snap['speed'] = speed
             server._publish_locked(snap)

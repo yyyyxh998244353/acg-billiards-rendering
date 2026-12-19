@@ -2124,6 +2124,13 @@ async function start() {
   let ptDenoise = true;
   let ptPollTimer = null;
   let ptPollInFlight = false;
+  let ptDenoiseInFlight = false;
+  let ptStreamOk = false;
+  let ptStreamGen = 0;
+  let ptStreamRetryTimer = null;
+  let ptStreamRetryMs = 250;
+  let ptLastFramesRendered = -1;
+  let ptLastFrameAdvanceMs = 0;
   let ptToastTimer = null;
   let connected = false, lastMessage = 0, lastFrame = 0, frames = 0, measureSince = 0, forceDraw = true;
   function resetMeter() {
@@ -2155,14 +2162,48 @@ async function start() {
     ptErrorBanner.hidden = true;
   }
 
+  function clearPtStreamRetry() {
+    if (ptStreamRetryTimer !== null) {
+      clearTimeout(ptStreamRetryTimer);
+      ptStreamRetryTimer = null;
+    }
+  }
+
+  function connectPtStream() {
+    clearPtStreamRetry();
+    ptStreamOk = false;
+    ptLastFramesRendered = -1;
+    ptLastFrameAdvanceMs = performance.now();
+    ptImg.hidden = false;
+    ptImg.src = `/pt/stream?g=${++ptStreamGen}`;
+  }
+
+  function schedulePtStreamReconnect() {
+    if (engineMode !== 'pathtrace' || ptStreamRetryTimer !== null) return;
+    const delay = ptStreamRetryMs;
+    ptStreamRetryMs = Math.min(2000, ptStreamRetryMs * 2);
+    ptStreamRetryTimer = setTimeout(() => {
+      ptStreamRetryTimer = null;
+      if (engineMode !== 'pathtrace' || ptStreamOk) return;
+      connectPtStream();
+    }, delay);
+  }
+
   async function fetchPtStats() {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
     try {
-      const resp = await fetch('/pt/stats', { cache: 'no-store' });
+      const resp = await fetch('/pt/stats', {
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined,
+      });
       if (!resp.ok) return null;
       return await resp.json();
     } catch (err) {
       console.warn('PT stats request failed:', err);
       return null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
   }
 
@@ -2249,10 +2290,21 @@ async function start() {
         const rfps = Number(stats.render_fps || 0).toFixed(1);
         const dfps = Number(stats.delivered_fps != null ? stats.delivered_fps : (stats.fps || 0)).toFixed(1);
         $('fps').textContent = `${rfps} / ${dfps} FPS`;
+        const stallThresholdMs = Math.max(8000, 4 * Math.max(250, Number(stats.cpp_total_ms || 0)));
+        if (stats.frames_rendered !== ptLastFramesRendered) {
+          ptLastFramesRendered = stats.frames_rendered;
+          ptLastFrameAdvanceMs = performance.now();
+        } else if (ptStreamOk && (
+          stats.stream_clients === 0 ||
+          (!stats.last_error && (performance.now() - ptLastFrameAdvanceMs) > stallThresholdMs)
+        )) {
+          status('路径追踪流中断，正在重连', 'error');
+          connectPtStream();
+        }
       }
       if (stats.last_error) {
         showPtError(`路径追踪运行错误（不静默降级为光栅）：\n${stats.last_error}`);
-      } else if (stats.available && stats.frames_rendered > 0) {
+      } else if (ptStreamOk && stats.available && stats.frames_rendered > 0) {
         hidePtError();
       }
     });
@@ -2278,6 +2330,8 @@ async function start() {
       syncPtAvailability(stats);
       if (!stats || !stats.available) {
         stopPtPolling();
+        clearPtStreamRetry();
+        ptStreamOk = false;
         ptImg.hidden = true;
         ptImg.removeAttribute('src');
         ptTelemetry.hidden = true;
@@ -2295,8 +2349,8 @@ async function start() {
       btnPtDenoise.hidden = false;
       ptTelemetry.hidden = false;
       ptTelemetry.textContent = formatPtTelemetry(stats);
-      ptImg.hidden = false;
-      ptImg.src = `/pt/stream?t=${Date.now()}`;
+      ptStreamRetryMs = 250;
+      connectPtStream();
       if (stats.width && stats.height) {
         $('resolution').textContent = `${stats.width} × ${stats.height} (${formatBackendTag(stats)} PT)`;
       }
@@ -2316,6 +2370,8 @@ async function start() {
     document.body.dataset.engine = 'webgl';
     hidePtError();
     stopPtPolling();
+    clearPtStreamRetry();
+    ptStreamOk = false;
     ptImg.hidden = true;
     ptImg.removeAttribute('src');
     ptTelemetry.hidden = true;
@@ -2337,18 +2393,25 @@ async function start() {
 
   ptImg.addEventListener('load', () => {
     if (engineMode === 'pathtrace') {
+      ptStreamOk = true;
+      ptStreamRetryMs = 250;
+      clearPtStreamRetry();
       hidePtError();
       notice('');
-      status('真路径追踪运行中', 'live');
+      if (connected) {
+        status('真路径追踪运行中', 'live');
+      }
     }
   });
 
   ptImg.addEventListener('error', () => {
     if (engineMode !== 'pathtrace') return;
-    pollPtStatsOnce();
+    ptStreamOk = false;
+    status('路径追踪流重连中', 'error');
+    schedulePtStreamReconnect();
     fetchPtStats().then(stats => {
-      if (engineMode !== 'pathtrace') return;
-      const errDetail = (stats && stats.last_error) ? stats.last_error : 'MJPEG 流连接中断或子进程退出';
+      if (engineMode !== 'pathtrace' || ptStreamOk) return;
+      const errDetail = (stats && stats.last_error) ? stats.last_error : 'MJPEG 流连接中断，正在自动重连…';
       showPtError(`真路径追踪流中断（不静默降级为光栅）：\n${errDetail}`);
     });
   });
@@ -2384,23 +2447,28 @@ async function start() {
   });
 
   async function togglePtDenoise() {
-    if (engineMode !== 'pathtrace' || !ptAvailable) return;
+    if (engineMode !== 'pathtrace' || !ptAvailable || ptDenoiseInFlight) return;
+    ptDenoiseInFlight = true;
     const nextDenoise = !ptDenoise;
     syncPtDenoiseButton(nextDenoise);
     ptTelemetry.textContent = nextDenoise
       ? '真路径追踪 | 切换到 Wave-10 SVGF 时空降噪…'
       : '真路径追踪 | 切换到原始未降噪 Monte Carlo 路径追踪…';
-    const res = await sendControl({ action: 'set_pt_denoise', denoise: nextDenoise });
-    if (res && res.ok && res.pt) {
-      syncPtAvailability(res.pt);
-      showToast(
-        nextDenoise ? '已开启 Wave-10 SVGF 时空降噪' : '已关闭降噪：正在展示原始 1–2 spp Monte Carlo 真路径追踪噪点',
-        'info',
-        3200
-      );
-    } else {
-      syncPtDenoiseButton(!nextDenoise);
-      showToast('切换降噪状态失败', 'warn', 3000);
+    try {
+      const res = await sendControl({ action: 'set_pt_denoise', denoise: nextDenoise });
+      if (res && res.ok && res.pt) {
+        syncPtAvailability(res.pt);
+        showToast(
+          nextDenoise ? '已开启 Wave-10 SVGF 时空降噪' : '已关闭降噪：正在展示原始 1–2 spp Monte Carlo 真路径追踪噪点',
+          'info',
+          3200
+        );
+      } else {
+        syncPtDenoiseButton(!nextDenoise);
+        showToast('切换降噪状态失败', 'warn', 3000);
+      }
+    } finally {
+      ptDenoiseInFlight = false;
     }
   }
   btnPtDenoise.addEventListener('click', togglePtDenoise);
@@ -2517,6 +2585,7 @@ async function start() {
   $('btn-screenshot').addEventListener('click', saveScreenshot);
   window.addEventListener('pagehide', () => {
     stopPtPolling();
+    clearPtStreamRetry();
     if (ptImg.getAttribute('src')) {
       ptImg.removeAttribute('src');
     }
@@ -2668,8 +2737,19 @@ async function start() {
     } catch (error) { console.error(error); disconnected('状态数据异常'); return; }
     playback.push(s, !connected);
     if (!connected && (renderer || engineMode === 'pathtrace')) {
-      status(engineMode === 'pathtrace' ? '真路径追踪运行中' : 'WebGL 2 预览运行中', 'live');
-      notice('');
+      if (engineMode === 'pathtrace') {
+        if (ptStreamOk) {
+          status('真路径追踪运行中', 'live');
+          notice('');
+        } else {
+          status('路径追踪流重连中', 'error');
+          ptStreamRetryMs = 250;
+          connectPtStream();
+        }
+      } else {
+        status('WebGL 2 预览运行中', 'live');
+        notice('');
+      }
     }
     connected = true; lastMessage = performance.now();
   };
