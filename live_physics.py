@@ -531,7 +531,12 @@ class Simulation:
                 other = detail
                 dx, dy = ball.x-other.x, ball.y-other.y
                 distance = math.hypot(dx, dy)
-                nx, ny = dx/distance, dy/distance
+                if distance > EPS:
+                    nx, ny = dx/distance, dy/distance
+                else:
+                    rvx, rvy = ball.vx-other.vx, ball.vy-other.vy
+                    rv = math.hypot(rvx, rvy)
+                    nx, ny = (rvx/rv, rvy/rv) if rv > EPS else (1.0, 0.0)
                 speed = (ball.vx-other.vx)*nx + (ball.vy-other.vy)*ny
                 kick = -.5*(1+BALL_E)*speed
                 ball.vx += kick*nx
