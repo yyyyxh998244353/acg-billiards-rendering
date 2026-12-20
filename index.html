@@ -28,7 +28,7 @@
     <!-- Hero Section -->
     <header class="hero">
       <div class="container">
-        <div class="hero-kicker">Tsinghua ACG 2026 · Topic 1 (Image Rendering) · Final Release v1.1.0-oral (e1ec9ea · 0-Byte Parity vs v1.0.3)</div>
+        <div class="hero-kicker">Tsinghua ACG 2026 · Topic 1 (Image Rendering) · Final Release v1.1.1 (bf1d21e · Wave-11 Shadow-Trail &amp; Glass Anti-Flicker)</div>
         <h1>从 34 FPS 噪点基线到 144 FPS 零网格实时路径追踪</h1>
         <p class="hero-sub">
           全解析几何、零外部贴图、零网格资产的 9 英尺标准台球路径追踪引擎（C++17 / CUDA <code>sm_90</code>），集齐全部 10 项必做与 15 项 Topic-1 选做光学特效，在单张 NVIDIA H100 上跑出 <strong>720p60 144.1 FPS / 1080p60 70.9 FPS</strong> 与 <strong>MSE −98.6%</strong> 无偏参考画质，支持 <strong>3 行命令本机/H100 真路径追踪直播（按 <code>D</code> 实时切换 Raw MC ↔ SVGF）</strong>、<strong>刘海峰 LHF 4 玻璃球/4 边灯展示配置与严格在线 PCA</strong>，以及零后端 <strong>60 FPS WebGL 2 光栅混合交互预览</strong>。
@@ -144,21 +144,21 @@
             </div>
           </article>
           <article class="media-card">
-            <video controls muted playsinline loop preload="metadata" poster="assets/media/poster_rt.jpg">
-              <source src="assets/media/billiards_rt_720p60_2spp_h100.mp4" type="video/mp4">
+            <video controls muted playsinline loop preload="metadata" poster="assets/media/poster_rt.jpg?v=111">
+              <source src="assets/media/billiards_rt_720p60_2spp_h100.mp4?v=111" type="video/mp4">
             </video>
             <div class="media-body">
-              <h3>720p60 Canonical Wave-10 实时实录（122.7–144.1 FPS）</h3>
-              <p>双流样本拆分 + 无自旋 Warp 聚合队列 + GPU 驻留 SVGF（<code>ds=4/sp=4/br=5</code>），名义 2-spp 预算稳定超 120 FPS。</p>
+              <h3>720p60 Canonical Wave-11 实时实录（120.5–138.6 FPS）</h3>
+              <p>双流样本拆分 + 无自旋 Warp 聚合队列 + GPU 驻留 SVGF（<code>ds=4/sp=4/br=5</code>）+ 分辨率无关移动玻璃防闪烁（<code>v1.1.1</code> 实测动态玻璃闪烁 <strong>−30.6%</strong>），名义 2-spp 预算稳定超 120 FPS。</p>
             </div>
           </article>
           <article class="media-card">
-            <video controls muted playsinline loop preload="metadata" poster="assets/media/poster_lhf.jpg">
-              <source src="assets/media/billiards_lhf_720p60_h100.mp4" type="video/mp4">
+            <video controls muted playsinline loop preload="metadata" poster="assets/media/poster_lhf.jpg?v=111">
+              <source src="assets/media/billiards_lhf_720p60_h100.mp4?v=111" type="video/mp4">
             </video>
             <div class="media-body">
-              <h3>720p60 刘海峰 LHF 4 玻璃 + 4 边灯实录（GPU 56.0 FPS）</h3>
-              <p><code>-DACG_SCENE_LHF=1</code> 编译期切换：1.5× 球径、4 颗玻璃球 <code>{1,6,9,14}</code>、4 条 0.24 m 库边短线光；<code>v1.0.3-oral</code> 边光优化提速 +39.2% GPU / +44.2% HTTP（实收 43.83 FPS），180 帧实录仅 5.48 秒。</p>
+              <h3>720p60 刘海峰 LHF 4 玻璃 + 4 边灯实录（GPU 48.8–59.3 FPS）</h3>
+              <p><code>-DACG_SCENE_LHF=1</code>（1.5× 球径、4 玻璃 <code>{1,6,9,14}</code>、4 条 0.24 m 库边短线光）；<code>v1.1.1</code> 新增双层解析边光尾流去黑影拖尾 + 辐射度加权边光采样 + 玻璃防闪烁（全图 RMSE <strong>−38%～−42%</strong>，玻璃 RMSE <strong>−60%～−63%</strong>），180 帧 H100 实录 4.82 秒。</p>
             </div>
           </article>
         </div>
@@ -444,7 +444,7 @@ python3 -m unittest -v test_live_physics.py</code></pre>
   <footer>
     <div class="container" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:0.6rem;">
       <span>Tsinghua Advanced Computer Graphics (ACG 2026) · Analytical Billiards Path Tracing · Xinhe Yang &amp; Haifeng Liu</span>
-      <span>Built strictly from final <code>v1.1.0-oral</code> (<code>e1ec9ea</code> · 0-byte parity vs <code>v1.0.3-oral @ 0086b33</code>) &amp; ablation checkpoint <code>92ed6c9</code> · Zero external CDNs</span>
+      <span>Built strictly from final <code>v1.1.1</code> (<code>bf1d21e</code> · PR #18 Wave-11 anti-ghosting &amp; glass anti-flicker on <code>v1.1.0-oral</code>) &amp; ablation checkpoint <code>92ed6c9</code> · Zero external CDNs</span>
     </div>
   </footer>
 
