@@ -18978,11 +18978,11 @@ int main() {
                                 }
                             }
                             if (f == 2) {
-                                // Verify br=4 history lengths:
+                                // Verify br=4 resolution-invariant cliff-free history lengths (bw < 640 => 2x scale):
                                 //   ball 101 (spd=16 <= 20, steady): -hlen in (1.5, 1.85] (alpha >= 0.55)
                                 //   ball 102 (spd=22 > 20): rejected (-hlen == 1.0)
-                                //   ball 106 (slow glass, spd=3, steady): -hlen in (1.3, 1.56] (alpha >= 0.65)
-                                //   ball 109 (fast glass, spd=8 > 6): rejected (-hlen == 1.0)
+                                //   ball 106 (slow glass, spd=3 => spd_720=6, steady): smooth cap -> -hlen in (2.0, 3.0]
+                                //   ball 109 (fast glass, spd=8 => spd_720=16, steady): no cliff -> -hlen in (1.5, 2.0]
                                 const acg_svgf::HistoryPixel* eh = est.prev_history();
                                 const size_t i101 = 7u * bw + static_cast<size_t>(b1_x + 4);
                                 const size_t i102 = 17u * bw + static_cast<size_t>(b2_x + 3);
@@ -18990,22 +18990,25 @@ int main() {
                                 const size_t i109 = 25u * bw + static_cast<size_t>(g9_x + 3);
                                 if (!(-eh[i101].history_len > 1.5f && -eh[i101].history_len <= 1.85f) ||
                                     !(std::fabs(eh[i102].history_len + 1.f) < 1e-4f) ||
-                                    !(-eh[i106].history_len > 1.3f && -eh[i106].history_len <= 1.56f) ||
-                                    !(std::fabs(eh[i109].history_len + 1.f) < 1e-4f)) {
+                                    !(-eh[i106].history_len >= 1.99f && -eh[i106].history_len <= 3.0f) ||
+                                    !(-eh[i109].history_len > 1.5f && -eh[i109].history_len <= 2.0f)) {
                                     std::fprintf(stderr, "W8-E2 f=2 history_len failed lvl=%d fp16=%d: b101=%.3f b102=%.3f g106=%.3f g109=%.3f\n",
                                                  levels, use_fp16, eh[i101].history_len, eh[i102].history_len,
                                                  eh[i106].history_len, eh[i109].history_len);
                                     return 1;
                                 }
                                 if (use_fp16 == 0 && levels == 2) {
-                                    // Verify read-only 3x3 Karis micro-filter actually modified fast glass ball 109 output vs br=3
-                                    // WITHOUT mutating stored prev_history!
-                                    const float md = std::fabs(lin_e[3 * i109 + 0] - lin_e3[3 * i109 + 0]);
+                                    // Verify read-only 3x3 Karis micro-filter modified moving glass ball 109 output
+                                    // relative to stored prev_history WITHOUT mutating stored prev_history (comparing
+                                    // stored history against CPU FilterState's independent Pass-2 prev_history).
+                                    const float md = std::fabs(lin_e[3 * i109 + 0] - eh[i109].r);
+                                    const float ch_r = cst.prev_history()[i109].r;
                                     w8e2_micro_diff = md;
                                     if (!(md > 1.e-3f) ||
-                                        !(std::fabs(eh[i109].r - lin_e3[3 * i109 + 0]) < 1e-5f)) {
-                                        std::fprintf(stderr, "W8-E2 moving-glass 3x3 micro-filter check failed: diff=%.6f hist=%.6f br3=%.6f\n",
-                                                     md, eh[i109].r, lin_e3[3 * i109 + 0]);
+                                        !(std::fabs(eh[i109].r - ch_r) < 1e-4f) ||
+                                        !(std::fabs(lin_e[3 * i109 + 0] - lin_c[3 * i109 + 0]) < 1e-4f)) {
+                                        std::fprintf(stderr, "W8-E2 moving-glass 3x3 micro-filter check failed: diff=%.6f eh=%.6f ch=%.6f lin=%.6f\n",
+                                                     md, eh[i109].r, ch_r, lin_e[3 * i109 + 0]);
                                         return 1;
                                     }
                                 }
@@ -22700,6 +22703,281 @@ int main() {
                             }
                         }
                         std::puts("Wave-10 regressions (place_balls_xyz, interpolate_balls, warp-amort bijection, Topic-1 fixes, SSS exit-NEE MIS, inhomo fBM bounds, SAH NaN fallback, GPU static_safe & gbuf pocket-halo parity) passed.");
+
+                        // Wave-11 Anti-Ghosting & Glass Anti-Flicker regressions:
+                        //   (W11-1) Analytic eval_edge_line_occ_frac vs 3D ray-sphere quadrature (including linear degeneracy mx==0, endpoints, NaN, L<=2R)
+                        //   (W11-2) Two-tier kDisWakeEdgePen DirectHist precedence & CPU(NEON/scalar) vs GPU EmuSvgfState 0-LSB FP32 parity
+                        //   (W11-3) Resolution-invariant moving glass reprojection (640w vs 1280w vs 1920w equivalence + >24px reject + NaN guard)
+                        //   (W11-4) Glass micro-filter interior-only isolated 1-px firefly clamp vs 2x2 glint & 1-px rim highlight preservation + CPU/GPU parity
+                        //   (W11-5) Smooth stationary compute_glass_temporal_caps ramp across (0.35*r_infl, r_infl)
+                        //   (W11-6) Unbiased irradiance-weighted edge_light_direct_diffuse vs deterministic all-4 sum (when edge_light_gain > 0)
+                        {
+                            // (W11-1) eval_edge_line_occ_frac exactness & adversarial boundary safety
+                            const float L_e = rail_top + 0.05f;
+                            const float R_l = 1.5f * nominal_radius;
+                            auto ray_sphere_3d = [](float qx, float qz, float lx, float lz, float cx, float cz, float R, float L) -> bool {
+                                const float dx = lx - qx, dy = L, dz = lz - qz;
+                                const float mx = cx - qx, my = R, mz = cz - qz;
+                                const float a = dx * dx + dy * dy + dz * dz;
+                                const float b = dx * mx + dy * my + dz * mz;
+                                const float c = mx * mx + my * my + mz * mz - R * R;
+                                const float disc = b * b - a * c;
+                                if (disc < 0.f) return false;
+                                const float s = std::sqrt(disc);
+                                return (b + s >= 0.f) && (b - s <= a);
+                            };
+                            const float segs[4][4] = {
+                                { rail_x,  rail_x, -edge_line_half_z,  edge_line_half_z},
+                                {-rail_x, -rail_x, -edge_line_half_z,  edge_line_half_z},
+                                {-edge_line_half_x,  edge_line_half_x,  rail_z,  rail_z},
+                                {-edge_line_half_x,  edge_line_half_x, -rail_z, -rail_z}
+                            };
+                            // Linear degeneracy mx == 0, near-collinear Citardauq cancellation traps (1e-6/1e-5 m), and general cases
+                            const float test_pts[][4] = {
+                                { 0.50f,  0.00f,  0.50f,  0.00f}, // mx == 0 exact degeneracy
+                                { 1.20f - 1e-6f, -0.04f, 1.20f, 0.00f}, // near-collinear FP32 cancellation trap (true ~0)
+                                { 1.20f - 1e-6f, -0.02f, 1.20f, 0.00f}, // near-collinear FP32 cancellation trap (partial)
+                                { 1.20f - 1e-5f, -0.02f, 1.20f, 0.00f}, // near-collinear 1e-5 offset
+                                {-0.30f,  0.50f - 1e-6f, 0.00f, 0.50f}, // near-collinear mz ~ 1e-6 on X-aligned light
+                                { 0.20f,  0.15f,  0.80f,  0.05f},
+                                {-0.40f, -0.25f,  0.35f, -0.10f},
+                                { 0.90f,  0.02f,  1.15f,  0.00f}, // ball kissing right rail
+                                { 0.00f, -0.45f,  0.00f,  0.40f}, // mz == 0 on X-aligned light
+                                { 1.20f,  0.55f,  0.40f,  0.10f}, // q between ball and +rail_x (0 occ)
+                            };
+                            for (const auto& tp : test_pts) {
+                                for (int e = 0; e < 4; ++e) {
+                                    const float f_an = acg_svgf::eval_edge_line_occ_frac(
+                                        tp[0], tp[1], tp[2], tp[3], R_l,
+                                        segs[e][0], segs[e][1], segs[e][2], segs[e][3], L_e);
+                                    int hits = 0;
+                                    constexpr int NQ = 200;
+                                    for (int k = 0; k < NQ; ++k) {
+                                        const float t = (static_cast<float>(k) + 0.5f) / static_cast<float>(NQ);
+                                        const float lx = segs[e][0] + t * (segs[e][1] - segs[e][0]);
+                                        const float lz = segs[e][2] + t * (segs[e][3] - segs[e][2]);
+                                        if (ray_sphere_3d(tp[0], tp[1], lx, lz, tp[2], tp[3], R_l, L_e)) ++hits;
+                                    }
+                                    const float f_mc = static_cast<float>(hits) / static_cast<float>(NQ);
+                                    if (!std::isfinite(f_an) || f_an < 0.f || f_an > 1.f || std::fabs(f_an - f_mc) > 0.015f) {
+                                        std::fprintf(stderr, "W11-1 eval_edge_line_occ_frac mismatch e=%d an=%.5f mc=%.5f\n", e, f_an, f_mc);
+                                        return 1;
+                                    }
+                                }
+                            }
+                            // Adversarial NaN & L <= 2R guards must safely return 0.f
+                            if (acg_svgf::eval_edge_line_occ_frac(0.f, 0.f, 0.5f, 0.f, R_l, rail_x, rail_x, -0.12f, 0.12f, 2.f * R_l) != 0.f ||
+                                acg_svgf::eval_edge_line_occ_frac(std::numeric_limits<float>::quiet_NaN(), 0.f, 0.5f, 0.f, R_l, rail_x, rail_x, -0.12f, 0.12f, L_e) != 0.f) {
+                                std::fputs("W11-1 eval_edge_line_occ_frac failed L<=2R/NaN safety guard!\n", stderr);
+                                return 1;
+                            }
+
+                            // (W11-2) kDisWakeEdgePen DirectHist precedence: CPU (NEON/scalar) vs GPU EmuSvgfState parity
+#ifdef ACG_CUDA_EMU
+                            {
+                                constexpr int ew = 24, eh = 12;
+                                constexpr size_t en = static_cast<size_t>(ew) * eh;
+                                std::vector<acg_svgf::GBufferPixel> gb(en, {0.f, 1.f, 0.f, 2.2f, 0.25f, 0.50f, 0.30f, 0, 1u, 0u});
+                                std::vector<std::uint8_t> ssafe(en, 1u);
+                                std::vector<std::uint8_t> dis(en, 0u);
+                                // Exercise all NEON/scalar/GPU branches:
+                                //   x in [0..7]:   static_safe=1, dis=0 (converged)
+                                //   x in [8..11]:  static_safe=0, mixed [0, EdgePen, 0, EdgePen] 4-lane NEON path B
+                                //   x in [12..15]: static_safe=1, kDisWakeEdgePen (defensive NEON path A precedence)
+                                //   x in [16..19]: static_safe=0, kDisWakeEdgePen | kDisWakeArea (hard wake wins over EdgePen)
+                                //   x in [20..23]: static_safe=0, kDisWakeArea
+                                for (int y = 0; y < eh; ++y) {
+                                    for (int x = 0; x < ew; ++x) {
+                                        const size_t idx = static_cast<size_t>(y) * ew + static_cast<size_t>(x);
+                                        if (x >= 8 && x < 12) {
+                                            ssafe[idx] = 0u;
+                                            dis[idx] = ((x & 1) != 0) ? acg_svgf::kDisWakeEdgePen : 0u;
+                                        } else if (x >= 12 && x < 16) {
+                                            ssafe[idx] = 1u;
+                                            dis[idx] = acg_svgf::kDisWakeEdgePen;
+                                        } else if (x >= 16 && x < 20) {
+                                            ssafe[idx] = 0u;
+                                            dis[idx] = static_cast<std::uint8_t>(acg_svgf::kDisWakeEdgePen | acg_svgf::kDisWakeArea);
+                                        } else if (x >= 20) {
+                                            ssafe[idx] = 0u;
+                                            dis[idx] = acg_svgf::kDisWakeArea;
+                                        }
+                                    }
+                                }
+                                acg_svgf::FilterState cst; cst.reset(ew, eh);
+                                acg_svgf_cuda::EmuSvgfState est; est.reset(ew, eh, false);
+                                const float z16[16]{};
+                                std::vector<float> lc(en * 3), le(en * 3), dc_buf(en * 3);
+                                for (int f = 0; f < 6; ++f) {
+                                    const float dv = (f < 4) ? 0.20f : 0.80f; // step jump on frames 4..5
+                                    for (size_t i = 0; i < en; ++i) {
+                                        lc[3 * i] = lc[3 * i + 1] = lc[3 * i + 2] = 0.05f;
+                                        dc_buf[3 * i] = dc_buf[3 * i + 1] = dc_buf[3 * i + 2] = dv;
+                                    }
+                                    le = lc;
+                                    acg_svgf::Options opts{};
+                                    opts.separable = true; opts.static_safe = ssafe.data();
+                                    opts.static_alpha_min = 0.05f; opts.disocclude = dis.data();
+                                    opts.disocclude_has_wake = true; opts.direct_rgb = dc_buf.data();
+                                    opts.direct_split_mode = 2; opts.static_penumbra_mode = 3;
+                                    (void)cst.process(lc.data(), gb.data(), z16, z16, 2, 0, 3, opts);
+                                    acg_svgf_cuda::GpuSvgfExtOptions gext{};
+                                    gext.disocclude = dis.data(); gext.disocclude_has_wake = true;
+                                    gext.direct_rgb = dc_buf.data(); gext.direct_split_mode = 2;
+                                    gext.static_penumbra_mode = 3;
+                                    est.process(le.data(), gb.data(), z16, z16, 2, 0, 3, false, 3, ssafe.data(), 0.05f, nullptr, gext);
+                                }
+                                const size_t i_stat = 6u * ew + 4u;
+                                const size_t i_penb = 6u * ew + 9u;
+                                const size_t i_pena = 6u * ew + 13u;
+                                const size_t i_both = 6u * ew + 17u;
+                                const size_t i_hard = 6u * ew + 21u;
+                                // After 2 frames at dv=0.80: static lags (~0.35), penumbra responds fast (>0.60), hard/both reset (~0.80).
+                                if (!(lc[3 * i_penb] > lc[3 * i_stat] + 0.15f &&
+                                      std::fabs(lc[3 * i_pena] - lc[3 * i_penb]) < 1e-4f &&
+                                      lc[3 * i_hard] > lc[3 * i_penb] + 0.05f &&
+                                      std::fabs(lc[3 * i_both] - lc[3 * i_hard]) < 1e-4f)) {
+                                    std::fprintf(stderr, "W11-2 kDisWakeEdgePen response ordering failed: stat=%.4f penB=%.4f penA=%.4f both=%.4f hard=%.4f\n",
+                                                 lc[3 * i_stat], lc[3 * i_penb], lc[3 * i_pena], lc[3 * i_both], lc[3 * i_hard]);
+                                    return 1;
+                                }
+                                float max_d = 0.f;
+                                int max_lsb = 0;
+                                for (size_t k = 0; k < en * 3; ++k) {
+                                    max_d = std::max(max_d, std::fabs(lc[k] - le[k]));
+                                    const int dc = int(acg_svgf_cuda::gpu_display_byte(lc[k]));
+                                    const int de = int(acg_svgf_cuda::gpu_display_byte(le[k]));
+                                    max_lsb = std::max(max_lsb, std::abs(dc - de));
+                                }
+                                if (!(max_d < 1e-5f && max_lsb == 0)) {
+                                    std::fprintf(stderr, "W11-2 CPU vs GPU kDisWakeEdgePen parity drift: max_d=%.6f max_lsb=%d\n", max_d, max_lsb);
+                                    return 1;
+                                }
+                            }
+#endif
+
+                            // (W11-3) Resolution-invariant moving glass reprojection (640w vs 1280w vs 1920w equivalence)
+                            {
+                                auto run_glass_reproj = [](int rw, float spd_px, acg_svgf::HistoryPixel& out) -> bool {
+                                    constexpr int h = 7;
+                                    const size_t n = static_cast<size_t>(rw) * h;
+                                    std::vector<acg_svgf::AtrousColor> ir(n, {0.35f, 0.35f, 0.35f, 0.35f});
+                                    std::vector<acg_svgf::AtrousGeom> gm(n, {0.f, 1.f, 0.f, 1.2f});
+                                    std::vector<std::int16_t> mids(n, 106);
+                                    std::vector<acg_svgf::HistoryPixel> ph(n, {0.35f, 0.35f, 0.35f, 0.35f, 0.1225f, -4.f});
+                                    const int x = rw / 2, y = 3;
+                                    const size_t ci = static_cast<size_t>(y) * static_cast<size_t>(rw) + static_cast<size_t>(x);
+                                    return acg_svgf_cuda::gpu_reproject_moving_ball(
+                                        x, y, rw, h, ci, 106, 0.f, 0.35f, 0.35f, 0.35f,
+                                        spd_px, 0.f, spd_px, true,
+                                        ir.data(), gm.data(), mids.data(), gm.data(), mids.data(), ph.data(), out, 4);
+                                };
+                                acg_svgf::HistoryPixel h360{}, h720{}, h1080{}, hfast{}, hnan{};
+                                // Same physical speed (8 px @ 720p): 4 px @ 640w, 8 px @ 1280w, 12 px @ 1920w -> identical history_len!
+                                const bool ok360  = run_glass_reproj(640,  4.f,  h360);
+                                const bool ok720  = run_glass_reproj(1280, 8.f,  h720);
+                                const bool ok1080 = run_glass_reproj(1920, 12.f, h1080);
+                                const bool okfast = run_glass_reproj(1280, 26.f, hfast);
+                                const bool oknan  = run_glass_reproj(1280, std::numeric_limits<float>::quiet_NaN(), hnan);
+                                if (!ok360 || !ok720 || !ok1080 || okfast || oknan ||
+                                    !(std::fabs(h360.history_len - h720.history_len) < 1e-4f) ||
+                                    !(std::fabs(h720.history_len - h1080.history_len) < 1e-4f) ||
+                                    !(-h720.history_len > 2.0f && -h720.history_len < 3.5f)) {
+                                    std::fprintf(stderr, "W11-3 resolution-invariant glass reproj failed: ok=(%d,%d,%d,%d,%d) h=(%.3f,%.3f,%.3f)\n",
+                                                 int(ok360), int(ok720), int(ok1080), int(okfast), int(oknan),
+                                                 h360.history_len, h720.history_len, h1080.history_len);
+                                    return 1;
+                                }
+                            }
+
+                            // (W11-4) Glass micro-filter isolated 1-px interior firefly clamp vs 2x2 glint & rim glint preservation
+                            {
+                                constexpr int mw = 9, mh = 9;
+                                constexpr size_t mn = static_cast<size_t>(mw) * mh;
+                                std::vector<acg_svgf::HistoryPixel> nh(mn, {0.20f, 0.25f, 0.20f, 0.23f, 0.05f, -2.5f});
+                                std::vector<acg_svgf::AtrousGeom> gm(mn, {0.f, 1.f, 0.f, 1.2f});
+                                std::vector<std::int16_t> mids(mn, 106);
+                                std::vector<std::uint8_t> flgs(mn, 2u);
+                                // Case A: isolated 1-px interior orange firefly at (2, 2)
+                                const size_t i_ff = 2u * mw + 2u;
+                                nh[i_ff] = {6.0f, 3.0f, 0.6f, 3.5f, 12.f, -2.5f};
+                                // Case B: real 2x2 specular glint at (5..6, 5..6)
+                                for (int gy = 5; gy <= 6; ++gy)
+                                    for (int gx = 5; gx <= 6; ++gx)
+                                        nh[static_cast<size_t>(gy) * mw + static_cast<size_t>(gx)] = {5.0f, 5.0f, 5.0f, 5.0f, 25.f, -2.5f};
+                                // Case C: 1-px rim highlight at (0, 0) where only 3 neighbors exist (<4 interior neighbors)
+                                const size_t i_rim = 0u;
+                                nh[i_rim] = {6.0f, 6.0f, 6.0f, 6.0f, 36.f, -2.5f};
+                                float r_ff, g_ff, b_ff, r_gl, g_gl, b_gl, r_rm, g_rm, b_rm;
+                                acg_svgf_cuda::gpu_eval_ball_glass_micro_filter(2, 2, mw, mh, i_ff, 106, nh.data(), gm.data(), mids.data(), flgs.data(), r_ff, g_ff, b_ff);
+                                acg_svgf_cuda::gpu_eval_ball_glass_micro_filter(5, 5, mw, mh, 5u * mw + 5u, 106, nh.data(), gm.data(), mids.data(), flgs.data(), r_gl, g_gl, b_gl);
+                                acg_svgf_cuda::gpu_eval_ball_glass_micro_filter(0, 0, mw, mh, i_rim, 106, nh.data(), gm.data(), mids.data(), flgs.data(), r_rm, g_rm, b_rm);
+                                // Firefly clamped dramatically (<1.5) while preserving R>G>B hue; 2x2 glint & rim glint untouched (~5.0 / ~6.0)!
+                                if (!(r_ff < 2.0f && r_ff > g_ff && g_ff > b_ff) ||
+                                    !(r_gl > 4.5f && g_gl > 4.5f && b_gl > 4.5f) ||
+                                    !(std::fabs(r_rm - 6.0f) < 1e-3f)) {
+                                    std::fprintf(stderr, "W11-4 glass firefly/glint guard failed: ff=(%.3f,%.3f,%.3f) gl=%.3f rim=%.3f\n",
+                                                 r_ff, g_ff, b_ff, r_gl, r_rm);
+                                    return 1;
+                                }
+                            }
+
+                            // (W11-5) Smooth compute_glass_temporal_caps ramp in (0.35*r_infl, r_infl)
+                            {
+                                const float fp = camera_pixel_width(1280, 720);
+                                float base_c[16][3]{}, move_mid[16][3]{};
+                                for (int b = 0; b < 16; ++b) {
+                                    base_c[b][0] = -0.8f + 0.12f * float(b);
+                                    base_c[b][1] = radius;
+                                    base_c[b][2] = (b == 6) ? -0.35f : ((b == 9) ? 0.35f : 0.0f);
+                                }
+                                base_c[6][0] = 0.0f; base_c[6][2] = -0.35f;
+                                base_c[9][0] = 0.6f; base_c[9][2] = 0.35f;
+                                std::memcpy(move_mid, base_c, sizeof(base_c));
+                                // Ball 0 moves past slot 6 at distance 0.20m (between 0.10m hard cut and 0.286m outer radius)
+                                base_c[0][0] = -0.25f; base_c[0][2] = -0.15f;
+                                move_mid[0][0] = +0.25f; move_mid[0][2] = -0.15f;
+                                int caps[2]{};
+                                acg_svgf::compute_glass_temporal_caps(caps, move_mid, base_c, true, fp, 8);
+                                if (!(caps[0] >= 2 && caps[0] <= 7 && caps[1] == 8)) {
+                                    std::fprintf(stderr, "W11-5 smooth stationary glass cap failed: got (%d,%d)\n", caps[0], caps[1]);
+                                    return 1;
+                                }
+                            }
+
+                            // (W11-6) Unbiasedness of irradiance-weighted edge_light_direct_diffuse (when LHF edge lights active)
+                            if constexpr (edge_light_gain > 0.f) {
+                                Balls b_e{};
+                                place_balls(b_e, 0.f, nullptr);
+                                const Vec p_test{1.10f, eps, 0.08f}; // near right edge light (strongly skewed weights)
+                                const Vec n_test{0.f, 1.f, 0.f};
+                                const Vec wo_test = unit(Vec{-0.1f, 0.9f, -0.1f});
+                                const Material m_test{{0.25f, 0.45f, 0.30f}, grey(0.f), 1.f};
+                                const BrdfView v_test = prepare_brdf_view(m_test, n_test, wo_test);
+                                double sum_is = 0.0, sum_is2 = 0.0, sum_all4 = 0.0, sum_all42 = 0.0;
+                                constexpr int NS = 8192;
+                                Rng rng_is{0x12345678u}, rng_all{0x87654321u};
+                                for (int k = 0; k < NS; ++k) {
+                                    const Vec c_is = edge_light_direct_diffuse(p_test, n_test, wo_test, n_test, m_test, b_e, 2, rng_is);
+                                    const Vec c_a4 = edge_light_direct(p_test, n_test, wo_test, n_test, m_test, v_test, b_e, 2, rng_all);
+                                    sum_is += double(c_is.y);
+                                    sum_is2 += double(c_is.y) * double(c_is.y);
+                                    sum_all4 += double(c_a4.y);
+                                    sum_all42 += double(c_a4.y) * double(c_a4.y);
+                                }
+                                const double mean_is = sum_is / NS, mean_a4 = sum_all4 / NS;
+                                const double var_is = std::max(0.0, sum_is2 / NS - mean_is * mean_is);
+                                const double var_a4 = std::max(0.0, sum_all42 / NS - mean_a4 * mean_a4);
+                                const double se = std::sqrt(std::max(1e-12, (var_is + var_a4) / NS));
+                                const double z = std::fabs(mean_is - mean_a4) / se;
+                                if (!(mean_a4 > 0.01 && z < 4.5)) {
+                                    std::fprintf(stderr, "W11-6 edge_light_direct_diffuse unbiasedness failed: mean_is=%.6f mean_all4=%.6f Z=%.2f\n",
+                                                 mean_is, mean_a4, z);
+                                    return 1;
+                                }
+                            }
+                            std::puts("Wave-11 Anti-Ghosting & Glass Anti-Flicker regressions (W11-1..W11-6) passed.");
+                        }
                     }
                 }
             }
