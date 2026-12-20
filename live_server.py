@@ -642,14 +642,14 @@ class PathTraceWorker:
             self._reset_history = True
         return self.stats()
 
-    def record_stream_delivery(self, seq=None):
-        now = time.monotonic()
+    def record_stream_delivery(self, seq=None, now=None):
+        ts = time.monotonic() if now is None else float(now)
         with self._state_lock:
             if seq is not None:
                 if seq <= self._delivered_last_seq:
                     return
                 self._delivered_last_seq = seq
-            self._delivered_window.append(now)
+            self._delivered_window.append(ts)
 
     def _render_raw_locked(self):
         if self._closed:
