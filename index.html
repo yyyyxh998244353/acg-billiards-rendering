@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Analytical Billiards Path Tracing — 144 FPS H100 &amp; Dual-Engine Live Studio (ACG 2026)</title>
   <meta name="description" content="Tsinghua ACG 2026 Topic-1: Zero-mesh analytical 9-foot billiards C++17/CUDA path tracer achieving 144.1 FPS on NVIDIA H100, NF-RMSE 0.00260 (MSE -98.6%), full Topic-1 optical effects, and zero-server 60 FPS WebGL 2 live simulator.">
-  <link rel="stylesheet" href="styles.css?v=v103">
+  <link rel="stylesheet" href="styles.css?v=v110">
 </head>
 <body>
   <nav class="site-nav" aria-label="主导航">
@@ -28,7 +28,7 @@
     <!-- Hero Section -->
     <header class="hero">
       <div class="container">
-        <div class="hero-kicker">Tsinghua ACG 2026 · Topic 1 (Image Rendering) · Frozen Release v1.0.3-oral (0086b33)</div>
+        <div class="hero-kicker">Tsinghua ACG 2026 · Topic 1 (Image Rendering) · Final Release v1.1.0-oral (e1ec9ea · 0-Byte Parity vs v1.0.3)</div>
         <h1>从 34 FPS 噪点基线到 144 FPS 零网格实时路径追踪</h1>
         <p class="hero-sub">
           全解析几何、零外部贴图、零网格资产的 9 英尺标准台球路径追踪引擎（C++17 / CUDA <code>sm_90</code>），集齐全部 10 项必做与 15 项 Topic-1 选做光学特效，在单张 NVIDIA H100 上跑出 <strong>720p60 144.1 FPS / 1080p60 70.9 FPS</strong> 与 <strong>MSE −98.6%</strong> 无偏参考画质，支持 <strong>3 行命令本机/H100 真路径追踪直播（按 <code>D</code> 实时切换 Raw MC ↔ SVGF）</strong>、<strong>刘海峰 LHF 4 玻璃球/4 边灯展示配置与严格在线 PCA</strong>，以及零后端 <strong>60 FPS WebGL 2 光栅混合交互预览</strong>。
@@ -255,7 +255,7 @@
             <div class="fig-meta">
               <div class="tag-line">Auto-JPEG Live PT &amp; pca_online</div>
               <h3>跨平台 JPEG 真光追流 &amp; 严格在线 PCA 跨角度泛化</h3>
-              <p>复用同套 308 个 20×20 瓦片 PCA 基（k=20、仅采 56 点/格、Ridge λ=2e-3、TH=0.06），三组不同开球角零重训保持 74.0–77.7% 通过率、2.79–2.85% 显示 relL2 与解析 2.75–3.01× 台布加速（整帧 1.30×；开放 PR #9 未并入冻结 <code>main</code>）。</p>
+              <p>复用同套 308 个 20×20 瓦片 PCA 基（k=20、仅采 56 点/格、Ridge λ=2e-3），常规三组开球角零重训保持 74.0–77.7% 通过率、2.79–2.85% 显示 relL2 与解析 2.75–3.01× 台布加速（整帧 1.30×）；移动发光玻璃球 Trim-3（opt-in 艺术光效 <code>-DACG_GLASS_CORE_GAIN=0.22f</code>，默认 <code>0.0f</code>）达 62.91% / 3.038% / 2.18×，现已自包含 <code>tiles.txt</code> 与 12 图报告完整合入 <code>main</code>。</p>
             </div>
           </article>
         </div>
@@ -293,7 +293,7 @@
             <div class="fig-meta">
               <div class="tag-line">Xinhe · HDR 2D-CDF IS</div>
               <h3>HDR 天空盒与 2D-CDF 重要性采样</h3>
-              <p>64×32 亮度加权 2D-CDF 结合 MIS（<code>ACG_HDR_ENV=1</code>），低采样即可获得干净户外反射。</p>
+              <p>256×128 精确球带立体角 2D-CDF 重要性采样结合 MIS（<code>ACG_HDR_ENV=1</code>，零两极奇点），低采样即可获得干净户外反射。</p>
             </div>
           </article>
           <article class="fig-card">
@@ -313,11 +313,11 @@
             </div>
           </article>
           <article class="fig-card">
-            <img src="assets/figures/fig_toon_disp.jpg" alt="色散与卡通 Sobel 描边对照" loading="lazy" data-zoom="assets/figures/fig_toon_disp.jpg" data-caption="Cauchy 光谱色散与 3-Band 卡通着色 + 深度/法线双通道 Sobel 抗锯齿描边对照">
+            <img src="assets/figures/fig_toon_disp.jpg" alt="色散与卡通 Sobel 描边对照" loading="lazy" data-zoom="assets/figures/fig_toon_disp.jpg" data-caption="Cauchy 光谱色散与 4-Band 卡通着色 + 3×3 深度/法线 Sobel &amp; 四邻域物体 ID 抗锯齿描边对照">
             <div class="fig-meta">
               <div class="tag-line">Haifeng · NPR Stylization</div>
-              <h3>卡通风格化 + Sobel 深度法线墨线</h3>
-              <p>三阶亮度量化 + 深度/法线梯度边缘提取 + 琥珀玻璃球 9 号通透保留（<code>ACG_TOON=1</code>）。</p>
+              <h3>4 阶卡通风格化 + Sobel/ID 墨线</h3>
+              <p>四阶平滑亮度量化 + 3×3 深度/法线 Sobel 与四邻域 ID 边缘提取 + 琥珀玻璃球 9 号通透保留（<code>ACG_TOON=1</code>）。</p>
             </div>
           </article>
           <article class="fig-card">
@@ -353,9 +353,9 @@
       <div class="container">
         <div class="section-head">
           <div>
-            <h2>双人模块分工、定稿标签 <code>v1.0.3-oral</code> 与 3 行真光追一键部署</h2>
+            <h2>双人 15+10 采分分工、最终合流标签 <code>v1.1.0-oral</code> 与 3 行真光追一键部署</h2>
             <p>
-              仓库渲染核心已定稿并冻结于 <strong><code>v1.0.3-oral</code>（<code>0086b33</code>，Canonical 0 字节回归哈希不变；前端/文档收口 <code>main @ abb3790</code>）</strong>，保留 7 条按有效功能递进演进的双人署名分支链（杨鑫和 + 刘海峰）与原始实测主 Ckpt 标签 <code>archive/wave10-measured</code>（<code>92ed6c9</code>），全部 <strong>40/40</strong> 单测（BMP + JPEG 双路）与 C++17 ASan+UBSan 回归全绿。
+              仓库主线已最终合流并打标 <strong><code>v1.1.0-oral</code>（<code>main @ e1ec9ea</code>，PR #16 完整合入刘海峰自包含 <code>pca_online/</code>、opt-in 发光玻璃核与 12 图报告；默认构建与 <code>v1.0.3-oral @ 0086b33</code> 逐字节 0 字节一致）</strong>，保留 7 条双人署名渐进分支链与原始实测主 Ckpt <code>archive/wave10-measured</code>（<code>92ed6c9</code>），全部 <strong>40/40</strong> 单测（BMP + JPEG 双路）与 C++17 ASan+UBSan 全绿。
             </p>
           </div>
         </div>
@@ -376,7 +376,7 @@
             <div class="author-email">lhf25@mails.tsinghua.edu.cn</div>
             <ul>
               <li><strong>物理仿真与半影加速</strong>：确定性刚体开球引擎（<code>physics.py</code>）、半影网格解析软阴影（<code>penumbra_grid.h</code>, <code>soft_intervals.h</code>）、独立 Pilot 方差自适应采样（<code>adaptive_sampling.h</code>）、2-bit 跨帧阴影复用（<code>temporal_shadow.h</code>）。</li>
-              <li><strong>Topic-1 高级光学与风格化</strong>：3D 随机游走 RGB SSS（Exit-NEE Hero-MIS）、均匀/非均匀 3D Domain-Warped fBM 体积烟雾、Cauchy 380–700 nm 光谱色散、3-Band 卡通 + Sobel 描边、连续快门运动模糊（<code>ACG_MOTION_INTERP</code>）。</li>
+              <li><strong>Topic-1 高级光学与风格化</strong>：3D 随机游走 RGB SSS（Exit-NEE Hero-MIS）、均匀/非均匀 3D Domain-Warped fBM 体积烟雾、Cauchy 380–700 nm 光谱色散、4-Band 卡通 + 3×3 深度/法线 Sobel &amp; 四邻域 ID 描边、连续快门运动模糊（<code>ACG_MOTION_INTERP</code>）。</li>
               <li><strong>双引擎实时交互平台</strong>：60 FPS WebGL 2 自由视角球台 + Wave-10 路径追踪实流中控（<code>live_physics.py</code>, <code>live_server.py</code>, <code>live.html</code>, <code>live.js</code>, <code>test_live_physics.py</code>）与本项目静态交互网页。</li>
             </ul>
           </div>
@@ -444,7 +444,7 @@ python3 -m unittest -v test_live_physics.py</code></pre>
   <footer>
     <div class="container" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:0.6rem;">
       <span>Tsinghua Advanced Computer Graphics (ACG 2026) · Analytical Billiards Path Tracing · Xinhe Yang &amp; Haifeng Liu</span>
-      <span>Built strictly from frozen <code>v1.0.3-oral</code> (<code>0086b33</code> · <code>main @ abb3790</code>) &amp; ablation checkpoint <code>92ed6c9</code> · Zero external CDNs</span>
+      <span>Built strictly from final <code>v1.1.0-oral</code> (<code>e1ec9ea</code> · 0-byte parity vs <code>v1.0.3-oral @ 0086b33</code>) &amp; ablation checkpoint <code>92ed6c9</code> · Zero external CDNs</span>
     </div>
   </footer>
 
@@ -458,6 +458,6 @@ python3 -m unittest -v test_live_physics.py</code></pre>
   </div>
 
   <div class="chart-tooltip" id="chart-tooltip" role="tooltip"></div>
-  <script src="app.js?v=v103" defer></script>
+  <script src="app.js?v=v110" defer></script>
 </body>
 </html>
