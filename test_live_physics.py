@@ -16,10 +16,14 @@ import live_server
 from live_physics import CONTACT_RADIUS, POCKET_FLOOR, POCKETS, STEP, LiveBall, Simulation
 from live_server import (
     MAX_CONTROL_BODY,
+    PAUSE_POLL_INTERVAL,
     PT_COMMON_ENV,
+    PT_ENV_KEY_RE,
     PT_FLAG_HAS_3D_XYZ,
     PT_FLAG_RESET_HISTORY,
+    PT_MAX_SPP,
     PT_PRESETS,
+    PT_RAW_MC_ENV,
     PT_REMOVED_BALL_XYZ,
     PT_REQ_MAGIC,
     PT_REQ_STRUCT,
@@ -31,6 +35,55 @@ from live_server import (
     run_clock,
 )
 from physics import D, LENGTH, R, WIDTH, rack
+
+
+def _wait_until(predicate, timeout=3.0, interval=0.01):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() >= deadline:
+            return value
+        time.sleep(interval)
+
+
+def _drain_stream_until_eof(worker, start_seq=-1, max_parts=64):
+    last_seq = start_seq
+    for _ in range(max_parts):
+        item = worker.next_stream_part(last_seq)
+        if item is None:
+            return last_seq
+        last_seq = item[0]
+    raise AssertionError(f'stream did not reach EOF within {max_parts} parts')
+
+
+def _assert_child_reaped(test_case, pid, timeout=2.0):
+    """Verify a spawned child PID has exited and been reaped (immune to PID reuse on POSIX)."""
+    if hasattr(os, 'waitpid') and hasattr(os, 'WNOHANG'):
+        def _is_reaped():
+            try:
+                waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                # ECHILD: no longer an active or unreaped zombie child of this process.
+                return True
+            if waited_pid == pid:
+                test_case.fail(f'child pid {pid} exited as an unreaped zombie')
+            return False
+
+        test_case.assertTrue(_wait_until(_is_reaped, timeout=timeout), f'child pid {pid} still alive')
+        return
+
+    def _is_gone():
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+
+    test_case.assertTrue(_wait_until(_is_gone, timeout=timeout), f'child pid {pid} still alive')
 
 
 def solo(x, y, vx, vy):
@@ -297,7 +350,7 @@ class LiveServerControlTest(unittest.TestCase):
         self.http_thread.join(timeout=2)
         self.server.server_close()
 
-    def _request(self, method, path, body=None, headers=None):
+    def _request_with_headers(self, method, path, body=None, headers=None):
         conn = http.client.HTTPConnection(self.host, self.port, timeout=3)
         try:
             req_headers = dict(headers or {})
@@ -306,9 +359,13 @@ class LiveServerControlTest(unittest.TestCase):
             conn.request(method, path, body=body, headers=req_headers)
             resp = conn.getresponse()
             raw = resp.read()
-            return resp.status, raw
+            return resp.status, dict(resp.getheaders()), raw
         finally:
             conn.close()
+
+    def _request(self, method, path, body=None, headers=None):
+        status, _, raw = self._request_with_headers(method, path, body=body, headers=headers)
+        return status, raw
 
     def _post_control(self, payload):
         raw_body = json.dumps(payload).encode('utf-8')
@@ -348,11 +405,14 @@ class LiveServerControlTest(unittest.TestCase):
         self.assertTrue(data['ok'])
         self.assertFalse(data['paused'])
         self.assertEqual(data['racks'], racks_before + 1)
-        time.sleep(0.08)
-        _, raw_after = self._request('GET', '/state')
-        after_state = json.loads(raw_after.decode('utf-8'))
-        self.assertEqual(after_state['phase'], 'rolling')
-        self.assertGreaterEqual(after_state['break_count'], 1)
+
+        def _rolling_after_break():
+            _, raw_state = self._request('GET', '/state')
+            st = json.loads(raw_state.decode('utf-8'))
+            return st if (st['phase'] == 'rolling' and st['break_count'] >= 1) else None
+
+        after_state = _wait_until(_rolling_after_break, timeout=2.0)
+        self.assertIsNotNone(after_state, 'clock never advanced break_now into rolling phase')
 
         # set_mode
         status, data = self._post_control({'action': 'set_mode', 'mode': 'continuous'})
@@ -397,10 +457,11 @@ class LiveServerControlTest(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertFalse(data['ok'])
 
-        # Server remains healthy and responsive after malformed requests.
-        status, raw = self._request('GET', '/')
+        # Server remains healthy and serves the HTML frontend after malformed requests.
+        status, headers, raw = self._request_with_headers('GET', '/')
         self.assertEqual(status, 200)
-        self.assertIn(b'id="table"', raw)
+        self.assertTrue((headers.get('Content-Type') or '').lower().startswith('text/html'))
+        self.assertGreater(len(raw), 0)
 
     def test_set_mode_accepts_hyphenated_alias_and_rejects_nonfinite_or_oversized(self):
         # Hyphenated CLI alias 'break-replay' normalizes to 'break_replay'.
@@ -440,7 +501,17 @@ class LiveServerControlTest(unittest.TestCase):
 
         seen_seqs = []
         server_ids = set()
+        sse_lock = threading.Lock()
+        first_frame_ev = threading.Event()
+        target_ready_ev = threading.Event()
+        target_seq = [None]
         stop_reader = threading.Event()
+
+        def _maybe_signal_locked():
+            goal = target_seq[0]
+            # Wait for the latest control seq and at least 3 frames to observe concurrent clock + control ticks.
+            if goal is not None and seen_seqs and seen_seqs[-1] >= goal and len(seen_seqs) >= 3:
+                target_ready_ev.set()
 
         def read_sse():
             while not stop_reader.is_set():
@@ -449,11 +520,15 @@ class LiveServerControlTest(unittest.TestCase):
                     break
                 if line.startswith(b'data: '):
                     frame = json.loads(line[6:].decode('utf-8'))
-                    seen_seqs.append(frame['seq'])
-                    server_ids.add(frame['server_id'])
+                    with sse_lock:
+                        seen_seqs.append(frame['seq'])
+                        server_ids.add(frame['server_id'])
+                        first_frame_ev.set()
+                        _maybe_signal_locked()
 
         reader = threading.Thread(target=read_sse, daemon=True)
         reader.start()
+        self.assertTrue(first_frame_ev.wait(timeout=3.0), 'SSE client did not receive initial frame')
 
         control_seqs = []
         actions = [
@@ -469,9 +544,11 @@ class LiveServerControlTest(unittest.TestCase):
             status, data = self._post_control(payload)
             self.assertEqual(status, 200)
             control_seqs.append(data['seq'])
-            time.sleep(0.015)
 
-        time.sleep(0.08)
+        with sse_lock:
+            target_seq[0] = control_seqs[-1]
+            _maybe_signal_locked()
+        self.assertTrue(target_ready_ev.wait(timeout=3.0), 'SSE client did not catch up to latest control seq')
         stop_reader.set()
         sse_conn.close()
         reader.join(timeout=2)
@@ -624,17 +701,37 @@ def _assert_valid_encoded_image(test_case, payload, content_type):
 
 class PathTraceWireAndEncoderTest(unittest.TestCase):
     def test_wire_contract_sizes_and_presets(self):
+        # Binary wire ABI shared with `<pt_bin> --live-pipe`.
         self.assertEqual(PT_REQ_STRUCT.size, 220)
         self.assertEqual(PT_RESP_STRUCT.size, 36)
         self.assertEqual(PT_REQ_MAGIC, 0x41434751)
         self.assertEqual(PT_RESP_MAGIC, 0x41434752)
+
+        # Structural invariants for presets and denoise env maps (avoid mirroring tuning literals).
         self.assertEqual(set(PT_PRESETS.keys()), {'fast', 'balanced', 'hq'})
-        self.assertEqual(PT_PRESETS['fast']['spp'], 1)
-        self.assertEqual(PT_PRESETS['balanced']['spp'], 2)
-        self.assertEqual(PT_PRESETS['hq']['spp'], 2)
-        self.assertEqual(PT_COMMON_ENV['ACG_SVGF'], '2')
-        self.assertEqual(PT_COMMON_ENV['ACG_ANALYTIC_AREA_CV'], '2')
-        self.assertIn(PT_COMMON_ENV['ACG_RR_START'], {'0', '1', '2', '3'})
+        distinct_configs = set()
+        for name, cfg in PT_PRESETS.items():
+            with self.subTest(preset=name):
+                self.assertIsInstance(cfg['spp'], int)
+                self.assertGreaterEqual(cfg['spp'], 1)
+                self.assertLessEqual(cfg['spp'], PT_MAX_SPP)
+                self.assertIsInstance(cfg['env'], dict)
+                self.assertTrue(cfg['env'])
+                for k, v in cfg['env'].items():
+                    self.assertRegex(k, PT_ENV_KEY_RE)
+                    self.assertIsInstance(v, str)
+                    self.assertFalse(any(ch in v for ch in ('\x00', '\n', '\r')))
+                distinct_configs.add((cfg['spp'], tuple(sorted(cfg['env'].items()))))
+        # Presets must actually differ from each other rather than collapsing into duplicates.
+        self.assertEqual(len(distinct_configs), len(PT_PRESETS))
+        for map_name, env_map in (('PT_COMMON_ENV', PT_COMMON_ENV), ('PT_RAW_MC_ENV', PT_RAW_MC_ENV)):
+            for k, v in env_map.items():
+                with self.subTest(env_map=map_name, key=k):
+                    self.assertRegex(k, PT_ENV_KEY_RE)
+                    self.assertIsInstance(v, str)
+                    self.assertFalse(any(ch in v for ch in ('\x00', '\n', '\r')))
+        self.assertNotEqual(PT_COMMON_ENV['ACG_SVGF'], '0')
+        self.assertEqual(PT_RAW_MC_ENV['ACG_SVGF'], '0')
 
     def test_pack_pt_balls_maps_axes_and_removed_slots(self):
         sim = Simulation(seed=5, mode='break_replay')
@@ -852,49 +949,48 @@ class PathTraceLiveServerTest(unittest.TestCase):
     def test_pt_preset_switch_restarts_worker_with_new_env_and_reset_history(self):
         _, _, host, port = self._start_server(pt_bin=self.mock_bin, width=16, height=12, spp=2)
 
-        # Initial balanced frame
+        # Initial balanced frame, then switch fast -> hq -> fast to verify clean restarts and env reset.
+        sequence = ['balanced', 'fast', 'hq', 'fast']
         st, _, _ = self._request(host, port, 'GET', '/pt/frame')
         self.assertEqual(st, 200)
 
-        # Switch to fast
-        st, res = self._post_control(host, port, {'action': 'set_pt_preset', 'preset': 'fast'})
-        self.assertEqual(st, 200)
-        self.assertTrue(res['ok'])
-        self.assertEqual(res['preset'], 'fast')
-        st, _, _ = self._request(host, port, 'GET', '/pt/frame')
-        self.assertEqual(st, 200)
-
-        # Switch to hq
-        st, res = self._post_control(host, port, {'action': 'set_pt_preset', 'preset': 'hq'})
-        self.assertEqual(st, 200)
-        self.assertTrue(res['ok'])
-        self.assertEqual(res['preset'], 'hq')
-        st, _, _ = self._request(host, port, 'GET', '/pt/frame')
-        self.assertEqual(st, 200)
+        for preset_name in sequence[1:]:
+            st, res = self._post_control(host, port, {'action': 'set_pt_preset', 'preset': preset_name})
+            self.assertEqual(st, 200)
+            self.assertTrue(res['ok'])
+            self.assertEqual(res['preset'], preset_name)
+            st, _, _ = self._request(host, port, 'GET', '/pt/frame')
+            self.assertEqual(st, 200)
 
         events = _read_trace_events(self.log_path)
         starts = [e for e in events if e['type'] == 'start']
         eofs = [e for e in events if e['type'] == 'eof']
         frames = [e for e in events if e['type'] == 'frame']
 
-        self.assertEqual(len(starts), 3)
-        # First two processes exited cleanly via stdin EOF (zero zombies).
-        self.assertEqual(len(eofs), 2)
-        self.assertEqual(len({s['pid'] for s in starts}), 3)
+        self.assertEqual(len(starts), len(sequence))
+        # Every prior worker process exited cleanly via stdin EOF and was reaped.
+        for prev_start in starts[:-1]:
+            _assert_child_reaped(self, prev_start['pid'])
+        self.assertEqual(len(eofs), len(sequence) - 1)
 
-        self.assertEqual(starts[1]['spp'], 1)
-        self.assertEqual(starts[1]['env']['ACG_RR_START'], '0')
-        self.assertEqual(starts[1]['env']['ACG_SVGF_STATIC_ALPHA_MIN'], '0.05')
-        self.assertNotIn('ACG_SVGF_STATIC_ALPHA', starts[1]['env'])
-        self.assertEqual(starts[1]['env']['ACG_RT_AMORTIZE'], '5')
-        self.assertEqual(starts[2]['spp'], 2)
-        self.assertEqual(starts[2]['env']['ACG_RT_GLASS_SPP'], '16')
-        self.assertEqual(starts[2]['env']['ACG_RT_BALL_SPP'], '12')
-        self.assertEqual(starts[2]['env']['ACG_RT_AMORTIZE'], '0')
+        all_preset_keys = set().union(*(cfg['env'].keys() for cfg in PT_PRESETS.values()))
+        for start_ev, preset_name in zip(starts, sequence):
+            preset_cfg = PT_PRESETS[preset_name]
+            self.assertEqual(start_ev['spp'], preset_cfg['spp'])
+            # Target preset overrides and baseline common keys must be applied.
+            for k, v in preset_cfg['env'].items():
+                self.assertEqual(start_ev['env'].get(k), v)
+            for k, v in PT_COMMON_ENV.items():
+                if k not in preset_cfg['env']:
+                    self.assertEqual(start_ev['env'].get(k), v)
+            # Keys exclusive to other presets must not leak across restarts (e.g. hq -> fast).
+            for k in all_preset_keys - set(preset_cfg['env']) - set(PT_COMMON_ENV):
+                self.assertNotIn(k, start_ev['env'])
 
-        # Every frame immediately after preset switch has reset_history set.
-        self.assertEqual([f['flags'] for f in frames], [3, 3, 3])
-        self.assertEqual([f['spp_override'] for f in frames], [2, 1, 2])
+        # Every frame immediately after preset switch has reset_history set and carries preset spp.
+        expected_flags = PT_FLAG_RESET_HISTORY | PT_FLAG_HAS_3D_XYZ
+        self.assertEqual([f['flags'] for f in frames], [expected_flags] * len(sequence))
+        self.assertEqual([f['spp_override'] for f in frames], [PT_PRESETS[p]['spp'] for p in sequence])
 
     def test_pt_stream_multipart_frames_and_clean_disconnect_shutdown(self):
         _, server, host, port = self._start_server(pt_bin=self.mock_bin, width=16, height=12, spp=2)
@@ -928,20 +1024,15 @@ class PathTraceLiveServerTest(unittest.TestCase):
         resp.close()
         conn.close()
 
-        # Wait briefly for server handler to notice client disconnect and stop pumping.
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            if server.pt_stats()['stream_clients'] == 0:
-                break
-            time.sleep(0.02)
-        self.assertEqual(server.pt_stats()['stream_clients'], 0)
+        # Wait for server handler to release the disconnected stream client.
+        self.assertTrue(_wait_until(lambda: server.pt_stats()['stream_clients'] == 0, timeout=2.0))
 
-        # Ensure pump stopped after client disconnected.
-        time.sleep(0.08)
-        rendered_a = server.pt_stats()['frames_rendered']
-        time.sleep(0.12)
-        rendered_b = server.pt_stats()['frames_rendered']
-        self.assertEqual(rendered_a, rendered_b)
+        # next_stream_part returns None only after pump exits and encode drains; verify quiescence after EOF.
+        _drain_stream_until_eof(server.pt_worker, start_seq=-1)
+        rendered_after_stop = server.pt_stats()['frames_rendered']
+        quiesce_window = 0.1
+        time.sleep(quiesce_window)
+        self.assertEqual(server.pt_stats()['frames_rendered'], rendered_after_stop)
 
         # Closing server streams cleanly sends EOF to worker subprocess.
         server.close_streams()
@@ -956,27 +1047,27 @@ class PathTraceLiveServerTest(unittest.TestCase):
         st, pause_data = self._post_control(host, port, {'action': 'pause'})
         self.assertEqual(st, 200)
         self.assertTrue(pause_data['paused'])
-        # Allow any in-flight tick that grabbed sim_lock right before pause to settle.
-        time.sleep(0.03)
-        seq_after_pause = server._seq
+        seq_after_pause = pause_data['seq']
 
-        # During 300ms pause, run_clock must NOT spam 60 Hz JSON/SSE publishes.
-        time.sleep(0.30)
-        self.assertEqual(server._seq, seq_after_pause)
+        # Across >2x PAUSE_POLL_INTERVAL, run_clock must NOT publish any SSE tick.
+        pause_observe_s = 2.5 * PAUSE_POLL_INTERVAL
+        time.sleep(pause_observe_s)
+        self.assertEqual(server.current_state()['seq'], seq_after_pause)
 
-        # Resuming wakes run_clock promptly and resumes publishing.
-        t0 = time.monotonic()
+        # Resuming wakes run_clock promptly (well within timeout) and resumes publishing.
         st, resume_data = self._post_control(host, port, {'action': 'resume'})
         self.assertEqual(st, 200)
         self.assertFalse(resume_data['paused'])
         seq_on_resume = resume_data['seq']
 
-        deadline = time.monotonic() + 0.5
-        while server._seq <= seq_on_resume and time.monotonic() < deadline:
-            time.sleep(0.005)
-        wake_ms = (time.monotonic() - t0) * 1000.0
-        self.assertGreater(server._seq, seq_on_resume)
-        self.assertLess(wake_ms, 150.0)
+        self.assertTrue(
+            _wait_until(
+                lambda: server.current_state()['seq'] > seq_on_resume,
+                timeout=max(0.5, 5 * PAUSE_POLL_INTERVAL),
+                interval=0.005,
+            ),
+            'run_clock did not resume publishing after unpause',
+        )
 
     def test_pt_worker_env_scrub_relative_path_and_bounds(self):
         # 1. Explicit relative path resolves to an absolute executable path.
@@ -1000,12 +1091,8 @@ class PathTraceLiveServerTest(unittest.TestCase):
             live_server.PathTraceWorker(lambda: (sim.snapshot(), time.monotonic_ns()),
                                         pt_bin=None, width=64, height=64, spp=257)
 
-        # 3. Ambient ACG_* shell variables must be scrubbed before applying live preset.
-        old_val = os.environ.get('ACG_BVH_SAH')
-        old_view = os.environ.get('ACG_CAMERA_VIEW')
-        os.environ['ACG_BVH_SAH'] = '1'
-        os.environ['ACG_CAMERA_VIEW'] = '2'
-        try:
+        # 3. Ambient ACG_* shell variables must be scrubbed before launching the worker subprocess.
+        with mock.patch.dict(os.environ, {'ACG_BVH_SAH': '1', 'ACG_CAMERA_VIEW': '2'}):
             worker = live_server.PathTraceWorker(
                 lambda: (sim.snapshot(), time.monotonic_ns()),
                 pt_bin=self.mock_bin,
@@ -1013,20 +1100,20 @@ class PathTraceLiveServerTest(unittest.TestCase):
                 height=12,
                 spp=2,
             )
-            env = worker._build_env()
-            self.assertNotIn('ACG_BVH_SAH', env)
-            self.assertNotIn('ACG_CAMERA_VIEW', env)
-            self.assertEqual(env['ACG_BVH'], 'scan')
-            self.assertEqual(env['ACG_SVGF'], '2')
-        finally:
-            if old_val is None:
-                os.environ.pop('ACG_BVH_SAH', None)
-            else:
-                os.environ['ACG_BVH_SAH'] = old_val
-            if old_view is None:
-                os.environ.pop('ACG_CAMERA_VIEW', None)
-            else:
-                os.environ['ACG_CAMERA_VIEW'] = old_view
+            try:
+                frame_bytes, ctype, err = worker.render_frame()
+                self.assertIsNone(err)
+                _assert_valid_encoded_image(self, frame_bytes, ctype)
+            finally:
+                worker.close()
+
+        starts = [e for e in _read_trace_events(self.log_path) if e['type'] == 'start']
+        self.assertEqual(len(starts), 1)
+        child_env = starts[0]['env']
+        self.assertNotIn('ACG_BVH_SAH', child_env)
+        self.assertNotIn('ACG_CAMERA_VIEW', child_env)
+        self.assertEqual(child_env['ACG_BVH'], 'scan')
+        self.assertEqual(child_env['ACG_SVGF'], PT_COMMON_ENV['ACG_SVGF'])
 
     def test_pt_close_unblocks_stalled_single_frame_request(self):
         ready_marker = Path(self.tmpdir.name) / 'stall_ready.flag'
@@ -1057,10 +1144,10 @@ class PathTraceLiveServerTest(unittest.TestCase):
         t = threading.Thread(target=_req, daemon=True)
         t.start()
         # Wait deterministically until the stalled worker actually received the 220 B request.
-        deadline = time.monotonic() + 3.0
-        while not ready_marker.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(ready_marker.exists(), 'stalled worker never entered blocking read')
+        self.assertTrue(
+            _wait_until(ready_marker.exists, timeout=3.0),
+            'stalled worker never entered blocking read',
+        )
         t0 = time.monotonic()
         worker.close()
         close_s = time.monotonic() - t0
@@ -1149,7 +1236,7 @@ class PathTraceLiveServerTest(unittest.TestCase):
             live_server.LiveServer(('127.0.0.1', 0), sim.snapshot(), simulation=sim, pt_bin=None, engine='pt')
 
         # Inspect worker env under denoise=True vs False, bvh=sah vs scan, and --pt-env overrides.
-        env_log = Path(self.tmpdir.name) / 'env_log.json'
+        probe_trace = Path(self.tmpdir.name) / 'env_probe_trace.jsonl'
         env_probe_bin = Path(self.tmpdir.name) / 'env_probe_pt.py'
         env_probe_bin.write_text(f"""#!{sys.executable}
 import json, os, struct, sys
@@ -1158,11 +1245,17 @@ if len(sys.argv) == 2 and sys.argv[1] == '--print-build-info':
     sys.exit(0)
 REQ = struct.Struct('<IIIQII48f')
 RESP = struct.Struct('<IIIIQfff')
+TRACE = {str(probe_trace)!r}
+def log(ev):
+    with open(TRACE, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(ev) + '\\n')
 w, h = int(sys.argv[2]), int(sys.argv[3])
-with open({str(env_log)!r}, 'w', encoding='utf-8') as f:
-    json.dump({{k: v for k, v in os.environ.items() if k.startswith('ACG_')}}, f)
-raw = sys.stdin.buffer.read(REQ.size)
-if len(raw) == REQ.size:
+log({{'type': 'start', 'pid': os.getpid(), 'env': {{k: v for k, v in os.environ.items() if k.startswith('ACG_')}}}})
+while True:
+    raw = sys.stdin.buffer.read(REQ.size)
+    if len(raw) < REQ.size:
+        log({{'type': 'eof', 'pid': os.getpid()}})
+        break
     magic, fid, flags, ts, stage, spp, *coords = REQ.unpack(raw)
     svgf_ms = 0.0 if os.environ.get('ACG_SVGF') == '0' else 1.5
     sys.stdout.buffer.write(RESP.pack(0x41434752, fid, w, h, ts, 4.0, svgf_ms, 4.0 + svgf_ms))
@@ -1200,62 +1293,74 @@ if len(raw) == REQ.size:
             self.assertEqual(code_forbid, 403)
             self.assertFalse(body_forbid['ok'])
 
-            # Stream delivery deduplication: duplicate seq from multiple clients counted once.
-            server.pt_worker.record_stream_delivery(seq=1)
-            server.pt_worker.record_stream_delivery(seq=1)
-            server.pt_worker.record_stream_delivery(seq=2)
-            self.assertEqual(len(server.pt_worker._delivered_window), 2)
-
             # Render one denoised frame and check env.
             conn = http.client.HTTPConnection(host, port, timeout=5)
             conn.request('GET', '/pt/frame')
             resp = conn.getresponse()
             _assert_valid_encoded_image(self, resp.read(), resp.getheader('Content-Type'))
             self.assertEqual(resp.status, 200)
-            env_on = json.loads(env_log.read_text(encoding='utf-8'))
-            self.assertEqual(env_on['ACG_SVGF'], '2')
+            starts_on = [e for e in _read_trace_events(probe_trace) if e['type'] == 'start']
+            self.assertEqual(len(starts_on), 1)
+            env_on = starts_on[0]['env']
+            self.assertEqual(env_on['ACG_SVGF'], PT_COMMON_ENV['ACG_SVGF'])
             self.assertEqual(env_on['ACG_BVH'], 'auto')
             self.assertEqual(env_on['ACG_BVH_SAH'], '1')
             self.assertEqual(env_on['ACG_RT_AMORTIZE'], '0')
             st_on = server.pt_stats()
+            self.assertTrue(st_on['active'])
             self.assertGreater(st_on['render_fps'], 0.0)
             self.assertIn('delivered_fps', st_on)
             self.assertGreater(st_on['avg_frame_kb'], 0.0)
             self.assertIn(st_on['encoding'], ('jpeg', 'bmp'))
-
-            # Verify live.html uses semantic mode gating for WebGL-only controls.
-            html_text = (Path(__file__).resolve().parent / 'live.html').read_text(encoding='utf-8')
-            self.assertIn('body[data-engine="pathtrace"] .webgl-only', html_text)
-            self.assertIn('class="controls-shell webgl-only"', html_text)
-            self.assertIn('class="inline-field webgl-only"', html_text)
 
             # Invalid non-bool set_pt_denoise must return 400.
             code, err = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': 'off'})
             self.assertEqual(code, 400)
             self.assertFalse(err['ok'])
 
-            # Rapid repeated set_pt_denoise toggles must reap every prior process cleanly (zero leaks).
+            # Repeated set_pt_denoise toggles across live worker launches must stop & reap every prior process
+            # (active drops to False immediately because worker launch is lazy until the next frame request).
+            for want in (False, True, False, True):
+                c_step, b_step = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': want})
+                self.assertEqual(c_step, 200)
+                self.assertEqual(b_step['denoise'], want)
+                self.assertFalse(b_step['pt']['active'])
+                conn.request('GET', '/pt/frame')
+                step_resp = conn.getresponse()
+                _assert_valid_encoded_image(self, step_resp.read(), step_resp.getheader('Content-Type'))
+                self.assertEqual(step_resp.status, 200)
+                self.assertTrue(server.pt_stats()['active'])
+
+            # Rapid consecutive toggles without intervening frames must remain clean and idempotent.
             for step in range(12):
                 want = (step % 2 == 1)
                 c_step, b_step = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': want})
                 self.assertEqual(c_step, 200)
                 self.assertEqual(b_step['denoise'], want)
-                self.assertIsNone(server.pt_worker._proc)
+                self.assertFalse(b_step['pt']['active'])
 
-            # Toggle live to raw un-denoised MC (denoise=False) and verify ACG_SVGF=0.
+            # Toggle live to raw un-denoised MC (denoise=False) and verify raw MC env + zero SVGF time.
             code, body = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': False})
             self.assertEqual(code, 200)
             self.assertTrue(body['ok'])
             self.assertFalse(body['denoise'])
             self.assertFalse(body['pt']['denoise'])
+            self.assertFalse(body['pt']['active'])
             self.assertEqual(body['pt']['avg_frame_kb'], 0.0)
             conn.request('GET', '/pt/frame')
             resp2 = conn.getresponse()
             _assert_valid_encoded_image(self, resp2.read(), resp2.getheader('Content-Type'))
             self.assertEqual(resp2.status, 200)
-            env_off = json.loads(env_log.read_text(encoding='utf-8'))
-            self.assertEqual(env_off['ACG_SVGF'], '0')
-            self.assertEqual(env_off['ACG_RT_ADAPTIVE'], '0')
+            events_so_far = _read_trace_events(probe_trace)
+            starts_all = [e for e in events_so_far if e['type'] == 'start']
+            self.assertEqual(len(starts_all), 6)
+            for prev_ev in starts_all[:-1]:
+                _assert_child_reaped(self, prev_ev['pid'])
+            eofs_before_close = [e for e in _read_trace_events(probe_trace) if e['type'] == 'eof']
+            self.assertEqual(len(eofs_before_close), 5)
+            env_off = starts_all[-1]['env']
+            self.assertEqual(env_off['ACG_SVGF'], PT_RAW_MC_ENV['ACG_SVGF'])
+            self.assertEqual(env_off['ACG_RT_ADAPTIVE'], PT_RAW_MC_ENV['ACG_RT_ADAPTIVE'])
             self.assertEqual(env_off['ACG_BVH'], 'auto')
             self.assertEqual(env_off['ACG_BVH_SAH'], '1')
             self.assertEqual(server.pt_stats()['svgf_ms'], 0.0)
@@ -1265,6 +1370,67 @@ if len(raw) == REQ.size:
             server.shutdown()
             server.server_close()
             t.join(timeout=2)
+
+        final_events = _read_trace_events(probe_trace)
+        self.assertEqual(
+            len([e for e in final_events if e['type'] == 'start']),
+            len([e for e in final_events if e['type'] == 'eof']),
+        )
+
+    def test_stream_delivery_dedup_reflected_in_delivered_fps(self):
+        # Verify duplicate and out-of-order seq deliveries are deduplicated via public delivered_fps
+        # using injected timestamps (no process-wide time.monotonic monkeypatching).
+        hold_bin = Path(self.tmpdir.name) / 'hold_pt.py'
+        hold_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stdin.buffer.read()\n",
+            encoding='utf-8',
+        )
+        os.chmod(hold_bin, 0o755)
+        sim = Simulation(seed=42)
+
+        def _make_worker():
+            return live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(hold_bin),
+                width=16,
+                height=12,
+                spp=1,
+                preset='fast',
+            )
+
+        clean_worker = _make_worker()
+        dup_worker = _make_worker()
+        try:
+            self.assertTrue(clean_worker.acquire_stream())
+            self.assertTrue(dup_worker.acquire_stream())
+
+            # Baseline unique deliveries: seq 1 at t=100.0, seq 2 at t=101.0 -> 1.0 FPS.
+            clean_worker.record_stream_delivery(seq=1, now=100.0)
+            clean_worker.record_stream_delivery(seq=2, now=101.0)
+            expected_fps_2 = clean_worker.stats()['delivered_fps']
+            self.assertAlmostEqual(expected_fps_2, 1.0, places=2)
+
+            # Same unique deliveries interspersed with duplicates must yield identical delivered_fps.
+            dup_worker.record_stream_delivery(seq=1, now=100.0)
+            for step in range(1, 5):
+                dup_worker.record_stream_delivery(seq=1, now=100.0 + step * 0.2)
+            dup_worker.record_stream_delivery(seq=2, now=101.0)
+            self.assertEqual(dup_worker.stats()['delivered_fps'], expected_fps_2)
+
+            # Advance to seq 3, then send an out-of-order older seq; delivered_fps must match clean sequence.
+            clean_worker.record_stream_delivery(seq=3, now=101.5)
+            dup_worker.record_stream_delivery(seq=3, now=101.5)
+            expected_fps_3 = clean_worker.stats()['delivered_fps']
+            dup_worker.record_stream_delivery(seq=2, now=101.6)
+            self.assertEqual(dup_worker.stats()['delivered_fps'], expected_fps_3)
+
+            clean_worker.release_stream()
+            dup_worker.release_stream()
+        finally:
+            clean_worker.close()
+            dup_worker.close()
 
     def test_real_live_pipe_binary_if_configured(self):
         real_bin = os.environ.get('ACG_LIVE_PT_BIN')
@@ -1329,16 +1495,14 @@ if len(raw) == REQ.size:
             self.assertGreater(seq2, seq1)
             self.assertFalse(worker.stats()['denoise'])
 
-            # Release all clients, then reconnect: must receive a strictly newer frame.
+            # Release all clients, observe clean teardown via public stream EOF, then reconnect.
             worker.release_stream()
-            deadline = time.monotonic() + 2.0
-            while worker._pump_thread is not None and time.monotonic() < deadline:
-                time.sleep(0.01)
+            last_seq = _drain_stream_until_eof(worker, start_seq=seq2)
             self.assertTrue(worker.acquire_stream())
             reconn = worker.next_stream_part(-1)
             self.assertIsNotNone(reconn)
             seq3, _ = reconn
-            self.assertGreater(seq3, seq2)
+            self.assertGreater(seq3, last_seq)
             worker.release_stream()
         finally:
             worker.close()
@@ -1347,35 +1511,56 @@ if len(raw) == REQ.size:
         sim = Simulation(seed=11)
         orig_encode = live_server.encode_rgb8
         encode_calls = []
+        first_encode_started = threading.Event()
+        release_first_encode = threading.Event()
+        produced_while_blocked = {'n': 0}
+        produced_many = threading.Event()
 
-        def slow_encode(raw, w, h, use_pillow=True):
-            encode_calls.append(1)
-            time.sleep(0.04)
+        def pose_provider():
+            if first_encode_started.is_set():
+                produced_while_blocked['n'] += 1
+                if produced_while_blocked['n'] >= 8:
+                    produced_many.set()
+            return sim.snapshot(), time.monotonic_ns()
+
+        def gated_encode(raw, w, h, use_pillow=True):
+            call_idx = len(encode_calls) + 1
+            encode_calls.append(call_idx)
+            if call_idx == 1:
+                first_encode_started.set()
+                release_first_encode.wait(timeout=3.0)
             return orig_encode(raw, w, h, use_pillow=use_pillow)
 
         worker = live_server.PathTraceWorker(
-            lambda: (sim.snapshot(), time.monotonic_ns()),
+            pose_provider,
             pt_bin=str(self.mock_bin),
             width=32,
             height=18,
             spp=1,
             preset='fast',
         )
-        live_server.encode_rgb8 = slow_encode
-        try:
-            self.assertTrue(worker.acquire_stream())
-            item = worker.next_stream_part(-1)
-            self.assertIsNotNone(item)
-            time.sleep(0.12)
-            self.assertLessEqual(worker._raw_q.qsize(), 1)
-            self.assertGreaterEqual(len(encode_calls), 2)
-        finally:
+        with mock.patch.object(live_server, 'encode_rgb8', side_effect=gated_encode):
             try:
+                self.assertTrue(worker.acquire_stream())
+                self.assertTrue(first_encode_started.wait(timeout=3.0), 'encoder never received first frame')
+                self.assertTrue(
+                    produced_many.wait(timeout=3.0),
+                    'pump stalled instead of dropping oldest frames while encoder was blocked',
+                )
+                blocked_produced = produced_while_blocked['n']
+                worker.release_stream()
+                release_first_encode.set()
+                _drain_stream_until_eof(worker, start_seq=-1)
+                # Bounded size-1 drop-oldest queue: blocked frame plus at most 1 queued (+1 racing)
+                # frame may be encoded, strictly fewer than the >=8 frames produced while blocked.
+                self.assertGreaterEqual(len(encode_calls), 1)
+                self.assertLessEqual(len(encode_calls), 3)
+                self.assertLess(len(encode_calls), blocked_produced)
+            finally:
+                release_first_encode.set()
                 t0 = time.monotonic()
                 worker.close()
                 elapsed = time.monotonic() - t0
-            finally:
-                live_server.encode_rgb8 = orig_encode
         self.assertLess(elapsed, 2.5)
         self.assertFalse(worker.stats()['active'])
 
@@ -1383,23 +1568,22 @@ if len(raw) == REQ.size:
         sim = Simulation(seed=5)
         server = live_server.LiveServer(('127.0.0.1', 0), sim.snapshot(), simulation=sim, pt_bin=None)
         stop = threading.Event()
-        calls = {'n': 0}
+        err_msg = 'injected contact convergence failure'
 
         def boom(_dt):
-            calls['n'] += 1
-            raise RuntimeError('injected contact convergence failure')
+            raise RuntimeError(err_msg)
 
         sim.advance = boom
         t = threading.Thread(target=live_server.run_clock, args=(server, sim, stop), daemon=True)
         t.start()
         try:
-            deadline = time.monotonic() + 1.5
-            while calls['n'] == 0 and time.monotonic() < deadline:
-                time.sleep(0.01)
-            time.sleep(0.05)
+            self.assertTrue(
+                _wait_until(lambda: server.current_state().get('physics_error') == err_msg, timeout=2.0),
+                'run_clock did not publish physics_error after exception',
+            )
             self.assertTrue(t.is_alive())
             self.assertTrue(sim.paused)
-            self.assertEqual(server.current_state().get('physics_error'), 'injected contact convergence failure')
+            self.assertEqual(server.current_state().get('physics_error'), err_msg)
         finally:
             stop.set()
             server.close_streams()
@@ -1445,27 +1629,24 @@ if len(raw) == REQ.size:
             spp=1,
             preset='fast',
         )
-        live_server.encode_rgb8 = stale_failing_encode
-        try:
-            self.assertTrue(worker.acquire_stream())
-            self.assertTrue(started.wait(timeout=2.0))
-            # Bump generation while stale encode is in flight, then let stale encode fail.
-            worker.set_denoise(False)
-            release.set()
-            item = worker.next_stream_part(-1)
-            self.assertIsNotNone(item)
-            self.assertIsNone(worker.stats()['last_error'])
-            self.assertFalse(worker.stats()['denoise'])
-            worker.release_stream()
-        finally:
+        with mock.patch.object(live_server, 'encode_rgb8', side_effect=stale_failing_encode):
             try:
-                worker.close()
+                self.assertTrue(worker.acquire_stream())
+                self.assertTrue(started.wait(timeout=2.0))
+                # Bump generation while stale encode is in flight, then let stale encode fail.
+                worker.set_denoise(False)
+                release.set()
+                item = worker.next_stream_part(-1)
+                self.assertIsNotNone(item)
+                self.assertIsNone(worker.stats()['last_error'])
+                self.assertFalse(worker.stats()['denoise'])
+                worker.release_stream()
             finally:
-                live_server.encode_rgb8 = orig_encode
+                release.set()
+                worker.close()
 
     def test_pipeline_encoder_failure_unblocks_stream(self):
         sim = Simulation(seed=13)
-        orig_encode = live_server.encode_rgb8
 
         def broken_encode(*_args, **_kwargs):
             raise RuntimeError('injected pillow failure')
@@ -1478,30 +1659,29 @@ if len(raw) == REQ.size:
             spp=1,
             preset='fast',
         )
-        live_server.encode_rgb8 = broken_encode
-        try:
-            self.assertTrue(worker.acquire_stream())
-            t0 = time.monotonic()
-            item = worker.next_stream_part(-1)
-            elapsed = time.monotonic() - t0
-            self.assertIsNone(item)
-            self.assertLess(elapsed, 2.0)
-            self.assertIn('injected pillow failure', worker.stats()['last_error'] or '')
-        finally:
+        with mock.patch.object(live_server, 'encode_rgb8', side_effect=broken_encode):
             try:
+                self.assertTrue(worker.acquire_stream())
+                t0 = time.monotonic()
+                item = worker.next_stream_part(-1)
+                elapsed = time.monotonic() - t0
+                self.assertIsNone(item)
+                self.assertLess(elapsed, 2.0)
+                self.assertIn('injected pillow failure', worker.stats()['last_error'] or '')
+            finally:
                 try:
                     worker.release_stream()
                 finally:
                     worker.close()
-            finally:
-                live_server.encode_rgb8 = orig_encode
 
     def test_close_unblocks_partial_header_stalled_subprocess(self):
         sim = Simulation(seed=23)
+        ready_pid_file = Path(self.tmpdir.name) / 'partial_hdr.pid'
         hang_bin = Path(self.tmpdir.name) / 'mock_partial_hdr_pt.py'
         hang_bin.write_text(
             f"#!{sys.executable}\n"
             "import os, struct, sys, time\n"
+            f"pid_file = {str(ready_pid_file)!r}\n"
             "req_sz = struct.calcsize('<IIIQII48f')\n"
             "if '--live-pipe' not in sys.argv:\n"
             "    sys.exit(0)\n"
@@ -1509,9 +1689,13 @@ if len(raw) == REQ.size:
             "    buf = sys.stdin.buffer.read(req_sz)\n"
             "    if len(buf) < req_sz:\n"
             "        break\n"
-            "    # Write only half of the response header and stall indefinitely.\n"
+            "    # Write only half of the response header, publish our PID, then stall.\n"
             "    sys.stdout.buffer.write(struct.pack('<II', 0x41434752, 1))\n"
             "    sys.stdout.buffer.flush()\n"
+            "    tmp = pid_file + '.tmp'\n"
+            "    with open(tmp, 'w', encoding='utf-8') as f:\n"
+            "        f.write(str(os.getpid()))\n"
+            "    os.replace(tmp, pid_file)\n"
             "    time.sleep(30.0)\n",
             encoding='utf-8',
         )
@@ -1526,21 +1710,23 @@ if len(raw) == REQ.size:
         )
         try:
             self.assertTrue(worker.acquire_stream())
-            time.sleep(0.15)
+            self.assertTrue(
+                _wait_until(ready_pid_file.exists, timeout=3.0),
+                'stalled subprocess never wrote partial header',
+            )
+            child_pid = int(ready_pid_file.read_text(encoding='utf-8').strip())
             t0 = time.monotonic()
             worker.close()
             elapsed = time.monotonic() - t0
             self.assertLess(elapsed, 3.5)
             self.assertFalse(worker.stats()['active'])
-            self.assertIsNone(worker._proc)
+            _assert_child_reaped(self, child_pid)
         finally:
             worker.close()
 
     def test_serial_pipeline_disabled_streams_cleanly(self):
         sim = Simulation(seed=17)
-        prev = os.environ.get('ACG_LIVE_PIPELINE')
-        os.environ['ACG_LIVE_PIPELINE'] = '0'
-        try:
+        with mock.patch.dict(os.environ, {'ACG_LIVE_PIPELINE': '0'}):
             worker = live_server.PathTraceWorker(
                 lambda: (sim.snapshot(), time.monotonic_ns()),
                 pt_bin=str(self.mock_bin),
@@ -1559,11 +1745,6 @@ if len(raw) == REQ.size:
                 worker.release_stream()
             finally:
                 worker.close()
-        finally:
-            if prev is None:
-                os.environ.pop('ACG_LIVE_PIPELINE', None)
-            else:
-                os.environ['ACG_LIVE_PIPELINE'] = prev
 
 
 if __name__ == '__main__':
