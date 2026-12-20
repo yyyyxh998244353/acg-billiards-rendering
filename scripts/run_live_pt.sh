@@ -401,9 +401,14 @@ fi
 
 if [[ "$TARGET" == "h100" ]]; then
   NODE_HOST="$(hostname -s 2>/dev/null || uname -n)"
-  echo "[run_live_pt] H100 SSH tunnel from your MacBook:"
-  echo "  ssh -N -L ${PORT}:127.0.0.1:${PORT} ${NODE_HOST}   # (or via jump host: ssh -N -J i1 -L ${PORT}:127.0.0.1:${PORT} ${NODE_HOST})"
-  echo "[run_live_pt] Then open: http://127.0.0.1:${PORT}/"
+  LOCAL_TUNNEL_PORT="8766"
+  if [[ "$PORT" != "8765" ]]; then
+    LOCAL_TUNNEL_PORT="$PORT"
+  fi
+  echo "[run_live_pt] Tip: allocate --cpus-per-task=8 (e.g. srun --gres=gpu:h100:1 -c 8 -w ${NODE_HOST}) so the 2-stage async JPEG encoder never contends with OpenMP."
+  echo "[run_live_pt] H100 SSH tunnel from your MacBook (avoids local Mac :8765 port collision):"
+  echo "  ssh -N -J i1 -L ${LOCAL_TUNNEL_PORT}:127.0.0.1:${PORT} ${NODE_HOST}"
+  echo "[run_live_pt] Then open: http://127.0.0.1:${LOCAL_TUNNEL_PORT}/"
 else
   echo "[run_live_pt] Open in browser: http://${HOST}:${PORT}/"
   echo "[run_live_pt] Tip: press 'D' or click '降噪: Wave-10 SVGF' to toggle Raw MC noise <-> Wave-10 SVGF live."

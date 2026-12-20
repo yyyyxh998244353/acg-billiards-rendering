@@ -2,7 +2,7 @@
 
 [![Project Website](https://img.shields.io/badge/GitHub%20Pages-Live%20Interactive%20Showcase-0b6b4f?style=flat-square)](https://yyyyxh998244353.github.io/acg-billiards-rendering/)
 [![CUDA sm_90](https://img.shields.io/badge/NVIDIA%20H100-144.1%20FPS%20%7C%20720p60-76b900?style=flat-square)](.agents/docs/blueprint-optimizations.md)
-[![C++17 / ARM64 NEON](https://img.shields.io/badge/Apple%20M5%20Pro-86.6%20FPS%20Live%20PT-1d4ed8?style=flat-square)](#3-launch-dual-engine-live-studio-webgl-2--live-pipe-path-tracing)
+[![C++17 / ARM64 NEON](https://img.shields.io/badge/Apple%20M5%20Pro-106.2%20FPS%20Live%20PT-1d4ed8?style=flat-square)](#3-launch-dual-engine-live-studio-webgl-2--live-pipe-path-tracing)
 
 > **Tsinghua Advanced Computer Graphics (ACG 2026) — Topic 1 (Image Rendering)**
 >
@@ -27,8 +27,8 @@ All benchmarks use canonical deterministic break physics (`--seed 42`) and indep
 | **Wave-10 Main + SAH BVH (`L04`)** | NVIDIA H100 PCIe | 1280×720 · nominal 2 spp (`avg ~1.20/frame`) | 7.88 ms (**127.0 FPS**, **−3.4% time**) | NF-RMSE `0.00301` (**+0.0% lossless**) |
 | **Wave-10 HQ (`C5`, No Amortize)** | NVIDIA H100 PCIe | 1280×720 · nominal 2 spp | 10.93 ms (**91.5 FPS**) | NF-RMSE **`0.00260`** (**MSE −98.6%**, record; `0.999×` efficiency parity vs `C3`) |
 | **Wave-10 1080p Real-Time** | NVIDIA H100 PCIe | 1920×1080 · 1–2 spp | 14.10–16.21 ms (**61.7–70.9 FPS**) | Real-time 1080p60 path tracing |
-| **Live Studio `--live-pipe` (H100)** | NVIDIA H100 PCIe | 1280×720 · 1 spp (Fast) | 9.09 ms (**110.1 FPS**) | Persistent binary pipe + 60 FPS WebGL 2 hybrid preview |
-| **Live Studio `--live-pipe` (CPU)** | Apple M5 Pro | 960×540 · 1 spp (Fast) | 11.75 ms p50 (**86.6 FPS** mean) | ARM64 NEON + 2D Strip LPT live stream |
+| **Live Studio `--live-pipe` (H100 `i5`, `-c 8`)** | NVIDIA H100 PCIe | 1280×720 / 1080p · 1 spp (Fast, `bvh=sah`) | **83.35 FPS** (720p, `p50_e2e 17.93 ms`) · **46.41 FPS** (1080p) | `v1.0.3-oral` 2-stage async 4:4:4 JPEG (`138 KB`, single-client HTTP MJPEG; GPU `7.12 ms / 140.4 FPS`) |
+| **Live Studio `--live-pipe` (CPU)** | Apple M5 Pro | 960×540 · 1 spp (Fast, 15-core OpenMP) | **106.2 FPS** (Canonical) · **53.7 FPS** (LHF 4-glass) | `v1.0.3-oral` 2-stage async 4:4:4 JPEG (`74 KB`, ARM64 NEON + 2D Strip LPT) |
 | **Offline 4K Hero Still** | NVIDIA H100 PCIe | 3840×2160 · 2048 spp | **281.59 s** (17B primary paths) | Unbiased full-path reference (glass caustics, wood grain, felt weave) |
 | **Offline 1080p30 Cinema Replay** | NVIDIA H100 PCIe | 1920×1080 · 48 spp · 180f | **1.727 s/frame** (`310.6 s` total) · H.264 BT.709 | Full-material 6-second tournament break sequence |
 
@@ -103,40 +103,41 @@ ACG_BOUNCE_STBN=1 ACG_TEMPORAL_SEED_ROTATE=1 ACG_RR_START=0 ACG_RR_MODE=4 \
 
 The live server defaults to **genuine Wave-10 C++/CUDA Monte Carlo Path Tracing (`--engine pt`)** with **zero silent fallback to WebGL 2 raster**. Inside the UI, click **`降噪: Wave-10 SVGF`** (or press `D`) to toggle live between **raw un-denoised 1–2 spp Monte Carlo noise** and **Wave-10 SVGF**, or switch between `极速 1spp` / `均衡 2spp` / `精修 HQ`.
 
-#### Local Apple Silicon / Linux CPU (auto-detects Homebrew `libomp` OpenMP + `uv` Pillow ~75 KB JPEG transport)
+#### Local Apple Silicon / Linux CPU (auto-detects Homebrew `libomp` OpenMP + `uv` Pillow ~74 KB 4:4:4 JPEG + 2-stage async pipeline)
 ```sh
-# Canonical 9-ft official Wave-10 scene (960x540, ~122–126 render / 92–98 delivered FPS JPEG on M5 Pro)
+# Canonical 9-ft official Wave-10 scene (960x540, 106.2 FPS end-to-end live JPEG stream on M5 Pro)
 ./scripts/run_live_pt.sh mac --preset fast
 
-# Haifeng's v15 LHF presentation scene (1.5x balls, 4 glass balls, 0.24 m edge line lights)
+# Haifeng's v15 LHF presentation scene (1.5x balls, 4 glass balls, 0.24 m edge line lights; 53.7 FPS on M5 Pro)
 ./scripts/run_live_pt.sh mac --scene lhf
 ```
 Then open `http://127.0.0.1:8765/`.
 
-#### Remote NVIDIA H100 (`sm_90`, measured 720p JPEG `--live-pipe` `bvh=sah`: Canonical **119.7–142.1 render / 64.2–77.2 delivered FPS @ 140 KB JPEG / 8.8 MB/s**; LHF 4-glass **43.1–49.0 render / 33.6–37.3 delivered FPS @ 222 KB JPEG**, `sRGB RMSE 0.0175` = **−91.9% MSE** vs Raw MC `0.0614`)
+#### Remote NVIDIA H100 (`sm_90`, `v1.0.3-oral` 2-stage async JPEG `--live-pipe` on `i5` with Slurm `--cpus-per-task=8`, `bvh=sah`, single-client HTTP MJPEG): Canonical 720p Fast **83.35 FPS** (+40.6% vs serial `59.30 FPS`, `138 KB` JPEG, `p50_e2e 17.93 ms`, GPU `7.12 ms / 140.4 FPS`), 1080p Fast **46.41 FPS** (+48.0% vs `31.36 FPS`); LHF 4-glass 720p Fast **56.02 GPU FPS** (`17.85 ms`, +39.2% vs `24.84 ms`) / **43.83 HTTP FPS** (+44.2% vs `30.40 FPS`), Balanced **43.11 HTTP FPS** (`sRGB RMSE 0.02000` vs 256-spp GT)
 ```sh
 # 0. (Optional on Slurm login node i1 — 0 GPU sec!) Pre-cache CUDA 12.8 + sm_90 binary + Pillow wheel in shared NFS:
 ./scripts/run_live_pt.sh h100 --bootstrap-cuda --build-only --res 1280x720 --bvh sah
 
-# 1. On the H100 node (e.g. inside `srun -p compute -w i5 --gres=gpu:h100:1 --cpus-per-task=8 --pty bash`, starts in 0.26 s when pre-cached!):
+# 1. On the H100 node (allocate -c 8 host CPUs so async JPEG encoding never contends with OpenMP; starts in 0.26 s when pre-cached!):
+#    srun -p compute -w i5 --gres=gpu:h100:1 --cpus-per-task=8 --pty bash
 ./scripts/run_live_pt.sh h100 --bootstrap-cuda --res 1280x720 --bvh sah
 
 #    Or Haifeng's v15 LHF scene (1.5x balls, 4 glass balls, 4 rail-midpoint edge line lights):
 ./scripts/run_live_pt.sh h100 --scene lhf --res 1280x720 --bvh sah
 
-# 2. On your MacBook (open SSH tunnel, then visit http://127.0.0.1:8765/):
-ssh -N -J i1 -L 8765:127.0.0.1:8765 i5
+# 2. On your MacBook (map to local port 8766 to avoid colliding with local Mac :8765, then visit http://127.0.0.1:8766/):
+ssh -N -J i1 -L 8766:127.0.0.1:8765 i5
 ```
 
-> **Open Live Interfaces** (`live_server.py` + `render.cu`):
+> **Open Live Interfaces** (`live_server.py` + `render.cu` + `scripts/run_live_pt.sh`):
 > - `render --print-build-info` exposes compile-time `backend`, `openmp`, `scene`, `ball_radius_m`, `ball_scale`, `glass_slots`, and light gains as JSON (single source of truth; `live_server.py` auto-syncs `live_physics.Simulation(ball_scale=...)`).
-> - CLI knobs: `--engine auto|pt|webgl`, `--pt-preset fast|balanced|hq`, `--pt-bvh scan|sah`, `--pt-denoise on|off`, `--pt-width`, `--pt-height`, `--pt-spp`, `--pt-env ACG_KEY=VAL`.
-> - HTTP/JSON endpoints: `GET /pt/stats` (separating `render_fps`, `delivered_fps`, `encoding`, and `avg_frame_kb`), `GET /pt/stream` (MJPEG), `GET /pt/frame` (single snapshot), `POST /control` (`set_pt_preset`, `set_pt_denoise`, `break_now`, `toggle_pause`, `set_mode`, `set_speed`).
+> - CLI & script knobs: `live_server.py` (`--engine auto|pt|webgl`, `--pt-preset fast|balanced|hq`, `--pt-bvh scan|sah`, `--pt-denoise on|off`, `--pt-width`, `--pt-height`, `--pt-spp`, `--pt-env ACG_KEY=VAL`, plus `ACG_LIVE_PIPELINE=0` to disable the 2-stage async JPEG encoder for A/B testing); `scripts/run_live_pt.sh` (`--scene canonical|lhf`, `--port`, `--host`, `--denoise`, `--build-only`, `--rebuild`).
+> - HTTP/JSON endpoints: `GET /pt/stats` (separating `render_fps`, `delivered_fps`, `encoding`, and `avg_frame_kb`, with `render_ms` trace-exclusive and `svgf_ms` separate), `GET /pt/stream` (MJPEG), `GET /pt/frame` (single snapshot), `POST /control` (`set_pt_preset`, `set_pt_denoise`, `break_now`, `toggle_pause`, `set_mode`, `set_speed`).
 > - Explicit WebGL 2 raster hybrid preview remains available via `?engine=webgl` or the UI toggle (`WebGL 2 光栅预览（非光追）`, hidden under strict `--engine pt`) for free-camera / movable-light comparison.
 
 ### 4. Haifeng's LHF Presentation Profile (`-DACG_SCENE_LHF=1`) & Strict Online PCA (`pca_online/`, Experimental)
 
-`scene.h` defaults to `ACG_SCENE_LHF=0` (0-byte identical to the canonical Wave-10 9-ft official benchmark). Compiling with `-DACG_SCENE_LHF=1` activates Haifeng Liu's v15 presentation scene (1.5× ball diameter `0.0428625 m`, pocketless `box` table physics matching `physics_ball150.py`, 4 glass balls `{1, 6, 9, 14}`, 4 × `0.24 m` rail-midpoint short line lights `ACG_EDGE_LIGHT_GAIN=1.50f`, overhead `ACG_MAIN_LIGHT_GAIN=0.21f`, lifted felt `ACG_FELT_BG_GAIN=2.0f`; recommended on H100 for high live FPS). See [`pca_online/README.md`](pca_online/README.md) for the experimental offline PCA trainer & 46-frame evaluation (`640×360, 32 spp`: `74.66%` accept rate, `2.794%` relL2, `2.79×` interior speedup — separate from canonical Wave-10 H100 benchmarks).
+`scene.h` defaults to `ACG_SCENE_LHF=0` (0-byte identical to the canonical Wave-10 9-ft official benchmark: Mac CPU 5-frame SHA-256 `e8d2635e...`, H100 CUDA `sm_90` `733468cd...`). Compiling with `-DACG_SCENE_LHF=1` activates Haifeng Liu's v15 presentation scene (1.5× ball diameter `0.0428625 m`, pocketless `box` table physics matching `physics_ball150.py`, 4 glass balls `{1, 6, 9, 14}` with independent SVGF temporal caps, 4 × `0.24 m` rail-midpoint short line lights `ACG_EDGE_LIGHT_GAIN=1.50f` with facing cull + `visibility_to_light` + unbiased 1-of-4 secondary-bounce NEE, overhead `ACG_MAIN_LIGHT_GAIN=0.21f`, lifted felt `ACG_FELT_BG_GAIN=2.0f`; recommended on H100 for high live FPS). See [`pca_online/README.md`](pca_online/README.md) for the experimental offline PCA trainer & 46-frame evaluation (`640×360, 32 spp`, Ridge `λ=2e-3`, `TH=0.06`: `74.66%` accept rate, `2.794%` display relL2, `64.20%` analytical interior ray savings / `2.79×` interior / `1.30×` whole-frame — separate from canonical Wave-10 H100 benchmarks). Note: Haifeng's open PR #9 (`feat/4k-static-precision @ 91e401f`) explores standalone `pca_online/tiles.txt` and an experimental glowing-glass-core scene; it is intentionally kept unmerged from frozen `main` (`v1.0.3-oral`) so all core benchmarks remain reproducible.
 
 ### 5. Opt-In Topic-1 Optical & Stylized Modes
 
@@ -147,7 +148,7 @@ All Topic-1 extras default to `0` so baseline rendering remains bit-exact (`0`-b
 | Disney Principled BSDF & Multi-Layer Clearcoat | `ACG_PRINCIPLED=1` | `topic1_extras.h` |
 | 10-Level Analytical Mipmap + Footprint Filter | `ACG_MIPMAP=1` (`ACG_MIPMAP_L0=1` ablation) | `topic1_extras.h` |
 | Procedural HDR Environment Skybox (2D-CDF IS) | `ACG_HDR_ENV=1` | `topic1_extras.h` |
-| MIS Ablation (`0`=MIS, `1`=BSDF-only, `2`=NEE-only) | `ACG_MIS_ABLATE=0\|1\|2` | `topic1_extras.h` |
+| MIS Ablation (`0`=Veach Power Heuristic β=2 MIS, `1`=BSDF-only, `2`=NEE-only) | `ACG_MIS_ABLATE=0\|1\|2` | `topic1_extras.h` |
 | 3D Random-Walk RGB Subsurface Scattering (Exit-NEE Hero-MIS) | `ACG_SSS=1` (RGB) / `2` (Mono) | `topic1_extras.h` |
 | Homogeneous & 3D Domain-Warped fBM Inhomogeneous Volume | `ACG_VOL_HOMO=1` / `ACG_VOL_INHOMO=1` | `topic1_extras.h` |
 | Physical Cauchy Spectral Dispersion (`380–700 nm`) | `ACG_DISPERSION=1` | `topic1_extras.h` |
@@ -162,7 +163,7 @@ All Topic-1 extras default to `0` so baseline rendering remains bit-exact (`0`-b
 clang++ -O2 -std=c++17 -DACG_CUDA_EMU -fsanitize=address,undefined -Wall -Wextra \
   check_soft_intervals.cpp -o /tmp/check_tests && /tmp/check_tests
 
-# 2. Live physics, HTTP/SSE/MJPEG server, env-scrubbing, and --live-pipe wire protocol tests
+# 2. Live physics, HTTP/SSE/MJPEG server, 2-stage pipeline, env-scrubbing, and --live-pipe wire protocol tests (40/40)
 ACG_LIVE_PT_BIN=./render_live python3 -m unittest -v test_live_physics.py
 ```
 

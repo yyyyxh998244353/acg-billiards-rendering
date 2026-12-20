@@ -1488,8 +1488,52 @@ if len(raw) == REQ.size:
             self.assertLess(elapsed, 2.0)
             self.assertIn('injected pillow failure', worker.stats()['last_error'] or '')
         finally:
-            live_server.encode_rgb8 = orig_encode
-            worker.release_stream()
+            try:
+                try:
+                    worker.release_stream()
+                finally:
+                    worker.close()
+            finally:
+                live_server.encode_rgb8 = orig_encode
+
+    def test_close_unblocks_partial_header_stalled_subprocess(self):
+        sim = Simulation(seed=23)
+        hang_bin = Path(self.tmpdir.name) / 'mock_partial_hdr_pt.py'
+        hang_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import os, struct, sys, time\n"
+            "req_sz = struct.calcsize('<IIIQII48f')\n"
+            "if '--live-pipe' not in sys.argv:\n"
+            "    sys.exit(0)\n"
+            "while True:\n"
+            "    buf = sys.stdin.buffer.read(req_sz)\n"
+            "    if len(buf) < req_sz:\n"
+            "        break\n"
+            "    # Write only half of the response header and stall indefinitely.\n"
+            "    sys.stdout.buffer.write(struct.pack('<II', 0x41434752, 1))\n"
+            "    sys.stdout.buffer.flush()\n"
+            "    time.sleep(30.0)\n",
+            encoding='utf-8',
+        )
+        os.chmod(hang_bin, 0o755)
+        worker = live_server.PathTraceWorker(
+            lambda: (sim.snapshot(), time.monotonic_ns()),
+            pt_bin=str(hang_bin),
+            width=16,
+            height=12,
+            spp=1,
+            preset='fast',
+        )
+        try:
+            self.assertTrue(worker.acquire_stream())
+            time.sleep(0.15)
+            t0 = time.monotonic()
+            worker.close()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 3.5)
+            self.assertFalse(worker.stats()['active'])
+            self.assertIsNone(worker._proc)
+        finally:
             worker.close()
 
     def test_serial_pipeline_disabled_streams_cleanly(self):
