@@ -630,7 +630,8 @@ struct GpuMovingBallWake {
     float cax0 = 0.f, cax1 = 0.f, caz0 = 0.f, caz1 = 0.f;
     int sx0 = 0, sx1 = -1, sy0 = 0, sy1 = -1;
     std::uint8_t need_fill = 0u;
-    std::uint8_t pad[3] = {0u, 0u, 0u};
+    std::uint8_t on_table = 0u;
+    std::uint8_t pad[2] = {0u, 0u};
 };
 
 struct alignas(16) CudaDisoccludeParams {
@@ -770,6 +771,20 @@ inline CudaDisoccludeParams build_cuda_disocclude_params(
                 qz0 = gpu_min(qz0, bz0); qz1 = gpu_max(qz1, bz1);
             }
         }
+        const bool on_table =
+            fabsf(prev_ball_c[slot][1] - R) <= 1.e-3f &&
+            fabsf(curr_ball_c[slot][1] - R) <= 1.e-3f;
+        if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
+            if (on_table) {
+                acg_svgf::expand_edge_light_wake_bounds(
+                    cpx, cpz, ccx, ccz, R,
+                    acg_scene_detail::rail_x, acg_scene_detail::rail_z,
+                    acg_scene_detail::rail_top + 0.05f,
+                    acg_scene_detail::edge_line_half_x, acg_scene_detail::edge_line_half_z,
+                    acg_scene_detail::table_nose_x, acg_scene_detail::table_nose_z,
+                    qx0, qx1, qz0, qz1);
+            }
+        }
 
         int sx0 = static_cast<int>(floorf(qx0 * inv_fp + p.half_w - 1.5f));
         int sx1 = static_cast<int>(ceilf(qx1 * inv_fp + p.half_w + 0.5f));
@@ -784,9 +799,7 @@ inline CudaDisoccludeParams build_cuda_disocclude_params(
         if (sy0 < 0) sy0 = 0;
         if (sy1 >= h) sy1 = h - 1;
         if (sx0 > sx1 || sy0 > sy1) continue;
-        if (out_wake_on_table_mask &&
-            fabsf(prev_ball_c[slot][1] - R) <= 1.e-3f &&
-            fabsf(curr_ball_c[slot][1] - R) <= 1.e-3f) {
+        if (out_wake_on_table_mask && on_table) {
             *out_wake_on_table_mask |= static_cast<std::uint16_t>(1u << slot);
         }
 
@@ -796,6 +809,7 @@ inline CudaDisoccludeParams build_cuda_disocclude_params(
         mb.cax0 = cax0; mb.cax1 = cax1; mb.caz0 = caz0; mb.caz1 = caz1;
         mb.sx0 = sx0; mb.sx1 = sx1; mb.sy0 = sy0; mb.sy1 = sy1;
         mb.need_fill = need_fill ? 1u : 0u;
+        mb.on_table = on_table ? 1u : 0u;
     }
     return p;
 }
@@ -1694,6 +1708,45 @@ ACG_HD inline std::uint8_t gpu_disocclude_classify_pixel(
             res = static_cast<std::uint8_t>(res | bits);
             stripped_safe = true;
         }
+        if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
+            bool any_edge_ball = false;
+            for (int b = 0; b < p.n_moving; ++b) {
+                const GpuMovingBallWake& mb = p.moving[b];
+                if (mb.on_table && y >= mb.sy0 && y <= mb.sy1 && x >= mb.sx0 && x <= mb.sx1) {
+                    any_edge_ball = true;
+                    break;
+                }
+            }
+            if (any_edge_ball) {
+                constexpr float L_edge = acg_scene_detail::rail_top + 0.05f;
+                acg_svgf::EdgeLightWakeEval ev = acg_svgf::init_edge_light_wake_eval(
+                    qx, qz,
+                    acg_scene_detail::rail_x, acg_scene_detail::rail_z, L_edge,
+                    acg_scene_detail::edge_line_half_x, acg_scene_detail::edge_line_half_z,
+                    acg_scene_detail::edge_light_gain, acg_scene_detail::main_light_gain);
+                const float min_ee = 0.25f * acg_svgf::kEdgeLightWakePenTauRel * ev.e_tot;
+                for (int e = 0; e < 4; ++e) {
+                    if (!(ev.ee[e] > min_ee)) continue;
+                    for (int b = 0; b < p.n_moving; ++b) {
+                        const GpuMovingBallWake& mb = p.moving[b];
+                        if (!mb.on_table || y < mb.sy0 || y > mb.sy1 || x < mb.sx0 || x > mb.sx1) continue;
+                        acg_svgf::accum_edge_light_wake_one(
+                            ev, e, qx, qz, mb.cpx, mb.cpz, mb.ccx, mb.ccz, mb.R,
+                            acg_scene_detail::rail_x, acg_scene_detail::rail_z, L_edge,
+                            acg_scene_detail::edge_line_half_x, acg_scene_detail::edge_line_half_z);
+                    }
+                }
+                const std::uint8_t ebits = acg_svgf::finalize_edge_light_wake_bits(ev);
+                if (ebits != 0u) {
+                    if ((ebits & acg_svgf::kDisWakeMask) != 0u &&
+                        (res & (acg_svgf::kDisGeoUncover | acg_svgf::kDisWakeMask)) == 0u && !gp.is_glass) {
+                        out_wake_only = 1u;
+                    }
+                    res = static_cast<std::uint8_t>(res | ebits);
+                    stripped_safe = true;
+                }
+            }
+        }
     }
 
     if (p.disocclude) p.disocclude[i] = res;
@@ -1732,7 +1785,11 @@ ACG_HD inline void gpu_rt_adaptive_budget(
     PathControl px_pc = base_pc;
     const std::int16_t mid = gb.mesh_id;
     if (rt_adaptive > 0) {
-        const bool low_var = (mid == svgf_mesh_floor) || (mid == svgf_mesh_felt && unocc_cell) ||
+        bool edge_pen_block = false;
+        if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
+            edge_pen_block = ((dis_flg & acg_svgf::kDisWakeEdgePen) != 0u);
+        }
+        const bool low_var = (mid == svgf_mesh_floor) || (mid == svgf_mesh_felt && unocc_cell && !edge_pen_block) ||
             (rt_adaptive >= 2 && (mid == svgf_mesh_timber || mid == svgf_mesh_cushion));
         if (low_var) px_spp = 1;
     }
@@ -1925,10 +1982,14 @@ ACG_HD inline bool gpu_reproject_moving_ball(
     const acg_svgf::HistoryPixel* prev_hist,
     acg_svgf::HistoryPixel& out,
     int ball_reproj = 1) {
-    const float max_spd = (ball_reproj >= 4)
-        ? (is_glass_ball_px ? 6.f : 20.f)
-        : (is_glass_ball_px ? 6.f : 13.f);
-    if (!gpu_isfinite(dx) || !gpu_isfinite(dy) || !(spd > 0.015f && spd <= max_spd)) return false;
+    const float spd_720 = spd * (1280.f / gpu_max(640.f, static_cast<float>(w)));
+    const bool glass_smooth_v4 = (ball_reproj >= 4 && is_glass_ball_px);
+    const float max_spd = glass_smooth_v4
+        ? 24.f
+        : ((ball_reproj >= 4) ? 20.f : (is_glass_ball_px ? 6.f : 13.f));
+    const float eff_spd_check = glass_smooth_v4 ? spd_720 : spd;
+    if (!gpu_isfinite(dx) || !gpu_isfinite(dy) || !(spd > 0.015f && eff_spd_check <= max_spd)) return false;
+    const float glass_s = glass_smooth_v4 ? gpu_clamp((spd_720 - 2.f) / 14.f, 0.f, 1.f) : 0.f;
     const std::size_t sw = static_cast<std::size_t>(w);
     const acg_svgf::AtrousGeom cur_g = geom[i];
     const float z_tol = gpu_max(0.025f, 3.0f * gz);
@@ -2012,13 +2073,15 @@ ACG_HD inline bool gpu_reproject_moving_ball(
     const float vr = sqrtf(gpu_max0(s2r * inv_c - mr * mr));
     const float vg = sqrtf(gpu_max0(s2g * inv_c - mg * mg));
     const float vb = sqrtf(gpu_max0(s2b * inv_c - mb * mb));
-    const float gamma = (ball_reproj >= 3)
-        ? (is_glass_ball_px
-            ? 0.60f
-            : gpu_clamp(0.95f / (1.f + 0.25f * spd), 0.40f, 0.95f))
-        : (is_glass_ball_px
-            ? gpu_clamp(1.25f / (1.f + 0.35f * spd), 0.50f, 1.25f)
-            : gpu_clamp(1.50f / (1.f + 0.18f * spd), 0.60f, 1.50f));
+    const float gamma = glass_smooth_v4
+        ? (1.05f - 0.40f * glass_s)
+        : ((ball_reproj >= 3)
+            ? (is_glass_ball_px
+                ? 0.60f
+                : gpu_clamp(0.95f / (1.f + 0.25f * spd), 0.40f, 0.95f))
+            : (is_glass_ball_px
+                ? gpu_clamp(1.25f / (1.f + 0.35f * spd), 0.50f, 1.25f)
+                : gpu_clamp(1.50f / (1.f + 0.18f * spd), 0.60f, 1.50f)));
     const float lo_r = gpu_max0(gpu_max(min_tr, mr - gamma * vr));
     const float hi_r = gpu_max(lo_r, gpu_min(max_tr, mr + gamma * vr));
     const float lo_g = gpu_max0(gpu_max(min_tg, mg - gamma * vg));
@@ -2044,15 +2107,17 @@ ACG_HD inline bool gpu_reproject_moving_ball(
     const float hr = htr * inv_k;
     const float hg = htg * inv_k;
     const float hb = htb * inv_k;
-    int eff_cap = (ball_reproj >= 3)
-        ? (is_glass_ball_px
-            ? 2
-            : gpu_clamp_i(static_cast<int>(lroundf(4.f / (1.f + 0.50f * spd))), 2, 4))
-        : (is_glass_ball_px
-            ? gpu_clamp_i(static_cast<int>(lroundf(6.f / (1.f + 0.8f * spd))), 2, 6)
-            : gpu_clamp_i(static_cast<int>(lroundf(10.f / (1.f + 0.35f * spd))), 2, 12));
-    if (was_clamped && eff_cap > 2) eff_cap = 2;
-    float new_n = gpu_min(hn + 1.f, static_cast<float>(eff_cap));
+    float eff_cap_f = glass_smooth_v4
+        ? (5.f - 3.f * glass_s)
+        : static_cast<float>((ball_reproj >= 3)
+            ? (is_glass_ball_px
+                ? 2
+                : gpu_clamp_i(static_cast<int>(lroundf(4.f / (1.f + 0.50f * spd))), 2, 4))
+            : (is_glass_ball_px
+                ? gpu_clamp_i(static_cast<int>(lroundf(6.f / (1.f + 0.8f * spd))), 2, 6)
+                : gpu_clamp_i(static_cast<int>(lroundf(10.f / (1.f + 0.35f * spd))), 2, 12)));
+    if (was_clamped && eff_cap_f > 2.f) eff_cap_f = 2.f;
+    float new_n = gpu_min(hn + 1.f, eff_cap_f);
     float alpha = 1.f / new_n;
     if (ball_reproj >= 4 && (is_glass_ball_px || spd > 13.f)) {
         const float c_lum = gpu_max0(gpu_luma(cr, cg, cb));
@@ -2072,9 +2137,12 @@ ACG_HD inline bool gpu_reproject_moving_ball(
         if (!d_ok) {
             alpha = 1.f;
         } else if (is_glass_ball_px) {
-            alpha = gpu_max(alpha, 0.65f);
-            const float ex = gpu_max0(d_comb - 0.03f);
-            const float conf = gpu_fast_exp_neg((ex * ex) / (2.f * 0.05f * 0.05f));
+            const float alpha_flr = 0.28f + 0.27f * glass_s;
+            const float dz = 0.055f - 0.025f * glass_s;
+            const float sig = 0.080f - 0.030f * glass_s;
+            alpha = gpu_max(alpha, alpha_flr);
+            const float ex = gpu_max0(d_comb - dz);
+            const float conf = gpu_fast_exp_neg((ex * ex) / (2.f * sig * sig));
             alpha = 1.f - (1.f - alpha) * conf;
         } else {
             alpha = gpu_max(alpha, 0.55f);
@@ -2851,6 +2919,13 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
                     const bool dsplit_wake_ok = (disocclude != nullptr && disocclude_has_wake);
                     if (d_reset || !(dh.len > 0.f)) {
                         dh = {dr, dg, db, 1.f};
+                    } else if ((dis_flg & acg_svgf::kDisWakeEdgePen) != 0u) {
+                        const float dlen = gpu_min(dh.len + 1.f, 3.f);
+                        const float da = gpu_max(0.45f, 1.f / dlen);
+                        dh.r = (1.f - da) * dh.r + da * dr;
+                        dh.g = (1.f - da) * dh.g + da * dg;
+                        dh.b = (1.f - da) * dh.b + da * db;
+                        dh.len = dlen;
                     } else if ((static_safe && static_safe[i] != 0u) || (mid == 0 && dsplit_wake_ok)) {
                         const float dlen = gpu_min(dh.len + 1.f, s_hist_cap);
                         const float da = gpu_max(s_alpha_min, 1.f / dlen);
@@ -3218,22 +3293,57 @@ ACG_HD inline void gpu_eval_ball_glass_micro_filter(
     out_r = nh.r; out_g = nh.g; out_b = nh.b;
     if (!acg_scene_detail::is_glass_mesh_id(mid)) return;
     const float hlen = -nh.history_len;
-    if (!(hlen > 0.f && hlen <= 2.1f)) return;
+    if (!(hlen > 0.f && hlen <= 3.7f)) return;
     if (!gpu_isfinite(nh.r) || !gpu_isfinite(nh.g) || !gpu_isfinite(nh.b)) return;
     const acg_svgf::AtrousGeom g = geoms[i];
-    const float clum = gpu_max0(gpu_luma(nh.r, nh.g, nh.b));
-    const float cts = 1.f / (1.f + clum);
-    const float ctr = gpu_max0(nh.r) * cts;
-    const float ctg = gpu_max0(nh.g) * cts;
-    const float ctb = gpu_max0(nh.b) * cts;
-    const float sig_eff = (hlen > 1.5f) ? (0.075f * 0.80f) : 0.075f;
-    const float inv_2s2 = 0.5f / (sig_eff * sig_eff);
-    float sr = nh.r, sg = nh.g, sb = nh.b, wsum = 1.f;
+    float cr = nh.r, cg = nh.g, cb = nh.b;
+    float clum = gpu_max0(gpu_luma(cr, cg, cb));
     const int y0 = y > 0 ? y - 1 : 0;
     const int y1 = y + 1 < h ? y + 1 : h - 1;
     const int x0 = x > 0 ? x - 1 : 0;
     const int x1 = x + 1 < w ? x + 1 : w - 1;
     const std::size_t sw = static_cast<std::size_t>(w);
+    // Pass A: interior same-ball neighborhood top-2 luminance for isolated 1-px MC firefly clamp.
+    int n_int = 0;
+    float top1_lum = 0.f, top2_lum = 0.f;
+    for (int ny = y0; ny <= y1; ++ny) {
+        const std::size_t row = static_cast<std::size_t>(ny) * sw;
+        for (int nx = x0; nx <= x1; ++nx) {
+            if (nx == x && ny == y) continue;
+            const std::size_t ni = row + static_cast<std::size_t>(nx);
+            if (mids[ni] != mid || (flgs[ni] & 2u) == 0u) continue;
+            const acg_svgf::AtrousGeom ng = geoms[ni];
+            const float ndot = g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz;
+            if (!(ndot >= 0.90f)) continue;
+            const acg_svgf::HistoryPixel nnh = nhist[ni];
+            if (!gpu_isfinite(nnh.r) || !gpu_isfinite(nnh.g) || !gpu_isfinite(nnh.b)) continue;
+            const float nlum = gpu_max0(gpu_luma(nnh.r, nnh.g, nnh.b));
+            ++n_int;
+            if (nlum >= top1_lum) {
+                top2_lum = top1_lum;
+                top1_lum = nlum;
+            } else if (nlum > top2_lum) {
+                top2_lum = nlum;
+            }
+        }
+    }
+    if (n_int >= 4) {
+        const float lum_cap = 2.5f * top2_lum + 0.35f;
+        if (clum > lum_cap && clum > 0.f) {
+            const float sc = lum_cap / clum;
+            cr *= sc; cg *= sc; cb *= sc;
+            clum = lum_cap;
+        }
+    }
+    const float cts = 1.f / (1.f + clum);
+    const float ctr = gpu_max0(cr) * cts;
+    const float ctg = gpu_max0(cg) * cts;
+    const float ctb = gpu_max0(cb) * cts;
+    const float sig_eff = (hlen <= 1.5f) ? 0.075f
+                        : (hlen <= 2.5f) ? 0.060f
+                                         : 0.045f;
+    const float inv_2s2 = 0.5f / (sig_eff * sig_eff);
+    float sr = cr, sg = cg, sb = cb, wsum = 1.f;
     for (int ny = y0; ny <= y1; ++ny) {
         const std::size_t row = static_cast<std::size_t>(ny) * sw;
         const int dy = gpu_iabs(ny - y);

@@ -5631,23 +5631,64 @@ ACG_HD inline Vec edge_light_direct(Vec p,Vec n,Vec wo,Vec geometric,const Mater
     return out;
 }
 // Secondary-bounce diffuse-only edge NEE prevents low-roughness metal ball fireflies on felt.
-// Uses unbiased 1-of-4 stochastic edge-light selection (weight x4) on bounces depth>=1 to cut
-// secondary LHF shadow rays by 4x while keeping primary depth-0 edge shadows deterministic.
+// Uses unbiased irradiance-weighted 1-of-4 edge-light importance sampling (exact upper-bound
+// segment weights w_i = max(0, dot(n, e0-p), dot(n, e1-p)) / |p_near_i - p|^3) so nearby rail
+// lights receive p_i ~= 0.95+ instead of uniform 0.25 (eliminating 4x orange sparkle fireflies
+// inside LHF glass balls and on diffuse bounces at the exact same 1-shadow-ray cost).
 ACG_HD inline Vec edge_light_direct_diffuse(Vec p,Vec n,Vec wo,Vec geometric,const Material& m,
                                             const Balls& balls,int stage,Rng& rng) {
     if(peak(m.diffuse)<=0.f) return {};
-    const float u = rng.next();
-    int i = 0;
-    if(u >= 1.f) i = 3;
-    else if(u > 0.f) i = static_cast<int>(u * 4.f);
-    const Vec lp = edge_line_sample(i, rng.next());
+    constexpr float ly = rail_top + .05f;
+    float w[4];
+    float sum_w = 0.f;
+    for(int i=0;i<4;++i) {
+        const Vec e0 = (i==0)?Vec{rail_x,ly,-edge_line_half_z}:
+                       (i==1)?Vec{-rail_x,ly,-edge_line_half_z}:
+                       (i==2)?Vec{-edge_line_half_x,ly,rail_z}:
+                              Vec{-edge_line_half_x,ly,-rail_z};
+        const Vec e1 = (i==0)?Vec{rail_x,ly,edge_line_half_z}:
+                       (i==1)?Vec{-rail_x,ly,edge_line_half_z}:
+                       (i==2)?Vec{edge_line_half_x,ly,rail_z}:
+                              Vec{edge_line_half_x,ly,-rail_z};
+        const float gmax = hi(dot(geometric, e0 - p), dot(geometric, e1 - p));
+        const float nmax = hi(dot(n, e0 - p), dot(n, e1 - p));
+        if(!(gmax >= 0.f && nmax > 0.f)) {
+            w[i] = 0.f;
+            continue;
+        }
+        const Vec pn = (i < 2)
+            ? Vec{e0.x, ly, clamp(p.z, -edge_line_half_z, edge_line_half_z)}
+            : Vec{clamp(p.x, -edge_line_half_x, edge_line_half_x), ly, e0.z};
+        const Vec dn = pn - p;
+        const float d2 = hi(dot(dn, dn), 1e-6f);
+        const float wi = nmax / (d2 * sqrtf(d2));
+        w[i] = (isfinite(wi) && wi > 0.f) ? wi : 0.f;
+        sum_w += w[i];
+    }
+    // Always consume 2 RNG samples (selector + segment u) for deterministic stream hygiene.
+    const float u_sel = rng.next();
+    const float u_seg = rng.next();
+    if(!(sum_w > 0.f)) return {};
+    const float target = u_sel * sum_w;
+    int chosen = -1;
+    float acc = 0.f;
+    for(int i=0;i<4;++i) {
+        if(!(w[i] > 0.f)) continue;
+        chosen = i;
+        acc += w[i];
+        if(target < acc) break;
+    }
+    if(chosen < 0) return {};
+    const float pmf = w[chosen] / sum_w;
+    if(!(pmf > 0.f)) return {};
+    const Vec lp = edge_line_sample(chosen, u_seg);
     const Vec delta = lp - p;
     if(dot(n, delta) <= 0.f || dot(geometric, delta) < 0.f) return {};
     if(!(dot(delta, delta) > 1e-8f)) return {};
     const Material dm{m.diffuse,grey(0.f),1.f};
     const BrdfView dv=prepare_brdf_view(dm,n,wo);
     const Vec origin=p+geometric*eps;
-    const Vec intensity=edge_light_color()*(edge_light_gain*4.f);
+    const Vec intensity=edge_light_color()*(edge_light_gain / pmf);
     return direct_sample_typed<FeltPass::Full,false>(
         p,n,wo,origin,lp,intensity,dm,dv,balls,stage,-1.f,false,geometric);
 }
