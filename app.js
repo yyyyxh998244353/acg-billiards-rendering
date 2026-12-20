@@ -33,7 +33,7 @@
       rightSrc: 'assets/sliders/lhf_gt_256.jpg',
       leftTag: 'Canonical 官方 9 尺球台 (ACG_SCENE_LHF=0 · 256 spp)',
       rightTag: '刘海峰 LHF 4 玻璃+4 边灯 (ACG_SCENE_LHF=1 · 256 spp)',
-      desc: '同一套冻结内核（v1.0.2-oral）编译期零开销切换：左为 0 字节回归的官方 9 尺规范基准，右为 1.5× 球径 + 4 玻璃球 + 四边中点短线光展示配置。',
+      desc: '同一套冻结内核（v1.0.3-oral）编译期零开销切换：左为 0 字节回归的官方 9 尺规范基准，右为 1.5× 球径 + 4 玻璃球 + 四边中点短线光展示配置。',
     },
     {
       id: 'sss',

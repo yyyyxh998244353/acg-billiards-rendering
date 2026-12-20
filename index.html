@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Analytical Billiards Path Tracing — 144 FPS H100 &amp; Dual-Engine Live Studio (ACG 2026)</title>
   <meta name="description" content="Tsinghua ACG 2026 Topic-1: Zero-mesh analytical 9-foot billiards C++17/CUDA path tracer achieving 144.1 FPS on NVIDIA H100, NF-RMSE 0.00260 (MSE -98.6%), full Topic-1 optical effects, and zero-server 60 FPS WebGL 2 live simulator.">
-  <link rel="stylesheet" href="styles.css?v=v102">
+  <link rel="stylesheet" href="styles.css?v=v103">
 </head>
 <body>
   <nav class="site-nav" aria-label="主导航">
@@ -28,7 +28,7 @@
     <!-- Hero Section -->
     <header class="hero">
       <div class="container">
-        <div class="hero-kicker">Tsinghua ACG 2026 · Topic 1 (Image Rendering) · Frozen Release v1.0.2-oral (437bf85)</div>
+        <div class="hero-kicker">Tsinghua ACG 2026 · Topic 1 (Image Rendering) · Frozen Release v1.0.3-oral (0086b33)</div>
         <h1>从 34 FPS 噪点基线到 144 FPS 零网格实时路径追踪</h1>
         <p class="hero-sub">
           全解析几何、零外部贴图、零网格资产的 9 英尺标准台球路径追踪引擎（C++17 / CUDA <code>sm_90</code>），集齐全部 10 项必做与 15 项 Topic-1 选做光学特效，在单张 NVIDIA H100 上跑出 <strong>720p60 144.1 FPS / 1080p60 70.9 FPS</strong> 与 <strong>MSE −98.6%</strong> 无偏参考画质，支持 <strong>3 行命令本机/H100 真路径追踪直播（按 <code>D</code> 实时切换 Raw MC ↔ SVGF）</strong>、<strong>刘海峰 LHF 4 玻璃球/4 边灯展示配置与严格在线 PCA</strong>，以及零后端 <strong>60 FPS WebGL 2 光栅混合交互预览</strong>。
@@ -61,9 +61,9 @@
             <div class="kpi-note" id="kpi-hq-mse">MSE −98.6% vs Raw · Main 122.7 FPS</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-val">142.1 / 126.1</div>
-            <div class="kpi-label">Live PT 渲染 FPS (H100 / M5 Pro)</div>
-            <div class="kpi-note">自动 JPEG 推流 77.2 / 98.2 FPS · 0.26s NFS 秒启</div>
+            <div class="kpi-val">83.4 / 106.2</div>
+            <div class="kpi-label">Live PT 实收 FPS (H100 720p / M5 Pro)</div>
+            <div class="kpi-note">2 级异步 JPEG (+40.6%) · 1080p 46.4 FPS · 0.26s 秒启</div>
           </div>
         </div>
 
@@ -157,8 +157,8 @@
               <source src="assets/media/billiards_lhf_720p60_h100.mp4" type="video/mp4">
             </video>
             <div class="media-body">
-              <h3>720p60 刘海峰 LHF 4 玻璃 + 4 边灯实录（49.0 FPS）</h3>
-              <p><code>-DACG_SCENE_LHF=1</code> 编译期切换：1.5× 球径、4 颗玻璃球 <code>{1,6,9,14}</code>、4 条 0.24 m 库边短线光，180 帧 H100 仅 5.48 秒（JPEG 推流 37.3 FPS）。</p>
+              <h3>720p60 刘海峰 LHF 4 玻璃 + 4 边灯实录（GPU 56.0 FPS）</h3>
+              <p><code>-DACG_SCENE_LHF=1</code> 编译期切换：1.5× 球径、4 颗玻璃球 <code>{1,6,9,14}</code>、4 条 0.24 m 库边短线光；<code>v1.0.3-oral</code> 边光优化提速 +39.2% GPU / +44.2% HTTP（实收 43.83 FPS），180 帧实录仅 5.48 秒。</p>
             </div>
           </article>
         </div>
@@ -243,11 +243,11 @@
         </figure>
         <div class="fig-grid">
           <article class="fig-card contain">
-            <img src="assets/figures/fig_v1_lhf_compare.jpg" alt="Canonical 与 LHF Raw MC vs Wave-10 SVGF 2.5 倍局部放大对照" loading="lazy" data-zoom="assets/figures/fig_v1_lhf_compare.jpg" data-caption="v1.0.2-oral 实机对照：Canonical 与 LHF 场景下按 D 键切换 Raw 2-spp MC vs Wave-10 SVGF（LHF MSE −91.9%，且速度反超 +38%）">
+            <img src="assets/figures/fig_v1_lhf_compare.jpg" alt="Canonical 与 LHF Raw MC vs Wave-10 SVGF 2.5 倍局部放大对照" loading="lazy" data-zoom="assets/figures/fig_v1_lhf_compare.jpg" data-caption="v1.0.3-oral 实机对照：Canonical 与 LHF 场景下按 D 键切换 Raw 2-spp MC vs Wave-10 SVGF（LHF 同场景 sRGB MSE −91.9%，v1.0.3 边光优化后 H100 达 56.0 GPU / 43.8 HTTP FPS）">
             <div class="fig-meta">
-              <div class="tag-line">v1.0.2-oral · D-Key Live Proof</div>
+              <div class="tag-line">v1.0.3-oral · D-Key Live Proof</div>
               <h3>Canonical &amp; LHF：Raw MC vs Wave-10 SVGF 实机对照</h3>
-              <p>H100 720p 实测：LHF 场景开启 Wave-10 SVGF 后 sRGB RMSE 由 0.0614 压至 0.0175（MSE −91.9%），帧率反而从 31.3 升至 43.1 FPS。</p>
+              <p>H100 720p 实测：LHF 场景开启 Wave-10 SVGF 相对 Raw 2-spp 将 sRGB MSE 压低 91.9%；<code>v1.0.3-oral</code> 边光背面剔除 + 二次跳无偏 4 选 1 进一步提速 +39.2% GPU（56.0 FPS）/ +44.2% HTTP（43.8 FPS）。</p>
             </div>
           </article>
           <article class="fig-card contain">
@@ -255,7 +255,7 @@
             <div class="fig-meta">
               <div class="tag-line">Auto-JPEG Live PT &amp; pca_online</div>
               <h3>跨平台 JPEG 真光追流 &amp; 严格在线 PCA 跨角度泛化</h3>
-              <p>复用同套 308 个 20×20 瓦片 PCA 基（k=20、仅采 56 点/格），三组不同开球角零重训保持 74.0–77.7% 通过率、2.79–2.85% relL2 与 2.75–3.01× 台布加速。</p>
+              <p>复用同套 308 个 20×20 瓦片 PCA 基（k=20、仅采 56 点/格、Ridge λ=2e-3、TH=0.06），三组不同开球角零重训保持 74.0–77.7% 通过率、2.79–2.85% 显示 relL2 与解析 2.75–3.01× 台布加速（整帧 1.30×；开放 PR #9 未并入冻结 <code>main</code>）。</p>
             </div>
           </article>
         </div>
@@ -321,11 +321,11 @@
             </div>
           </article>
           <article class="fig-card">
-            <img src="assets/figures/fig_mis.jpg" alt="MIS 多重重要性采样消融" loading="lazy" data-zoom="assets/figures/fig_mis.jpg" data-caption="MIS 消融对照：BSDF-only vs NEE-only vs Balance Heuristic MIS（低/高粗糙度全域稳态）">
+            <img src="assets/figures/fig_mis.jpg" alt="MIS 多重重要性采样消融" loading="lazy" data-zoom="assets/figures/fig_mis.jpg" data-caption="MIS 消融对照：BSDF-only vs NEE-only vs Veach Power Heuristic (β=2) MIS（低/高粗糙度全域稳态）">
             <div class="fig-meta">
               <div class="tag-line">Xinhe · Monte Carlo MIS</div>
-              <h3>MIS 三方消融验证</h3>
-              <p><code>ACG_MIS_ABLATE=0|1|2</code> 直观展示平衡启发式如何同时消除低粗糙度 NEE 噪点与高粗糙度 BSDF 噪点。</p>
+              <h3>MIS 三方消融验证（Power Heuristic β=2）</h3>
+              <p><code>ACG_MIS_ABLATE=0|1|2</code> 直观展示 Veach 幂启发式（β=2）如何同时消除低粗糙度 NEE 噪点与高粗糙度 BSDF 噪点。</p>
             </div>
           </article>
           <article class="fig-card">
@@ -353,9 +353,9 @@
       <div class="container">
         <div class="section-head">
           <div>
-            <h2>双人模块分工、定稿标签 <code>v1.0.2-oral</code> 与 3 行真光追一键部署</h2>
+            <h2>双人模块分工、定稿标签 <code>v1.0.3-oral</code> 与 3 行真光追一键部署</h2>
             <p>
-              仓库主线已定稿并冻结于 <strong><code>v1.0.2-oral</code>（<code>437bf85</code>，核心 <code>v1.0-oral</code> 0 字节不变）</strong>，保留 7 条按有效功能递进演进的双人署名分支链（杨鑫和 + 刘海峰）与原始实测主 Ckpt 标签 <code>archive/wave10-measured</code>（<code>92ed6c9</code>），全部 32/32 单测（BMP + JPEG 双路）与 C++17 ASan+UBSan 回归全绿。
+              仓库渲染核心已定稿并冻结于 <strong><code>v1.0.3-oral</code>（<code>0086b33</code>，Canonical 0 字节回归哈希不变；前端/文档收口 <code>main @ abb3790</code>）</strong>，保留 7 条按有效功能递进演进的双人署名分支链（杨鑫和 + 刘海峰）与原始实测主 Ckpt 标签 <code>archive/wave10-measured</code>（<code>92ed6c9</code>），全部 <strong>40/40</strong> 单测（BMP + JPEG 双路）与 C++17 ASan+UBSan 回归全绿。
             </p>
           </div>
         </div>
@@ -422,17 +422,18 @@
 
         <div class="code-box">
           <button type="button" class="copy-btn" data-copy>复制命令</button>
-          <pre><code># 1. MacBook 本机 15 核 OpenMP 真路径追踪（自动 uv+Pillow ~75 KB JPEG，540p 126.1 渲染 / 98.2 推流 FPS）
+          <pre><code># 1. MacBook 本机 15 核 OpenMP 真路径追踪（2 级异步 4:4:4 JPEG ~74 KB，540p 106.2 FPS / LHF 53.7 FPS）
 git clone https://github.com/yyyyxh998244353/acg-billiards-rendering.git && cd acg-billiards-rendering
 ./scripts/run_live_pt.sh mac --preset fast           # Canonical 正式版（打开 http://127.0.0.1:8765/，按 D 切 Raw MC ↔ SVGF）
 ./scripts/run_live_pt.sh mac --scene lhf             # 刘海峰 LHF 4 玻璃球 + 4 边灯版
 
-# 2. 远端 NVIDIA H100 (sm_90) 720p 真路径追踪直播（142.1 渲染 / 65–77 JPEG 推流 FPS，140 KB/帧）
+# 2. 远端 NVIDIA H100 (sm_90) 真路径追踪直播（Slurm --cpus-per-task=8 单客户端实收：720p 83.35 FPS / 1080p 46.41 FPS / LHF 43.83 FPS）
 ./scripts/run_live_pt.sh h100 --bootstrap-cuda --build-only --res 1280x720 --bvh sah   # (可选) 在 Slurm i1 0 GPU 秒预编进 NFS
-./scripts/run_live_pt.sh h100 --bootstrap-cuda --res 1280x720 --bvh sah                # 在 i5 上 0.26 秒秒启（LHF 加 --scene lhf）
-ssh -N -J i1 -L 8765:127.0.0.1:8765 i5                                                 # MacBook 开 SSH 隧道，浏览器打开 http://127.0.0.1:8765/
+#    进入 i5 分配 8 核宿主机 CPU（srun --gres=gpu:h100:1 --cpus-per-task=8 -w i5 --pty bash），0.26 秒秒启：
+./scripts/run_live_pt.sh h100 --bootstrap-cuda --res 1280x720 --bvh sah                # LHF 4 玻璃版加 --scene lhf
+ssh -N -J i1 -L 8766:127.0.0.1:8765 i5                                                 # MacBook 开 8766 隧道（避开本机 8765 冲突），访问 http://127.0.0.1:8766/
 
-# 3. 运行全套 C++17 ASan+UBSan+CUDA-Emu 回归与 32 项 Live PT 协议单测
+# 3. 运行全套 C++17 ASan+UBSan+CUDA-Emu 回归与 40 项 Live PT 协议单测
 clang++ -O2 -std=c++17 -DACG_CUDA_EMU -fsanitize=address,undefined -Wall -Wextra check_soft_intervals.cpp -o /tmp/check_tests && /tmp/check_tests
 python3 -m unittest -v test_live_physics.py</code></pre>
         </div>
@@ -443,7 +444,7 @@ python3 -m unittest -v test_live_physics.py</code></pre>
   <footer>
     <div class="container" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:0.6rem;">
       <span>Tsinghua Advanced Computer Graphics (ACG 2026) · Analytical Billiards Path Tracing · Xinhe Yang &amp; Haifeng Liu</span>
-      <span>Built strictly from frozen <code>v1.0.2-oral</code> (<code>437bf85</code>) &amp; ablation checkpoint <code>92ed6c9</code> · Zero external CDNs</span>
+      <span>Built strictly from frozen <code>v1.0.3-oral</code> (<code>0086b33</code> · <code>main @ abb3790</code>) &amp; ablation checkpoint <code>92ed6c9</code> · Zero external CDNs</span>
     </div>
   </footer>
 
@@ -457,6 +458,6 @@ python3 -m unittest -v test_live_physics.py</code></pre>
   </div>
 
   <div class="chart-tooltip" id="chart-tooltip" role="tooltip"></div>
-  <script src="app.js?v=v102" defer></script>
+  <script src="app.js?v=v103" defer></script>
 </body>
 </html>
