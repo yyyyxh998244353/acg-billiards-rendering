@@ -2124,6 +2124,8 @@ async function start() {
   let ptDenoise = true;
   let ptPollTimer = null;
   let ptPollInFlight = false;
+  let ptPollEpoch = 0;
+  let ptPollCtrl = null;
   let ptDenoiseInFlight = false;
   let ptStreamOk = false;
   let ptStreamGen = 0;
@@ -2132,6 +2134,8 @@ async function start() {
   let ptLastFramesRendered = -1;
   let ptLastFrameAdvanceMs = 0;
   let ptToastTimer = null;
+  let hadSseConnected = false;
+  let lastPhysicsError = '';
   let connected = false, lastMessage = 0, lastFrame = 0, frames = 0, measureSince = 0, forceDraw = true;
   function resetMeter() {
     frames = 0; measureSince = 0;
@@ -2169,13 +2173,23 @@ async function start() {
     }
   }
 
+  function disconnectPtImg() {
+    ++ptStreamGen;
+    delete ptImg.dataset.streamGen;
+    ptStreamOk = false;
+    ptImg.hidden = true;
+    ptImg.removeAttribute('src');
+  }
+
   function connectPtStream() {
     clearPtStreamRetry();
     ptStreamOk = false;
     ptLastFramesRendered = -1;
     ptLastFrameAdvanceMs = performance.now();
+    const gen = ++ptStreamGen;
+    ptImg.dataset.streamGen = String(gen);
     ptImg.hidden = false;
-    ptImg.src = `/pt/stream?g=${++ptStreamGen}`;
+    ptImg.src = `/pt/stream?g=${gen}`;
   }
 
   function schedulePtStreamReconnect() {
@@ -2189,8 +2203,8 @@ async function start() {
     }, delay);
   }
 
-  async function fetchPtStats() {
-    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  async function fetchPtStats(externalCtrl = null) {
+    const ctrl = externalCtrl || (typeof AbortController === 'function' ? new AbortController() : null);
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
     try {
       const resp = await fetch('/pt/stats', {
@@ -2200,7 +2214,9 @@ async function start() {
       if (!resp.ok) return null;
       return await resp.json();
     } catch (err) {
-      console.warn('PT stats request failed:', err);
+      if (!(err && err.name === 'AbortError')) {
+        console.warn('PT stats request failed:', err);
+      }
       return null;
     } finally {
       if (timer !== null) clearTimeout(timer);
@@ -2268,17 +2284,27 @@ async function start() {
   }
 
   function stopPtPolling() {
+    ++ptPollEpoch;
     if (ptPollTimer !== null) {
       clearInterval(ptPollTimer);
       ptPollTimer = null;
+    }
+    if (ptPollCtrl !== null) {
+      try { ptPollCtrl.abort(); } catch (_) {}
+      ptPollCtrl = null;
     }
     ptPollInFlight = false;
   }
 
   function pollPtStatsOnce() {
     if (engineMode !== 'pathtrace' || ptPollInFlight) return;
+    const epoch = ptPollEpoch;
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    ptPollCtrl = ctrl;
     ptPollInFlight = true;
-    fetchPtStats().then(stats => {
+    fetchPtStats(ctrl).then(stats => {
+      if (ptPollCtrl === ctrl) ptPollCtrl = null;
+      if (epoch !== ptPollEpoch) return;
       ptPollInFlight = false;
       if (engineMode !== 'pathtrace' || !stats) return;
       syncPtAvailability(stats);
@@ -2294,12 +2320,13 @@ async function start() {
         if (stats.frames_rendered !== ptLastFramesRendered) {
           ptLastFramesRendered = stats.frames_rendered;
           ptLastFrameAdvanceMs = performance.now();
-        } else if (ptStreamOk && (
+        } else if (ptStreamOk && !stats.last_error && (
           stats.stream_clients === 0 ||
-          (!stats.last_error && (performance.now() - ptLastFrameAdvanceMs) > stallThresholdMs)
+          (performance.now() - ptLastFrameAdvanceMs) > stallThresholdMs
         )) {
+          ptStreamOk = false;
           status('路径追踪流中断，正在重连', 'error');
-          connectPtStream();
+          schedulePtStreamReconnect();
         }
       }
       if (stats.last_error) {
@@ -2331,9 +2358,7 @@ async function start() {
       if (!stats || !stats.available) {
         stopPtPolling();
         clearPtStreamRetry();
-        ptStreamOk = false;
-        ptImg.hidden = true;
-        ptImg.removeAttribute('src');
+        disconnectPtImg();
         ptTelemetry.hidden = true;
         ptPresetGroup.hidden = true;
         btnPtDenoise.hidden = true;
@@ -2371,9 +2396,7 @@ async function start() {
     hidePtError();
     stopPtPolling();
     clearPtStreamRetry();
-    ptStreamOk = false;
-    ptImg.hidden = true;
-    ptImg.removeAttribute('src');
+    disconnectPtImg();
     ptTelemetry.hidden = true;
     ptPresetGroup.hidden = true;
     btnPtDenoise.hidden = true;
@@ -2392,25 +2415,25 @@ async function start() {
   }
 
   ptImg.addEventListener('load', () => {
-    if (engineMode === 'pathtrace') {
-      ptStreamOk = true;
-      ptStreamRetryMs = 250;
-      clearPtStreamRetry();
-      hidePtError();
-      notice('');
-      if (connected) {
-        status('真路径追踪运行中', 'live');
-      }
+    if (engineMode !== 'pathtrace' || ptImg.dataset.streamGen !== String(ptStreamGen)) return;
+    ptStreamOk = true;
+    ptStreamRetryMs = 250;
+    clearPtStreamRetry();
+    hidePtError();
+    notice('');
+    if (connected) {
+      status('真路径追踪运行中', 'live');
     }
   });
 
   ptImg.addEventListener('error', () => {
-    if (engineMode !== 'pathtrace') return;
+    if (engineMode !== 'pathtrace' || ptImg.dataset.streamGen !== String(ptStreamGen)) return;
     ptStreamOk = false;
     status('路径追踪流重连中', 'error');
     schedulePtStreamReconnect();
+    const errGen = ptStreamGen;
     fetchPtStats().then(stats => {
-      if (engineMode !== 'pathtrace' || ptStreamOk) return;
+      if (engineMode !== 'pathtrace' || ptStreamOk || errGen !== ptStreamGen) return;
       const errDetail = (stats && stats.last_error) ? stats.last_error : 'MJPEG 流连接中断，正在自动重连…';
       showPtError(`真路径追踪流中断（不静默降级为光栅）：\n${errDetail}`);
     });
@@ -2736,12 +2759,21 @@ async function start() {
       if (!Number.isFinite(s.time) || !Array.isArray(s.balls) || !Array.isArray(s.pocketed)) throw Error('无效的球台状态');
     } catch (error) { console.error(error); disconnected('状态数据异常'); return; }
     playback.push(s, !connected);
+    if (s.physics_error) {
+      if (s.physics_error !== lastPhysicsError) {
+        lastPhysicsError = String(s.physics_error);
+        status('物理仿真异常已暂停', 'error');
+        showToast(`物理仿真异常已暂停（按 R 重开球恢复）：${lastPhysicsError}`, 'warn', 8000);
+      }
+    } else if (lastPhysicsError) {
+      lastPhysicsError = '';
+    }
     if (!connected && (renderer || engineMode === 'pathtrace')) {
       if (engineMode === 'pathtrace') {
         if (ptStreamOk) {
           status('真路径追踪运行中', 'live');
           notice('');
-        } else {
+        } else if (hadSseConnected && ptAvailable) {
           status('路径追踪流重连中', 'error');
           ptStreamRetryMs = 250;
           connectPtStream();
@@ -2751,7 +2783,7 @@ async function start() {
         notice('');
       }
     }
-    connected = true; lastMessage = performance.now();
+    connected = true; hadSseConnected = true; lastMessage = performance.now();
   };
   source.onerror = () => disconnected(source.readyState === EventSource.CLOSED ? '连接已关闭' : '连接中断，正在重连');
 
