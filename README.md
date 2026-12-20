@@ -135,9 +135,14 @@ ssh -N -J i1 -L 8766:127.0.0.1:8765 i5
 > - HTTP/JSON endpoints: `GET /pt/stats` (separating `render_fps`, `delivered_fps`, `encoding`, and `avg_frame_kb`, with `render_ms` trace-exclusive and `svgf_ms` separate), `GET /pt/stream` (MJPEG), `GET /pt/frame` (single snapshot), `POST /control` (`set_pt_preset`, `set_pt_denoise`, `break_now`, `toggle_pause`, `set_mode`, `set_speed`).
 > - Explicit WebGL 2 raster hybrid preview remains available via `?engine=webgl` or the UI toggle (`WebGL 2 光栅预览（非光追）`, hidden under strict `--engine pt`) for free-camera / movable-light comparison.
 
-### 4. Haifeng's LHF Presentation Profile (`-DACG_SCENE_LHF=1`) & Strict Online PCA (`pca_online/`, Experimental)
+### 4. Haifeng's LHF Presentation Profile (`-DACG_SCENE_LHF=1`), Opt-In Glowing Glass Core & Self-Contained Online PCA (`pca_online/`, `docs/`)
 
-`scene.h` defaults to `ACG_SCENE_LHF=0` (0-byte identical to the canonical Wave-10 9-ft official benchmark: Mac CPU 5-frame SHA-256 `e8d2635e...`, H100 CUDA `sm_90` `733468cd...`). Compiling with `-DACG_SCENE_LHF=1` activates Haifeng Liu's v15 presentation scene (1.5× ball diameter `0.0428625 m`, pocketless `box` table physics matching `physics_ball150.py`, 4 glass balls `{1, 6, 9, 14}` with independent SVGF temporal caps, 4 × `0.24 m` rail-midpoint short line lights `ACG_EDGE_LIGHT_GAIN=1.50f` with facing cull + `visibility_to_light` + unbiased 1-of-4 secondary-bounce NEE, overhead `ACG_MAIN_LIGHT_GAIN=0.21f`, lifted felt `ACG_FELT_BG_GAIN=2.0f`; recommended on H100 for high live FPS). See [`pca_online/README.md`](pca_online/README.md) for the experimental offline PCA trainer & 46-frame evaluation (`640×360, 32 spp`, Ridge `λ=2e-3`, `TH=0.06`: `74.66%` accept rate, `2.794%` display relL2, `64.20%` analytical interior ray savings / `2.79×` interior / `1.30×` whole-frame — separate from canonical Wave-10 H100 benchmarks). Note: Haifeng's open PR #9 (`feat/4k-static-precision @ 91e401f`) explores standalone `pca_online/tiles.txt` and an experimental glowing-glass-core scene; it is intentionally kept unmerged from frozen `main` (`v1.0.3-oral`) so all core benchmarks remain reproducible.
+`scene.h` defaults to `ACG_SCENE_LHF=0` and `ACG_GLASS_CORE_GAIN=0.0f` (guaranteed 0-byte identical to the frozen `v1.0.3-oral` canonical Wave-10 9-ft official benchmark via compile-time `if constexpr`: Mac CPU 5-frame SHA-256 `e8d2635e...`, H100 CUDA `sm_90` `733468cd...`). Compiling with `-DACG_SCENE_LHF=1` activates Haifeng Liu's v15 presentation scene (1.5× ball diameter `0.0428625 m`, pocketless `box` table physics matching `physics_ball150.py`, 4 glass balls `{1, 6, 9, 14}` with independent SVGF temporal caps, 4 × `0.24 m` rail-midpoint short line lights `ACG_EDGE_LIGHT_GAIN=1.50f` with facing cull + `visibility_to_light` + unbiased 1-of-4 secondary-bounce NEE, overhead `ACG_MAIN_LIGHT_GAIN=0.21f`, lifted felt `ACG_FELT_BG_GAIN=2.0f`; recommended on H100 for high live FPS). Adding `-DACG_GLASS_CORE_GAIN=0.22f` (default `0.0f`, optional artistic showcase where shadow rays ignore the emitting glass shell rather than solving physical refractive caustics) activates Haifeng's v17 glowing center core (`r=0.22*R`) inside glass ball 1.
+
+[`pca_online/`](pca_online/README.md) is **fully self-contained** (`tiles.txt` 308 tiles, standalone `train_bases.py`, `render_source.py`, `fit_and_chart.py`, `fit_glowing_glass.py`) for 46-frame `640×360, 32 spp` 8-bit PPM analytical interior speedup evaluation (separate from canonical Wave-10 H100 benchmarks):
+- **Non-glowing 3-angle zero-retrain generalization** (`k=20`, 56 samples, Ridge `λ=2e-3`, `TH=0.06`): default `74.66%` accept / `2.794%` display relL2 / `64.20%` analytical interior ray savings (**`2.79×`** interior / `1.30×` whole-frame); `angle-up` `74.04%` (`2.75×`); `angle-down` `77.67%` (`3.01×`).
+- **Moving glowing glass ball 1 (Robust Trim-3)** (`-DACG_SCENE_LHF=1 -DACG_GLASS_CORE_GAIN=0.22f`, same untouched bases, `TH=0.040`): `62.91%` accept / `3.038%` display relL2 / `54.10%` analytical interior ray savings (**`2.18×`** interior / `1.24×` whole-frame).
+- Complete 12-figure experimental journey & index: [`docs/README.md`](docs/README.md) and [`.agents/docs/pca-complete-journey-report.md`](.agents/docs/pca-complete-journey-report.md).
 
 ### 5. Opt-In Topic-1 Optical & Stylized Modes
 
@@ -147,12 +152,12 @@ All Topic-1 extras default to `0` so baseline rendering remains bit-exact (`0`-b
 |---|---|---|
 | Disney Principled BSDF & Multi-Layer Clearcoat | `ACG_PRINCIPLED=1` | `topic1_extras.h` |
 | 10-Level Analytical Mipmap + Footprint Filter | `ACG_MIPMAP=1` (`ACG_MIPMAP_L0=1` ablation) | `topic1_extras.h` |
-| Procedural HDR Environment Skybox (2D-CDF IS) | `ACG_HDR_ENV=1` | `topic1_extras.h` |
+| Procedural 256×128 HDR Environment Skybox (Exact Solid-Angle 2D-CDF IS) | `ACG_HDR_ENV=1` (`2`=BSDF control) | `topic1_extras.h` |
 | MIS Ablation (`0`=Veach Power Heuristic β=2 MIS, `1`=BSDF-only, `2`=NEE-only) | `ACG_MIS_ABLATE=0\|1\|2` | `topic1_extras.h` |
 | 3D Random-Walk RGB Subsurface Scattering (Exit-NEE Hero-MIS) | `ACG_SSS=1` (RGB) / `2` (Mono) | `topic1_extras.h` |
 | Homogeneous & 3D Domain-Warped fBM Inhomogeneous Volume | `ACG_VOL_HOMO=1` / `ACG_VOL_INHOMO=1` | `topic1_extras.h` |
 | Physical Cauchy Spectral Dispersion (`380–700 nm`) | `ACG_DISPERSION=1` | `topic1_extras.h` |
-| Toon / Cel Shading + Depth/Normal Sobel Ink Outlines | `ACG_TOON=1` | `topic1_extras.h` |
+| 4-Band Toon / Cel Shading + 3×3 Depth/Normal Sobel & 4-Neighbor ID Ink | `ACG_TOON=1` | `topic1_extras.h` |
 | Continuous-Shutter Motion Blur Interpolation | `ACG_MOTION_INTERP=1` | `render.cu`, `scene.h` |
 | Exact Sweep Surface Area Heuristic (SAH) Ball BVH | `ACG_BVH=auto ACG_BVH_SAH=1` | `ball_bvh.h` |
 
@@ -166,6 +171,14 @@ clang++ -O2 -std=c++17 -DACG_CUDA_EMU -fsanitize=address,undefined -Wall -Wextra
 # 2. Live physics, HTTP/SSE/MJPEG server, 2-stage pipeline, env-scrubbing, and --live-pipe wire protocol tests (40/40)
 ACG_LIVE_PT_BIN=./render_live python3 -m unittest -v test_live_physics.py
 ```
+
+---
+
+## Official Topic-1 Rubric Coverage (15 + 10 = 25/25 per Author, Zero Overlap)
+
+- **Shared Mandatory Red Items (`B1–B10`, 15 pts)**: Diffuse/specular path tracing (`scene.h`), analytical zero-mesh 9-ft billiards scene, stackless static + dynamic Ball BVH (`ball_bvh.h`), transmissive glass balls 6 & 9 (`glass_bounce`/`glass_attenuation`), procedural rolling UV/color textures (`ball_finishes.h`), IS + selective RR, thin-lens DoF (`ACG_DOF_APERTURE`), multi-shutter & continuous motion blur (`ACG_MOTION_INTERP`), stochastic unbiased 3-state non-binary alpha screen (`0 / 0.65 / 1.0` coverage), point + area dual lights (`ACG_LIGHT_MASK`) & stratified AA.
+- **Xinhe Yang Formal Optional Claim (10 / 10 pts)**: `O2` Exact-Sweep SAH BVH (`2`) + `O3` Disney Principled BSDF (`2`) + `O6` 10-Level Adaptive Mipmap (`2`) + `O7` Veach Power Heuristic $\beta=2$ MIS (`2`) + `O13` 256×128 Spherical Solid-Angle 2D-CDF HDR Skybox (`2`) = **10 pts** *(backup: `O4` standalone dielectric clearcoat varnish `scene.h::varnish`, `2 pts`)*.
+- **Haifeng Liu Formal Optional Claim (10 / 10 pts)**: `O10` 3D Random-Walk RGB SSS (`3`) + `O11` Cauchy Spectral Dispersion (`2`) + `O8/O9` Homogeneous & Inhomogeneous fBM Volume (`2`) + `O14` Continuous 16-Ball Rigid-Body Physics Simulation (`2`) + `O1` Scene Aesthetics (`1`) = **10 pts** *(backups: `O12` 4-Band Toon + Sobel/ID Ink `2 pts`, `O5` Normal/Height & Roughness Relief Maps `2 pts`)*.
 
 ---
 
@@ -189,6 +202,7 @@ This repository was developed collaboratively by **Xinhe Yang** and **Haifeng Li
 
 ## Documentation & Experimental Logs
 
+- [`docs/README.md`](docs/README.md) & [`.agents/docs/pca-complete-journey-report.md`](.agents/docs/pca-complete-journey-report.md) — Haifeng Liu's complete local-light online PCA journey, 12 experiment figures (`docs/figures/`), and Trim-3 glowing-glass evaluation.
 - [`.agents/docs/blueprint-optimizations.md`](.agents/docs/blueprint-optimizations.md) — Waves 1–10 optimization architecture, Pareto curves, 16-subregion Bias²/Var analysis, and Section 17 19-config H100 ablation study.
 - [`.agents/docs/h100-hybrid-sampling.md`](.agents/docs/h100-hybrid-sampling.md) — H100 offline 1080p30 cinema production & hybrid sampling records.
 - [`PLAN.md`](PLAN.md) & [`EXPERIMENTS.md`](EXPERIMENTS.md) — Original design plan and early Phase 1–4 CPU/GPU baselines.

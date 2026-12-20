@@ -120,6 +120,17 @@ struct Vec { float x, y, z; };
 #    define ACG_FELT_BG_GAIN 1.0f
 #  endif
 #endif
+// Opt-in v17 artistic showcase (adapted from Haifeng Liu's PR #9 a0fd7ef):
+// luminous core (0.22*R) + center point light inside a transparent glass ball.
+// Defaults to 0.0f so Canonical (ACG_SCENE_LHF=0) and default LHF (ACG_SCENE_LHF=1)
+// remain 0-byte identical via compile-time `if constexpr (glass_core_light_enabled)`.
+// Pass -DACG_SCENE_LHF=1 -DACG_GLASS_CORE_GAIN=0.22f to enable Haifeng's v17 scene.
+#ifndef ACG_GLASS_CORE_SLOT
+#  define ACG_GLASS_CORE_SLOT 1
+#endif
+#ifndef ACG_GLASS_CORE_GAIN
+#  define ACG_GLASS_CORE_GAIN 0.0f
+#endif
 
 namespace acg_scene_detail {
 constexpr float pi = 3.14159265358979323846f;
@@ -129,6 +140,10 @@ constexpr float radius = (ball_radius_scale == 1.0f) ? nominal_radius : (nominal
 constexpr float main_light_gain = float(ACG_MAIN_LIGHT_GAIN);
 constexpr float edge_light_gain = float(ACG_EDGE_LIGHT_GAIN);
 constexpr float felt_background_gain = float(ACG_FELT_BG_GAIN);
+constexpr int glass_core_light_slot = int(ACG_GLASS_CORE_SLOT);
+constexpr float glass_core_light_gain = float(ACG_GLASS_CORE_GAIN);
+constexpr bool glass_core_light_enabled =
+    (glass_core_light_gain > 0.f) && (glass_core_light_slot >= 0) && (glass_core_light_slot < 16);
 constexpr float eps = .000012f;
 constexpr float far_t = 1.e19f;
 constexpr float camera_sin=.207911691f,camera_cos=.978147601f; // 12 degrees from overhead.
@@ -5636,6 +5651,87 @@ ACG_HD inline Vec edge_light_direct_diffuse(Vec p,Vec n,Vec wo,Vec geometric,con
     return direct_sample_typed<FeltPass::Full,false>(
         p,n,wo,origin,lp,intensity,dm,dv,balls,stage,-1.f,false,geometric);
 }
+
+// Opt-in v17 artistic glowing glass-ball core light (adapted from Haifeng Liu's a0fd7ef).
+// Note on physical scope: shadow rays ignore the emitting glass shell (artistic NEE
+// approximation, not physical refractive caustics); ACG_GLASS_CORE_GAIN scales NEE power
+// while 24.f independently sets visible luminous bulb radiance (r=0.22*R) inside the glass.
+ACG_HD constexpr Vec glass_core_light_color() {
+    return {1.0f, 0.92f, 0.72f};
+}
+ACG_HD inline bool glass_core_ball_active(const Balls& balls) {
+    if constexpr (!glass_core_light_enabled) return false;
+    return balls.c[glass_core_light_slot].y > -0.5f;
+}
+ACG_HD inline bool glass_core_luminous_hit(Ray ray,const Balls& balls,int stage,int medium,
+                                           float hit_t,Vec beta,Vec& core_rad) {
+    if constexpr (!glass_core_light_enabled) {
+        (void)ray; (void)balls; (void)stage; (void)medium; (void)hit_t; (void)beta; (void)core_rad;
+        return false;
+    } else {
+        if(ACG_UNLIKELY(stage==2 && medium==glass_core_light_slot &&
+                        is_glass_ball(glass_core_light_slot) &&
+                        balls.c[glass_core_light_slot].y>-0.5f)) {
+            float t_core;
+            if(sphere_t(ray,balls.c[glass_core_light_slot],0.22f*radius,eps,hit_t,t_core)) {
+                core_rad=beta*glass_attenuation(medium,t_core)*(glass_core_light_color()*24.f);
+                return true;
+            }
+        }
+        return false;
+    }
+}
+ACG_HD inline float glass_core_point_visibility(Vec origin,const Balls& balls,int stage,Vec center,int receiver_slot) {
+    if constexpr (!glass_core_light_enabled) {
+        (void)origin; (void)balls; (void)stage; (void)center; (void)receiver_slot;
+        return 0.f;
+    } else {
+        const Vec delta=center-origin;
+        const float distance=sqrtf(dot(delta,delta));
+        if(!(distance>2.f*eps)) return 0.f;
+        const Ray ray{origin,delta*(1.f/distance)};
+        const float limit=distance-2.f*eps;
+        if(!(limit>eps)) return 0.f;
+        const float vis=visibility_with_inverse(ray,invdir(ray.d),limit,balls,stage,false,false,false,true);
+        if(vis==0.f) return 0.f;
+        for(int slot=0;slot<16;++slot) {
+            if(slot==glass_core_light_slot || slot==receiver_slot || balls.c[slot].y<=-0.5f) continue;
+            float t;
+            if(sphere_t(ray,balls.c[slot],ball_surface_radius(slot,stage),eps,limit,t)) return 0.f;
+        }
+        return vis;
+    }
+}
+ACG_HD inline Vec glass_core_point_direct(Vec p,Vec n,Vec wo,Vec geometric,const Material& m,
+                                          const BrdfView& view,const Balls& balls,int stage,int receiver_slot) {
+    if constexpr (!glass_core_light_enabled) {
+        (void)p; (void)n; (void)wo; (void)geometric; (void)m; (void)view; (void)balls; (void)stage; (void)receiver_slot;
+        return {};
+    } else {
+        if(receiver_slot==glass_core_light_slot || !glass_core_ball_active(balls)) return {};
+        const Vec origin=p+geometric*eps;
+        const Vec center=balls.c[glass_core_light_slot];
+        const Vec dc=center-p;
+        if(dot(geometric,dc)<=0.f || dot(n,dc)<=0.f) return {};
+        if(!(dot(dc,dc)>radius*radius*0.25f)) return {};
+        const float vis=glass_core_point_visibility(origin,balls,stage,center,receiver_slot);
+        if(vis==0.f) return {};
+        return direct_sample(p,n,wo,origin,center,glass_core_light_color()*glass_core_light_gain,
+                             false,m,view,balls,stage,vis,false,geometric);
+    }
+}
+ACG_HD inline Vec glass_core_point_direct_diffuse(Vec p,Vec n,Vec wo,Vec geometric,const Material& m,
+                                                  const Balls& balls,int stage,int receiver_slot) {
+    if constexpr (!glass_core_light_enabled) {
+        (void)p; (void)n; (void)wo; (void)geometric; (void)m; (void)balls; (void)stage; (void)receiver_slot;
+        return {};
+    } else {
+        if(receiver_slot==glass_core_light_slot || peak(m.diffuse)<=0.f || !glass_core_ball_active(balls)) return {};
+        const Material dm{m.diffuse,grey(0.f),1.f};
+        const BrdfView dv=prepare_brdf_view(dm,n,wo);
+        return glass_core_point_direct(p,n,wo,geometric,dm,dv,balls,stage,receiver_slot);
+    }
+}
 #if defined(__CUDACC__) || !defined(ACG_NO_FAST_HOTPATH)
 ACG_HD ACG_NOINLINE inline
 #else
@@ -7441,6 +7537,11 @@ ACG_HD ACG_NOINLINE inline Vec trace_glass_reflection_branch(
         const float normal_cosine=dot(wo,hit.normal);
         const bool front=normal_cosine>0;
         const Vec geometric=front?hit.normal:-hit.normal;
+        if constexpr (glass_core_light_enabled) {
+            Vec core_rad;
+            if(glass_core_luminous_hit(ray,balls,stage,medium,hit.t,beta,core_rad))
+                return out+core_rad;
+        }
         if(medium>=0) beta=beta*glass_attenuation(medium,hit.t);
         if(hit.mat==Lamp) {
             if(front) {
@@ -7486,6 +7587,10 @@ ACG_HD ACG_NOINLINE inline Vec trace_glass_reflection_branch(
             if constexpr (edge_light_gain > 0.f) {
                 if(stage==2)
                     out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
+            }
+            if constexpr (glass_core_light_enabled) {
+                if(stage==2)
+                    out=out+beta*glass_core_point_direct_diffuse(p,n,wo,geometric,m,balls,stage,hit.mat==Ball?hit.id:-1);
             }
             if(!continue_path) break;
             if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
@@ -7641,6 +7746,11 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
         const float normal_cosine=dot(wo,hit.normal);
         const bool front=normal_cosine>0;
         const Vec geometric=front?hit.normal:-hit.normal;
+        if constexpr (glass_core_light_enabled) {
+            Vec core_rad;
+            if(glass_core_luminous_hit(ray,balls,stage,medium,hit.t,beta,core_rad))
+                return out+core_rad;
+        }
         if(ACG_UNLIKELY(medium>=0)) beta=beta*glass_attenuation(medium,hit.t);
         if(hit.mat==Lamp) {
             if(front) {
@@ -7777,6 +7887,10 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
             if constexpr (edge_light_gain > 0.f) {
                 if(stage==2)
                     out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
+            }
+            if constexpr (glass_core_light_enabled) {
+                if(stage==2)
+                    out=out+beta*glass_core_point_direct_diffuse(p,n,wo,geometric,m,balls,stage,hit.mat==Ball?hit.id:-1);
             }
             if(!continue_path) break;
 #if !defined(__CUDA_ARCH__)
@@ -8038,6 +8152,10 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry(
             if(stage==2)
                 out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
         }
+        if constexpr (glass_core_light_enabled) {
+            if(stage==2)
+                out=out+beta*glass_core_point_direct_diffuse(p,n,wo,geometric,m,balls,stage,hit.mat==Ball?hit.id:-1);
+        }
         if(!continue_path) break;
         if(control.rr_start<3 && depth>=control.rr_start && depth<3) {
             const bool skip_rr=(depth==1) && (control.rr_mode==2 || (control.rr_mode>=1 && primary_ball));
@@ -8223,6 +8341,10 @@ ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry_cv(
         if constexpr (edge_light_gain > 0.f) {
             if(stage==2)
                 out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
+        }
+        if constexpr (glass_core_light_enabled) {
+            if(stage==2)
+                out=out+beta*glass_core_point_direct_diffuse(p,n,wo,geometric,m,balls,stage,hit.mat==Ball?hit.id:-1);
         }
         if(!continue_path) return out;
         constexpr bool kRoomOnlyFast = (!AllowCv2 && (ACG_INDIRECT_CV_D1_ROOM_ONLY != 0));
@@ -8697,6 +8819,12 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
            ? (hit.mat!=Lamp && hit.mat!=Ball)
            : (hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps)))
         *out_direct=out;
+    // Dynamic moving glass-core point light is added after *out_direct so it stays out of
+    // SVGF's static direct-split channel (Strategy A); identical to out when out_direct==nullptr.
+    if constexpr (glass_core_light_enabled) {
+        if(stage==2 && Pass==FeltPass::Full)
+            out=out+glass_core_point_direct(p,n,wo,geometric,m,view,balls,stage,hit.mat==Ball?hit.id:-1);
+    }
     if(!continue_path) return out;
     const bool primary_ball=(Pass==FeltPass::Full) && (hit.mat==Ball);
 #if !defined(__CUDA_ARCH__)
@@ -8958,6 +9086,14 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                    ? (hit.mat!=Lamp && hit.mat!=Ball)
                    : (hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps)))
                 *out_direct=out;
+            if constexpr (glass_core_light_enabled) {
+                if(stage==2 && Pass==FeltPass::Full) {
+                    if(depth==0)
+                        out=out+beta*glass_core_point_direct(p,n,wo,geometric,m,view,balls,stage,hit.mat==Ball?hit.id:-1);
+                    else
+                        out=out+beta*glass_core_point_direct_diffuse(p,n,wo,geometric,m,balls,stage,hit.mat==Ball?hit.id:-1);
+                }
+            }
             if constexpr (Pass==FeltPass::Residual)
                 if(felt) out=out+irradiance*felt_diffuse_basis(m);
             if(!continue_path) break;
@@ -9263,6 +9399,9 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
         out=out+edge_light_direct(p,n,wo,geometric,m,view,balls,2,rng);
     }
     if(out_direct) *out_direct=out;
+    if constexpr (glass_core_light_enabled) {
+        out=out+glass_core_point_direct(p,n,wo,geometric,m,view,balls,2,-1);
+    }
     if(!continue_path) return out;
 #if !defined(__CUDA_ARCH__)
     if(ACG_UNLIKELY(control.indirect_cv>=2 || (ACG_INDIRECT_CV_D0_CV1 && control.indirect_cv!=0))) {
