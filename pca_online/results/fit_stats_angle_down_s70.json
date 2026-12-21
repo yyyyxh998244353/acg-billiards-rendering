@@ -1,0 +1,31 @@
+{
+  "clip": "angle-down",
+  "title": "Break angle down (generalization)",
+  "frames": 46,
+  "resolution": [
+    640,
+    360
+  ],
+  "fps": 30,
+  "samples_per_tile": 70,
+  "perimeter_samples": 40,
+  "trim_outliers": 3,
+  "threshold": 0.045,
+  "ridge_lambda": 0.002,
+  "k": 20,
+  "interior_cand_total": 9788,
+  "accepted_total": 7615,
+  "fallback_total": 2173,
+  "mean_interior_accept_rate_percent": 77.8,
+  "accepted_disp_relL2_percent": 2.784,
+  "interior_ray_savings_percent": 64.18,
+  "interior_speedup_x": 2.79,
+  "whole_frame_speedup_x": 1.31,
+  "mean_interior_rt_ms": 0.0,
+  "mean_interior_pca_ms": 0.0,
+  "border_mean_abs_diff_255": 1.525,
+  "interior_mean_abs_diff_255": 1.77,
+  "seam_gradient_pca": 0.0274,
+  "seam_gradient_rt": 0.0282,
+  "offline_fit_seconds": 14.74
+}

@@ -1,0 +1,31 @@
+{
+  "clip": "angle-up",
+  "title": "Break angle up (generalization)",
+  "frames": 46,
+  "resolution": [
+    640,
+    360
+  ],
+  "fps": 30,
+  "samples_per_tile": 70,
+  "perimeter_samples": 40,
+  "trim_outliers": 3,
+  "threshold": 0.045,
+  "ridge_lambda": 0.002,
+  "k": 20,
+  "interior_cand_total": 9583,
+  "accepted_total": 6893,
+  "fallback_total": 2690,
+  "mean_interior_accept_rate_percent": 71.93,
+  "accepted_disp_relL2_percent": 2.8,
+  "interior_ray_savings_percent": 59.34,
+  "interior_speedup_x": 2.46,
+  "whole_frame_speedup_x": 1.27,
+  "mean_interior_rt_ms": 0.0,
+  "mean_interior_pca_ms": 0.0,
+  "border_mean_abs_diff_255": 1.53,
+  "interior_mean_abs_diff_255": 1.774,
+  "seam_gradient_pca": 0.0272,
+  "seam_gradient_rt": 0.028,
+  "offline_fit_seconds": 22.97
+}

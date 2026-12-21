@@ -1,0 +1,31 @@
+{
+  "clip": "glow",
+  "title": "Moving glowing glass ball 1",
+  "frames": 46,
+  "resolution": [
+    640,
+    360
+  ],
+  "fps": 30,
+  "samples_per_tile": 70,
+  "perimeter_samples": 40,
+  "trim_outliers": 3,
+  "threshold": 0.045,
+  "ridge_lambda": 0.002,
+  "k": 20,
+  "interior_cand_total": 9434,
+  "accepted_total": 6590,
+  "fallback_total": 2844,
+  "mean_interior_accept_rate_percent": 69.85,
+  "accepted_disp_relL2_percent": 2.944,
+  "interior_ray_savings_percent": 57.63,
+  "interior_speedup_x": 2.36,
+  "whole_frame_speedup_x": 1.26,
+  "mean_interior_rt_ms": 64553.91,
+  "mean_interior_pca_ms": 27351.93,
+  "border_mean_abs_diff_255": 1.58,
+  "interior_mean_abs_diff_255": 1.823,
+  "seam_gradient_pca": 0.0266,
+  "seam_gradient_rt": 0.0278,
+  "offline_fit_seconds": 10.23
+}

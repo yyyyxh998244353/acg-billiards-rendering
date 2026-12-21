@@ -39,19 +39,32 @@ python pca_online/fit_glowing_glass.py
 ```
 Outputs will be written to `outputs/final-glowing-glass-video/` (`pca-glowing-glass.webp`, `source-glowing-glass.webp`, `efficiency-glowing-glass.png`, `fit_stats.json`, `fit_per_frame.csv`).
 
+### 5. Improved 70-sample border-weighted layout (40 edge/corner + 30 interior)
+To reduce visible 20×20 tile seams, use `fit_s70.py` (same untouched bases, `k=20`, Trim-3, `th=0.045`):
+```bash
+python pca_online/fit_s70.py --source outputs/final-pca-video/source \
+    --out outputs/final-pca-video-s70 --tag main
+python pca_online/fit_s70.py --source outputs/final-glowing-glass-video/source \
+    --out outputs/final-glowing-glass-video-s70 --tag glow
+```
+This layout places 40 of 70 samples on the tile perimeter (including corners), cutting per-tile border error by 12.5%–15.7% across all 4 clips; see `.agents/docs/pca-s70-border-sampling-report.md`.
+
 ## Files
 - `tiles.txt`: Exact list of 308 non-pocket 20×20 felt tiles.
+- `sampling.py`: Sample layouts (`old56` = 8×7 border-inclusive grid; `new70` = 40 perimeter + 30 interior).
 - `pca_tiles_local_aa.cpp`: Per-tile local-light sampler (413 lights/tile with low-height local sources clamped inside the playing bed, 2×2 Box AA, static rail occlusion, exact `camera_receiver(camera_guide(..., 2))` ray alignment).
 - `physics_ball150.py`: 1.5× ball diameter physics simulator (`R = 0.0428625 m`).
 - `render_source.py`: 8-worker parallel source frame renderer (640×360, 32 spp, 46 frames).
 - `train_bases.py`: Edge-weighted (`4×` edge lights, `0.5×` local lights) per-channel SVD trainer (`k = 20`).
 - `fit_and_chart.py`: Strict online PCA (`k = 20`, 56 border-inclusive 8×7 uniform samples, Ridge `λ = 2e-3`, `th = 0.06`, no weave-blurring deblock, skipping outermost rail ring), WebP video encoder, and efficiency chart generator.
 - `fit_glowing_glass.py`: Robust Trim-3 strict online PCA (`k = 20`, 56 samples, drop top 3 firefly outliers, `th = 0.040`, `Ridge = 2e-3`) for the moving glowing glass ball scene.
-- `results/`: Final 46-frame WebP videos (3 non-glowing break angles + moving glowing glass ball 1), efficiency charts, and summary JSON/CSV files.
+- `fit_s70.py`: Generic 46-frame runner for the 70-sample border-weighted layout (`--layout old56|new70`, `--trim`, `--threshold`), outputs WebP videos, per-frame CSV, stats JSON, and efficiency chart.
+- `results/`: 46-frame WebP videos (3 non-glowing break angles + moving glowing glass ball 1), both old-56 and new-70 versions, efficiency charts, and summary JSON/CSV files.
 
 ## Summary Metrics (46 frames, 640×360, 32 spp)
 - Default break angle: **74.66%** interior accept rate, **2.794%** relL2, **64.20%** interior ray savings (**2.79×** interior speedup, **1.30×** whole-frame speedup)
 - `angle-up` (same untouched bases): **74.04%** accept rate, **2.848%** relL2, **2.75×** interior speedup
 - `angle-down` (same untouched bases): **77.67%** accept rate, **2.795%** relL2, **3.01×** interior speedup
 - Moving glowing glass ball 1 (same untouched bases, Robust Trim-3 `th = 0.040`): **62.91%** accept rate, **3.038%** relL2, **54.10%** ray savings (**2.18×** interior speedup, **1.24×** whole-frame speedup)
-- Full reports: `.agents/docs/pca-complete-journey-report.md` (complete journey + 12 figures), `.agents/docs/final-pca-video-report.md`, `.agents/docs/final-glowing-glass-video.md`
+- New 70-sample border-weighted layout (`th = 0.045`, Trim-3): default angle **74.67%** / **2.775%** relL2 / **2.60×** interior speedup; glowing ball **69.85%** / **2.944%** / **2.36×**; per-tile border error reduced **12.5%–15.7%** vs old 56-point layout
+- Full reports: `.agents/docs/pca-complete-journey-report.md` (complete journey + 12 figures), `.agents/docs/pca-s70-border-sampling-report.md` (70-sample improvement), `.agents/docs/final-pca-video-report.md`, `.agents/docs/final-glowing-glass-video.md`

@@ -3,6 +3,7 @@
 本目录收录 PCA 加速项目完整演进报告所用的 12 张关键阶段实验图。完整文字报告见：
 
 - **[完整技术报告与实验演进全记录](../.agents/docs/pca-complete-journey-report.md)**（推荐先读）
+- 70 采样点边界加权改进报告：[pca-s70-border-sampling-report.md](../.agents/docs/pca-s70-border-sampling-report.md)
 - 46 帧视频最终报告：[final-pca-video-report.md](../.agents/docs/final-pca-video-report.md)
 - 移动发光透明球 46 帧视频报告：[final-glowing-glass-video.md](../.agents/docs/final-glowing-glass-video.md)
 - 透明球中心点光源试验：[glass-center-pointlight.md](../.agents/docs/glass-center-pointlight.md)
@@ -23,3 +24,12 @@
 | 10 | `figures/10-robust-trim3-th040-grid.png` | 阶段五：鲁棒 Trim-3 th=0.040 网格分布 |
 | 11 | `figures/11-efficiency-no-glow.png` | 最终：无发光球 46 帧效率对比图 |
 | 12 | `figures/12-efficiency-glowing-glass.png` | 最终：移动发光球 46 帧效率对比图 |
+| 13 | `figures/13-main-old56-vs-new70-full.png` | 70 点改进：默认角 旧 56 点 vs 新 70 点全图对比 |
+| 14 | `figures/14-main-old56-vs-new70-zoom4x.png` | 70 点改进：默认角 4× 局部放大对比 |
+| 15 | `figures/15-glow-old56-vs-new70-full.png` | 70 点改进：发光球 旧 56 点 vs 新 70 点全图对比 |
+| 16 | `figures/16-glow-old56-vs-new70-zoom4x.png` | 70 点改进：发光球 4× 局部放大对比 |
+| 17 | `figures/17-main-residual-x8-old-vs-new.png` | 70 点改进：默认角残差放大图（×8） |
+| 18 | `figures/18-glow-residual-x8-old-vs-new.png` | 70 点改进：发光球残差放大图（×8） |
+| 19 | `figures/19-s70-efficiency-main.png` | 70 点改进：默认角 46 帧效率图 |
+| 20 | `figures/20-s70-efficiency-glow.png` | 70 点改进：发光球 46 帧效率图 |
+| 21 | `figures/21-border-error-old-vs-new.png` | 70 点改进：四组视频边界误差对比柱状图 |
