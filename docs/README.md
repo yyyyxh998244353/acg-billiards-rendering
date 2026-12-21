@@ -5,6 +5,7 @@
 - **[完整技术报告与实验演进全记录](../.agents/docs/pca-complete-journey-report.md)**（推荐先读）
 - 70 采样点边界加权改进报告：[pca-s70-border-sampling-report.md](../.agents/docs/pca-s70-border-sampling-report.md)
 - 24×24 重叠 + 羽化 + k=28 改进报告：[pca-24x24-overlap-k28-report.md](../.agents/docs/pca-24x24-overlap-k28-report.md)
+- 24×24 下不同采样布局对比报告：[pca-24x24-sampling-layouts-report.md](../.agents/docs/pca-24x24-sampling-layouts-report.md)
 - 46 帧视频最终报告：[final-pca-video-report.md](../.agents/docs/final-pca-video-report.md)
 - 移动发光透明球 46 帧视频报告：[final-glowing-glass-video.md](../.agents/docs/final-glowing-glass-video.md)
 - 透明球中心点光源试验：[glass-center-pointlight.md](../.agents/docs/glass-center-pointlight.md)
@@ -43,3 +44,8 @@
 | 28 | `figures/28-main-24x24-k28-grid.png` | 24×24 重叠+k=28：默认角第 30 帧网格图 |
 | 29 | `figures/29-glow-24x24-k28-grid.png` | 24×24 重叠+k=28：发光球第 30 帧网格图 |
 | 30 | `figures/30-seam-metrics-k28.png` | 24×24 重叠+k=28：接缝指标（接缝梯度误差/通过率/relL2）对比 |
+| 31 | `figures/31-layout-compare-main-zoom.png` | 采样布局对比：默认角 9 宫格 3× 放大 |
+| 32 | `figures/32-layout-compare-glow-zoom.png` | 采样布局对比：发光球 9 宫格 3× 放大 |
+| 33 | `figures/33-layout-compare-main-full.png` | 采样布局对比：默认角全图 |
+| 34 | `figures/34-layout-compare-glow-full.png` | 采样布局对比：发光球全图 |
+| 35 | `figures/35-layout-metrics.png` | 采样布局对比：通过率/relL2/AA 梯度误差/加速比 |

@@ -66,11 +66,19 @@ python pca_online/fit_overlap.py --source outputs/final-glowing-glass-video/sour
 ```
 Each tile is predicted on a 24×24 window and cross-faded over the 4-px overlap band; pixels in ball tiles/pockets stay direct path tracing. Defaults: 90 samples (48 perimeter + 42 interior), Trim-3, `Ridge=2e-4`, `th=0.047`. Compared with the 70-sample layout on 4 frames: AA boundary gradient error **−15.4% (default) / −12.1% (glow)**, AF/FA gradient error **−25%–35%**, coverage **79.45% / 73.97%**, relL2 **2.653% / 2.798%**. See `.agents/docs/pca-24x24-overlap-k28-report.md`.
 
+### 7. Sampling layout comparison (24×24, k=28)
+`sampling.py` provides 7 comparison layouts: `new90_24` (default 48 rim + 42 inner), `uniform90_24`, `edge60_24`, `edge72_24`, `halton90_24`, `stagger90_24`, `new120_24`. Evaluate them with:
+```bash
+python pca_online/compare_layouts.py --frames 15,30,35,42
+```
+Result (4-frame mean): the default `new90_24` has the lowest AA seam-gradient error among 90-sample layouts (0.603/0.674 `/255`); `uniform90_24` is faster but visibly seamier; `new120_24` is cleanest (relL2 2.538%/2.651%) at 2.00×/1.86× interior speedup. See `.agents/docs/pca-24x24-sampling-layouts-report.md`.
+
 ## Files
 - `tiles.txt`: Exact list of 308 non-pocket 20×20 felt tiles.
 - `sampling.py`: Sample layouts (`old56` = 8×7 border-inclusive grid; `new70` = 40 perimeter + 30 interior).
 - `pca_tiles_local_24.cpp` / `train_bases_24.py`: 24×24 halo (20×20 core + 2-px halo) sampler and trainer; also produces a `valid_mask` for corner pocket tiles.
 - `fit_overlap.py`: 24×24 overlap + feather evaluator (still PNG, grid overlay, seam metrics, per-frame CSV/JSON).
+- `compare_layouts.py`: Runs several sampling layouts through the 24×24 overlap pipeline and aggregates accept rate / relL2 / seam metrics / speedup.
 - `pca_tiles_local_aa.cpp`: Per-tile local-light sampler (413 lights/tile with low-height local sources clamped inside the playing bed, 2×2 Box AA, static rail occlusion, exact `camera_receiver(camera_guide(..., 2))` ray alignment).
 - `physics_ball150.py`: 1.5× ball diameter physics simulator (`R = 0.0428625 m`).
 - `render_source.py`: 8-worker parallel source frame renderer (640×360, 32 spp, 46 frames).
