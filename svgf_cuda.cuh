@@ -433,6 +433,7 @@ struct GpuSvgfExtOptions {
     float ball_scr_r[16] = {};          // optional length-16 current ball screen-space radii (pixels; <=0 disables slot)
     std::uint16_t ball_on_table_mask = 0xFFFFu; // bit b=1 iff ball b is on table (prev & curr y ~= R)
     float ball_micro_scale[16] = {};    // optional per-slot sigma scale for ball_reproj>=5 opaque 3x3 micro-filter (0 => default 1.0; <0 => disable slot)
+    const float* additive_rgb = nullptr; // optional current-only additive linear RGB (3*w*h) added at remodulation without temporal filtering
 };
 using CudaSvgfExtParams = GpuSvgfExtOptions;
 
@@ -781,15 +782,19 @@ inline CudaDisoccludeParams build_cuda_disocclude_params(
                     acg_scene_detail::rail_x, acg_scene_detail::rail_z,
                     acg_scene_detail::rail_top + 0.05f,
                     acg_scene_detail::edge_line_half_x, acg_scene_detail::edge_line_half_z,
-                    acg_scene_detail::table_nose_x, acg_scene_detail::table_nose_z,
+                    acg_scene_detail::rail_x + acg_scene_detail::rail_half_width,
+                    acg_scene_detail::rail_z + acg_scene_detail::rail_half_width,
                     qx0, qx1, qz0, qz1);
             }
         }
 
+        const float sy0_y = (acg_scene_detail::edge_light_gain > 0.f && on_table)
+            ? (acg_scene_detail::radius - acg_scene_detail::rail_top)
+            : acg_scene_detail::radius;
         int sx0 = static_cast<int>(floorf(qx0 * inv_fp + p.half_w - 1.5f));
         int sx1 = static_cast<int>(ceilf(qx1 * inv_fp + p.half_w + 0.5f));
         int sy0 = static_cast<int>(floorf((qz0 * acg_scene_detail::camera_cos +
-                                           acg_scene_detail::camera_sin * acg_scene_detail::radius) * inv_fp +
+                                           acg_scene_detail::camera_sin * sy0_y) * inv_fp +
                                           p.half_h - 1.5f));
         int sy1 = static_cast<int>(ceilf((qz1 * acg_scene_detail::camera_cos +
                                           acg_scene_detail::camera_sin * acg_scene_detail::radius) * inv_fp +
@@ -933,7 +938,6 @@ inline void build_static_safe_host(
         }
     }
 
-    constexpr int dilate_px = 36;
     constexpr int kOpaqueInnerDilate = 6;
     if (prev_rects && cur_rects && ball_dx && ball_dy) {
         // Pass 1: Moving-ball dilate rings (mode-2 + do_wake opaque on-table inner 6px clear / outer 6..36px Felt 1u->2u).
@@ -950,10 +954,11 @@ inline void build_static_safe_host(
             const int ux1 = (pv && cv) ? (pr.x1 > cr.x1 ? pr.x1 : cr.x1) : (pv ? pr.x1 : cr.x1);
             const int uy0 = (pv && cv) ? (pr.y0 < cr.y0 ? pr.y0 : cr.y0) : (pv ? pr.y0 : cr.y0);
             const int uy1 = (pv && cv) ? (pr.y1 > cr.y1 ? pr.y1 : cr.y1) : (pv ? pr.y1 : cr.y1);
-            const int sx0 = (ux0 - dilate_px > 0) ? (ux0 - dilate_px) : 0;
-            const int sx1 = (ux1 + dilate_px < w - 1) ? (ux1 + dilate_px) : (w - 1);
-            const int sy0 = (uy0 - dilate_px > 0) ? (uy0 - dilate_px) : 0;
-            const int sy1 = (uy1 + dilate_px < h - 1) ? (uy1 + dilate_px) : (h - 1);
+            const int b_dilate = acg_scene_detail::moving_ball_static_safe_dilate_px(b, stage, w, h);
+            const int sx0 = (ux0 - b_dilate > 0) ? (ux0 - b_dilate) : 0;
+            const int sx1 = (ux1 + b_dilate < w - 1) ? (ux1 + b_dilate) : (w - 1);
+            const int sy0 = (uy0 - b_dilate > 0) ? (uy0 - b_dilate) : 0;
+            const int sy1 = (uy1 + b_dilate < h - 1) ? (uy1 + b_dilate) : (h - 1);
             if (sx0 > sx1 || sy0 > sy1) continue;
             const bool full_clear =
                 (((glass_mask >> b) & 1u) != 0u) ||
@@ -1152,7 +1157,6 @@ inline GpuStaticSafeParams build_gpu_static_safe_params(
     p.non_wake_mov = static_cast<std::uint16_t>(moving_ball_mask & ~wake_mov);
     p.stationary_mask = static_cast<std::uint16_t>(~wake_mov);
 
-    constexpr int dilate_px = 36;
     constexpr int kOpaqueInnerDilate = 6;
     if (prev_rects && cur_rects && ball_dx && ball_dy) {
         for (int b = 0; b < 16; ++b) {
@@ -1168,10 +1172,11 @@ inline GpuStaticSafeParams build_gpu_static_safe_params(
                 const int ux1 = (pv && cv) ? (pr.x1 > cr.x1 ? pr.x1 : cr.x1) : (pv ? pr.x1 : cr.x1);
                 const int uy0 = (pv && cv) ? (pr.y0 < cr.y0 ? pr.y0 : cr.y0) : (pv ? pr.y0 : cr.y0);
                 const int uy1 = (pv && cv) ? (pr.y1 > cr.y1 ? pr.y1 : cr.y1) : (pv ? pr.y1 : cr.y1);
-                const int sx0 = (ux0 - dilate_px > 0) ? (ux0 - dilate_px) : 0;
-                const int sx1 = (ux1 + dilate_px < w - 1) ? (ux1 + dilate_px) : (w - 1);
-                const int sy0 = (uy0 - dilate_px > 0) ? (uy0 - dilate_px) : 0;
-                const int sy1 = (uy1 + dilate_px < h - 1) ? (uy1 + dilate_px) : (h - 1);
+                const int b_dilate = acg_scene_detail::moving_ball_static_safe_dilate_px(b, stage, w, h);
+                const int sx0 = (ux0 - b_dilate > 0) ? (ux0 - b_dilate) : 0;
+                const int sx1 = (ux1 + b_dilate < w - 1) ? (ux1 + b_dilate) : (w - 1);
+                const int sy0 = (uy0 - b_dilate > 0) ? (uy0 - b_dilate) : 0;
+                const int sy1 = (uy1 + b_dilate < h - 1) ? (uy1 + b_dilate) : (h - 1);
                 if (sx0 > sx1 || sy0 > sy1) continue;
                 const bool full_clear =
                     (((glass_mask >> b) & 1u) != 0u) ||
@@ -1639,43 +1644,52 @@ ACG_HD inline std::uint8_t gpu_disocclude_classify_pixel(
     }
 
     bool stripped_safe = false;
-    if (p.rt_disocclude >= 2 && p.stage == 2 && cur_mid == 0 && p.n_moving > 0) {
+    constexpr std::int16_t kWakeCushionMid = static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::CushionCloth));
+    constexpr std::int16_t kWakeTimberMid  = static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Timber));
+    const bool is_edge_extra_mid = (acg_scene_detail::edge_light_gain > 0.f) &&
+        (cur_mid == kWakeCushionMid || (cur_mid == kWakeTimberMid && gp.ny > 0.99f));
+    if (p.rt_disocclude >= 2 && p.stage == 2 && (cur_mid == 0 || is_edge_extra_mid) && p.n_moving > 0) {
         const float qx = (static_cast<float>(x) + 0.5f - p.half_w) * p.footprint;
-        const float qz = ((static_cast<float>(y) + 0.5f - p.half_h) * p.footprint -
-                          acg_scene_detail::camera_sin * acg_scene_detail::radius) * p.inv_cos;
+        const float rz = (static_cast<float>(y) + 0.5f - p.half_h) * p.footprint;
+        const float qz_felt = (rz - acg_scene_detail::camera_sin * acg_scene_detail::radius) * p.inv_cos;
+        const float qy = (cur_mid == 0) ? 0.f : (acg_scene_detail::camera_height - acg_scene_detail::camera_cos * gp.depth);
+        const float qz = (cur_mid == 0) ? qz_felt
+            : ((rz + acg_scene_detail::camera_sin * (acg_scene_detail::camera_height - acg_scene_detail::radius)) * p.inv_cos -
+               acg_scene_detail::camera_sin * gp.depth);
         const float lx0 = -p.soft_lamp.hx, lx1 = p.soft_lamp.hx;
         const float lz0 = p.soft_lamp.z - p.soft_lamp.hz, lz1 = p.soft_lamp.z + p.soft_lamp.hz;
         const float L_area = p.soft_lamp.y;
         const float ux_pt = p.px_pt - qx;
-        const float uz_pt = p.pz_pt - qz;
+        const float uz_pt = p.pz_pt - qz_felt;
         const float L_pt = p.py_pt;
         bool fill_occ_checked = false;
         bool fill_unoccluded = false;
 
+        if (cur_mid == 0) {
         for (int b = 0; b < p.n_moving; ++b) {
             const GpuMovingBallWake& mb = p.moving[b];
             if (y < mb.sy0 || y > mb.sy1 || x < mb.sx0 || x > mb.sx1) continue;
-            const bool pz_in = (qz >= mb.paz0 && qz <= mb.paz1);
-            const bool cz_in = (qz >= mb.caz0 && qz <= mb.caz1);
+            const bool pz_in = (qz_felt >= mb.paz0 && qz_felt <= mb.paz1);
+            const bool cz_in = (qz_felt >= mb.caz0 && qz_felt <= mb.caz1);
             if (!pz_in && !cz_in && !mb.need_fill) continue;
 
             acg_svgf::AreaShadowStatus sp{}, sc{};
             if (pz_in && qx >= mb.pax0 && qx <= mb.pax1)
-                sp = gpu_eval_area_shadow_rect(qx, qz, mb.cpx, mb.cpz, mb.R, lx0, lx1, lz0, lz1, L_area);
+                sp = gpu_eval_area_shadow_rect(qx, qz_felt, mb.cpx, mb.cpz, mb.R, lx0, lx1, lz0, lz1, L_area);
             if (cz_in && qx >= mb.cax0 && qx <= mb.cax1)
-                sc = gpu_eval_area_shadow_rect(qx, qz, mb.ccx, mb.ccz, mb.R, lx0, lx1, lz0, lz1, L_area);
+                sc = gpu_eval_area_shadow_rect(qx, qz_felt, mb.ccx, mb.ccz, mb.R, lx0, lx1, lz0, lz1, L_area);
             const bool wake_area = (sp.out || sc.out) && !(sp.umb && sc.umb);
 
             bool wake_fill = false;
             bool fill_prev = false;
             if (mb.need_fill) {
                 if (!fill_occ_checked) {
-                    fill_unoccluded = !gpu_occluded_by_lamp_fast(qx, qz, p.px_pt, L_pt, p.pz_pt, p.soft_lamp);
+                    fill_unoccluded = !gpu_occluded_by_lamp_fast(qx, qz_felt, p.px_pt, L_pt, p.pz_pt, p.soft_lamp);
                     fill_occ_checked = true;
                 }
                 if (fill_unoccluded) {
-                    const float mxp = mb.cpx - qx, mzp = mb.cpz - qz;
-                    const float mxc = mb.ccx - qx, mzc = mb.ccz - qz;
+                    const float mxp = mb.cpx - qx, mzp = mb.cpz - qz_felt;
+                    const float mxc = mb.ccx - qx, mzc = mb.ccz - qz_felt;
                     fill_prev = gpu_eval_shadow_quad(mxp, mzp, ux_pt, uz_pt, mb.R, L_pt,
                                                      mxp * mxp + mzp * mzp - mb.R * mb.R) >= 0.f;
                     const bool fill_curr = gpu_eval_shadow_quad(mxc, mzc, ux_pt, uz_pt, mb.R, L_pt,
@@ -1693,8 +1707,8 @@ ACG_HD inline std::uint8_t gpu_disocclude_classify_pixel(
                 } else if ((!sp.out && sc.out) || (!sp.umb && sc.umb)) {
                     bits |= acg_svgf::kDisDarken;
                 } else {
-                    const float qnp = gpu_eval_area_shadow_nearest_q(qx, qz, mb.cpx, mb.cpz, mb.R, lx0, lx1, lz0, lz1, L_area);
-                    const float qnc = gpu_eval_area_shadow_nearest_q(qx, qz, mb.ccx, mb.ccz, mb.R, lx0, lx1, lz0, lz1, L_area);
+                    const float qnp = gpu_eval_area_shadow_nearest_q(qx, qz_felt, mb.cpx, mb.cpz, mb.R, lx0, lx1, lz0, lz1, L_area);
+                    const float qnc = gpu_eval_area_shadow_nearest_q(qx, qz_felt, mb.ccx, mb.ccz, mb.R, lx0, lx1, lz0, lz1, L_area);
                     bits |= (qnc < qnp) ? acg_svgf::kDisLighten : acg_svgf::kDisDarken;
                 }
             }
@@ -1707,6 +1721,7 @@ ACG_HD inline std::uint8_t gpu_disocclude_classify_pixel(
             }
             res = static_cast<std::uint8_t>(res | bits);
             stripped_safe = true;
+        }
         }
         if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
             bool any_edge_ball = false;
@@ -1723,7 +1738,10 @@ ACG_HD inline std::uint8_t gpu_disocclude_classify_pixel(
                     qx, qz,
                     acg_scene_detail::rail_x, acg_scene_detail::rail_z, L_edge,
                     acg_scene_detail::edge_line_half_x, acg_scene_detail::edge_line_half_z,
-                    acg_scene_detail::edge_light_gain, acg_scene_detail::main_light_gain);
+                    acg_scene_detail::edge_light_gain, acg_scene_detail::main_light_gain, qy,
+                    (cur_mid == 0) ? 0.f : gp.nx,
+                    (cur_mid == 0) ? 1.f : gp.ny,
+                    (cur_mid == 0) ? 0.f : gp.nz);
                 const float min_ee = 0.25f * acg_svgf::kEdgeLightWakePenTauRel * ev.e_tot;
                 for (int e = 0; e < 4; ++e) {
                     if (!(ev.ee[e] > min_ee)) continue;
@@ -1733,7 +1751,7 @@ ACG_HD inline std::uint8_t gpu_disocclude_classify_pixel(
                         acg_svgf::accum_edge_light_wake_one(
                             ev, e, qx, qz, mb.cpx, mb.cpz, mb.ccx, mb.ccz, mb.R,
                             acg_scene_detail::rail_x, acg_scene_detail::rail_z, L_edge,
-                            acg_scene_detail::edge_line_half_x, acg_scene_detail::edge_line_half_z);
+                            acg_scene_detail::edge_line_half_x, acg_scene_detail::edge_line_half_z, qy);
                     }
                 }
                 const std::uint8_t ebits = acg_svgf::finalize_edge_light_wake_bits(ev);
@@ -1790,7 +1808,7 @@ ACG_HD inline void gpu_rt_adaptive_budget(
             edge_pen_block = ((dis_flg & acg_svgf::kDisWakeEdgePen) != 0u);
         }
         const bool low_var = (mid == svgf_mesh_floor) || (mid == svgf_mesh_felt && unocc_cell && !edge_pen_block) ||
-            (rt_adaptive >= 2 && (mid == svgf_mesh_timber || mid == svgf_mesh_cushion));
+            (rt_adaptive >= 2 && !edge_pen_block && (mid == svgf_mesh_timber || mid == svgf_mesh_cushion));
         if (low_var) px_spp = 1;
     }
     if (dis_flg && !gb.is_glass) {
@@ -1831,6 +1849,12 @@ ACG_HD inline void gpu_rt_adaptive_budget(
                             base_pc.unocc_area_spp, base_pc.unocc_timber, base_pc.analytic_stratify,
                             base_pc.bounce_stbn, base_pc.rr_mode, base_pc.unocc_cushion,
                             base_pc.indirect_cv ? 1 : 0, base_pc.analytic_area_cv, base_pc.unocc_floor};
+    }
+    if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
+        if (mid >= 0 && mid < 100 && !gb.is_glass &&
+            ((dis_flg & (acg_svgf::kDisWakeMask | acg_svgf::kDisWakeEdgePen)) != 0u)) {
+            px_pc.edge_wake_strat = 2u; // 4x shifted-grid stratified equiangular samples on moving shadow wake.
+        }
     }
     out_spp = px_spp;
     out_sobol = px_sobol;
@@ -2031,13 +2055,17 @@ ACG_HD inline bool gpu_reproject_moving_ball(
     const float inv_w = 1.f / wsum;
     htr *= inv_w; htg *= inv_w; htb *= inv_w; hn *= inv_w;
 
-    // Anti-ghosting guard: 3x3 same-ball neighborhood variance clamp in Karis space.
+    // Anti-ghosting guard + pre-temporal robust firefly clamp (fused single 3x3 same-ball scan):
+    // Collect 8 neighbors first so unsupported 1-px MC fireflies on glass are hue-clamped
+    // against max(spatial_ref, reprojected_hist_lum) BEFORE 3x3 stats, d_comb, and next_hist.
     float sr = 0.f, sg = 0.f, sb = 0.f;
     float s2r = 0.f, s2g = 0.f, s2b = 0.f;
     float min_tr = 1e9f, min_tg = 1e9f, min_tb = 1e9f;
     float max_tr = 0.f, max_tg = 0.f, max_tb = 0.f;
     float max_tlum = 0.f;
+    float top1_lum = 0.f, top2_lum = 0.f;
     int cnt = 0;
+    int n_nbr = 0;
     const int y0_n = y > 0 ? y - 1 : 0;
     const int y1_n = y + 1 < h ? y + 1 : h - 1;
     const int x0_n = x > 0 ? x - 1 : 0;
@@ -2045,6 +2073,7 @@ ACG_HD inline bool gpu_reproject_moving_ball(
     for (int ny = y0_n; ny <= y1_n; ++ny) {
         const std::size_t n_row = static_cast<std::size_t>(ny) * sw;
         for (int nx = x0_n; nx <= x1_n; ++nx) {
+            if (nx == x && ny == y) continue;
             const std::size_t ni = n_row + static_cast<std::size_t>(nx);
             if (mesh_id[ni] != mid) continue;
             const acg_svgf::AtrousColor v = irrad[ni];
@@ -2064,8 +2093,45 @@ ACG_HD inline bool gpu_reproject_moving_ball(
             if (tb < min_tb) min_tb = tb;
             if (tb > max_tb) max_tb = tb;
             if (tlum > max_tlum) max_tlum = tlum;
+            if (vl >= top1_lum) {
+                top2_lum = top1_lum;
+                top1_lum = vl;
+            } else if (vl > top2_lum) {
+                top2_lum = vl;
+            }
+            ++n_nbr;
             ++cnt;
         }
+    }
+    if (glass_smooth_v4 && n_nbr >= 2 && gpu_isfinite(cr) && gpu_isfinite(cg) && gpu_isfinite(cb)) {
+        const float c_lum_raw = gpu_max0(gpu_luma(cr, cg, cb));
+        const float raw_htl = gpu_clamp(gpu_luma(htr, htg, htb), 0.f, 0.995f);
+        const float raw_hlum = raw_htl / gpu_max(5e-3f, 1.f - raw_htl);
+        const float spatial_ref = (n_nbr >= 4) ? top2_lum : top1_lum;
+        const float support_lum = gpu_max(spatial_ref, raw_hlum);
+        const float ff_cap = 2.0f * support_lum + 0.04f;
+        if (c_lum_raw > ff_cap && c_lum_raw > 0.f) {
+            const float sc = ff_cap / c_lum_raw;
+            cr *= sc; cg *= sc; cb *= sc;
+        }
+    }
+    if (gpu_isfinite(cr) && gpu_isfinite(cg) && gpu_isfinite(cb)) {
+        const float vl = gpu_max0(gpu_luma(cr, cg, cb));
+        const float ts = 1.f / (1.f + vl);
+        const float tr = gpu_max0(cr) * ts;
+        const float tg = gpu_max0(cg) * ts;
+        const float tb = gpu_max0(cb) * ts;
+        const float tlum = vl * ts;
+        sr += tr; sg += tg; sb += tb;
+        s2r += tr * tr; s2g += tg * tg; s2b += tb * tb;
+        if (tr < min_tr) min_tr = tr;
+        if (tr > max_tr) max_tr = tr;
+        if (tg < min_tg) min_tg = tg;
+        if (tg > max_tg) max_tg = tg;
+        if (tb < min_tb) min_tb = tb;
+        if (tb > max_tb) max_tb = tb;
+        if (tlum > max_tlum) max_tlum = tlum;
+        ++cnt;
     }
     if (cnt < 3) return false;
     const float inv_c = 1.f / static_cast<float>(cnt);
@@ -2116,24 +2182,31 @@ ACG_HD inline bool gpu_reproject_moving_ball(
             : (is_glass_ball_px
                 ? gpu_clamp_i(static_cast<int>(lroundf(6.f / (1.f + 0.8f * spd))), 2, 6)
                 : gpu_clamp_i(static_cast<int>(lroundf(10.f / (1.f + 0.35f * spd))), 2, 12)));
-    if (was_clamped && eff_cap_f > 2.f) eff_cap_f = 2.f;
+    const float clamp_cap = glass_smooth_v4 ? 3.f : 2.f;
+    if (was_clamped && eff_cap_f > clamp_cap) eff_cap_f = clamp_cap;
     float new_n = gpu_min(hn + 1.f, eff_cap_f);
     float alpha = 1.f / new_n;
     if (ball_reproj >= 4 && (is_glass_ball_px || spd > 13.f)) {
-        const float c_lum = gpu_max0(gpu_luma(cr, cg, cb));
-        const float c_ts = 1.f / (1.f + c_lum);
-        const float ctr = gpu_max0(cr) * c_ts;
-        const float ctg = gpu_max0(cg) * c_ts;
-        const float ctb = gpu_max0(cb) * c_ts;
-        const float dev_c = gpu_max(fabsf(raw_htr - ctr),
-                                    gpu_max(fabsf(raw_htg - ctg), fabsf(raw_htb - ctb)));
         const float dev_m = gpu_max(fabsf(raw_htr - mr),
                                     gpu_max(fabsf(raw_htg - mg), fabsf(raw_htb - mb)));
-        const float d_comb = 0.5f * (dev_c + dev_m);
-        const bool d_ok = gpu_isfinite(raw_htr) && gpu_isfinite(raw_htg) && gpu_isfinite(raw_htb) &&
-                          gpu_isfinite(mr) && gpu_isfinite(mg) && gpu_isfinite(mb) &&
-                          gpu_isfinite(ctr) && gpu_isfinite(ctg) && gpu_isfinite(ctb) &&
-                          gpu_isfinite(d_comb);
+        // On glass balls, use spatial mean deviation dev_m so single-pixel MC spikes cannot
+        // collapse conf -> 0 / alpha -> 1.0 while genuine parallax/refraction motion still rejects.
+        float d_comb = dev_m;
+        bool d_ok = gpu_isfinite(raw_htr) && gpu_isfinite(raw_htg) && gpu_isfinite(raw_htb) &&
+                    gpu_isfinite(mr) && gpu_isfinite(mg) && gpu_isfinite(mb) &&
+                    gpu_isfinite(cr) && gpu_isfinite(cg) && gpu_isfinite(cb);
+        if (!is_glass_ball_px) {
+            const float c_lum = gpu_max0(gpu_luma(cr, cg, cb));
+            const float c_ts = 1.f / (1.f + c_lum);
+            const float ctr = gpu_max0(cr) * c_ts;
+            const float ctg = gpu_max0(cg) * c_ts;
+            const float ctb = gpu_max0(cb) * c_ts;
+            const float dev_c = gpu_max(fabsf(raw_htr - ctr),
+                                        gpu_max(fabsf(raw_htg - ctg), fabsf(raw_htb - ctb)));
+            d_comb = 0.5f * (dev_c + dev_m);
+            d_ok = d_ok && gpu_isfinite(ctr) && gpu_isfinite(ctg) && gpu_isfinite(ctb);
+        }
+        d_ok = d_ok && gpu_isfinite(d_comb);
         if (!d_ok) {
             alpha = 1.f;
         } else if (is_glass_ball_px) {
@@ -2523,6 +2596,40 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
                     irrad, geom, mesh_id, prev_geom, prev_mesh_id, prev_hist, out, ball_reproj);
             }
         }
+        auto clamp_glass_cur_3x3 = [&](float hist_lum, float& r_io, float& g_io, float& b_io) {
+            if (ball_reproj < 4 || !acg_scene_detail::is_glass_mesh_id(mid)) return;
+            if (!gpu_isfinite(r_io) || !gpu_isfinite(g_io) || !gpu_isfinite(b_io)) return;
+            const float c_lum_raw = gpu_max0(gpu_luma(r_io, g_io, b_io));
+            if (!(c_lum_raw > 0.04f)) return;
+            float t1 = 0.f, t2 = 0.f;
+            int nn = 0;
+            const int y0_n = y > 0 ? y - 1 : 0;
+            const int y1_n = y + 1 < h ? y + 1 : h - 1;
+            const int x0_n = x > 0 ? x - 1 : 0;
+            const int x1_n = x + 1 < w ? x + 1 : w - 1;
+            for (int ny = y0_n; ny <= y1_n; ++ny) {
+                const std::size_t n_row = static_cast<std::size_t>(ny) * sw;
+                for (int nx = x0_n; nx <= x1_n; ++nx) {
+                    if (nx == x && ny == y) continue;
+                    const std::size_t ni = n_row + static_cast<std::size_t>(nx);
+                    if (mesh_id[ni] != mid) continue;
+                    const acg_svgf::AtrousColor v = irrad[ni];
+                    if (!gpu_isfinite(v.lum)) continue;
+                    const float vl = gpu_max0(v.lum);
+                    if (vl >= t1) { t2 = t1; t1 = vl; }
+                    else if (vl > t2) { t2 = vl; }
+                    ++nn;
+                }
+            }
+            if (nn < 2) return;
+            const float spatial_ref = (nn >= 4) ? t2 : t1;
+            const float support_lum = gpu_max(spatial_ref, hist_lum);
+            const float ff_cap = 2.0f * support_lum + 0.04f;
+            if (c_lum_raw > ff_cap && c_lum_raw > 0.f) {
+                const float sc = ff_cap / c_lum_raw;
+                r_io *= sc; g_io *= sc; b_io *= sc;
+            }
+        };
         if (try_glass_stationary && has_prev && prev_mesh_id && prev_geom && prev_hist &&
             !is_uncover && gcap > 1 && mid >= 0 && prev_mesh_id[i] == mid) {
             const acg_svgf::HistoryPixel hp = prev_hist[i];
@@ -2535,12 +2642,16 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
                 if (fabsf(pgeom.depth - cur_g.depth) <= z_tol) {
                     const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
                     if (ndot >= 0.90f) {
+                        float cr_g = cr, cg_g = cg, cb_g = cb;
+                        const float hl = (gpu_isfinite(hp.r) && gpu_isfinite(hp.g) && gpu_isfinite(hp.b))
+                            ? gpu_max0(gpu_luma(hp.r, hp.g, hp.b)) : 0.f;
+                        clamp_glass_cur_3x3(hl, cr_g, cg_g, cb_g);
                         const float prev_n = gpu_max(1.f, -hp.history_len);
                         const float new_n = gpu_min(prev_n + 1.f, static_cast<float>(gcap));
                         const float alpha = 1.f / new_n;
-                        out.r = (1.f - alpha) * hp.r + alpha * cr;
-                        out.g = (1.f - alpha) * hp.g + alpha * cg;
-                        out.b = (1.f - alpha) * hp.b + alpha * cb;
+                        out.r = (1.f - alpha) * hp.r + alpha * cr_g;
+                        out.g = (1.f - alpha) * hp.g + alpha * cg_g;
+                        out.b = (1.f - alpha) * hp.b + alpha * cb_g;
                         const float olum = gpu_luma(out.r, out.g, out.b);
                         out.m1 = olum;
                         out.m2 = olum * olum;
@@ -2553,8 +2664,11 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
             }
         }
         if (!glass_ok) {
-            out.r = cr; out.g = cg; out.b = cb;
-            out.m1 = clum; out.m2 = clum * clum;
+            float cr_g = cr, cg_g = cg, cb_g = cb;
+            clamp_glass_cur_3x3(0.f, cr_g, cg_g, cb_g);
+            const float clum_g = gpu_luma(cr_g, cg_g, cb_g);
+            out.r = cr_g; out.g = cg_g; out.b = cb_g;
+            out.m1 = clum_g; out.m2 = clum_g * clum_g;
             out.history_len = -1.f;
         }
         }
@@ -2785,6 +2899,7 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
             float gamma_hi = 1.5f;
             const bool clamp_history = (mode >= 2);
             const bool wake_active = clamp_history && is_wake;
+            const bool edge_pen_active = clamp_history && ((dis_flg & acg_svgf::kDisWakeEdgePen) != 0u);
             const bool split_felt_ind = gpu_is_direct_px(
                 mid, geom[i].ny, direct_rgb, eff_direct_mid_mask, eff_direct_timber_top);
             if (wake_active) {
@@ -2809,6 +2924,9 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
                         alpha_floor = 0.25f;
                     }
                 }
+            } else if (edge_pen_active && split_felt_ind) {
+                hist_cap = 4.f;
+                alpha_floor = 0.35f;
             }
             if (clamp_history && !split_felt_ind) {
                 float sr = 0.f, sg = 0.f, sb = 0.f;
@@ -2915,17 +3033,10 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
                     }
                 } else {
                     const bool d_reset = !valid_hist ||
-                        ((dis_flg & (acg_svgf::kDisWakeMask | acg_svgf::kDisGeoUncover)) != 0u);
+                        ((dis_flg & (acg_svgf::kDisWakeMask | acg_svgf::kDisGeoUncover | acg_svgf::kDisWakeEdgePen)) != 0u);
                     const bool dsplit_wake_ok = (disocclude != nullptr && disocclude_has_wake);
                     if (d_reset || !(dh.len > 0.f)) {
                         dh = {dr, dg, db, 1.f};
-                    } else if ((dis_flg & acg_svgf::kDisWakeEdgePen) != 0u) {
-                        const float dlen = gpu_min(dh.len + 1.f, 3.f);
-                        const float da = gpu_max(0.45f, 1.f / dlen);
-                        dh.r = (1.f - da) * dh.r + da * dr;
-                        dh.g = (1.f - da) * dh.g + da * dg;
-                        dh.b = (1.f - da) * dh.b + da * db;
-                        dh.len = dlen;
                     } else if ((static_safe && static_safe[i] != 0u) || (mid == 0 && dsplit_wake_ok)) {
                         const float dlen = gpu_min(dh.len + 1.f, s_hist_cap);
                         const float da = gpu_max(s_alpha_min, 1.f / dlen);
@@ -2997,14 +3108,21 @@ ACG_HD inline void gpu_svgf_wake_dir_bilat_pixel(
     const std::uint8_t* flags,
     const std::uint8_t* disocclude,
     std::uint8_t dw_mask,
-    int static_penumbra_mode = 0) {
+    int static_penumbra_mode = 0,
+    bool has_prev = true) {
     const std::size_t sw = static_cast<std::size_t>(w);
     const std::size_t i = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
     const acg_svgf::DirectHist c = src_dhist[i];
+    const std::int16_t cmid = mesh_id[i];
+    const bool is_g = ((flags[i] & 2u) != 0u);
     const bool use_sp4 = (static_penumbra_mode >= 4);
-    const bool is_glass_felt = use_sp4 && (mesh_id[i] == 0) && ((flags[i] & 2u) != 0u) && (c.len > 0.f && c.len <= 1.5f);
-    const bool is_wake_felt = (mesh_id[i] == 0) && ((flags[i] & 2u) == 0u) &&
-        ((disocclude[i] & dw_mask) != 0u) && (c.len > 0.f && c.len <= (use_sp4 ? 2.5f : 1.5f));
+    const bool use_wake_taper = use_sp4 && has_prev;
+    const bool is_glass_felt = use_wake_taper && (cmid == 0) && is_g && (c.len > 0.f && c.len <= 1.5f);
+    const bool dw_surf = (cmid == 0) ||
+        (!is_g && cmid == 12 && ((disocclude[i] & (acg_svgf::kDisWakeMask | acg_svgf::kDisWakeEdgePen)) != 0u));
+    const bool is_wake_felt = dw_surf && !is_g &&
+        (use_wake_taper ? (c.len > 0.f && c.len <= 2.5f)
+                        : (((disocclude[i] & (dw_mask | acg_svgf::kDisWakeEdgePen)) != 0u) && (c.len > 0.f && c.len <= 1.5f)));
     if ((!is_wake_felt && !is_glass_felt) ||
         !gpu_isfinite(c.r) || !gpu_isfinite(c.g) || !gpu_isfinite(c.b)) {
         dst_dhist[i] = c;
@@ -3018,14 +3136,14 @@ ACG_HD inline void gpu_svgf_wake_dir_bilat_pixel(
     constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
     constexpr int ox[4] = {-1, 1, 0, 0};
     constexpr int oy[4] = {0, 0, -1, 1};
-    const float tap_w = (use_sp4 && c.len > 1.5f) ? 0.10f : 0.25f;
+    const float tap_w = (use_wake_taper && c.len > 1.5f) ? 0.10f : 0.25f;
     float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, wsum = 0.5f;
     for (int t = 0; t < 4; ++t) {
         const int nx = x + ox[t];
         const int ny = y + oy[t];
         if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
         const std::size_t ni = static_cast<std::size_t>(ny) * sw + static_cast<std::size_t>(nx);
-        if (mesh_id[ni] != 0 || (!use_sp4 && !is_glass_felt && (flags[ni] & 2u) != 0u)) continue;
+        if (mesh_id[ni] != cmid || (!use_sp4 && !is_glass_felt && (flags[ni] & 2u) != 0u)) continue;
         const acg_svgf::DirectHist nb = src_dhist[ni];
         if (!(nb.len > 0.f) || !gpu_isfinite(nb.r) || !gpu_isfinite(nb.g) || !gpu_isfinite(nb.b)) continue;
         const float nl = gpu_luma(nb.r, nb.g, nb.b);
@@ -3293,7 +3411,7 @@ ACG_HD inline void gpu_eval_ball_glass_micro_filter(
     out_r = nh.r; out_g = nh.g; out_b = nh.b;
     if (!acg_scene_detail::is_glass_mesh_id(mid)) return;
     const float hlen = -nh.history_len;
-    if (!(hlen > 0.f && hlen <= 3.7f)) return;
+    if (!(hlen > 0.f && hlen <= 2.5f)) return;
     if (!gpu_isfinite(nh.r) || !gpu_isfinite(nh.g) || !gpu_isfinite(nh.b)) return;
     const acg_svgf::AtrousGeom g = geoms[i];
     float cr = nh.r, cg = nh.g, cb = nh.b;
@@ -3303,45 +3421,11 @@ ACG_HD inline void gpu_eval_ball_glass_micro_filter(
     const int x0 = x > 0 ? x - 1 : 0;
     const int x1 = x + 1 < w ? x + 1 : w - 1;
     const std::size_t sw = static_cast<std::size_t>(w);
-    // Pass A: interior same-ball neighborhood top-2 luminance for isolated 1-px MC firefly clamp.
-    int n_int = 0;
-    float top1_lum = 0.f, top2_lum = 0.f;
-    for (int ny = y0; ny <= y1; ++ny) {
-        const std::size_t row = static_cast<std::size_t>(ny) * sw;
-        for (int nx = x0; nx <= x1; ++nx) {
-            if (nx == x && ny == y) continue;
-            const std::size_t ni = row + static_cast<std::size_t>(nx);
-            if (mids[ni] != mid || (flgs[ni] & 2u) == 0u) continue;
-            const acg_svgf::AtrousGeom ng = geoms[ni];
-            const float ndot = g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz;
-            if (!(ndot >= 0.90f)) continue;
-            const acg_svgf::HistoryPixel nnh = nhist[ni];
-            if (!gpu_isfinite(nnh.r) || !gpu_isfinite(nnh.g) || !gpu_isfinite(nnh.b)) continue;
-            const float nlum = gpu_max0(gpu_luma(nnh.r, nnh.g, nnh.b));
-            ++n_int;
-            if (nlum >= top1_lum) {
-                top2_lum = top1_lum;
-                top1_lum = nlum;
-            } else if (nlum > top2_lum) {
-                top2_lum = nlum;
-            }
-        }
-    }
-    if (n_int >= 4) {
-        const float lum_cap = 2.5f * top2_lum + 0.35f;
-        if (clum > lum_cap && clum > 0.f) {
-            const float sc = lum_cap / clum;
-            cr *= sc; cg *= sc; cb *= sc;
-            clum = lum_cap;
-        }
-    }
     const float cts = 1.f / (1.f + clum);
     const float ctr = gpu_max0(cr) * cts;
     const float ctg = gpu_max0(cg) * cts;
     const float ctb = gpu_max0(cb) * cts;
-    const float sig_eff = (hlen <= 1.5f) ? 0.075f
-                        : (hlen <= 2.5f) ? 0.060f
-                                         : 0.045f;
+    const float sig_eff = (hlen <= 1.5f) ? 0.060f : 0.040f;
     const float inv_2s2 = 0.5f / (sig_eff * sig_eff);
     float sr = cr, sg = cg, sb = cb, wsum = 1.f;
     for (int ny = y0; ny <= y1; ++ny) {
@@ -3492,7 +3576,8 @@ ACG_HD inline void store_atrous_v_pixel(
     std::uint32_t direct_mid_mask = 1u,
     bool direct_timber_top_only = false,
     bool use_ring_no_l0_wb = false,
-    const std::uint8_t* ring_tag = nullptr) {
+    const std::uint8_t* ring_tag = nullptr,
+    const float* additive_rgb = nullptr) {
     if constexpr (FuseRemod) {
         const acg_svgf::GBufferPixel gb = gbuf[i];
         float out_r = dr, out_g = dg, out_b = db;
@@ -3512,6 +3597,11 @@ ACG_HD inline void store_atrous_v_pixel(
             out_r += d.r;
             out_g += d.g;
             out_b += d.b;
+        }
+        if (additive_rgb) {
+            out_r += additive_rgb[3 * i + 0];
+            out_g += additive_rgb[3 * i + 1];
+            out_b += additive_rgb[3 * i + 2];
         }
         if (out_rgb8) {
             out_rgb8[3 * i + 0] = gpu_display_byte(out_r);
@@ -3572,7 +3662,8 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
     bool direct_timber_top_only = false,
     bool use_ring_no_l0_wb = false,
     const std::uint8_t* ring_tag = nullptr,
-    const float* ball_micro_scale = nullptr) {
+    const float* ball_micro_scale = nullptr,
+    const float* additive_rgb = nullptr) {
     static_assert(Radius == 1 || Radius == 2, "Radius must be 1 (k=3) or 2 (k=5)");
     constexpr float k1[3] = {Radius == 1 ? 0.5f : 3.f / 8.f,
                              Radius == 1 ? 0.25f : 1.f / 4.f,
@@ -3593,7 +3684,7 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
                 false, static_safe, next_hist, linear_rgb, gbuf, out_rgb8,
                 glass_temporal, ball_temporal, disocclude, direct_hist,
                 direct_mid_mask, direct_timber_top_only,
-                use_ring_no_l0_wb, ring_tag);
+                use_ring_no_l0_wb, ring_tag, additive_rgb);
         }
         return;
     }
@@ -3629,6 +3720,11 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
                     out_g += d.g;
                     out_b += d.b;
                 }
+                if (additive_rgb) {
+                    out_r += additive_rgb[3 * i + 0];
+                    out_g += additive_rgb[3 * i + 1];
+                    out_b += additive_rgb[3 * i + 2];
+                }
                 if (out_rgb8) {
                     out_rgb8[3 * i + 0] = gpu_display_byte(out_r);
                     out_rgb8[3 * i + 1] = gpu_display_byte(out_g);
@@ -3648,7 +3744,7 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
             write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8,
             glass_temporal, ball_temporal, disocclude, direct_hist,
             direct_mid_mask, direct_timber_top_only,
-            use_ring_no_l0_wb, ring_tag);
+            use_ring_no_l0_wb, ring_tag, additive_rgb);
         if constexpr (WriteVar) dst_var[i] = h_var[i];
         return;
     }
@@ -3696,7 +3792,7 @@ ACG_HD inline void gpu_svgf_atrous_v_pixel(
         write_history, static_safe, next_hist, linear_rgb, gbuf, out_rgb8,
         glass_temporal, ball_temporal, disocclude, direct_hist,
         direct_mid_mask, direct_timber_top_only,
-        use_ring_no_l0_wb, ring_tag);
+        use_ring_no_l0_wb, ring_tag, additive_rgb);
     if constexpr (WriteVar) dst_var[i] = sum_v * (inv_w * inv_w);
 }
 
@@ -3720,7 +3816,8 @@ ACG_HD inline void gpu_svgf_remod_pixel(
     const acg_svgf::DirectHist* direct_hist = nullptr,
     std::uint32_t direct_mid_mask = 1u,
     bool direct_timber_top_only = false,
-    const float* ball_micro_scale = nullptr) {
+    const float* ball_micro_scale = nullptr,
+    const float* additive_rgb = nullptr) {
     const std::size_t i = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
                           static_cast<std::size_t>(x);
     const acg_svgf::GBufferPixel gb = gbuf[i];
@@ -3754,6 +3851,11 @@ ACG_HD inline void gpu_svgf_remod_pixel(
                 out_g += d.g;
                 out_b += d.b;
             }
+            if (additive_rgb) {
+                out_r += additive_rgb[3 * i + 0];
+                out_g += additive_rgb[3 * i + 1];
+                out_b += additive_rgb[3 * i + 2];
+            }
             if (out_rgb8) {
                 out_rgb8[3 * i + 0] = gpu_display_byte(out_r);
                 out_rgb8[3 * i + 1] = gpu_display_byte(out_g);
@@ -3784,6 +3886,11 @@ ACG_HD inline void gpu_svgf_remod_pixel(
         out_r += d.r;
         out_g += d.g;
         out_b += d.b;
+    }
+    if (additive_rgb) {
+        out_r += additive_rgb[3 * i + 0];
+        out_g += additive_rgb[3 * i + 1];
+        out_b += additive_rgb[3 * i + 2];
     }
     if (out_rgb8) {
         out_rgb8[3 * i + 0] = gpu_display_byte(out_r);
@@ -3822,6 +3929,7 @@ struct alignas(16) CudaSvgfParams {
     acg_svgf::DirectHist* direct_hist = nullptr;
     acg_svgf::DirectHist* tmp_direct_hist = nullptr;
     std::uint8_t* ring_tag = nullptr;
+    const float* additive_rgb = nullptr;
 
     int w = 0;
     int h = 0;
@@ -3917,7 +4025,8 @@ ACG_HD inline void kernel_body_wake_dir_bilat(int bx, int by, int tid, const Cud
     if (x >= p.w || y >= p.h) return;
     gpu_svgf_wake_dir_bilat_pixel(
         x, y, p.w, p.h, p.direct_hist, p.tmp_direct_hist,
-        p.mesh_id, p.flags, p.disocclude, p.dw_mask, static_cast<int>(p.static_penumbra_mode));
+        p.mesh_id, p.flags, p.disocclude, p.dw_mask,
+        static_cast<int>(p.static_penumbra_mode), p.has_prev != 0u);
 }
 
 ACG_HD inline void kernel_body_ds4_l2_flags(int bx, int by, int tid, const CudaSvgfParams& p) {
@@ -3977,7 +4086,7 @@ ACG_HD inline void kernel_body_atrous_v(int bx, int by, int tid, const CudaSvgfP
         p.glass_temporal, p.ball_temporal, p.skip_mask, p.disocclude,
         p.ball_reproj, p.direct_hist,
         p.direct_mid_mask, p.direct_timber_top_only != 0u,
-        p.use_ring_no_l0_wb != 0u, p.ring_tag, p.ball_micro_scale);
+        p.use_ring_no_l0_wb != 0u, p.ring_tag, p.ball_micro_scale, p.additive_rgb);
 }
 
 template<bool UseFp16>
@@ -3990,7 +4099,7 @@ ACG_HD inline void kernel_body_remod(int bx, int by, int tid, const CudaSvgfPara
         p.gbuf, p.linear_rgb, p.out_rgb8,
         p.next_hist, p.mesh_id, p.flags, p.glass_temporal, p.ball_temporal,
         p.h, p.geom, p.ball_reproj, p.direct_hist,
-        p.direct_mid_mask, p.direct_timber_top_only != 0u, p.ball_micro_scale);
+        p.direct_mid_mask, p.direct_timber_top_only != 0u, p.ball_micro_scale, p.additive_rgb);
 }
 
 } // namespace detail
@@ -4575,6 +4684,7 @@ private:
         p.direct_hist = use_direct_split ? d_direct_hist_ : nullptr;
         p.tmp_direct_hist = use_wake_dir_bilat ? d_tmp_direct_hist_ : nullptr;
         p.ring_tag = ring_active ? d_ring_tag_ : nullptr;
+        p.additive_rgb = ext.additive_rgb;
         p.w = w_;
         p.h = h_;
         p.mode = mode;
@@ -5033,6 +5143,7 @@ private:
         p.direct_hist = use_direct_split ? direct_hist_.data() : nullptr;
         p.tmp_direct_hist = use_wake_dir_bilat ? tmp_direct_hist_.data() : nullptr;
         p.ring_tag = ring_active ? ring_tag_.data() : nullptr;
+        p.additive_rgb = ext.additive_rgb;
         p.w = w_;
         p.h = h_;
         p.mode = mode;
