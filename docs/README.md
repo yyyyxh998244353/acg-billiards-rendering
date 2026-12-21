@@ -4,6 +4,7 @@
 
 - **[完整技术报告与实验演进全记录](../.agents/docs/pca-complete-journey-report.md)**（推荐先读）
 - 70 采样点边界加权改进报告：[pca-s70-border-sampling-report.md](../.agents/docs/pca-s70-border-sampling-report.md)
+- 24×24 重叠 + 羽化 + k=28 改进报告：[pca-24x24-overlap-k28-report.md](../.agents/docs/pca-24x24-overlap-k28-report.md)
 - 46 帧视频最终报告：[final-pca-video-report.md](../.agents/docs/final-pca-video-report.md)
 - 移动发光透明球 46 帧视频报告：[final-glowing-glass-video.md](../.agents/docs/final-glowing-glass-video.md)
 - 透明球中心点光源试验：[glass-center-pointlight.md](../.agents/docs/glass-center-pointlight.md)
@@ -35,3 +36,10 @@
 | 21 | `figures/21-border-error-old-vs-new.png` | 70 点改进：四组视频边界误差对比柱状图 |
 | 22 | `figures/22-main-s70-f30-grid.png` | 70 点改进：默认角第 30 帧 PCA 成功/失败网格图 |
 | 23 | `figures/23-glow-s70-f30-grid.png` | 70 点改进：发光球第 30 帧 PCA 成功/失败网格图 |
+| 24 | `figures/24-main-24x24-k28-full.png` | 24×24 重叠+k=28：默认角全图对比（RT / s70 / 新方案） |
+| 25 | `figures/25-main-24x24-k28-zoom4x.png` | 24×24 重叠+k=28：默认角 4× 局部放大 |
+| 26 | `figures/26-glow-24x24-k28-full.png` | 24×24 重叠+k=28：发光球全图对比 |
+| 27 | `figures/27-glow-24x24-k28-zoom4x.png` | 24×24 重叠+k=28：发光球 4× 局部放大 |
+| 28 | `figures/28-main-24x24-k28-grid.png` | 24×24 重叠+k=28：默认角第 30 帧网格图 |
+| 29 | `figures/29-glow-24x24-k28-grid.png` | 24×24 重叠+k=28：发光球第 30 帧网格图 |
+| 30 | `figures/30-seam-metrics-k28.png` | 24×24 重叠+k=28：接缝指标（接缝梯度误差/通过率/relL2）对比 |

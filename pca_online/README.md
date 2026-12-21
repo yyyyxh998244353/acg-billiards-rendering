@@ -49,9 +49,28 @@ python pca_online/fit_s70.py --source outputs/final-glowing-glass-video/source \
 ```
 This layout places 40 of 70 samples on the tile perimeter (including corners), cutting per-tile border error by 12.5%–15.7% across all 4 clips; see `.agents/docs/pca-s70-border-sampling-report.md`.
 
+### 6. 24×24 overlapping halo + 2-px feather, k=28 (recommended for seam removal)
+```bash
+# compile the 24x24 halo sampler (MSVC example; use g++ on Linux/macOS)
+cl /nologo /O2 /std:c++17 /EHsc /utf-8 /TP /I . /DACG_EDGE_LIGHT_GAIN=1.50f \
+   pca_online\pca_tiles_local_24.cpp /Fe:pca_online\pca_tiles_local_24.exe
+
+# train 24x24 bases (20x20 core + 2-px halo, k=28)
+python pca_online/train_bases_24.py --k 28 --out outputs/pca24-s28/bases24
+
+# still image + tile grid + seam stats (default frame 30; add --frames 15,30,35,42 for 4-frame stats)
+python pca_online/fit_overlap.py --source outputs/final-pca-video/source \
+    --out outputs/pca24-s28/main --tag main --frames 30
+python pca_online/fit_overlap.py --source outputs/final-glowing-glass-video/source \
+    --out outputs/pca24-s28/glow --tag glow --frames 30
+```
+Each tile is predicted on a 24×24 window and cross-faded over the 4-px overlap band; pixels in ball tiles/pockets stay direct path tracing. Defaults: 90 samples (48 perimeter + 42 interior), Trim-3, `Ridge=2e-4`, `th=0.047`. Compared with the 70-sample layout on 4 frames: AA boundary gradient error **−15.4% (default) / −12.1% (glow)**, AF/FA gradient error **−25%–35%**, coverage **79.45% / 73.97%**, relL2 **2.653% / 2.798%**. See `.agents/docs/pca-24x24-overlap-k28-report.md`.
+
 ## Files
 - `tiles.txt`: Exact list of 308 non-pocket 20×20 felt tiles.
 - `sampling.py`: Sample layouts (`old56` = 8×7 border-inclusive grid; `new70` = 40 perimeter + 30 interior).
+- `pca_tiles_local_24.cpp` / `train_bases_24.py`: 24×24 halo (20×20 core + 2-px halo) sampler and trainer; also produces a `valid_mask` for corner pocket tiles.
+- `fit_overlap.py`: 24×24 overlap + feather evaluator (still PNG, grid overlay, seam metrics, per-frame CSV/JSON).
 - `pca_tiles_local_aa.cpp`: Per-tile local-light sampler (413 lights/tile with low-height local sources clamped inside the playing bed, 2×2 Box AA, static rail occlusion, exact `camera_receiver(camera_guide(..., 2))` ray alignment).
 - `physics_ball150.py`: 1.5× ball diameter physics simulator (`R = 0.0428625 m`).
 - `render_source.py`: 8-worker parallel source frame renderer (640×360, 32 spp, 46 frames).

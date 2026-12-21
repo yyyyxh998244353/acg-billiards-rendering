@@ -4,6 +4,8 @@
 - new70: 40 perimeter points (11 evenly spaced per side, corners included) + 30 interior
   points (6x5 grid strictly inside). 57% of samples lie on tile edges/corners, which
   strongly constrains per-tile border error and reduces visible 20x20 tile seams.
+- new90_24: 90 samples on a 24x24 overlapping window (20x20 core + 2-px halo):
+  48 perimeter points (13 per side incl. corners) + 42 interior points (7x6).
 """
 import numpy as np
 
@@ -36,7 +38,27 @@ def new70():
     return idx
 
 
-LAYOUTS = {"old56": old56, "new70": new70}
+def new90_24():
+    """90 samples on a 24x24 window (20x20 core + 2-px halo): 48 perimeter + 42 interior."""
+    side = np.round(np.linspace(0, 23, 13)).astype(int)  # 13 per side incl corners -> 48 unique
+    pts = set()
+    for t in side:
+        pts.add((0, int(t)))
+        pts.add((23, int(t)))
+        pts.add((int(t), 0))
+        pts.add((int(t), 23))
+    xi = np.round(np.linspace(2, 21, 7)).astype(int)
+    yi = np.round(np.linspace(2, 21, 6)).astype(int)
+    for y in yi:
+        for x in xi:
+            pts.add((int(x), int(y)))
+    pts = sorted(pts)
+    idx = np.array([y * 24 + x for x, y in pts], dtype=int)
+    assert len(idx) == 90 and len(set(idx.tolist())) == 90, len(idx)
+    return idx
+
+
+LAYOUTS = {"old56": old56, "new70": new70, "new90_24": new90_24}
 
 
 def get_layout(name: str):
