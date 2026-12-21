@@ -33,3 +33,5 @@
 | 19 | `figures/19-s70-efficiency-main.png` | 70 点改进：默认角 46 帧效率图 |
 | 20 | `figures/20-s70-efficiency-glow.png` | 70 点改进：发光球 46 帧效率图 |
 | 21 | `figures/21-border-error-old-vs-new.png` | 70 点改进：四组视频边界误差对比柱状图 |
+| 22 | `figures/22-main-s70-f30-grid.png` | 70 点改进：默认角第 30 帧 PCA 成功/失败网格图 |
+| 23 | `figures/23-glow-s70-f30-grid.png` | 70 点改进：发光球第 30 帧 PCA 成功/失败网格图 |

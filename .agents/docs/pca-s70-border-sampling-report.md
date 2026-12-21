@@ -3,7 +3,7 @@
 - **日期**：2026-12-21
 - **分支**：`feat/4k-static-precision`（起始提交 `91e401f`）
 - **新代码**：`pca_online/sampling.py`、`pca_online/fit_s70.py`
-- **新产物**：`outputs/final-pca-video-s70/`、`outputs/final-glowing-glass-video-s70/`、`outputs/final-pca-video-angle-{up,down}-s70/`（同步交付到 `pca_online/results/`）
+- **新产物**：`outputs/final-pca-video-s70/`、`outputs/final-glowing-glass-video-s70/`、`outputs/final-pca-video-angle-{up,down}-s70/`（本次只需图片：仓库内保留静帧图 `pca_online/results/still-{main,glow}-s70-f0030.png`、网格图、效率图与统计 JSON/CSV，不跟踪 s70 视频）
 - **配图**：`docs/figures/13`–`21`
 
 ## 1. 问题与思路
@@ -59,6 +59,12 @@
 
 ![发光球残差放大对比](../../docs/figures/18-glow-residual-x8-old-vs-new.png)
 
+**新 70 点方案第 30 帧成功/失败网格叠加图（绿=PCA，红=回退）：**
+
+![默认开球角 70 点网格图](../../docs/figures/22-main-s70-f30-grid.png)
+
+![发光球 70 点网格图](../../docs/figures/23-glow-s70-f30-grid.png)
+
 结论：在 640×360 全图尺度下新旧版本已很接近，4× 放大与残差图能看到新 70 点版本在瓦片边界处更平滑；但“格子痕迹”并未 100% 消失——第 4 节给出剩余来源分析。
 
 ## 4. 剩余细微痕迹的来源分析（诚实的局限性）
@@ -87,3 +93,5 @@ python pca_online/fit_s70.py --source outputs/final-pca-video-angle-up/source \
 python pca_online/fit_s70.py --source outputs/final-pca-video-angle-down/source \
     --out outputs/final-pca-video-angle-down-s70 --tag angle-down
 ```
+
+默认只在 `--out` 下输出第 30 帧静帧 PNG（`pca-{tag}-f0030.png`）、46 帧统计 CSV/JSON 与效率图；如需 WebP 视频请自行加 `--save-video`。

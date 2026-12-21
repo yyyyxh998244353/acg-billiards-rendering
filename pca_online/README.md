@@ -58,8 +58,8 @@ This layout places 40 of 70 samples on the tile perimeter (including corners), c
 - `train_bases.py`: Edge-weighted (`4×` edge lights, `0.5×` local lights) per-channel SVD trainer (`k = 20`).
 - `fit_and_chart.py`: Strict online PCA (`k = 20`, 56 border-inclusive 8×7 uniform samples, Ridge `λ = 2e-3`, `th = 0.06`, no weave-blurring deblock, skipping outermost rail ring), WebP video encoder, and efficiency chart generator.
 - `fit_glowing_glass.py`: Robust Trim-3 strict online PCA (`k = 20`, 56 samples, drop top 3 firefly outliers, `th = 0.040`, `Ridge = 2e-3`) for the moving glowing glass ball scene.
-- `fit_s70.py`: Generic 46-frame runner for the 70-sample border-weighted layout (`--layout old56|new70`, `--trim`, `--threshold`), outputs WebP videos, per-frame CSV, stats JSON, and efficiency chart.
-- `results/`: 46-frame WebP videos (3 non-glowing break angles + moving glowing glass ball 1), both old-56 and new-70 versions, efficiency charts, and summary JSON/CSV files.
+- `fit_s70.py`: Generic 46-frame runner for the 70-sample border-weighted layout (`--layout old56|new70`, `--trim`, `--threshold`), outputs still PNG (default frame 30), per-frame CSV, stats JSON, and efficiency chart; optional `--save-video` for WebP videos.
+- `results/`: 46-frame WebP videos for the original 56-sample runs, plus new-70 still PNGs (`still-{main,glow}-s70-f0030.png`), efficiency charts, and summary JSON/CSV files.
 
 ## Summary Metrics (46 frames, 640×360, 32 spp)
 - Default break angle: **74.66%** interior accept rate, **2.794%** relL2, **64.20%** interior ray savings (**2.79×** interior speedup, **1.30×** whole-frame speedup)
