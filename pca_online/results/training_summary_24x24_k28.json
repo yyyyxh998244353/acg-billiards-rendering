@@ -1,0 +1,15 @@
+{
+  "tile_count": 308,
+  "lights_per_tile": 413,
+  "k": 28,
+  "roi": 24,
+  "core": 20,
+  "halo": 2,
+  "valid_pixels_per_tile": 572,
+  "training": "24x24 halo window, 413 local lights, 2x2 Box AA + static rail occlusion, edge-light 4x weight, per-channel unit-normalized SVD",
+  "timing_seconds": {
+    "sampling": 24.25,
+    "svd": 191.97,
+    "total": 216.22
+  }
+}
