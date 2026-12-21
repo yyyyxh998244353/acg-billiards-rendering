@@ -1,5 +1,7 @@
-"""Strict online PCA fit and video encoder for a 46-frame 640x360 clip using the new
-70-sample border-weighted layout (40 edge/corner + 30 interior) and Robust Trim-3.
+"""Strict online PCA fit for a 46-frame 640x360 clip using the new 70-sample
+border-weighted layout (40 edge/corner + 30 interior) and Robust Trim-3.
+Writes still PNG frames (default: frame 30), per-frame CSV, stats JSON and an
+efficiency chart; pass --save-video if WebP videos are also wanted.
 
 Usage examples:
   # default break-angle clip
@@ -122,6 +124,8 @@ def main():
     ap.add_argument("--k", type=int, default=20)
     ap.add_argument("--ridge", type=float, default=2e-3)
     ap.add_argument("--no-chart", action="store_true")
+    ap.add_argument("--save-video", action="store_true", help="Also encode 46-frame WebP videos (off by default; still images are saved)")
+    ap.add_argument("--stills", default="30", help="Comma-separated frame indices to save as still PNGs")
     args = ap.parse_args()
 
     src_dir = args.source.resolve()
@@ -235,8 +239,13 @@ def main():
     t_fit = time.perf_counter() - t0
 
     durations = [round((i + 1) * 1000 / FPS) - round(i * 1000 / FPS) for i in range(FRAMES)]
-    pca_pils[0].save(out_dir / f"pca-{args.tag}-s70.webp", save_all=True, append_images=pca_pils[1:], duration=durations, loop=0, quality=85)
-    src_pils[0].save(out_dir / f"source-{args.tag}.webp", save_all=True, append_images=src_pils[1:], duration=durations, loop=0, quality=85)
+    for fi in [int(x) for x in args.stills.split(",") if x.strip()]:
+        if 0 <= fi < FRAMES:
+            pca_pils[fi].save(out_dir / f"pca-{args.tag}-f{fi:04d}.png")
+            src_pils[fi].save(out_dir / f"source-{args.tag}-f{fi:04d}.png")
+    if args.save_video:
+        pca_pils[0].save(out_dir / f"pca-{args.tag}-s70.webp", save_all=True, append_images=pca_pils[1:], duration=durations, loop=0, quality=85)
+        src_pils[0].save(out_dir / f"source-{args.tag}.webp", save_all=True, append_images=src_pils[1:], duration=durations, loop=0, quality=85)
     with (out_dir / "fit_per_frame.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(per_frame[0].keys())); w.writeheader(); w.writerows(per_frame)
 
