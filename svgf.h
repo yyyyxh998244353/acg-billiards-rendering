@@ -226,47 +226,92 @@ ACG_SVGF_HD constexpr EdgeLightSegment edge_light_segment(
                     : EdgeLightSegment{-half_x,  half_x, -rail_z, -rail_z};
 }
 
-// Returns the exact occluded fraction |[t0, t1] \cap [0, 1]| of segment
+// Returns the exact occluded fraction |[t0, t1] \cap [0, 1]| of horizontal segment
 //   p(t) = (lx0 + (lx1 - lx0)*t, L, lz0 + (lz1 - lz0)*t), t in [0, 1]
-// by an on-table sphere centered at (cx, R, cz) of radius R, as seen from felt point (qx, 0, qz)
-// with L > 2R > 0. Uses Citardauq's formula to avoid FP32 catastrophic cancellation when |A| << B^2.
+// by a sphere centered at (cx, cy, cz) of radius R, as seen from 3D receiver (qx, qy, qz).
+// Exact for arbitrary receiver elevation qy (Felt y=0, CushionCloth 0<=y<=rail_top, Timber_Top y=rail_top).
+// Uses Citardauq's formula to avoid FP32 catastrophic cancellation when |4*A*C| << B^2.
+ACG_SVGF_HD inline float eval_edge_line_occ_frac_3d(
+    float qx, float qy, float qz, float cx, float cy, float cz, float R,
+    float lx0, float lx1, float lz0, float lz1, float L) noexcept {
+    if (!(R > 0.f && L > qy + 1e-4f)) return 0.f;
+    const float mx = cx - qx, my = cy - qy, mz = cz - qz;
+    const float m2_r2 = mx * mx + my * my + mz * mz - R * R;
+    if (!(m2_r2 > 0.f)) return (m2_r2 == m2_r2) ? 1.f : 0.f;
+    const float u0x = lx0 - qx, u0y = L - qy, u0z = lz0 - qz;
+    const float dx = lx1 - lx0, dz = lz1 - lz0;
+    const float d0 = mx * u0x + my * u0y + mz * u0z;
+    const float d1 = mx * dx + mz * dz;
+    // Intersect [0, 1] with forward half-space M . U(t) >= 0.
+    float lo = 0.f, hi = 1.f;
+    if (d1 > 1e-18f) {
+        const float tz = -d0 / d1;
+        if (tz > lo) lo = tz;
+    } else if (d1 < -1e-18f) {
+        const float tz = -d0 / d1;
+        if (tz < hi) hi = tz;
+    } else if (!(d0 > 0.f)) {
+        return 0.f;
+    }
+    if (!(lo < hi)) return 0.f;
+    const float u02 = u0x * u0x + u0y * u0y + u0z * u0z;
+    const float ud = u0x * dx + u0z * dz;
+    const float d2 = dx * dx + dz * dz;
+    // Reject if sphere front surface is strictly farther than both segment endpoints (behind light):
+    // sqrt(m2) - R > sqrt(max_u2)  <=>  m2 - max_u2 - R^2 > 2*R*sqrt(max_u2)  (exact, zero sqrtf).
+    const float m2 = m2_r2 + R * R;
+    const float u12 = u02 + 2.f * ud + d2;
+    const float max_u2 = (u02 > u12) ? u02 : u12;
+    const float diff_mr = m2 - max_u2 - R * R;
+    if (diff_mr > 0.f && diff_mr * diff_mr > 4.f * max_u2 * R * R) return 0.f;
+    const float A = d1 * d1 - m2_r2 * d2;
+    const float B = 2.f * (d0 * d1 - m2_r2 * ud);
+    const float C = d0 * d0 - m2_r2 * u02;
+    if (!(A == A && B == B && C == C)) return 0.f;
+    if (A > -1e-18f && A < 1e-18f) {
+        if (B > -1e-18f && B < 1e-18f) return (C >= 0.f) ? (hi - lo) : 0.f;
+        const float tr = -C / B;
+        const float t0 = (B > 0.f) ? ((tr > lo) ? tr : lo) : lo;
+        const float t1 = (B > 0.f) ? hi : ((tr < hi) ? tr : hi);
+        return (t1 > t0) ? (t1 - t0) : 0.f;
+    }
+    const float disc = B * B - 4.f * A * C;
+    if (!(disc - disc == 0.f)) return 0.f;
+    if (A < 0.f) {
+        if (!(disc > 0.f)) return 0.f;
+        const float sq = sqrtf(disc);
+        const float q = -0.5f * (B + ((B >= 0.f) ? sq : -sq));
+        if (!(q > 1e-30f || q < -1e-30f)) return 0.f;
+        const float r0 = q / A;
+        const float r1 = C / q;
+        float t0 = (r0 < r1) ? r0 : r1;
+        float t1 = (r0 < r1) ? r1 : r0;
+        if (t0 < lo) t0 = lo;
+        if (t1 > hi) t1 = hi;
+        return (t1 > t0) ? (t1 - t0) : 0.f;
+    }
+    // Convex case (A > 0): f(t) >= 0 holds outside (r0, r1).
+    if (!(disc > 0.f)) return hi - lo;
+    const float sq = sqrtf(disc);
+    const float q = -0.5f * (B + ((B >= 0.f) ? sq : -sq));
+    if (!(q > 1e-30f || q < -1e-30f)) return hi - lo;
+    const float r0 = q / A;
+    const float r1 = C / q;
+    const float e0 = (r0 < r1) ? r0 : r1;
+    const float e1 = (r0 < r1) ? r1 : r0;
+    const float left_hi = (e0 < hi) ? e0 : hi;
+    const float right_lo = (e1 > lo) ? e1 : lo;
+    float occ = 0.f;
+    if (left_hi > lo) occ += (left_hi - lo);
+    if (hi > right_lo) occ += (hi - right_lo);
+    return occ;
+}
+
 ACG_SVGF_HD inline float eval_edge_line_occ_frac(
     float qx, float qz, float cx, float cz, float R,
     float lx0, float lx1, float lz0, float lz1, float L) noexcept {
     if (!(R > 0.f && L > 2.f * R)) return 0.f;
-    const float mx = cx - qx, mz = cz - qz;
-    const float m2_r2 = mx * mx + mz * mz - R * R;
-    const float ux0 = lx0 - qx, uz0 = lz0 - qz;
-    const float dx = lx1 - lx0, dz = lz1 - lz0;
-    const float c0 = mx * uz0 - mz * ux0;
-    const float c1 = mx * dz - mz * dx;
-    const float d0 = mx * ux0 + mz * uz0;
-    const float d1 = mx * dx + mz * dz;
-    const float two_rl = 2.f * R * L;
-    const float A = -(c1 * c1);
-    const float B = two_rl * d1 - 2.f * c0 * c1;
-    const float C = two_rl * d0 - c0 * c0 - (L * L) * m2_r2;
-    if (!(A == A && B == B && C == C)) return 0.f;
-    if (A > -1e-18f) {
-        if (B > -1e-18f && B < 1e-18f) return (C >= 0.f) ? 1.f : 0.f;
-        const float tr = -C / B;
-        const float t0 = (B > 0.f) ? ((tr > 0.f) ? tr : 0.f) : 0.f;
-        const float t1 = (B > 0.f) ? 1.f : ((tr < 1.f) ? tr : 1.f);
-        return (t1 > t0) ? (t1 - t0) : 0.f;
-    }
-    const float disc = B * B - 4.f * A * C;
-    if (!(disc > 0.f) || !(disc - disc == 0.f)) return 0.f;
-    const float sq = sqrtf(disc);
-    // Citardauq's formula avoids (-B + sq) cancellation when |4*A*C| << B^2 (near-collinear axis strips).
-    const float q = -0.5f * (B + ((B >= 0.f) ? sq : -sq));
-    if (!(q > 1e-30f || q < -1e-30f)) return 0.f;
-    const float r0 = q / A;
-    const float r1 = C / q;
-    float t0 = (r0 < r1) ? r0 : r1;
-    float t1 = (r0 < r1) ? r1 : r0;
-    if (t0 < 0.f) t0 = 0.f;
-    if (t1 > 1.f) t1 = 1.f;
-    return (t1 > t0) ? (t1 - t0) : 0.f;
+    return eval_edge_line_occ_frac_3d(qx, 0.f, qz, cx, R, cz, R, lx0, lx1, lz0, lz1, L);
 }
 
 struct EdgeLightBallBox {
@@ -337,26 +382,43 @@ struct EdgeLightWakeEval {
 // Relative single-frame direct irradiance change thresholds for two-tier edge-light shadow wake:
 // - Hard tier (> kEdgeLightWakeHardTauRel): sharp shadow boundary -> kDisWakeArea (len=1 reset + 5-tap bilat).
 // - Smooth penumbra tier (> kEdgeLightWakePenTauRel): drifting penumbra interior -> kDisWakeEdgePen
-//   (static_safe=0, no amortize skip, responsive DirectHist dlen<=3 / da>=0.45 -> zero trail & ~5x less noise).
+//   (static_safe=0, no amortize skip, clean DirectHist reset dlen=1 + IndirectHist cap=4/alpha=0.35 + 4x stratified edge NEE).
 constexpr float kEdgeLightWakePenTauRel  = 0.006f;
 constexpr float kEdgeLightWakeHardTauRel = 0.090f;
 
 ACG_SVGF_HD inline EdgeLightWakeEval init_edge_light_wake_eval(
     float qx, float qz,
     float rail_x, float rail_z, float L_edge, float half_x, float half_z,
-    float edge_gain, float main_gain) noexcept {
+    float edge_gain, float main_gain, float qy = 0.f,
+    float qnx = 0.f, float qny = 1.f, float qnz = 0.f) noexcept {
     EdgeLightWakeEval ev{};
-    const float e_base = (2.85f * main_gain > 0.25f) ? (2.85f * main_gain) : 0.25f;
+    const float ny_eff = (qny > 0.15f) ? qny : 0.15f;
+    const float e_base_raw = 2.85f * main_gain * ny_eff;
+    const float e_base = (e_base_raw > 0.25f) ? e_base_raw : 0.25f;
     float e_tot = e_base;
-    const float L2 = L_edge * L_edge;
-    const float gL = edge_gain * L_edge;
+    const float dy = L_edge - qy;
+    const float L2 = dy * dy;
+    const bool flat_up = (qnx == 0.f && qny == 1.f && qnz == 0.f);
+    const float gL = (dy > 1e-4f) ? (edge_gain * dy) : 0.f;
     for (int e = 0; e < 4; ++e) {
         const EdgeLightSegment seg = edge_light_segment(e, rail_x, rail_z, half_x, half_z);
         const float nx = (qx < seg.x0) ? seg.x0 : ((qx > seg.x1) ? seg.x1 : qx);
         const float nz = (qz < seg.z0) ? seg.z0 : ((qz > seg.z1) ? seg.z1 : qz);
         const float dx = nx - qx, dz = nz - qz;
         const float d2 = dx * dx + dz * dz + L2;
-        const float ee = (d2 > 1e-8f) ? (gL / (d2 * sqrtf(d2))) : 0.f;
+        float ee = 0.f;
+        if (flat_up) {
+            ee = (gL > 0.f && d2 > 1e-8f) ? (gL / (d2 * sqrtf(d2))) : 0.f;
+        } else if (d2 > 1e-8f) {
+            const float n0 = qnx * (seg.x0 - qx) + qny * dy + qnz * (seg.z0 - qz);
+            const float n1 = qnx * (seg.x1 - qx) + qny * dy + qnz * (seg.z1 - qz);
+            const float nmax = (n0 > n1) ? n0 : n1;
+            if (nmax > 0.f) {
+                const float nd = qnx * dx + qny * dy + qnz * dz;
+                const float nd_eff = (nd > 0.25f * nmax) ? nd : (0.25f * nmax);
+                ee = (edge_gain * nd_eff) / (d2 * sqrtf(d2));
+            }
+        }
         ev.ee[e] = ee;
         e_tot += ee;
     }
@@ -366,11 +428,12 @@ ACG_SVGF_HD inline EdgeLightWakeEval init_edge_light_wake_eval(
     return ev;
 }
 
-// Fast single-(light, ball) shadow-side + exact segment occlusion accumulation.
+// Fast single-(light, ball) shadow-side + exact 3D segment occlusion accumulation.
 ACG_SVGF_HD inline void accum_edge_light_wake_one(
     EdgeLightWakeEval& ev, int e,
     float qx, float qz, float cpx, float cpz, float ccx, float ccz, float R,
-    float rail_x, float rail_z, float L_edge, float half_x, float half_z) noexcept {
+    float rail_x, float rail_z, float L_edge, float half_x, float half_z,
+    float qy = 0.f) noexcept {
     const float min_ee = 0.25f * kEdgeLightWakePenTauRel * ev.e_tot;
     if (!(ev.ee[e] > min_ee)) return;
     // Exact 1-compare shadow-side early reject: ball must lie between q and light e along the primary axis.
@@ -388,8 +451,8 @@ ACG_SVGF_HD inline void accum_edge_light_wake_one(
         if (qz < min_z - R) return;
     }
     const EdgeLightSegment seg = edge_light_segment(e, rail_x, rail_z, half_x, half_z);
-    const float fp = eval_edge_line_occ_frac(qx, qz, cpx, cpz, R, seg.x0, seg.x1, seg.z0, seg.z1, L_edge);
-    const float fc = eval_edge_line_occ_frac(qx, qz, ccx, ccz, R, seg.x0, seg.x1, seg.z0, seg.z1, L_edge);
+    const float fp = eval_edge_line_occ_frac_3d(qx, qy, qz, cpx, R, cpz, R, seg.x0, seg.x1, seg.z0, seg.z1, L_edge);
+    const float fc = eval_edge_line_occ_frac_3d(qx, qy, qz, ccx, R, ccz, R, seg.x0, seg.x1, seg.z0, seg.z1, L_edge);
     const float df = fc - fp;
     if (df != 0.f) {
         const float adf = (df < 0.f) ? -df : df;
@@ -607,6 +670,7 @@ struct Options {
     std::uint16_t ball_on_table_mask = 0xFFFFu; // bit b=1 iff ball b is on table (prev & curr y ~= R)
     float ball_micro_scale[16] = {};   // optional per-slot sigma scale for ball_reproj>=5 opaque 3x3 micro-filter (0 => default 1.0; <0 => disable slot)
     int glass_temporal_cap_extra[2] = {0, 0}; // extra LHF glass slots: [0]=slot 1, [1]=slot 14 (unused in Canonical)
+    const float* additive_rgb = nullptr; // optional current-only additive linear RGB (3*w*h) added at remodulation without temporal filtering
 };
 
 // Decide whether to amortize (skip path tracing and reuse previous converged SVGF history) at (x, y).
@@ -1332,10 +1396,16 @@ struct LinearRemodSink {
     static constexpr bool kUseRowBuf = false;
     float* linear_rgb;
     const DirectHist* dhist = nullptr;
+    const float* additive_rgb = nullptr;
     inline void store1(size_t idx, int /*x*/, float* /*row_buf*/, float r, float g, float b) const {
         if (dhist) {
             const DirectHist& d = dhist[idx];
             r += d.r; g += d.g; b += d.b;
+        }
+        if (additive_rgb) {
+            r += additive_rgb[3 * idx + 0];
+            g += additive_rgb[3 * idx + 1];
+            b += additive_rgb[3 * idx + 2];
         }
         linear_rgb[3 * idx + 0] = r;
         linear_rgb[3 * idx + 1] = g;
@@ -1348,6 +1418,12 @@ struct LinearRemodSink {
             r = vaddq_f32(r, d4.val[0]);
             g = vaddq_f32(g, d4.val[1]);
             b = vaddq_f32(b, d4.val[2]);
+        }
+        if (additive_rgb) {
+            const float32x4x3_t a3 = vld3q_f32(additive_rgb + 3 * idx);
+            r = vaddq_f32(r, a3.val[0]);
+            g = vaddq_f32(g, a3.val[1]);
+            b = vaddq_f32(b, a3.val[2]);
         }
         const float32x4x3_t out3 = {{r, g, b}};
         vst3q_f32(linear_rgb + 3 * idx, out3);
@@ -1369,10 +1445,16 @@ struct Rgb8RemodSink {
     std::uint8_t* out_rgb8;
     TonemapFn tonemap;
     const DirectHist* dhist = nullptr;
+    const float* additive_rgb = nullptr;
     inline void store1(size_t idx, int x, float* row_buf, float r, float g, float b) const {
         if (dhist) {
             const DirectHist& d = dhist[idx];
             r += d.r; g += d.g; b += d.b;
+        }
+        if (additive_rgb) {
+            r += additive_rgb[3 * idx + 0];
+            g += additive_rgb[3 * idx + 1];
+            b += additive_rgb[3 * idx + 2];
         }
         if constexpr (kDirectNeon) {
             std::uint8_t* const dst = out_rgb8 + 3u * idx;
@@ -1392,6 +1474,12 @@ struct Rgb8RemodSink {
             r = vaddq_f32(r, d4.val[0]);
             g = vaddq_f32(g, d4.val[1]);
             b = vaddq_f32(b, d4.val[2]);
+        }
+        if (additive_rgb) {
+            const float32x4x3_t a3 = vld3q_f32(additive_rgb + 3 * idx);
+            r = vaddq_f32(r, a3.val[0]);
+            g = vaddq_f32(g, a3.val[1]);
+            b = vaddq_f32(b, a3.val[2]);
         }
         if constexpr (kDirectNeon) {
             tonemap(r, g, b, out_rgb8 + 3u * idx);
@@ -1515,7 +1603,7 @@ public:
             }
             dhist_ptr = direct_hist_.data();
         }
-        const LinearRemodSink sink{linear_rgb, dhist_ptr};
+        const LinearRemodSink sink{linear_rgb, dhist_ptr, opts.additive_rgb};
 #ifdef ACG_SVGF_HAS_FP16
         if (opts.use_fp16) {
             return process_impl<true>(linear_rgb, sink, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
@@ -1539,7 +1627,7 @@ public:
             }
             dhist_ptr = direct_hist_.data();
         }
-        const Rgb8RemodSink<TonemapFn> sink{out_rgb8, tonemap, dhist_ptr};
+        const Rgb8RemodSink<TonemapFn> sink{out_rgb8, tonemap, dhist_ptr, opts.additive_rgb};
 #ifdef ACG_SVGF_HAS_FP16
         if (opts.use_fp16) {
             return process_impl<true>(linear_rgb, sink, gbuf, ball_dx, ball_dy, mode, levels, kernel_size, opts);
@@ -2846,13 +2934,17 @@ private:
                 const float inv_w = 1.f / wsum;
                 htr *= inv_w; htg *= inv_w; htb *= inv_w; hn *= inv_w;
 
-                // Anti-ghosting guard: 3x3 same-ball neighborhood variance clamp in Karis space.
+                // Anti-ghosting guard + pre-temporal robust firefly clamp (fused single 3x3 same-ball scan):
+                // Collect 8 neighbors first so unsupported 1-px MC fireflies on glass are hue-clamped
+                // against max(spatial_ref, reprojected_hist_lum) BEFORE 3x3 stats, d_comb, and next_hist.
                 float sr = 0.f, sg = 0.f, sb = 0.f;
                 float s2r = 0.f, s2g = 0.f, s2b = 0.f;
                 float min_tr = 1e9f, min_tg = 1e9f, min_tb = 1e9f;
                 float max_tr = 0.f, max_tg = 0.f, max_tb = 0.f;
                 float max_tlum = 0.f;
+                float top1_lum = 0.f, top2_lum = 0.f;
                 int cnt = 0;
+                int n_nbr = 0;
                 const int y0_n = y > 0 ? y - 1 : 0;
                 const int y1_n = y + 1 < h ? y + 1 : h - 1;
                 const int x0_n = x > 0 ? x - 1 : 0;
@@ -2860,6 +2952,7 @@ private:
                 for (int ny = y0_n; ny <= y1_n; ++ny) {
                     const size_t n_row = static_cast<size_t>(ny) * w;
                     for (int nx = x0_n; nx <= x1_n; ++nx) {
+                        if (nx == x && ny == y) continue;
                         const size_t ni = n_row + static_cast<size_t>(nx);
                         if (mids_all[ni] != mid) continue;
                         const AtrousColor v = eval_irrad_pixel(ni, nx);
@@ -2877,8 +2970,43 @@ private:
                         if (tb < min_tb) min_tb = tb;
                         if (tb > max_tb) max_tb = tb;
                         if (tlum > max_tlum) max_tlum = tlum;
+                        if (vl >= top1_lum) {
+                            top2_lum = top1_lum;
+                            top1_lum = vl;
+                        } else if (vl > top2_lum) {
+                            top2_lum = vl;
+                        }
+                        ++n_nbr;
                         ++cnt;
                     }
+                }
+                if (glass_smooth_v4 && n_nbr >= 2 && std::isfinite(cr) && std::isfinite(cg) && std::isfinite(cb)) {
+                    const float c_lum_raw = std::max(0.f, luma(cr, cg, cb));
+                    const float raw_htl = std::clamp(luma(htr, htg, htb), 0.f, 0.995f);
+                    const float raw_hlum = raw_htl / std::max(5e-3f, 1.f - raw_htl);
+                    const float spatial_ref = (n_nbr >= 4) ? top2_lum : top1_lum;
+                    const float support_lum = std::max(spatial_ref, raw_hlum);
+                    const float ff_cap = 2.0f * support_lum + 0.04f;
+                    if (c_lum_raw > ff_cap && c_lum_raw > 0.f) {
+                        const float sc = ff_cap / c_lum_raw;
+                        cr *= sc; cg *= sc; cb *= sc;
+                    }
+                }
+                if (std::isfinite(cr) && std::isfinite(cg) && std::isfinite(cb)) {
+                    const float vl = std::max(0.f, luma(cr, cg, cb));
+                    const float ts = 1.f / (1.f + vl);
+                    const float tr = std::max(0.f, cr) * ts, tg = std::max(0.f, cg) * ts, tb = std::max(0.f, cb) * ts;
+                    const float tlum = vl * ts;
+                    sr += tr; sg += tg; sb += tb;
+                    s2r += tr * tr; s2g += tg * tg; s2b += tb * tb;
+                    if (tr < min_tr) min_tr = tr;
+                    if (tr > max_tr) max_tr = tr;
+                    if (tg < min_tg) min_tg = tg;
+                    if (tg > max_tg) max_tg = tg;
+                    if (tb < min_tb) min_tb = tb;
+                    if (tb > max_tb) max_tb = tb;
+                    if (tlum > max_tlum) max_tlum = tlum;
+                    ++cnt;
                 }
                 if (cnt < 3) return false;
                 const float inv_c = 1.f / float(cnt);
@@ -2930,24 +3058,30 @@ private:
                         : (is_glass_ball_px
                             ? std::clamp(int(std::lround(6.f / (1.f + 0.8f * spd))), 2, 6)
                             : std::clamp(int(std::lround(10.f / (1.f + 0.35f * spd))), 2, 12)));
-                if (was_clamped) eff_cap_f = std::min(eff_cap_f, 2.f);
+                if (was_clamped) eff_cap_f = std::min(eff_cap_f, glass_smooth_v4 ? 3.f : 2.f);
                 float new_n = std::min(hn + 1.f, eff_cap_f);
                 float alpha = 1.f / new_n;
                 if (ball_reproj >= 4 && (is_glass_ball_px || spd > 13.f)) {
-                    const float c_lum = std::max(0.f, luma(cr, cg, cb));
-                    const float c_ts = 1.f / (1.f + c_lum);
-                    const float ctr = std::max(0.f, cr) * c_ts;
-                    const float ctg = std::max(0.f, cg) * c_ts;
-                    const float ctb = std::max(0.f, cb) * c_ts;
-                    const float dev_c = std::max(std::fabs(raw_htr - ctr),
-                                                 std::max(std::fabs(raw_htg - ctg), std::fabs(raw_htb - ctb)));
                     const float dev_m = std::max(std::fabs(raw_htr - mr),
                                                  std::max(std::fabs(raw_htg - mg), std::fabs(raw_htb - mb)));
-                    const float d_comb = 0.5f * (dev_c + dev_m);
-                    const bool d_ok = std::isfinite(raw_htr) && std::isfinite(raw_htg) && std::isfinite(raw_htb) &&
-                                      std::isfinite(mr) && std::isfinite(mg) && std::isfinite(mb) &&
-                                      std::isfinite(ctr) && std::isfinite(ctg) && std::isfinite(ctb) &&
-                                      std::isfinite(d_comb);
+                    // On glass balls, use spatial mean deviation dev_m so single-pixel MC spikes cannot
+                    // collapse conf -> 0 / alpha -> 1.0 while genuine parallax/refraction motion still rejects.
+                    float d_comb = dev_m;
+                    bool d_ok = std::isfinite(raw_htr) && std::isfinite(raw_htg) && std::isfinite(raw_htb) &&
+                                std::isfinite(mr) && std::isfinite(mg) && std::isfinite(mb) &&
+                                std::isfinite(cr) && std::isfinite(cg) && std::isfinite(cb);
+                    if (!is_glass_ball_px) {
+                        const float c_lum = std::max(0.f, luma(cr, cg, cb));
+                        const float c_ts = 1.f / (1.f + c_lum);
+                        const float ctr = std::max(0.f, cr) * c_ts;
+                        const float ctg = std::max(0.f, cg) * c_ts;
+                        const float ctb = std::max(0.f, cb) * c_ts;
+                        const float dev_c = std::max(std::fabs(raw_htr - ctr),
+                                                     std::max(std::fabs(raw_htg - ctg), std::fabs(raw_htb - ctb)));
+                        d_comb = 0.5f * (dev_c + dev_m);
+                        d_ok = d_ok && std::isfinite(ctr) && std::isfinite(ctg) && std::isfinite(ctb);
+                    }
+                    d_ok = d_ok && std::isfinite(d_comb);
                     if (!d_ok) {
                         alpha = 1.f;
                     } else if (is_glass_ball_px) {
@@ -3208,25 +3342,17 @@ private:
                                                 const float32x4_t dbv = vbslq_f32(vcltq_f32(vabsq_f32(drgb.val[2]), inf_v), vmaxnmq_f32(zero_v, drgb.val[2]), zero_v);
                                                 const float32x4x4_t pd = vld4q_f32(&dhist_all[i].r);
                                                 uint32x4_t dreset_m = vmvnq_u32(vcgtq_f32(pd.val[3], zero_v));
-                                                float32x4_t dcap_v = vdupq_n_f32(s_hist_cap);
-                                                float32x4_t da_flr_v = vdupq_n_f32(s_alpha_min);
+                                                const float32x4_t dcap_v = vdupq_n_f32(s_hist_cap);
+                                                const float32x4_t da_flr_v = vdupq_n_f32(s_alpha_min);
                                                 std::uint32_t d4_r = 0u;
                                                 if (disocclude) {
                                                     std::memcpy(&d4_r, disocclude + i, sizeof(d4_r));
-                                                    if ((d4_r & 0x0D0D0D0Du) != 0u) {
+                                                    if ((d4_r & 0x4D4D4D4Du) != 0u) {
                                                         const uint8x8_t rm8 = vtst_u8(vreinterpret_u8_u32(vdup_n_u32(d4_r)),
-                                                                                      vdup_n_u8(kDisWakeMask | kDisGeoUncover));
+                                                                                      vdup_n_u8(kDisWakeMask | kDisGeoUncover | kDisWakeEdgePen));
                                                         const uint32x4_t rm4 = vreinterpretq_u32_s32(
                                                             vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_u8(rm8)))));
                                                         dreset_m = vorrq_u32(dreset_m, rm4);
-                                                    }
-                                                    if ((d4_r & 0x40404040u) != 0u) {
-                                                        const uint8x8_t em8 = vtst_u8(vreinterpret_u8_u32(vdup_n_u32(d4_r)),
-                                                                                      vdup_n_u8(kDisWakeEdgePen));
-                                                        const uint32x4_t em4 = vreinterpretq_u32_s32(
-                                                            vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_u8(em8)))));
-                                                        dcap_v = vbslq_f32(em4, vdupq_n_f32(3.f), dcap_v);
-                                                        da_flr_v = vbslq_f32(em4, vdupq_n_f32(0.45f), da_flr_v);
                                                     }
                                                 }
                                                 const float32x4_t pd_len = vbslq_f32(dreset_m, zero_v, pd.val[3]);
@@ -3245,15 +3371,22 @@ private:
                                                 }
                                                 const float32x4x4_t dout = {{dor, dog, dob, dnl}};
                                                 vst4q_f32(&dhist_all[i].r, dout);
-                                                if (use_wake_dir_bilat && mid == 0 &&
-                                                    ((d4_r & dw_mask4) != 0u || (use_wake_taper && vminvq_f32(dnl) <= 2.5f))) {
+                                                const std::uint8_t dw_m_eff = static_cast<std::uint8_t>(dw_mask | kDisWakeEdgePen);
+                                                const std::uint32_t dw_m4_eff = static_cast<std::uint32_t>(dw_m_eff) * 0x01010101u;
+                                                const bool dw_mid_cand = (mid == 0) ||
+                                                    (mid == 12 && ((d4_r & 0x4C4C4C4Cu) != 0u));
+                                                if (use_wake_dir_bilat && dw_mid_cand &&
+                                                    ((d4_r & dw_m4_eff) != 0u || (use_wake_taper && vminvq_f32(dnl) <= 2.5f))) {
                                                     alignas(16) std::uint32_t sm_arr[4];
                                                     vst1q_u32(sm_arr, skip_m);
                                                     const float max_dlen = use_wake_taper ? 2.5f : 1.5f;
                                                     for (int k = 0; k < 4; ++k) {
                                                         const float dlen_k = dhist_all[i + k].len;
-                                                        if (sm_arr[k] == 0u &&
-                                                            (use_wake_taper || ((disocclude[i + k] & dw_mask) != 0u)) &&
+                                                        const std::uint8_t dk = disocclude[i + k];
+                                                        const bool dw_surf_k = (mid == 0) ||
+                                                            (mid == 12 && ((dk & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
+                                                        if (sm_arr[k] == 0u && dw_surf_k &&
+                                                            (use_wake_taper || ((dk & dw_m_eff) != 0u)) &&
                                                             dlen_k > 0.f && dlen_k <= max_dlen) {
                                                             const int lx = x + k;
                                                             if (lx < dw_min) dw_min = lx;
@@ -3395,7 +3528,7 @@ private:
                             std::memcpy(&rt4, ring_tag_.data() + i, sizeof(rt4));
                             ring_ok_b = ((rt4 & 0xDFDFDFDFu) == 0u);
                         }
-                        if (ring_ok_b && (d4 & (pb_dm ? 0x0D0D0D0Du : 0x0C0C0C0Cu)) == 0u && s4 == 0u) {
+                        if (ring_ok_b && (d4 & (pb_dm ? 0x4D4D4D4Du : 0x0C0C0C0Cu)) == 0u && s4 == 0u) {
                             std::uint32_t f4;
                             std::memcpy(&f4, flgs_r + i, sizeof(f4));
                             if ((f4 & 0x02020202u) == 0u) {
@@ -3517,20 +3650,8 @@ private:
                                                 const uint32x4_t dreset_m = vmvnq_u32(vcgtq_f32(pd.val[3], zero_v));
                                                 // kDisWakeMask is Felt-only: on mid > 0 with s4 == 0u, never use s_hist_cap/s_alpha_min.
                                                 const bool allow_long_direct = (mid == 0) && dsplit_wake_ok;
-                                                float32x4_t dcap_v = vdupq_n_f32(allow_long_direct ? s_hist_cap : 8.f);
-                                                float32x4_t da_flr_v = vdupq_n_f32(allow_long_direct ? s_alpha_min : 0.20f);
-                                                if (disocclude) {
-                                                    std::uint32_t d4_e = 0u;
-                                                    std::memcpy(&d4_e, disocclude + i, sizeof(d4_e));
-                                                    if ((d4_e & 0x40404040u) != 0u) {
-                                                        const uint8x8_t em8 = vtst_u8(vreinterpret_u8_u32(vdup_n_u32(d4_e)),
-                                                                                      vdup_n_u8(kDisWakeEdgePen));
-                                                        const uint32x4_t em4 = vreinterpretq_u32_s32(
-                                                            vmovl_s16(vget_low_s16(vmovl_s8(vreinterpret_s8_u8(em8)))));
-                                                        dcap_v = vbslq_f32(em4, vdupq_n_f32(3.f), dcap_v);
-                                                        da_flr_v = vbslq_f32(em4, vdupq_n_f32(0.45f), da_flr_v);
-                                                    }
-                                                }
+                                                const float32x4_t dcap_v = vdupq_n_f32(allow_long_direct ? s_hist_cap : 8.f);
+                                                const float32x4_t da_flr_v = vdupq_n_f32(allow_long_direct ? s_alpha_min : 0.20f);
                                                 const float32x4_t pd_len = vbslq_f32(dreset_m, zero_v, pd.val[3]);
                                                 const float32x4_t dnew_len = vminnmq_f32(vaddq_f32(pd_len, one_v), dcap_v);
                                                 const float32x4_t da = vmaxnmq_f32(da_flr_v, vdivq_f32(one_v, dnew_len));
@@ -3910,6 +4031,40 @@ private:
                                 glass_ok = reproject_moving_ball(x, y, i, mid, gz, cr, cg, cb, dx, dy, spd, true, out, l_acc, l_cl);
                             }
                         }
+                        auto clamp_glass_cur_3x3 = [&](float hist_lum, float& r_io, float& g_io, float& b_io) {
+                            if (ball_reproj < 4 || !is_glass_mesh_id(mid)) return;
+                            if (!std::isfinite(r_io) || !std::isfinite(g_io) || !std::isfinite(b_io)) return;
+                            const float c_lum_raw = std::max(0.f, luma(r_io, g_io, b_io));
+                            if (!(c_lum_raw > 0.04f)) return;
+                            float t1 = 0.f, t2 = 0.f;
+                            int nn = 0;
+                            const int y0_n = y > 0 ? y - 1 : 0;
+                            const int y1_n = y + 1 < h ? y + 1 : h - 1;
+                            const int x0_n = x > 0 ? x - 1 : 0;
+                            const int x1_n = x + 1 < w ? x + 1 : w - 1;
+                            for (int ny = y0_n; ny <= y1_n; ++ny) {
+                                const size_t n_row = static_cast<size_t>(ny) * w;
+                                for (int nx = x0_n; nx <= x1_n; ++nx) {
+                                    if (nx == x && ny == y) continue;
+                                    const size_t ni = n_row + static_cast<size_t>(nx);
+                                    if (mids_all[ni] != mid) continue;
+                                    const AtrousColor v = eval_irrad_pixel(ni, nx);
+                                    if (!std::isfinite(v.lum)) continue;
+                                    const float vl = std::max(0.f, v.lum);
+                                    if (vl >= t1) { t2 = t1; t1 = vl; }
+                                    else if (vl > t2) { t2 = vl; }
+                                    ++nn;
+                                }
+                            }
+                            if (nn < 2) return;
+                            const float spatial_ref = (nn >= 4) ? t2 : t1;
+                            const float support_lum = std::max(spatial_ref, hist_lum);
+                            const float ff_cap = 2.0f * support_lum + 0.04f;
+                            if (c_lum_raw > ff_cap && c_lum_raw > 0.f) {
+                                const float sc = ff_cap / c_lum_raw;
+                                r_io *= sc; g_io *= sc; b_io *= sc;
+                            }
+                        };
                         if (try_glass_stationary && has_prev_ && gcap > 1 && mid >= 0 && prev_mids[i] == mid) {
                             const HistoryPixel& hp = read_prev_hist(i);
                             // Negative history_len tags glass-originated history so non-glass pixels never read it
@@ -3921,12 +4076,16 @@ private:
                                 if (std::fabs(pgeom.depth - cur_g.depth) <= z_tol) {
                                     const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
                                     if (ndot >= 0.90f) {
+                                        float cr_g = cr, cg_g = cg, cb_g = cb;
+                                        const float hl = (std::isfinite(hp.r) && std::isfinite(hp.g) && std::isfinite(hp.b))
+                                            ? std::max(0.f, luma(hp.r, hp.g, hp.b)) : 0.f;
+                                        clamp_glass_cur_3x3(hl, cr_g, cg_g, cb_g);
                                         const float prev_n = std::max(1.f, -hp.history_len);
                                         const float new_n = std::min(prev_n + 1.f, static_cast<float>(gcap));
                                         const float alpha = 1.f / new_n;
-                                        out.r = (1.f - alpha) * hp.r + alpha * cr;
-                                        out.g = (1.f - alpha) * hp.g + alpha * cg;
-                                        out.b = (1.f - alpha) * hp.b + alpha * cb;
+                                        out.r = (1.f - alpha) * hp.r + alpha * cr_g;
+                                        out.g = (1.f - alpha) * hp.g + alpha * cg_g;
+                                        out.b = (1.f - alpha) * hp.b + alpha * cb_g;
                                         const float olum = luma(out.r, out.g, out.b);
                                         out.m1 = olum;
                                         out.m2 = olum * olum;
@@ -3939,8 +4098,11 @@ private:
                             }
                         }
                         if (!glass_ok) {
-                            out.r = cr; out.g = cg; out.b = cb;
-                            out.m1 = clum; out.m2 = clum * clum;
+                            float cr_g = cr, cg_g = cg, cb_g = cb;
+                            clamp_glass_cur_3x3(0.f, cr_g, cg_g, cb_g);
+                            const float clum_g = luma(cr_g, cg_g, cb_g);
+                            out.r = cr_g; out.g = cg_g; out.b = cb_g;
+                            out.m1 = clum_g; out.m2 = clum_g * clum_g;
                             out.history_len = -1.f;
                         }
                         }
@@ -4163,6 +4325,7 @@ private:
                             float gamma_hi = 1.5f;
                             const std::uint8_t dis_flg = disocclude ? disocclude[i] : 0u;
                             const bool wake_active = clamp_history && ((dis_flg & kDisWakeMask) != 0u);
+                            const bool edge_pen_active = clamp_history && ((dis_flg & kDisWakeEdgePen) != 0u);
                             const bool split_felt_ind = is_direct_px(i, mid);
                             if (wake_active) {
                                 if (split_felt_ind) {
@@ -4186,6 +4349,9 @@ private:
                                         alpha_floor = 0.25f;
                                     }
                                 }
+                            } else if (edge_pen_active && split_felt_ind) {
+                                hist_cap = 4.f;
+                                alpha_floor = 0.35f;
                             }
                             if (clamp_history && !split_felt_ind) {
                                 if (uniform_3x3) {
@@ -4342,16 +4508,9 @@ private:
                                         ++l_dw;
                                     }
                                 } else {
-                                    const bool d_reset = !valid_hist || ((dflg & (kDisWakeMask | kDisGeoUncover)) != 0u);
+                                    const bool d_reset = !valid_hist || ((dflg & (kDisWakeMask | kDisGeoUncover | kDisWakeEdgePen)) != 0u);
                                     if (d_reset || !(dh.len > 0.f)) {
                                         dh = {dr, dg, db, 1.f};
-                                    } else if ((dflg & kDisWakeEdgePen) != 0u) {
-                                        const float dlen = std::min(dh.len + 1.f, 3.f);
-                                        const float da = std::max(0.45f, 1.f / dlen);
-                                        dh.r = (1.f - da) * dh.r + da * dr;
-                                        dh.g = (1.f - da) * dh.g + da * dg;
-                                        dh.b = (1.f - da) * dh.b + da * db;
-                                        dh.len = dlen;
                                     } else if ((static_safe && static_safe[i] != 0u) || (mid == 0 && dsplit_wake_ok)) {
                                         const float dlen = std::min(dh.len + 1.f, s_hist_cap);
                                         const float da = std::max(s_alpha_min, 1.f / dlen);
@@ -4367,10 +4526,12 @@ private:
                                         dh.b = (1.f - da) * dh.b + da * db;
                                         dh.len = dlen;
                                     }
+                                    const bool dw_surf = (mid == 0) ||
+                                        (mid == 12 && ((dflg & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
                                     const bool dw_hit = use_wake_taper
                                         ? (dh.len > 0.f && dh.len <= 2.5f)
-                                        : (((dflg & dw_mask) != 0u) && dh.len > 0.f && dh.len <= 1.5f);
-                                    if (use_wake_dir_bilat && mid == 0 && dw_hit) {
+                                        : (((dflg & (dw_mask | kDisWakeEdgePen)) != 0u) && dh.len > 0.f && dh.len <= 1.5f);
+                                    if (use_wake_dir_bilat && dw_surf && dw_hit) {
                                         if (x < dw_min) dw_min = x;
                                         if (x > dw_max) dw_max = x;
                                         ++l_dw;
@@ -4494,11 +4655,12 @@ private:
                             for (int x = x_start; x <= x_end; ++x) {
                                 const size_t i = row_off + static_cast<size_t>(x);
                                 if (!use_wake_taper) {
-                                    if ((disocclude[i] & dw_mask) == 0u) {
+                                    const std::uint8_t dw_m_eff = static_cast<std::uint8_t>(dw_mask | kDisWakeEdgePen);
+                                    if ((disocclude[i] & dw_m_eff) == 0u) {
 #ifdef ACG_SVGF_NEON
                                         if (x + 15 <= x_end) {
                                             const uint8x16_t d16 = vld1q_u8(disocclude + i);
-                                            if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_mask))) == 0u) {
+                                            if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_m_eff))) == 0u) {
                                                 x += 15;
                                                 continue;
                                             }
@@ -4506,7 +4668,10 @@ private:
 #endif
                                         continue;
                                     }
-                                    if (mids_all[i] != 0 || (in_flgs_r[i] & 2u)) continue;
+                                    const std::int16_t cmid_w = mids_all[i];
+                                    const bool dw_surf = (cmid_w == 0) ||
+                                        (cmid_w == 12 && ((disocclude[i] & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
+                                    if (!dw_surf || (in_flgs_r[i] & 2u)) continue;
                                     const DirectHist c = dhist_all[i];
                                     if (!(c.len > 0.f && c.len <= 1.5f)) continue;
                                     if (!std::isfinite(c.r) || !std::isfinite(c.g) || !std::isfinite(c.b)) {
@@ -4523,7 +4688,7 @@ private:
                                     auto tap_dw = [&](int nx, int ny) {
                                         if (nx < 0 || nx >= w || ny < 0 || ny >= h) return;
                                         const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
-                                        if (mids_all[ni] != 0 || ((in_flgs_r[ni] & 2u) && !use_sp4)) return;
+                                        if (mids_all[ni] != cmid_w || ((in_flgs_r[ni] & 2u) && !use_sp4)) return;
                                         const DirectHist& nb = dhist_all[ni];
                                         if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) return;
                                         const float nl = luma(nb.r, nb.g, nb.b);
@@ -4544,9 +4709,12 @@ private:
                                     const float inv_w = 1.f / sw;
                                     tdhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
                                 } else {
-                                    if (mids_all[i] != 0) continue;
-                                    const DirectHist c = dhist_all[i];
+                                    const std::int16_t cmid_w = mids_all[i];
                                     const bool is_g = ((in_flgs_r[i] & 2u) != 0u);
+                                    const bool dw_surf = (cmid_w == 0) ||
+                                        (!is_g && cmid_w == 12 && ((disocclude[i] & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
+                                    if (!dw_surf) continue;
+                                    const DirectHist c = dhist_all[i];
                                     const bool wake_elig = is_g
                                         ? (c.len > 0.f && c.len <= 1.5f)
                                         : (c.len > 0.f && c.len <= 2.5f);
@@ -4566,7 +4734,7 @@ private:
                                     auto tap_dw = [&](int nx, int ny) {
                                         if (nx < 0 || nx >= w || ny < 0 || ny >= h) return;
                                         const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
-                                        if (mids_all[ni] != 0 || ((in_flgs_r[ni] & 2u) && !use_sp4)) return;
+                                        if (mids_all[ni] != cmid_w || ((in_flgs_r[ni] & 2u) && !use_sp4)) return;
                                         const DirectHist& nb = dhist_all[ni];
                                         if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) return;
                                         const float nl = luma(nb.r, nb.g, nb.b);
@@ -4689,11 +4857,12 @@ private:
                     for (int x = x_start; x <= x_end; ++x) {
                         const size_t i = row_off + static_cast<size_t>(x);
                         if (!use_wake_taper) {
-                            if ((disocclude[i] & dw_mask) == 0u) {
+                            const std::uint8_t dw_m_eff = static_cast<std::uint8_t>(dw_mask | kDisWakeEdgePen);
+                            if ((disocclude[i] & dw_m_eff) == 0u) {
 #ifdef ACG_SVGF_NEON
                                 if (x + 15 <= x_end) {
                                     const uint8x16_t d16 = vld1q_u8(disocclude + i);
-                                    if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_mask))) == 0u) {
+                                    if (vmaxvq_u8(vandq_u8(d16, vdupq_n_u8(dw_m_eff))) == 0u) {
                                         x += 15;
                                         continue;
                                     }
@@ -4701,18 +4870,26 @@ private:
 #endif
                                 continue;
                             }
-                            if (mids_all[i] == 0 && !(in_flgs_r[i] & 2u) &&
+                            const std::int16_t cmid_w = mids_all[i];
+                            const bool dw_surf = (cmid_w == 0) ||
+                                (cmid_w == 12 && ((disocclude[i] & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
+                            if (dw_surf && !(in_flgs_r[i] & 2u) &&
                                 dhist_all[i].len > 0.f && dhist_all[i].len <= 1.5f) {
                                 dhist_all[i] = tdhist[i];
                             }
-                        } else if (mids_all[i] == 0) {
+                        } else {
+                            const std::int16_t cmid_w = mids_all[i];
                             const bool is_g = ((in_flgs_r[i] & 2u) != 0u);
-                            const float clen = dhist_all[i].len;
-                            const bool wake_elig = is_g
-                                ? (clen > 0.f && clen <= 1.5f)
-                                : (clen > 0.f && clen <= 2.5f);
-                            if (wake_elig) {
-                                dhist_all[i] = tdhist[i];
+                            const bool dw_surf = (cmid_w == 0) ||
+                                (!is_g && cmid_w == 12 && ((disocclude[i] & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
+                            if (dw_surf) {
+                                const float clen = dhist_all[i].len;
+                                const bool wake_elig = is_g
+                                    ? (clen > 0.f && clen <= 1.5f)
+                                    : (clen > 0.f && clen <= 2.5f);
+                                if (wake_elig) {
+                                    dhist_all[i] = tdhist[i];
+                                }
                             }
                         }
                     }
@@ -4923,12 +5100,10 @@ private:
     }
 
 private:
-    // Surgical read-only 3x3 same-ball edge-aware bilateral micro-filter for moving/unconverged
-    // glass balls (is_glass_mesh_id(mid), 0 < -history_len <= 3.7).
-    // Includes a strictly interior (>=4 same-ball ndot>=0.90 neighbors) hue-preserving isolated
-    // 1-pixel MC firefly clamp (against 2.5 * 2nd-brightest neighbor + 0.35) so multi-pixel specular
-    // glints and rim highlights remain untouched while single-pixel sparkles vanish.
-    // Reads finalized Pass-2 nhist without mutating it (zero recursive temporal blur, race-free).
+    // Surgical read-only 3x3 same-ball edge-aware bilateral micro-filter for newly disoccluded /
+    // fast-moving glass balls (is_glass_mesh_id(mid), 0 < -history_len <= 2.5).
+    // Isolated 1-px MC fireflies are already guarded pre-temporally in Pass 2 before history writes;
+    // this pass reads finalized Pass-2 nhist without mutating it (zero recursive temporal blur, race-free).
     inline void eval_ball_glass_micro_filter(int x, int y, size_t i, std::int16_t mid,
                                              const HistoryPixel* nhist,
                                              float& out_r, float& out_g, float& out_b) const noexcept {
@@ -4936,7 +5111,7 @@ private:
         out_r = nh.r; out_g = nh.g; out_b = nh.b;
         if (!is_glass_mesh_id(mid)) return;
         const float hlen = -nh.history_len;
-        if (!(hlen > 0.f && hlen <= 3.7f)) return;
+        if (!(hlen > 0.f && hlen <= 2.5f)) return;
         if (!std::isfinite(nh.r) || !std::isfinite(nh.g) || !std::isfinite(nh.b)) return;
         const int w = w_, h = h_;
         const std::int16_t* const mids = mesh_id_.data();
@@ -4949,46 +5124,12 @@ private:
         const int y1 = y + 1 < h ? y + 1 : h - 1;
         const int x0 = x > 0 ? x - 1 : 0;
         const int x1 = x + 1 < w ? x + 1 : w - 1;
-        // Pass A: collect interior same-ball neighborhood top-2 luminance for isolated 1-px firefly clamp.
-        int n_int = 0;
-        float top1_lum = 0.f, top2_lum = 0.f;
-        for (int ny = y0; ny <= y1; ++ny) {
-            const size_t row = static_cast<size_t>(ny) * w;
-            for (int nx = x0; nx <= x1; ++nx) {
-                if (nx == x && ny == y) continue;
-                const size_t ni = row + static_cast<size_t>(nx);
-                if (mids[ni] != mid || !(flgs[ni] & 2u)) continue;
-                const AtrousGeom ng = geoms[ni];
-                const float ndot = g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz;
-                if (!(ndot >= 0.90f)) continue;
-                const HistoryPixel& nnh = nhist[ni];
-                if (!std::isfinite(nnh.r) || !std::isfinite(nnh.g) || !std::isfinite(nnh.b)) continue;
-                const float nlum = std::max(0.f, luma(nnh.r, nnh.g, nnh.b));
-                ++n_int;
-                if (nlum >= top1_lum) {
-                    top2_lum = top1_lum;
-                    top1_lum = nlum;
-                } else if (nlum > top2_lum) {
-                    top2_lum = nlum;
-                }
-            }
-        }
-        if (n_int >= 4) {
-            const float lum_cap = 2.5f * top2_lum + 0.35f;
-            if (clum > lum_cap && clum > 0.f) {
-                const float sc = lum_cap / clum;
-                cr *= sc; cg *= sc; cb *= sc;
-                clum = lum_cap;
-            }
-        }
         const float cts = 1.f / (1.f + clum);
         const float ctr = std::max(0.f, cr) * cts;
         const float ctg = std::max(0.f, cg) * cts;
         const float ctb = std::max(0.f, cb) * cts;
-        // Taper bilateral strength smoothly as temporal history grows (1.0 -> 3.7 frames).
-        const float sig_eff = (hlen <= 1.5f) ? 0.075f
-                            : (hlen <= 2.5f) ? 0.060f
-                                             : 0.045f;
+        // Taper bilateral strength rapidly once temporal history stabilizes (> 2.5 frames stay 100% sharp).
+        const float sig_eff = (hlen <= 1.5f) ? 0.060f : 0.040f;
         const float inv_2s2 = 0.5f / (sig_eff * sig_eff);
         float sr = cr, sg = cg, sb = cb, wsum = 1.f;
         for (int ny = y0; ny <= y1; ++ny) {
