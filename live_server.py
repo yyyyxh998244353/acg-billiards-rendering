@@ -80,6 +80,8 @@ PT_FORBIDDEN_ENV_KEYS = frozenset({
     'ACG_GIT_SHA',
     'ACG_GIT_DIRTY',
     'ACG_GLASS_SHORT_ABSORPTION',
+    'ACG_GLASS_CORE_SLOT',
+    'ACG_GLASS_CORE_GAIN',
     'ACG_PACKED_ROOM',
     'ACG_FLAT_SURFACES',
     'ACG_NO_REFRACTION',
@@ -1538,6 +1540,8 @@ def main():
                         help='球体求交遍历方式：scan（默认基准）或 sah（H100 L04 SAH BVH）')
     parser.add_argument('--pt-denoise', default='on', choices=('on', 'off'),
                         help='路径追踪降噪初始状态：on（Wave-10 SVGF）或 off（原始 MC 噪点）')
+    parser.add_argument('--pt-pca', default='off', choices=('off', 'on'),
+                        help='启用在线局部光源 PCA 稀疏台泥重建主路径加速（默认 off）')
     parser.add_argument('--pt-width', type=int, default=PT_DEFAULT_WIDTH,
                         help=f'路径追踪输出宽度（默认 {PT_DEFAULT_WIDTH}）')
     parser.add_argument('--pt-height', type=int, default=PT_DEFAULT_HEIGHT,
@@ -1564,6 +1568,8 @@ def main():
         pt_env = parse_pt_env_overrides(args.pt_env)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.pt_pca == 'on' and 'ACG_PCA_ONLINE' not in pt_env:
+        pt_env['ACG_PCA_ONLINE'] = '1'
 
     pt_bin_arg = _AUTO_PT_BIN if args.pt_bin is None else args.pt_bin
     resolved_pt_bin = discover_pt_bin(pt_bin_arg)

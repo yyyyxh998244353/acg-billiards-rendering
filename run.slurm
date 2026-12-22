@@ -36,7 +36,7 @@ if command -v git >/dev/null && git -C "$src" rev-parse --is-inside-work-tree >/
 fi
 printf 'width=%s height=%s spp=%s scene_time=%s\n' "$width" "$height" "$spp" "$time"
 printf '%s\n' 'exposure=1 tonemap=per-channel-Reinhard encoding=sRGB/P6 seed_base=0x63d83595'
-sources=(render.cu scene.h ball_finishes.h primary_sampling.h felt_pyramid.h ball_bvh.h sequence.h interpolate.h adaptive_sampling.h temporal_shadow.h svgf.h launch_map.h svgf_cuda.cuh soft_intervals.h penumbra_grid.h far_rail_filter.h indirect_cv.h topic1_extras.h physics.py)
+sources=(render.cu scene.h ball_finishes.h primary_sampling.h felt_pyramid.h ball_bvh.h sequence.h interpolate.h adaptive_sampling.h temporal_shadow.h svgf.h launch_map.h pca_tile.h pca_tile_cuda.cuh svgf_cuda.cuh soft_intervals.h penumbra_grid.h far_rail_filter.h indirect_cv.h topic1_extras.h physics.py)
 for source in "${sources[@]}"; do cp -- "$src/$source" .; done
 cp -- "$0" run.slurm
 sha256sum "${sources[@]}" run.slurm > sources.sha256

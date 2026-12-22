@@ -126,6 +126,9 @@ struct alignas(16) CudaFrameParams {
     unsigned long long* hot_count = nullptr;
     CudaHotSample* glass_samples = nullptr;
     unsigned long long* glass_count = nullptr;
+    const std::uint8_t* pca_pixel_role = nullptr;       // Online PCA: 0=normal, 1=anchor, 2=pending_interior
+    const std::uint32_t* pca_fallback_pixels = nullptr; // Online PCA: compacted (py<<16)|px of rejected tiles
+    const unsigned int* pca_fallback_count = nullptr;   // Online PCA: device-side count of fallback pixels
     std::size_t count = 0;
 
     // Frame dimensions & dispatch metadata
@@ -183,7 +186,8 @@ struct alignas(16) CudaFrameParams {
     int split_spp_thresh = 0;
     std::uint32_t hot_capacity = 0;
     std::uint32_t glass_capacity = 0;
-    std::uint32_t _pad_split = 0;
+    int pca_anchor_spp = 0;
+    std::uint32_t pca_fallback_cap = 0;
 
     // Scene sub-structures
     acg_scene_detail::PenumbraGridView penumbra{};

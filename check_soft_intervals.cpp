@@ -5,6 +5,7 @@
 #include "adaptive_sampling.h"
 #include "svgf.h"
 #include "launch_map.h"
+#include "pca_tile.h"
 #include "svgf_cuda.cuh"
 #include "topic1_extras.h"
 #include <array>
@@ -23017,6 +23018,358 @@ int main() {
                             }
                             std::puts("Wave-11 Anti-Ghosting & Glass Anti-Flicker regressions (W11-1..W11-6) passed.");
 
+                            // ================================================================
+                            // Wave-12 Online Local-Light PCA Mainline Integration (W12-1..W12-5)
+                            // ================================================================
+                            // (W12-1) FP64 subspace SVD exactness for both L <= P and L > P + deterministic signs + rank deficiency
+                            {
+                                auto test_svd = [](int L, int P, int K, int true_rank) -> bool {
+                                    std::vector<double> A(static_cast<size_t>(L) * P, 0.0);
+                                    // Deterministic orthonormal factors U_r (L x true_rank), V_r (P x true_rank)
+                                    std::vector<double> Ur(static_cast<size_t>(L) * true_rank, 0.0);
+                                    std::vector<double> Vr(static_cast<size_t>(P) * true_rank, 0.0);
+                                    for (int i = 0; i < L; ++i)
+                                        for (int r = 0; r < true_rank; ++r)
+                                            Ur[i * true_rank + r] = std::sin(0.37 * (i + 1) * (r + 1) + 0.13 * r);
+                                    for (int j = 0; j < P; ++j)
+                                        for (int r = 0; r < true_rank; ++r)
+                                            Vr[j * true_rank + r] = std::cos(0.29 * (j + 1) * (r + 1) - 0.19 * r);
+                                    if (acg_pca::detail::mgs_orthonormalize(L, true_rank, Ur.data()) != true_rank) return false;
+                                    if (acg_pca::detail::mgs_orthonormalize(P, true_rank, Vr.data()) != true_rank) return false;
+                                    std::vector<double> s_true(true_rank);
+                                    for (int r = 0; r < true_rank; ++r) s_true[r] = 10.0 * std::pow(0.65, r);
+                                    for (int i = 0; i < L; ++i)
+                                        for (int j = 0; j < P; ++j) {
+                                            double v = 0.0;
+                                            for (int r = 0; r < true_rank; ++r)
+                                                v += s_true[r] * Ur[i * true_rank + r] * Vr[j * true_rank + r];
+                                            A[i * P + j] = v;
+                                        }
+                                    std::vector<float> V1(static_cast<size_t>(P) * K, 0.f);
+                                    std::vector<float> V2(static_cast<size_t>(P) * K, 0.f);
+                                    std::vector<double> sv(K, 0.0);
+                                    acg_pca::detail::compute_top_k_right_singular_vectors(L, P, K, A.data(), V1.data(), sv.data());
+                                    acg_pca::detail::compute_top_k_right_singular_vectors(L, P, K, A.data(), V2.data(), nullptr);
+                                    // Deterministic bit-identical output
+                                    if (V1 != V2) return false;
+                                    const int check_r = std::min(K, true_rank);
+                                    for (int r = 0; r < check_r; ++r) {
+                                        if (!(std::fabs(sv[r] - s_true[r]) < 1e-4 * s_true[r])) return false;
+                                    }
+                                    // Orthonormality of active columns V1[:, :check_r]
+                                    for (int a = 0; a < check_r; ++a) {
+                                        for (int b = 0; b < check_r; ++b) {
+                                            double d = 0.0;
+                                            for (int p = 0; p < P; ++p) d += double(V1[p * K + a]) * double(V1[p * K + b]);
+                                            const double exp = (a == b) ? 1.0 : 0.0;
+                                            if (!(std::fabs(d - exp) < 1e-5)) return false;
+                                        }
+                                    }
+                                    // Subspace projection error on A must be tiny when K >= true_rank
+                                    if (K >= true_rank) {
+                                        double err2 = 0.0, ref2 = 0.0;
+                                        for (int i = 0; i < L; ++i) {
+                                            double coeff[acg_pca::kMaxK]{};
+                                            for (int k = 0; k < check_r; ++k) {
+                                                double c = 0.0;
+                                                for (int p = 0; p < P; ++p) c += A[i * P + p] * double(V1[p * K + k]);
+                                                coeff[k] = c;
+                                            }
+                                            for (int p = 0; p < P; ++p) {
+                                                double rec = 0.0;
+                                                for (int k = 0; k < check_r; ++k) rec += double(V1[p * K + k]) * coeff[k];
+                                                const double d = A[i * P + p] - rec;
+                                                err2 += d * d;
+                                                ref2 += A[i * P + p] * A[i * P + p];
+                                            }
+                                        }
+                                        if (!(std::sqrt(err2 / ref2) < 1e-5)) return false;
+                                    }
+                                    return true;
+                                };
+                                if (!test_svd(48, 120, 8, 6) || !test_svd(160, 64, 10, 8) || !test_svd(80, 100, 12, 4)) {
+                                    std::fputs("W12-1 FP64 subspace SVD exactness/determinism check failed.\n", stderr);
+                                    return 1;
+                                }
+                            }
+
+                            // (W12-2) Online ridge solver: exact fit, LOO-PRESS spike rejection, Trim-3 firefly recovery,
+                            // dual-RHS energy conservation (recon(d) + recon(i) == recon(d+i)), and NaN safety.
+                            {
+                                constexpr int T = 20, P = T * T, K = 8;
+                                int anc_idx[acg_pca::kNumAnchors];
+                                acg_pca::build_anchor_indices(T, anc_idx);
+                                // Build smooth orthonormal polynomial-like basis V_full [3][P][K]
+                                std::vector<float> V_full(3 * P * K, 0.f);
+                                std::vector<float> V_anc(3 * acg_pca::kNumAnchors * K, 0.f);
+                                std::vector<float> P_anc(3 * K * acg_pca::kNumAnchors, 0.f);
+                                std::vector<float> H_diag(3 * acg_pca::kNumAnchors, 0.f);
+                                std::vector<double> B_raw(P * K, 0.0);
+                                for (int y = 0; y < T; ++y) {
+                                    for (int x = 0; x < T; ++x) {
+                                        const double u = (2.0 * x / (T - 1)) - 1.0;
+                                        const double v = (2.0 * y / (T - 1)) - 1.0;
+                                        const int p = y * T + x;
+                                        const double poly[K] = {1.0, u, v, u * u, u * v, v * v, u * u * u, v * v * v};
+                                        for (int k = 0; k < K; ++k) B_raw[p * K + k] = poly[k];
+                                    }
+                                }
+                                if (acg_pca::detail::mgs_orthonormalize(P, K, B_raw.data()) != K) {
+                                    std::fputs("W12-2 basis MGS failed.\n", stderr);
+                                    return 1;
+                                }
+                                for (int ch = 0; ch < 3; ++ch) {
+                                    float* vf = V_full.data() + ch * P * K;
+                                    for (int i = 0; i < P * K; ++i) vf[i] = static_cast<float>(B_raw[i]);
+                                    if (!acg_pca::detail::precompute_anchor_operator(
+                                            P, K, 1e-4f, anc_idx, vf,
+                                            V_anc.data() + ch * acg_pca::kNumAnchors * K,
+                                            P_anc.data() + ch * K * acg_pca::kNumAnchors,
+                                            H_diag.data() + ch * acg_pca::kNumAnchors)) {
+                                        std::fputs("W12-2 precompute_anchor_operator failed.\n", stderr);
+                                        return 1;
+                                    }
+                                    for (int m = 0; m < acg_pca::kNumAnchors; ++m) {
+                                        const float hv = H_diag[ch * acg_pca::kNumAnchors + m];
+                                        if (!(hv >= 0.f && hv < 1.f)) {
+                                            std::fputs("W12-2 hat diagonal out of [0, 1).\n", stderr);
+                                            return 1;
+                                        }
+                                    }
+                                }
+                                // Construct exact direct + indirect anchor signals in subspace
+                                float anc_dir[acg_pca::kNumAnchors * 3]{};
+                                float anc_ind[acg_pca::kNumAnchors * 3]{};
+                                float anc_tot[acg_pca::kNumAnchors * 3]{};
+                                for (int m = 0; m < acg_pca::kNumAnchors; ++m) {
+                                    for (int ch = 0; ch < 3; ++ch) {
+                                        float vd = 0.f, vi = 0.f;
+                                        const float* brow = V_anc.data() + (ch * acg_pca::kNumAnchors + m) * K;
+                                        for (int k = 0; k < K; ++k) {
+                                            vd += brow[k] * (0.4f + 0.1f * ch) / float(k + 1);
+                                            vi += brow[k] * (0.15f + 0.05f * ch) * ((k & 1) ? -0.5f : 0.7f) / float(k + 1);
+                                        }
+                                        anc_dir[3 * m + ch] = vd;
+                                        anc_ind[3 * m + ch] = vi;
+                                        anc_tot[3 * m + ch] = vd + vi;
+                                    }
+                                }
+                                float c_tot[3 * acg_pca::kMaxK]{}, c_dir[3 * acg_pca::kMaxK]{}, c_ind[3 * acg_pca::kMaxK]{};
+                                float err_s = 0.f, err_d = 0.f;
+                                const bool ok_s = acg_pca::solve_tile_online(
+                                    K, 1e-4f, 0, static_cast<int>(acg_pca::GateMode::Press), 0.02f,
+                                    V_anc.data(), P_anc.data(), H_diag.data(), anc_tot, nullptr, c_tot, nullptr, err_s);
+                                const bool ok_d = acg_pca::solve_tile_online(
+                                    K, 1e-4f, 0, static_cast<int>(acg_pca::GateMode::Press), 0.02f,
+                                    V_anc.data(), P_anc.data(), H_diag.data(), anc_dir, anc_ind, c_dir, c_ind, err_d);
+                                if (!ok_s || !ok_d || !(err_s < 1e-3f) || !(err_d < 1e-3f)) {
+                                    std::fprintf(stderr, "W12-2 clean subspace solve failed: ok=(%d,%d) err=(%.5f,%.5f)\n",
+                                                 int(ok_s), int(ok_d), err_s, err_d);
+                                    return 1;
+                                }
+                                // Exact dual-RHS energy conservation: c_dir + c_ind == c_tot
+                                for (int i = 0; i < 3 * K; ++i) {
+                                    if (!(std::fabs((c_dir[i] + c_ind[i]) - c_tot[i]) < 1e-4f)) {
+                                        std::fputs("W12-2 dual-RHS energy conservation violated.\n", stderr);
+                                        return 1;
+                                    }
+                                }
+                                // Corrupt 2 anchors with MC firefly spikes: Trim=0 rejects, Trim=3 recovers & preserves dual energy!
+                                float anc_dir_ff[acg_pca::kNumAnchors * 3], anc_ind_ff[acg_pca::kNumAnchors * 3], anc_tot_ff[acg_pca::kNumAnchors * 3];
+                                std::memcpy(anc_dir_ff, anc_dir, sizeof(anc_dir));
+                                std::memcpy(anc_ind_ff, anc_ind, sizeof(anc_ind));
+                                std::memcpy(anc_tot_ff, anc_tot, sizeof(anc_tot));
+                                anc_ind_ff[3 * 7 + 1] += 3.5f;  anc_tot_ff[3 * 7 + 1] += 3.5f;
+                                anc_ind_ff[3 * 29 + 0] += 4.2f; anc_tot_ff[3 * 29 + 0] += 4.2f;
+                                float err_t0 = 0.f, err_t3 = 0.f, err_t3_d = 0.f;
+                                acg_pca::SolveScratch w12_scr{};
+                                const bool ok_t0 = acg_pca::solve_tile_online(
+                                    K, 1e-4f, 0, static_cast<int>(acg_pca::GateMode::Press), 0.05f,
+                                    V_anc.data(), P_anc.data(), H_diag.data(), anc_tot_ff, nullptr, c_tot, nullptr, err_t0, &w12_scr);
+                                const bool ok_t3 = acg_pca::solve_tile_online(
+                                    K, 1e-4f, 3, static_cast<int>(acg_pca::GateMode::Press), 0.05f,
+                                    V_anc.data(), P_anc.data(), H_diag.data(), anc_tot_ff, nullptr, c_tot, nullptr, err_t3, &w12_scr);
+                                const bool ok_t3_d = acg_pca::solve_tile_online(
+                                    K, 1e-4f, 3, static_cast<int>(acg_pca::GateMode::Press), 0.05f,
+                                    V_anc.data(), P_anc.data(), H_diag.data(), anc_dir_ff, anc_ind_ff, c_dir, c_ind, err_t3_d, &w12_scr);
+                                if (ok_t0 || !ok_t3 || !ok_t3_d) {
+                                    std::fprintf(stderr, "W12-2 firefly Trim-3 check failed: ok_t0=%d ok_t3=%d ok_t3_d=%d err=(%.4f,%.4f,%.4f)\n",
+                                                 int(ok_t0), int(ok_t3), int(ok_t3_d), err_t0, err_t3, err_t3_d);
+                                    return 1;
+                                }
+                                for (int i = 0; i < 3 * K; ++i) {
+                                    if (!(std::fabs((c_dir[i] + c_ind[i]) - c_tot[i]) < 1e-4f)) {
+                                        std::fputs("W12-2 Trim-3 shared-mask dual-RHS energy conservation violated.\n", stderr);
+                                        return 1;
+                                    }
+                                }
+                                // NaN and Inf anchor safety: must strictly reject
+                                anc_tot_ff[0] = std::numeric_limits<float>::quiet_NaN();
+                                float err_nan = 0.f;
+                                if (acg_pca::solve_tile_online(
+                                        K, 1e-4f, 0, static_cast<int>(acg_pca::GateMode::Press), 1.0f,
+                                        V_anc.data(), P_anc.data(), H_diag.data(), anc_tot_ff, nullptr, c_tot, nullptr, err_nan, &w12_scr)) {
+                                    std::fputs("W12-2 NaN anchor was falsely accepted.\n", stderr);
+                                    return 1;
+                                }
+                                anc_tot_ff[0] = std::numeric_limits<float>::infinity();
+                                float err_inf = 0.f;
+                                if (acg_pca::solve_tile_online(
+                                        K, 1e-4f, 0, static_cast<int>(acg_pca::GateMode::Press), 1.0f,
+                                        V_anc.data(), P_anc.data(), H_diag.data(), anc_tot_ff, nullptr, c_tot, nullptr, err_inf, &w12_scr)) {
+                                    std::fputs("W12-2 Inf anchor was falsely accepted.\n", stderr);
+                                    return 1;
+                                }
+                            }
+
+                            // (W12-3) Anchor index uniqueness across tile sizes (including T=8 clamp)
+                            {
+                                for (int req_t : {1, 4, 8, 12, 20, 40, 60}) {
+                                    const int t = acg_pca::resolve_tile_px(1280, 720, req_t);
+                                    if (t < 8) {
+                                        std::fprintf(stderr, "W12-3 resolve_tile_px(%d) returned %d < 8\n", req_t, t);
+                                        return 1;
+                                    }
+                                    int idx[acg_pca::kNumAnchors];
+                                    acg_pca::build_anchor_indices(t, idx);
+                                    std::vector<int> seen(static_cast<size_t>(t) * t, 0);
+                                    for (int m = 0; m < acg_pca::kNumAnchors; ++m) {
+                                        if (idx[m] < 0 || idx[m] >= t * t || seen[idx[m]]++) {
+                                            std::fprintf(stderr, "W12-3 duplicate/OOB anchor index at T=%d\n", t);
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // (W12-4 & W12-5) Full PcaTileBasis build, disk cache round-trip + corruption reject,
+                            // geometric guard classification, pixel-role conservation, and CPU solve/reconstruct safety.
+                            {
+                                constexpr int pw = 192, ph = 108;
+                                acg_pca::Options opt{};
+                                opt.enabled = 1;
+                                opt.tile_px = 12;
+                                opt.k = 8;
+                                opt.trim = 0;
+                                opt.guard = 1;
+                                opt.cache_dir = "/tmp/acg_w12_cache_" + std::to_string(
+                                    static_cast<unsigned long long>(
+                                        std::chrono::steady_clock::now().time_since_epoch().count()));
+                                std::error_code ec;
+                                std::filesystem::remove_all(opt.cache_dir, ec);
+
+                                acg_pca::PcaTileBasis b1, b2;
+                                bool hit1 = true, hit2 = false;
+                                double ms1 = 0.0, ms2 = 0.0;
+                                if (!b1.build_or_load(pw, ph, opt, hit1, ms1) || hit1 || !b1.valid()) {
+                                    std::fputs("W12-4 initial PcaTileBasis build failed.\n", stderr);
+                                    return 1;
+                                }
+                                if (!b2.build_or_load(pw, ph, opt, hit2, ms2) || !hit2 ||
+                                    b1.num_tiles() != b2.num_tiles() || b1.V_full != b2.V_full ||
+                                    b1.P_anchor != b2.P_anchor || b1.h_diag != b2.h_diag) {
+                                    std::fputs("W12-4 disk cache round-trip mismatch.\n", stderr);
+                                    return 1;
+                                }
+                                // Corrupt a byte inside anchor_local_idx in cache, verify load_cache rejects AND
+                                // build_or_load fallback rebuild does NOT suffer anchor_local_idx poisoning!
+                                const auto cpath = b1.cache_path(opt.cache_dir);
+                                {
+                                    std::fstream cf(cpath, std::ios::in | std::ios::out | std::ios::binary);
+                                    cf.seekg(static_cast<std::streamoff>(sizeof(acg_pca::PcaTileBasis::CacheHeader) + 4), std::ios::beg);
+                                    char byte = 0;
+                                    cf.read(&byte, 1);
+                                    byte ^= 0x5A;
+                                    cf.seekp(static_cast<std::streamoff>(sizeof(acg_pca::PcaTileBasis::CacheHeader) + 4), std::ios::beg);
+                                    cf.write(&byte, 1);
+                                }
+                                acg_pca::PcaTileBasis b_bad, b_rec;
+                                if (b_bad.load_cache(cpath, pw, ph, b1.tile_px, b1.K, b1.lam_rel, b1.scene_hash) || b_bad.valid()) {
+                                    std::fputs("W12-4 corrupted cache file was not rejected.\n", stderr);
+                                    return 1;
+                                }
+                                bool hit_rec = true;
+                                double ms_rec = 0.0;
+                                if (!b_rec.build_or_load(pw, ph, opt, hit_rec, ms_rec) || hit_rec ||
+                                    std::memcmp(b_rec.anchor_local_idx, b1.anchor_local_idx, sizeof(b1.anchor_local_idx)) != 0 ||
+                                    b_rec.V_full != b1.V_full) {
+                                    std::fputs("W12-4 fallback rebuild after corrupted anchor_local_idx failed.\n", stderr);
+                                    return 1;
+                                }
+                                std::filesystem::remove_all(opt.cache_dir, ec);
+
+                                // Classify frame with placed balls + odd-offset (3,3) synthetic hard-wake pixel
+                                Balls b_cur{};
+                                place_balls(b_cur, 0.f, nullptr);
+                                std::vector<std::uint8_t> dis_mask(static_cast<size_t>(pw) * ph, 0u);
+                                std::vector<std::uint8_t> tstate, prole;
+                                int cand0 = 0, cand_wake = 0;
+                                b1.classify_frame(b_cur, nullptr, 1, nullptr, tstate, prole, cand0);
+                                int n_anc = 0, n_pend = 0;
+                                for (std::uint8_t r : prole) {
+                                    if (r == acg_pca::kRoleAnchor) ++n_anc;
+                                    else if (r == acg_pca::kRolePendingInterior) ++n_pend;
+                                }
+                                if (cand0 <= 0 || n_anc != cand0 * acg_pca::kNumAnchors ||
+                                    n_pend != cand0 * (b1.P - acg_pca::kNumAnchors)) {
+                                    std::fprintf(stderr, "W12-4 role conservation failed: cand=%d anc=%d pend=%d\n",
+                                                 cand0, n_anc, n_pend);
+                                    return 1;
+                                }
+                                // Inject hard-wake flag at ODD offset (3, 3) inside first candidate tile -> must exclude!
+                                int first_cand = -1;
+                                for (int tid = 0; tid < b1.num_tiles(); ++tid) {
+                                    if (tstate[tid] == acg_pca::kTileCandidate) { first_cand = tid; break; }
+                                }
+                                if (first_cand >= 0) {
+                                    const auto tc = b1.tiles[first_cand];
+                                    dis_mask[static_cast<size_t>(tc.y0 + 3) * pw + (tc.x0 + 3)] = acg_svgf::kDisWakeArea;
+                                    b1.classify_frame(b_cur, nullptr, 1, dis_mask.data(), tstate, prole, cand_wake);
+                                    if (tstate[first_cand] != acg_pca::kTileExact || cand_wake != cand0 - 1) {
+                                        std::fputs("W12-4 odd-offset hard-wake guard failed to exclude wake tile.\n", stderr);
+                                        return 1;
+                                    }
+                                }
+
+                                // CPU solve_and_reconstruct_cpu: force_mode=1 rejects 100%, force_mode=2 accepts 100% finite,
+                                // and force_mode=2 rejects NaN anchor tiles safely.
+                                std::vector<float> lin(static_cast<size_t>(pw) * ph * 3, 0.25f);
+                                std::vector<float> dir(static_cast<size_t>(pw) * ph * 3, 0.50f);
+                                int acc = 0, fb = 0;
+                                opt.force_mode = 1;
+                                b1.classify_frame(b_cur, nullptr, 1, nullptr, tstate, prole, cand0);
+                                b1.solve_and_reconstruct_cpu(opt, 2, lin.data(), dir.data(), tstate, acc, fb);
+                                if (acc != 0 || fb != cand0) {
+                                    std::fputs("W12-5 force_mode=1 did not reject all candidate tiles.\n", stderr);
+                                    return 1;
+                                }
+                                opt.force_mode = 2;
+                                b1.classify_frame(b_cur, nullptr, 1, nullptr, tstate, prole, cand0);
+                                b1.solve_and_reconstruct_cpu(opt, 2, lin.data(), dir.data(), tstate, acc, fb);
+                                if (acc != cand0 || fb != 0) {
+                                    std::fputs("W12-5 force_mode=2 did not accept all finite candidate tiles.\n", stderr);
+                                    return 1;
+                                }
+                                for (size_t i = 0; i < lin.size(); ++i) {
+                                    if (!std::isfinite(lin[i]) || lin[i] < 0.f || !std::isfinite(dir[i]) || dir[i] < 0.f) {
+                                        std::fputs("W12-5 reconstructed radiance negative or non-finite.\n", stderr);
+                                        return 1;
+                                    }
+                                }
+                                if (first_cand >= 0) {
+                                    const auto tc = b1.tiles[first_cand];
+                                    const int loc0 = b1.anchor_local_idx[0];
+                                    const size_t nidx = static_cast<size_t>(tc.y0 + loc0 / b1.tile_px) * pw + (tc.x0 + loc0 % b1.tile_px);
+                                    lin[3 * nidx] = std::numeric_limits<float>::quiet_NaN();
+                                    b1.classify_frame(b_cur, nullptr, 1, nullptr, tstate, prole, cand0);
+                                    b1.solve_and_reconstruct_cpu(opt, 2, lin.data(), dir.data(), tstate, acc, fb);
+                                    if (tstate[first_cand] != acg_pca::kTileFallback || fb != 1) {
+                                        std::fputs("W12-5 force_mode=2 falsely accepted NaN anchor tile.\n", stderr);
+                                        return 1;
+                                    }
+                                }
+                            }
+                            std::puts("Wave-12 Online Local-Light PCA regressions (W12-1..W12-5) passed.");
                             // Wave-13: 3D Cushion/Timber wake, equiangular + shifted-grid edge sampling,
                             //          current-only additive_rgb / glowing core decoupling, & pre-temporal glass guard parity.
                             {
