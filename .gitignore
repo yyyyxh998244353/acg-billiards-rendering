@@ -3,6 +3,7 @@
 /runs/
 /baselines/
 /.cache/
+/.acg_pca_cache/
 /.agents/i1-archive/
 __pycache__/
 *.ppm
