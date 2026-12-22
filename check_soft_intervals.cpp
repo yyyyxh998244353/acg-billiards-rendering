@@ -22833,13 +22833,40 @@ int main() {
                                 const size_t i_pena = 6u * ew + 13u;
                                 const size_t i_both = 6u * ew + 17u;
                                 const size_t i_hard = 6u * ew + 21u;
-                                // After 2 frames at dv=0.80: static lags (~0.35), penumbra responds fast (>0.60), hard/both reset (~0.80).
-                                if (!(lc[3 * i_penb] > lc[3 * i_stat] + 0.15f &&
+                                // After 2 frames at dv=0.80: static lags (~0.35), while EdgePen/hard/both all reset cleanly (~0.80, zero harmonic freeze).
+                                if (!(lc[3 * i_penb] > lc[3 * i_stat] + 0.25f &&
                                       std::fabs(lc[3 * i_pena] - lc[3 * i_penb]) < 1e-4f &&
-                                      lc[3 * i_hard] > lc[3 * i_penb] + 0.05f &&
+                                      std::fabs(lc[3 * i_hard] - lc[3 * i_penb]) < 1e-4f &&
                                       std::fabs(lc[3 * i_both] - lc[3 * i_hard]) < 1e-4f)) {
                                     std::fprintf(stderr, "W11-2 kDisWakeEdgePen response ordering failed: stat=%.4f penB=%.4f penA=%.4f both=%.4f hard=%.4f\n",
                                                  lc[3 * i_stat], lc[3 * i_penb], lc[3 * i_pena], lc[3 * i_both], lc[3 * i_hard]);
+                                    return 1;
+                                }
+                                // Stop-motion frame 6: wake turns off (dis=0, ssafe=1) while dv stays 0.80 -> zero stale residual!
+                                std::fill(dis.begin(), dis.end(), static_cast<std::uint8_t>(0u));
+                                std::fill(ssafe.begin(), ssafe.end(), static_cast<std::uint8_t>(1u));
+                                for (size_t i = 0; i < en; ++i) {
+                                    lc[3 * i] = lc[3 * i + 1] = lc[3 * i + 2] = 0.05f;
+                                    dc_buf[3 * i] = dc_buf[3 * i + 1] = dc_buf[3 * i + 2] = 0.80f;
+                                }
+                                le = lc;
+                                {
+                                    acg_svgf::Options opts{};
+                                    opts.separable = true; opts.static_safe = ssafe.data();
+                                    opts.static_alpha_min = 0.05f; opts.disocclude = dis.data();
+                                    opts.disocclude_has_wake = true; opts.direct_rgb = dc_buf.data();
+                                    opts.direct_split_mode = 2; opts.static_penumbra_mode = 4;
+                                    (void)cst.process(lc.data(), gb.data(), z16, z16, 2, 0, 3, opts);
+                                    acg_svgf_cuda::GpuSvgfExtOptions gext{};
+                                    gext.disocclude = dis.data(); gext.disocclude_has_wake = true;
+                                    gext.direct_rgb = dc_buf.data(); gext.direct_split_mode = 2;
+                                    gext.static_penumbra_mode = 4;
+                                    est.process(le.data(), gb.data(), z16, z16, 2, 0, 3, false, 3, ssafe.data(), 0.05f, nullptr, gext);
+                                }
+                                if (!(std::fabs(lc[3 * i_penb] - 0.85f) < 1e-3f &&
+                                      std::fabs(lc[3 * i_pena] - 0.85f) < 1e-3f)) {
+                                    std::fprintf(stderr, "W11-2 stop-motion zero harmonic freeze failed: penB=%.4f penA=%.4f\n",
+                                                 lc[3 * i_penb], lc[3 * i_pena]);
                                     return 1;
                                 }
                                 float max_d = 0.f;
@@ -22891,34 +22918,46 @@ int main() {
                                 }
                             }
 
-                            // (W11-4) Glass micro-filter isolated 1-px interior firefly clamp vs 2x2 glint & rim glint preservation
+                            // (W11-4) Pre-temporal glass firefly guard + d_comb=dev_m immunity vs genuine 1-px/2x2 highlight preservation
                             {
                                 constexpr int mw = 9, mh = 9;
                                 constexpr size_t mn = static_cast<size_t>(mw) * mh;
-                                std::vector<acg_svgf::HistoryPixel> nh(mn, {0.20f, 0.25f, 0.20f, 0.23f, 0.05f, -2.5f});
                                 std::vector<acg_svgf::AtrousGeom> gm(mn, {0.f, 1.f, 0.f, 1.2f});
                                 std::vector<std::int16_t> mids(mn, 106);
-                                std::vector<std::uint8_t> flgs(mn, 2u);
-                                // Case A: isolated 1-px interior orange firefly at (2, 2)
+                                std::vector<acg_svgf::HistoryPixel> ph(mn, {0.20f, 0.25f, 0.20f, 0.23f, 0.05f, -3.0f});
+                                std::vector<acg_svgf::AtrousColor> ir(mn, {0.20f, 0.25f, 0.20f, 0.23f});
+                                // Case A: isolated 1-px MC firefly at (2, 2) on dark background -> clamped pre-temporal,
+                                // d_comb=dev_m keeps history alive (-history_len > 2.0), hue R>G>B preserved!
                                 const size_t i_ff = 2u * mw + 2u;
-                                nh[i_ff] = {6.0f, 3.0f, 0.6f, 3.5f, 12.f, -2.5f};
-                                // Case B: real 2x2 specular glint at (5..6, 5..6)
+                                ir[i_ff] = {6.0f, 3.0f, 0.6f, 3.5f};
+                                // Case B: genuine 2x2 highlight at (5..6, 5..6) -> supported by neighbors, untouched!
                                 for (int gy = 5; gy <= 6; ++gy)
-                                    for (int gx = 5; gx <= 6; ++gx)
-                                        nh[static_cast<size_t>(gy) * mw + static_cast<size_t>(gx)] = {5.0f, 5.0f, 5.0f, 5.0f, 25.f, -2.5f};
-                                // Case C: 1-px rim highlight at (0, 0) where only 3 neighbors exist (<4 interior neighbors)
-                                const size_t i_rim = 0u;
-                                nh[i_rim] = {6.0f, 6.0f, 6.0f, 6.0f, 36.f, -2.5f};
-                                float r_ff, g_ff, b_ff, r_gl, g_gl, b_gl, r_rm, g_rm, b_rm;
-                                acg_svgf_cuda::gpu_eval_ball_glass_micro_filter(2, 2, mw, mh, i_ff, 106, nh.data(), gm.data(), mids.data(), flgs.data(), r_ff, g_ff, b_ff);
-                                acg_svgf_cuda::gpu_eval_ball_glass_micro_filter(5, 5, mw, mh, 5u * mw + 5u, 106, nh.data(), gm.data(), mids.data(), flgs.data(), r_gl, g_gl, b_gl);
-                                acg_svgf_cuda::gpu_eval_ball_glass_micro_filter(0, 0, mw, mh, i_rim, 106, nh.data(), gm.data(), mids.data(), flgs.data(), r_rm, g_rm, b_rm);
-                                // Firefly clamped dramatically (<1.5) while preserving R>G>B hue; 2x2 glint & rim glint untouched (~5.0 / ~6.0)!
-                                if (!(r_ff < 2.0f && r_ff > g_ff && g_ff > b_ff) ||
-                                    !(r_gl > 4.5f && g_gl > 4.5f && b_gl > 4.5f) ||
-                                    !(std::fabs(r_rm - 6.0f) < 1e-3f)) {
-                                    std::fprintf(stderr, "W11-4 glass firefly/glint guard failed: ff=(%.3f,%.3f,%.3f) gl=%.3f rim=%.3f\n",
-                                                 r_ff, g_ff, b_ff, r_gl, r_rm);
+                                    for (int gx = 5; gx <= 6; ++gx) {
+                                        const size_t gi = static_cast<size_t>(gy) * mw + static_cast<size_t>(gx);
+                                        ir[gi] = {5.0f, 5.0f, 5.0f, 5.0f};
+                                        ph[gi] = {5.0f, 5.0f, 5.0f, 5.0f, 25.f, -3.0f};
+                                    }
+                                // Case C: genuine persistent 1-px glint at (7, 2) (supported by prev_hist at (6, 2) for dx=+1) -> untouched!
+                                const size_t i_pgl = 2u * mw + 7u;
+                                ir[i_pgl] = {5.0f, 5.0f, 5.0f, 5.0f};
+                                ph[2u * mw + 6u] = {5.0f, 5.0f, 5.0f, 5.0f, 25.f, -3.0f};
+                                acg_svgf::HistoryPixel o_ff{}, o_gl{}, o_pgl{};
+                                const bool ok_ff = acg_svgf_cuda::gpu_reproject_moving_ball(
+                                    2, 2, mw, mh, i_ff, 106, 0.f, 6.0f, 3.0f, 0.6f, 1.f, 0.f, 1.f, true,
+                                    ir.data(), gm.data(), mids.data(), gm.data(), mids.data(), ph.data(), o_ff, 4);
+                                const bool ok_gl = acg_svgf_cuda::gpu_reproject_moving_ball(
+                                    6, 6, mw, mh, 6u * mw + 6u, 106, 0.f, 5.0f, 5.0f, 5.0f, 1.f, 0.f, 1.f, true,
+                                    ir.data(), gm.data(), mids.data(), gm.data(), mids.data(), ph.data(), o_gl, 4);
+                                const bool ok_pgl = acg_svgf_cuda::gpu_reproject_moving_ball(
+                                    7, 2, mw, mh, i_pgl, 106, 0.f, 5.0f, 5.0f, 5.0f, 1.f, 0.f, 1.f, true,
+                                    ir.data(), gm.data(), mids.data(), gm.data(), mids.data(), ph.data(), o_pgl, 4);
+                                if (!ok_ff || !ok_gl || !ok_pgl ||
+                                    !(o_ff.r < 0.65f && o_ff.r > o_ff.g && o_ff.g > o_ff.b && -o_ff.history_len > 2.0f) ||
+                                    !(o_gl.r > 4.5f && o_gl.g > 4.5f && o_gl.b > 4.5f) ||
+                                    !(o_pgl.r > 4.5f && o_pgl.g > 4.5f && o_pgl.b > 4.5f)) {
+                                    std::fprintf(stderr, "W11-4 pre-temporal glass firefly/glint guard failed: ok=(%d,%d,%d) ff=(%.3f,%.3f,%.3f,h=%.2f) gl=%.3f pgl=%.3f\n",
+                                                 int(ok_ff), int(ok_gl), int(ok_pgl),
+                                                 o_ff.r, o_ff.g, o_ff.b, o_ff.history_len, o_gl.r, o_pgl.r);
                                     return 1;
                                 }
                             }
@@ -23331,6 +23370,195 @@ int main() {
                                 }
                             }
                             std::puts("Wave-12 Online Local-Light PCA regressions (W12-1..W12-5) passed.");
+                            // Wave-13: 3D Cushion/Timber wake, equiangular + shifted-grid edge sampling,
+                            //          current-only additive_rgb / glowing core decoupling, & pre-temporal glass guard parity.
+                            {
+                                // (W13-1) 3D eval_edge_line_occ_frac_3d on elevated Cushion/Timber + normal-aware init_edge_light_wake_eval
+                                const float R_l = 1.5f * nominal_radius;
+                                const float L_e = rail_top + 0.05f;
+                                const float qy_cush = 0.030f;
+                                auto ray_sphere_3d_qy = [](float qx, float qy, float qz, float lx, float lz,
+                                                           float cx, float cy, float cz, float R, float L) -> bool {
+                                    const float dx = lx - qx, dy = L - qy, dz = lz - qz;
+                                    const float a = dx * dx + dy * dy + dz * dz;
+                                    const float mx = cx - qx, my = cy - qy, mz = cz - qz;
+                                    const float b = mx * dx + my * dy + mz * dz;
+                                    const float c = mx * mx + my * my + mz * mz - R * R;
+                                    const float disc = b * b - a * c;
+                                    if (disc < 0.f || a <= 0.f) return false;
+                                    const float s = std::sqrt(disc);
+                                    const float t0 = (b - s) / a, t1 = (b + s) / a;
+                                    return (t0 >= 0.f && t0 <= 1.f) || (t1 >= 0.f && t1 <= 1.f) || (t0 < 0.f && t1 > 1.f);
+                                };
+                                const float occ3d = acg_svgf::eval_edge_line_occ_frac_3d(
+                                    table_nose_x, qy_cush, 0.02f, 0.65f, R_l, 0.0f, R_l,
+                                    -rail_x, -rail_x, -edge_line_half_z, edge_line_half_z, L_e);
+                                int hits3d = 0;
+                                constexpr int NQ3 = 200;
+                                for (int k = 0; k < NQ3; ++k) {
+                                    const float u = (float(k) + 0.5f) / float(NQ3);
+                                    const float lz = -edge_line_half_z + u * (2.f * edge_line_half_z);
+                                    if (ray_sphere_3d_qy(table_nose_x, qy_cush, 0.02f, -rail_x, lz, 0.65f, R_l, 0.0f, R_l, L_e)) ++hits3d;
+                                }
+                                const float mc3d = float(hits3d) / float(NQ3);
+                                if (!std::isfinite(occ3d) || std::fabs(occ3d - mc3d) > 0.015f) {
+                                    std::fprintf(stderr, "W13-1 eval_edge_line_occ_frac_3d mismatch: an=%.5f mc=%.5f\n", occ3d, mc3d);
+                                    return 1;
+                                }
+                                // Right CushionCloth facing inward (-0.9, 0.4, 0.0): back-facing +rail_x light e=0 must have ee[0]==0!
+                                acg_svgf::EdgeLightWakeEval ev_c = acg_svgf::init_edge_light_wake_eval(
+                                    table_nose_x, 0.0f, rail_x, rail_z, L_e, edge_line_half_x, edge_line_half_z,
+                                    1.5f, 0.21f, qy_cush, -0.9f, 0.4f, 0.0f);
+                                if (!(ev_c.ee[0] == 0.f && ev_c.ee[1] > 0.f && ev_c.ee[2] > 0.f && ev_c.ee[3] > 0.f)) {
+                                    std::fprintf(stderr, "W13-1 normal-aware cushion wake failed: ee=(%.4f,%.4f,%.4f,%.4f)\n",
+                                                 ev_c.ee[0], ev_c.ee[1], ev_c.ee[2], ev_c.ee[3]);
+                                    return 1;
+                                }
+
+                                // (W13-2) Equiangular + 4x shifted-grid edge_light_direct unbiasedness, RNG hygiene & variance drop
+                                if constexpr (edge_light_gain > 0.f) {
+                                    Balls b_e{};
+                                    place_balls(b_e, 0.f, nullptr);
+                                    const Vec p_r{1.15f, eps, 0.02f};
+                                    const Vec n_r{0.f, 1.f, 0.f};
+                                    const Vec wo_r = unit(Vec{-0.1f, 0.9f, -0.05f});
+                                    const Material m_r{{0.25f, 0.45f, 0.30f}, grey(0.f), 1.f};
+                                    const BrdfView v_r = prepare_brdf_view(m_r, n_r, wo_r);
+                                    Rng rng0{0x55aa33ccu}, rng2{0x55aa33ccu};
+                                    double s0 = 0.0, s0_2 = 0.0, s2 = 0.0, s2_2 = 0.0;
+                                    constexpr int NE = 8192;
+                                    for (int k = 0; k < NE; ++k) {
+                                        const Vec c0 = edge_light_direct(p_r, n_r, wo_r, n_r, m_r, v_r, b_e, 2, rng0, 0);
+                                        const Vec c2 = edge_light_direct(p_r, n_r, wo_r, n_r, m_r, v_r, b_e, 2, rng2, 2);
+                                        s0 += double(c0.y); s0_2 += double(c0.y) * double(c0.y);
+                                        s2 += double(c2.y); s2_2 += double(c2.y) * double(c2.y);
+                                    }
+                                    if (rng0.s != rng2.s) {
+                                        std::fputs("W13-2 edge_light_direct RNG stream drift between strat=0 and strat=2!\n", stderr);
+                                        return 1;
+                                    }
+                                    const double m0 = s0 / NE, m2 = s2 / NE;
+                                    const double v0 = std::max(0.0, s0_2 / NE - m0 * m0);
+                                    const double v2 = std::max(0.0, s2_2 / NE - m2 * m2);
+                                    const double se = std::sqrt(std::max(1e-12, (v0 + v2) / NE));
+                                    const double z = std::fabs(m0 - m2) / se;
+                                    if (!(m0 > 0.01 && z < 4.0 && v2 <= v0 + 1e-6)) {
+                                        std::fprintf(stderr, "W13-2 shifted-grid edge_light_direct failed: m0=%.6f m2=%.6f Z=%.2f v0=%.6f v2=%.6f\n",
+                                                     m0, m2, z, v0, v2);
+                                        return 1;
+                                    }
+                                }
+
+                                // (W13-3) CPU vs CUDA 0-LSB parity: CushionCloth & Felt Pass 2B wake_dir_bilat (sp=3 & sp=4,
+                                //         spatially varying direct_rgb), stationary glass pre-temporal firefly guard,
+                                //         and current-only additive_rgb remodulation (levels=0 & 2)
+#ifdef ACG_CUDA_EMU
+                                for (int sp_test : {3, 4}) {
+                                  for (int lvl_test : {0, 2}) {
+                                    constexpr int pw = 16, ph_h = 12;
+                                    constexpr size_t pn = static_cast<size_t>(pw) * ph_h;
+                                    std::vector<acg_svgf::GBufferPixel> gb(pn, {0.f, 1.f, 0.f, 2.2f, 0.25f, 0.50f, 0.30f, 0, 1u, 0u});
+                                    // Top 3 rows: CushionCloth (mid=12); center patch (5..9, 5..9): stationary glass ball (mid=106)
+                                    for (int y = 0; y < 3; ++y)
+                                        for (int x = 0; x < pw; ++x)
+                                            gb[static_cast<size_t>(y) * pw + x] = {-0.9f, 0.4f, 0.f, 2.1f, 0.20f, 0.45f, 0.25f, 12, 1u, 0u};
+                                    for (int y = 5; y <= 9; ++y)
+                                        for (int x = 5; x <= 9; ++x)
+                                            gb[static_cast<size_t>(y) * pw + x] = {0.f, 1.f, 0.f, 2.0f, 1.f, 1.f, 1.f, 106, 0u, 1u};
+                                    std::vector<std::uint8_t> ssafe(pn, 1u), dis(pn, 0u);
+                                    for (int x = 4; x < 12; ++x) {
+                                        dis[static_cast<size_t>(1) * pw + x] = acg_svgf::kDisWakeEdgePen;
+                                        ssafe[static_cast<size_t>(1) * pw + x] = 0u;
+                                        dis[static_cast<size_t>(10) * pw + x] = acg_svgf::kDisWakeEdgePen;
+                                        ssafe[static_cast<size_t>(10) * pw + x] = 0u;
+                                    }
+                                    acg_svgf::FilterState cst; cst.reset(pw, ph_h);
+                                    acg_svgf_cuda::EmuSvgfState est; est.reset(pw, ph_h, false);
+                                    const float z16[16]{};
+                                    std::vector<float> lc(pn * 3), le(pn * 3), dr(pn * 3), add(pn * 3);
+                                    for (int f = 0; f < 4; ++f) {
+                                        for (size_t i = 0; i < pn; ++i) {
+                                            const int ix = int(i % pw), iy = int(i / pw);
+                                            lc[3 * i] = lc[3 * i + 1] = lc[3 * i + 2] = (gb[i].mesh_id == 106) ? 0.15f : 0.08f;
+                                            // Spatially varying direct_rgb so Pass 2B bilateral copyback on CushionCloth & Felt is non-trivial!
+                                            const float dv = ((f < 2) ? 0.20f : 0.65f) + 0.03f * float((ix + iy) & 1);
+                                            dr[3 * i] = dr[3 * i + 1] = dr[3 * i + 2] = dv;
+                                            add[3 * i] = (gb[i].mesh_id < 100) ? (0.04f * float(f + 1)) : 0.f;
+                                            add[3 * i + 1] = add[3 * i] * 0.9f;
+                                            add[3 * i + 2] = add[3 * i] * 0.7f;
+                                        }
+                                        if (f == 2) {
+                                            const size_t gi = 7u * pw + 7u;
+                                            lc[3 * gi + 0] = 8.0f; lc[3 * gi + 1] = 4.0f; lc[3 * gi + 2] = 0.8f;
+                                        }
+                                        le = lc;
+                                        acg_svgf::Options opts{};
+                                        opts.separable = true; opts.step_base = 3; opts.static_safe = ssafe.data();
+                                        opts.disocclude = dis.data(); opts.disocclude_has_wake = true;
+                                        opts.glass_temporal = true; opts.glass_temporal_cap[0] = 8; opts.glass_temporal_cap[1] = 8;
+                                        opts.ball_reproj = 4;
+                                        opts.direct_rgb = dr.data(); opts.direct_split_mode = 4;
+                                        opts.direct_split_mask = (1u << 0) | (1u << 2) | (1u << 12);
+                                        opts.static_penumbra_mode = sp_test;
+                                        opts.additive_rgb = add.data();
+                                        (void)cst.process(lc.data(), gb.data(), z16, z16, 2, lvl_test, 3, opts);
+                                        acg_svgf_cuda::GpuSvgfExtOptions gext{};
+                                        gext.disocclude = dis.data(); gext.disocclude_has_wake = true;
+                                        gext.glass_temporal = true; gext.glass_temporal_cap[0] = 8; gext.glass_temporal_cap[1] = 8;
+                                        gext.ball_reproj = 4;
+                                        gext.direct_rgb = dr.data(); gext.direct_split_mode = 4;
+                                        gext.direct_split_mask = (1u << 0) | (1u << 2) | (1u << 12);
+                                        gext.static_penumbra_mode = sp_test;
+                                        gext.additive_rgb = add.data();
+                                        est.process(le.data(), gb.data(), z16, z16, 2, lvl_test, 3, false, 3, ssafe.data(), 0.05f, nullptr, gext);
+                                        const size_t gi = 7u * pw + 7u;
+                                        if (f == 2 && !(lc[3 * gi + 0] < 0.50f && lc[3 * gi + 0] > lc[3 * gi + 1])) {
+                                            std::fprintf(stderr, "W13-3 stationary glass firefly guard failed (sp=%d lvl=%d): rgb=(%.3f,%.3f,%.3f)\n",
+                                                         sp_test, lvl_test, lc[3 * gi + 0], lc[3 * gi + 1], lc[3 * gi + 2]);
+                                            return 1;
+                                        }
+                                        const size_t ci = 1u * pw + 8u;
+                                        if (f == 2 && !(lc[3 * ci + 0] > 0.70f)) {
+                                            std::fprintf(stderr, "W13-3 CushionCloth wake + additive_rgb failed (sp=%d lvl=%d): r=%.4f\n",
+                                                         sp_test, lvl_test, lc[3 * ci + 0]);
+                                            return 1;
+                                        }
+                                        int max_lsb = 0;
+                                        float max_d = 0.f;
+                                        for (size_t k = 0; k < pn * 3; ++k) {
+                                            max_d = std::max(max_d, std::fabs(lc[k] - le[k]));
+                                            const int dc = int(acg_svgf_cuda::gpu_display_byte(lc[k]));
+                                            const int de = int(acg_svgf_cuda::gpu_display_byte(le[k]));
+                                            max_lsb = std::max(max_lsb, std::abs(dc - de));
+                                        }
+                                        if (!(max_d < 1e-4f && max_lsb == 0)) {
+                                            std::fprintf(stderr, "W13-3 CPU vs CUDA parity drift (sp=%d lvl=%d f=%d): max_d=%.6f max_lsb=%d\n",
+                                                         sp_test, lvl_test, f, max_d, max_lsb);
+                                            return 1;
+                                        }
+                                    }
+                                  }
+                                }
+#endif
+                                // (W13-4) Glowing glass core light current-only predicate & non-split exclusion (no 2x double-count)
+                                if constexpr (glass_core_light_enabled) {
+                                    Balls b_g{};
+                                    place_balls(b_g, 0.f, nullptr);
+                                    const int w_g = 320, h_g = 180;
+                                    const float fp_g = camera_pixel_width(w_g, h_g);
+                                    const Vec c_felt = eval_glass_core_direct_static_pixel(w_g / 2, h_g / 2, w_g, h_g, fp_g, 2, b_g, 0, 1.f, 2.2f, true);
+                                    const Vec c_tside = eval_glass_core_direct_static_pixel(w_g / 2, h_g / 2, w_g, h_g, fp_g, 2, b_g, 2, 0.f, 2.2f, true);
+                                    const Vec c_brass = eval_glass_core_direct_static_pixel(w_g / 2, h_g / 2, w_g, h_g, fp_g, 2, b_g, 3, 1.f, 2.2f, true);
+                                    const Vec c_floor = eval_glass_core_direct_static_pixel(w_g / 2, h_g / 2, w_g, h_g, fp_g, 2, b_g, 6, 1.f, 2.2f, true);
+                                    const Vec c_ball = eval_glass_core_direct_static_pixel(w_g / 2, h_g / 2, w_g, h_g, fp_g, 2, b_g, 101, 1.f, 2.0f, true);
+                                    if (!(c_felt.x > 0.f && c_felt.y > 0.f &&
+                                          c_tside.x == 0.f && c_brass.x == 0.f && c_floor.x == 0.f && c_ball.x == 0.f)) {
+                                        std::fprintf(stderr, "W13-4 eval_glass_core_direct_static_pixel predicate failed!\n");
+                                        return 1;
+                                    }
+                                }
+                                std::puts("Wave-13 3D Edge Wake, Equiangular Stratification, Glowing Core & Glass Guard regressions (W13-1..W13-4) passed.");
+                            }
                         }
                     }
                 }
