@@ -67,26 +67,30 @@ ACG_HD inline void acg_tile_pixel(int bx, int by, int tid, int& px, int& py) {
     py = by * 8  + ((warp >> 1) << 2) + (lane >> 3);
 }
 
-// Warp-convergent amortization tile grid & pixel bijection (for ACG_RT_AMORTIZE >= 3).
-// Splits each 16x16 macro-tile into 2 blocks of 128 threads:
-//   by_raw = 2*my + rp (rp in {0,1} = row parity y&1, constant across the whole block).
-// Within each block, each warp w in {0..3} covers 8 rows x 4 contiguous cols (32 pixels) with:
-//   qx = w ^ (rp << 1), px = bx*16 + (qx<<2) + (lane&3), py = my*16 + (lane>>2)*2 + rp.
-// Invariants (constant across all 32 threads in warp w):
-//   (((px >> 2) + 2*py) & 3) == w              (exact pat4 phase)
-//   (((px >> 2) ^ py) & 1)   == ((w ^ rp) & 1) (exact pat2 parity)
-// Result: skipped static tiles retire 50% (pat2) to 75% (pat4) of warps at 100% convergence.
+// Phase-homogeneous amortization tile grid & pixel bijection (for ACG_RT_AMORTIZE >= 3).
+// Groups 4 horizontally consecutive 16px tiles (64px macro-width) across the 4 warps of a
+// 128-thread CTA while keeping (bx & 3) constant as the pat4 phase across ALL 128 threads:
+//   by_raw = 2*my + rp (rp in {0,1} = row parity y&1, constant across the whole CTA).
+//   phase = bx & 3 (constant across the whole CTA); tile_x = (bx & ~3) | warp.
+//   qx = phase ^ (rp << 1), px = tile_x*16 + (qx<<2) + (lane&3), py = my*16 + (lane>>2)*2 + rp.
+// Invariants (constant across ALL 128 threads in CTA (bx, by_raw)):
+//   (((px >> 2) + 2*py) & 3) == (bx & 3)               (exact pat4 phase)
+//   (((px >> 2) ^ py) & 1)   == (((bx & 3) ^ rp) & 1)  (exact pat2 parity)
+// Result: under pat4 (75% skip), 3 of 4 static CTAs retire completely before SharedPose staging,
+// eliminating ~75% of dead-CTA launch and shared-memory overhead on static regions.
 ACG_HD constexpr TileGrid acg_tile_grid_amort(int w, int h) {
-    return {(w > 0) ? ((w + 15) / 16) : 0,
+    return {(w > 0) ? ((((w + 15) / 16) + 3) & ~3) : 0,
             (h > 0) ? (((h + 15) / 16) * 2) : 0};
 }
 
 ACG_HD inline void acg_tile_pixel_amort(int bx, int by_raw, int tid, int& px, int& py) {
     const int lane = tid & 31, warp = tid >> 5;
+    const int phase = bx & 3;
+    const int tile_x = (bx & ~3) | warp;
     const int rp = by_raw & 1;
     const int my = by_raw >> 1;
-    const int qx = warp ^ (rp << 1);
-    px = bx * 16 + (qx << 2) + (lane & 3);
+    const int qx = phase ^ (rp << 1);
+    px = tile_x * 16 + (qx << 2) + (lane & 3);
     py = my * 16 + ((lane >> 2) << 1) + rp;
 }
 

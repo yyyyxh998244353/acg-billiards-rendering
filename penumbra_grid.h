@@ -22,8 +22,8 @@ struct PenumbraGridView {
 // Test whether the 3D convex hull of all segments from horizontal rectangle
 // [rx0,rx1] x [rz0,rz1] at y=eps to the rectangular emitter at y=lamp.y overlaps `box`.
 // Uses the same pad = 0.25*eps as soft_beam_overlaps for exact consistency.
-inline bool rect_beam_overlaps(double rx0, double rx1, double rz0, double rz1,
-                               Box box, SoftEmitter lamp = soft_lamp) {
+ACG_HD inline bool rect_beam_overlaps(double rx0, double rx1, double rz0, double rz1,
+                                      Box box, SoftEmitter lamp = soft_lamp) {
     const double org_y = double(eps);
     const double h = double(lamp.y) - org_y;
     if (!(h > 4.0 * eps)) return true;
@@ -215,6 +215,100 @@ inline void init_penumbra_static(PenumbraCell* cells, int w, int h, int cell_px,
     }
 }
 
+// Per-frame 16-ball invariants shared between CPU and GPU penumbra cell classification.
+struct PenumbraBallPrep {
+    Box box[16];
+    Vec c[16];
+    double safe2[16];
+    double dy[16];
+    double dy_plus_safe[16];
+    double h;
+};
+
+ACG_HD inline void prep_penumbra_ball_slot(PenumbraBallPrep& prep, int i, const Balls& balls,
+                                           SoftEmitter lamp = soft_lamp) {
+    const double org_y = double(eps);
+    const float r_i = hi(radius, ball_surface_radius(i, 2));
+    const float pad_i = r_i + 4.f * eps;
+    const double safe = double(pad_i);
+    const Vec ci = balls.c[i];
+    prep.c[i] = ci;
+    prep.box[i] = {ci - grey(pad_i), ci + grey(pad_i)};
+    prep.safe2[i] = safe * safe;
+    prep.dy[i] = double(ci.y) - org_y;
+    prep.dy_plus_safe[i] = prep.dy[i] + safe;
+    if (i == 0) prep.h = double(lamp.y) - org_y;
+}
+
+ACG_HD inline bool rect_clear_of_balls_prep(double rx0, double rx1, double rz0, double rz1,
+                                            const PenumbraBallPrep& prep, SoftEmitter lamp = soft_lamp) {
+    for (int i = 0; i < 16; ++i) {
+        const Vec c = prep.c[i];
+        const double dx = c.x < rx0 ? rx0 - double(c.x) : (c.x > rx1 ? double(c.x) - rx1 : 0.0);
+        const double dz = c.z < rz0 ? rz0 - double(c.z) : (c.z > rz1 ? double(c.z) - rz1 : 0.0);
+        const double dy = prep.dy[i];
+        if (dx * dx + dy * dy + dz * dz <= prep.safe2[i] || prep.dy_plus_safe[i] >= prep.h) return false;
+        if (rect_beam_overlaps(rx0, rx1, rz0, rz1, prep.box[i], lamp)) return false;
+    }
+    return true;
+}
+
+// Single-cell dynamic ball classification (single source of truth for CPU and CUDA GPU kernels).
+ACG_HD inline void update_penumbra_cell_balls(PenumbraCell& cell, int idx, int gx,
+                                              const PenumbraBallPrep& prep, SoftEmitter lamp,
+                                              bool need_full_mask, bool classify_edge_balls,
+                                              int w, int h_px, int cell_px, float pitch) {
+    const float aperture_pad = camera_aperture / camera_cos + 0.002f;
+    cell.blocker_mask = 0;
+    cell.contact_mask = 0;
+    cell.edge_ball_clear = 0;
+    if (!cell.static_clear) {
+        if (classify_edge_balls && cell.valid_rect &&
+            !(cell.rx1 < -table_nose_x || cell.rx0 > table_nose_x ||
+              cell.rz1 < -table_nose_z || cell.rz0 > table_nose_z)) {
+            if (rect_clear_of_balls_prep(double(cell.rx0), double(cell.rx1),
+                                         double(cell.rz0), double(cell.rz1), prep, lamp))
+                cell.edge_ball_clear = 1;
+        }
+        return;
+    }
+    const double rx0 = double(cell.rx0), rx1 = double(cell.rx1);
+    const double rz0 = double(cell.rz0), rz1 = double(cell.rz1);
+    uint16_t blockers = 0, contacts = 0;
+    for (int i = 0; i < 16; ++i) {
+        const Vec c = prep.c[i];
+        const double dx = c.x < rx0 ? rx0 - double(c.x) : (c.x > rx1 ? double(c.x) - rx1 : 0.0);
+        const double dz = c.z < rz0 ? rz0 - double(c.z) : (c.z > rz1 ? double(c.z) - rz1 : 0.0);
+        const double dy = prep.dy[i];
+        if (dx * dx + dy * dy + dz * dz <= prep.safe2[i] || prep.dy_plus_safe[i] >= prep.h) {
+            contacts |= uint16_t(1u << i);
+            blockers |= uint16_t(1u << i);
+            if (!need_full_mask) break;
+            continue;
+        }
+        if (rect_beam_overlaps(rx0, rx1, rz0, rz1, prep.box[i], lamp)) {
+            blockers |= uint16_t(1u << i);
+            if (!need_full_mask) break;
+        }
+    }
+    cell.blocker_mask = blockers;
+    cell.contact_mask = contacts;
+    if (classify_edge_balls && cell.clipped && blockers == 0 && contacts == 0 && cell_px > 0 && w > 0 && h_px > 0) {
+        const int cx = idx % gx, cy = idx / gx;
+        const int x0 = cx * cell_px, x1 = (cx + 1) * cell_px < w ? (cx + 1) * cell_px : w;
+        const int y0 = cy * cell_px, y1 = (cy + 1) * cell_px < h_px ? (cy + 1) * cell_px : h_px;
+        const Vec p00 = camera_receiver(camera_guide(camera_plane(float(x0), float(y0), w, h_px, pitch), 2));
+        const Vec p11 = camera_receiver(camera_guide(camera_plane(float(x1), float(y1), w, h_px, pitch), 2));
+        if (isfinite(p00.x) && isfinite(p00.z) && isfinite(p11.x) && isfinite(p11.z)) {
+            const double ux0 = double(lo(p00.x, p11.x) - aperture_pad);
+            const double ux1 = double(hi(p00.x, p11.x) + aperture_pad);
+            const double uz0 = double(lo(p00.z, p11.z) - aperture_pad);
+            const double uz1 = double(hi(p00.z, p11.z) + aperture_pad);
+            if (rect_clear_of_balls_prep(ux0, ux1, uz0, uz1, prep, lamp)) cell.edge_ball_clear = 1;
+        }
+    }
+}
+
 // Per-frame ball classification: computes exact conservative blocker_mask & contact_mask per cell.
 inline PenumbraStats update_penumbra_balls(PenumbraCell* cells, int gx, int gy,
                                            const Balls& balls, SoftEmitter lamp = soft_lamp,
@@ -224,88 +318,23 @@ inline PenumbraStats update_penumbra_balls(PenumbraCell* cells, int gx, int gy,
     static_assert(BallBVH::slot_count <= 16, "Penumbra masks fit in 16 bits");
     PenumbraStats stats{};
     stats.total_cells = gx * gy;
-    const double org_y = double(eps);
-    const double h = double(lamp.y) - org_y;
-    const float aperture_pad = camera_aperture / camera_cos + 0.002f;
-    Box ball_boxes[16];
-    double ball_safe[16];
-    for (int i = 0; i < 16; ++i) {
-        const float r_i = hi(radius, ball_surface_radius(i, 2));
-        const float pad_i = r_i + 4.f * eps;
-        ball_safe[i] = double(pad_i);
-        ball_boxes[i] = {balls.c[i] - grey(pad_i), balls.c[i] + grey(pad_i)};
-    }
-    auto rect_clear_of_balls = [&](double rx0, double rx1, double rz0, double rz1) -> bool {
-        for (int i = 0; i < 16; ++i) {
-            const Vec c = balls.c[i];
-            const double safe = ball_safe[i];
-            const double dx = c.x < rx0 ? rx0 - double(c.x) : (c.x > rx1 ? double(c.x) - rx1 : 0.0);
-            const double dz = c.z < rz0 ? rz0 - double(c.z) : (c.z > rz1 ? double(c.z) - rz1 : 0.0);
-            const double dy = double(c.y) - org_y;
-            if (dx * dx + dy * dy + dz * dz <= safe * safe || dy + safe >= h) return false;
-            if (rect_beam_overlaps(rx0, rx1, rz0, rz1, ball_boxes[i], lamp)) return false;
-        }
-        return true;
-    };
+    PenumbraBallPrep prep{};
+    for (int i = 0; i < 16; ++i) prep_penumbra_ball_slot(prep, i, balls, lamp);
     int sc = 0, pc = 0, uc = 0, fc = 0;
 #if defined(_OPENMP) && !defined(__CUDA_ARCH__)
-    #pragma omp parallel for schedule(dynamic, 64) reduction(+:sc,pc,uc,fc) if(stats.total_cells >= 2048)
+    #pragma omp parallel for schedule(static) reduction(+:sc,pc,uc,fc) if(stats.total_cells >= 2048)
 #endif
     for (int idx = 0; idx < stats.total_cells; ++idx) {
         PenumbraCell& cell = cells[idx];
-        cell.blocker_mask = 0;
-        cell.contact_mask = 0;
-        cell.edge_ball_clear = 0;
+        update_penumbra_cell_balls(cell, idx, gx, prep, lamp, need_full_mask, classify_edge_balls,
+                                   w, h_px, cell_px, pitch);
         if (!cell.static_clear) {
             ++fc;
-            if (classify_edge_balls && cell.valid_rect &&
-                !(cell.rx1 < -table_nose_x || cell.rx0 > table_nose_x ||
-                  cell.rz1 < -table_nose_z || cell.rz0 > table_nose_z)) {
-                if (rect_clear_of_balls(double(cell.rx0), double(cell.rx1),
-                                        double(cell.rz0), double(cell.rz1)))
-                    cell.edge_ball_clear = 1;
-            }
-            continue;
+        } else {
+            ++sc;
+            if (cell.blocker_mask) ++pc;
+            else ++uc;
         }
-        ++sc;
-        const double rx0 = double(cell.rx0), rx1 = double(cell.rx1);
-        const double rz0 = double(cell.rz0), rz1 = double(cell.rz1);
-        uint16_t blockers = 0, contacts = 0;
-        for (int i = 0; i < 16; ++i) {
-            const Vec c = balls.c[i];
-            const double safe = ball_safe[i];
-            const double dx = c.x < rx0 ? rx0 - double(c.x) : (c.x > rx1 ? double(c.x) - rx1 : 0.0);
-            const double dz = c.z < rz0 ? rz0 - double(c.z) : (c.z > rz1 ? double(c.z) - rz1 : 0.0);
-            const double dy = double(c.y) - org_y;
-            if (dx * dx + dy * dy + dz * dz <= safe * safe || dy + safe >= h) {
-                contacts |= uint16_t(1u << i);
-                blockers |= uint16_t(1u << i);
-                if (!need_full_mask) break;
-                continue;
-            }
-            if (rect_beam_overlaps(rx0, rx1, rz0, rz1, ball_boxes[i], lamp)) {
-                blockers |= uint16_t(1u << i);
-                if (!need_full_mask) break;
-            }
-        }
-        cell.blocker_mask = blockers;
-        cell.contact_mask = contacts;
-        if (classify_edge_balls && cell.clipped && blockers == 0 && contacts == 0 && cell_px > 0 && w > 0 && h_px > 0) {
-            const int cx = idx % gx, cy = idx / gx;
-            const int x0 = cx * cell_px, x1 = (cx + 1) * cell_px < w ? (cx + 1) * cell_px : w;
-            const int y0 = cy * cell_px, y1 = (cy + 1) * cell_px < h_px ? (cy + 1) * cell_px : h_px;
-            const Vec p00 = camera_receiver(camera_guide(camera_plane(float(x0), float(y0), w, h_px, pitch), 2));
-            const Vec p11 = camera_receiver(camera_guide(camera_plane(float(x1), float(y1), w, h_px, pitch), 2));
-            if (isfinite(p00.x) && isfinite(p00.z) && isfinite(p11.x) && isfinite(p11.z)) {
-                const double ux0 = double(lo(p00.x, p11.x) - aperture_pad);
-                const double ux1 = double(hi(p00.x, p11.x) + aperture_pad);
-                const double uz0 = double(lo(p00.z, p11.z) - aperture_pad);
-                const double uz1 = double(hi(p00.z, p11.z) + aperture_pad);
-                if (rect_clear_of_balls(ux0, ux1, uz0, uz1)) cell.edge_ball_clear = 1;
-            }
-        }
-        if (blockers) ++pc;
-        else ++uc;
     }
     stats.static_clear_cells = sc;
     stats.penumbra_cells = pc;

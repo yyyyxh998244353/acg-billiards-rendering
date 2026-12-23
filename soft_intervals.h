@@ -180,6 +180,77 @@ ACG_HD inline bool soft_visible(const SoftSlice &s,double x) {
     return false;
 }
 
+// Register-only 0/1-blocker fast path matching soft_slice + soft_visible bit-for-bit
+// without allocating a 288-byte SoftSlice array in thread-local stack memory.
+template<bool StageTwoBallRadii=false>
+ACG_HD inline bool soft_slice_eval_01(Vec p,const Vec centers[16],double z,double qx,
+                                      double& out_geometry,bool& out_visible,
+                                      SoftEmitter lamp,double rad,float shadow_dy,
+                                      uint32_t blocker_mask) {
+    out_geometry=0.0; out_visible=false;
+    const float org_y=p.y+shadow_dy;
+    const double h=double(lamp.y)-p.y, dy=double(lamp.y)-org_y, dz=z-p.z;
+    if(!(h>0 && dy>0 && lamp.hx>0 && lamp.hz>0 && rad>=0)) return false;
+    const double length=sqrt(dy*dy+dz*dz), ey=dy/length, ez=dz/length;
+    const double xmin=-double(lamp.hx)-p.x, xmax=double(lamp.hx)-p.x;
+    const uint32_t mask=blocker_mask&0xffffu;
+    if((mask&(mask-1u))!=0u) return false;
+    bool has_block=false;
+    double ba=xmin, bb=xmax;
+    if(mask) {
+#if defined(__CUDA_ARCH__)
+        const int i=__ffs(static_cast<int>(mask))-1;
+#elif defined(_MSC_VER)
+        unsigned long idx;
+        _BitScanForward(&idx,mask);
+        const int i=int(idx);
+#else
+        const int i=__builtin_ctz(mask);
+#endif
+        const double ball_radius=StageTwoBallRadii?double(ball_surface_radius(i,2)):rad;
+        const double cy=double(centers[i].y)-org_y, cz=double(centers[i].z)-p.z;
+        const double perp=cy*ez-cz*ey, r2=(ball_radius-perp)*(ball_radius+perp);
+        if(r2>0) {
+            const double u=double(centers[i].x)-p.x, v=cy*ey+cz*ez;
+            const double outside=u*u+cz*cz+(cy-ball_radius)*(cy+ball_radius);
+            if(soft_disk_interval(u,v,r2,outside,length,ba,bb)) {
+                if(ba==xmin && bb==xmax) return true;
+                has_block=true;
+            }
+        }
+    }
+    const double h2=h*h, s2=h2+dz*dz, s=shadow_dy==0?length:sqrt(s2);
+    if(!has_block) {
+        if(xmax>xmin) {
+            out_geometry=soft_cosine_integral(xmin,xmax,h2,s2,s);
+            out_visible=(qx>=xmin+p.x && qx<xmax+p.x);
+        }
+        return true;
+    }
+    double cursor=xmin;
+    if(ba>cursor) {
+        out_geometry+=soft_cosine_integral(cursor,ba,h2,s2,s);
+        if(qx>=cursor+p.x && qx<ba+p.x) out_visible=true;
+    }
+    cursor=fmax(cursor,bb);
+    if(xmax>cursor) {
+        out_geometry+=soft_cosine_integral(cursor,xmax,h2,s2,s);
+        if(qx>=cursor+p.x && qx<xmax+p.x) out_visible=true;
+    }
+    return true;
+}
+
+template<bool StageTwoBallRadii=false>
+ACG_HD ACG_NOINLINE inline bool soft_slice_eval_multi_cold(
+    Vec p,const Vec centers[16],double z,double qx,double& out_geometry,bool& out_visible,
+    SoftEmitter lamp,double rad,float shadow_dy,uint32_t blocker_mask) {
+    SoftSlice slice;
+    if(!soft_slice<StageTwoBallRadii>(p,centers,z,slice,lamp,rad,shadow_dy,blocker_mask)) return false;
+    out_geometry=slice.geometry;
+    out_visible=soft_visible(slice,qx);
+    return true;
+}
+
 // Receiver-to-rectangle pyramid. Cross-sections are horizontal rectangles;
 // each edge coordinate is affine in y. Bound the portion in a box's Y slab
 // with the extrema at the two clipped heights. This may reject clear beams,

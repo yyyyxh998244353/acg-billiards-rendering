@@ -629,10 +629,12 @@ struct GpuMovingBallWake {
     float cpx = 0.f, cpz = 0.f, ccx = 0.f, ccz = 0.f, R = 0.f;
     float pax0 = 0.f, pax1 = 0.f, paz0 = 0.f, paz1 = 0.f;
     float cax0 = 0.f, cax1 = 0.f, caz0 = 0.f, caz1 = 0.f;
+    float ex0[4] = {}, ex1[4] = {}, ez0[4] = {}, ez1[4] = {};
     int sx0 = 0, sx1 = -1, sy0 = 0, sy1 = -1;
     std::uint8_t need_fill = 0u;
     std::uint8_t on_table = 0u;
-    std::uint8_t pad[2] = {0u, 0u};
+    std::uint8_t edge_valid_mask = 0u;
+    std::uint8_t pad = 0u;
 };
 
 struct alignas(16) CudaDisoccludeParams {
@@ -666,8 +668,9 @@ struct alignas(16) CudaDisoccludeParams {
 
 static_assert(std::is_trivially_copyable_v<CudaDisoccludeParams> &&
               sizeof(CudaDisoccludeParams) % 16 == 0 &&
-              sizeof(CudaDisoccludeParams) <= 4096,
-              "CudaDisoccludeParams must be trivially copyable, 16-byte aligned, and <= 4096 bytes");
+              sizeof(CudaDisoccludeParams) <= 4096 &&
+              sizeof(CudaDisoccludeParams::moving) / sizeof(GpuMovingBallWake) <= 16,
+              "CudaDisoccludeParams must be trivially copyable, 16-byte aligned, <= 4096 bytes, and <= 16 wakes");
 
 // Precompute per-frame moving-ball shadow-wake bounding boxes on host (identical to CPU render.cu).
 inline CudaDisoccludeParams build_cuda_disocclude_params(
@@ -775,16 +778,31 @@ inline CudaDisoccludeParams build_cuda_disocclude_params(
         const bool on_table =
             fabsf(prev_ball_c[slot][1] - R) <= 1.e-3f &&
             fabsf(curr_ball_c[slot][1] - R) <= 1.e-3f;
+        float e_x0[4] = {}, e_x1[4] = {}, e_z0[4] = {}, e_z1[4] = {};
+        std::uint8_t e_valid_mask = 0u;
         if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
             if (on_table) {
-                acg_svgf::expand_edge_light_wake_bounds(
-                    cpx, cpz, ccx, ccz, R,
-                    acg_scene_detail::rail_x, acg_scene_detail::rail_z,
-                    acg_scene_detail::rail_top + 0.05f,
-                    acg_scene_detail::edge_line_half_x, acg_scene_detail::edge_line_half_z,
-                    acg_scene_detail::rail_x + acg_scene_detail::rail_half_width,
-                    acg_scene_detail::rail_z + acg_scene_detail::rail_half_width,
-                    qx0, qx1, qz0, qz1);
+                constexpr float kLedge = acg_scene_detail::rail_top + 0.05f;
+                constexpr float kBoundX = acg_scene_detail::rail_x + acg_scene_detail::rail_half_width;
+                constexpr float kBoundZ = acg_scene_detail::rail_z + acg_scene_detail::rail_half_width;
+                for (int e = 0; e < 4; ++e) {
+                    const acg_svgf::EdgeLightBallBox bx = acg_svgf::compute_edge_light_ball_box(
+                        e, cpx, cpz, ccx, ccz, R,
+                        acg_scene_detail::rail_x, acg_scene_detail::rail_z,
+                        kLedge,
+                        acg_scene_detail::edge_line_half_x, acg_scene_detail::edge_line_half_z,
+                        kBoundX, kBoundZ);
+                    if (!bx.valid) continue;
+                    e_valid_mask = static_cast<std::uint8_t>(e_valid_mask | (1u << e));
+                    e_x0[e] = bx.x0 - 1.e-4f;
+                    e_x1[e] = bx.x1 + 1.e-4f;
+                    e_z0[e] = bx.z0 - 1.e-4f;
+                    e_z1[e] = bx.z1 + 1.e-4f;
+                    if (bx.x0 < qx0) qx0 = bx.x0;
+                    if (bx.x1 > qx1) qx1 = bx.x1;
+                    if (bx.z0 < qz0) qz0 = bx.z0;
+                    if (bx.z1 > qz1) qz1 = bx.z1;
+                }
             }
         }
 
@@ -812,9 +830,14 @@ inline CudaDisoccludeParams build_cuda_disocclude_params(
         mb.cpx = cpx; mb.cpz = cpz; mb.ccx = ccx; mb.ccz = ccz; mb.R = R;
         mb.pax0 = pax0; mb.pax1 = pax1; mb.paz0 = paz0; mb.paz1 = paz1;
         mb.cax0 = cax0; mb.cax1 = cax1; mb.caz0 = caz0; mb.caz1 = caz1;
+        for (int e = 0; e < 4; ++e) {
+            mb.ex0[e] = e_x0[e]; mb.ex1[e] = e_x1[e];
+            mb.ez0[e] = e_z0[e]; mb.ez1[e] = e_z1[e];
+        }
         mb.sx0 = sx0; mb.sx1 = sx1; mb.sy0 = sy0; mb.sy1 = sy1;
         mb.need_fill = need_fill ? 1u : 0u;
         mb.on_table = on_table ? 1u : 0u;
+        mb.edge_valid_mask = e_valid_mask;
     }
     return p;
 }
@@ -1724,15 +1747,22 @@ ACG_HD inline std::uint8_t gpu_disocclude_classify_pixel(
         }
         }
         if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
-            bool any_edge_ball = false;
+            std::uint16_t edge_masks[4] = {0u, 0u, 0u, 0u};
             for (int b = 0; b < p.n_moving; ++b) {
                 const GpuMovingBallWake& mb = p.moving[b];
-                if (mb.on_table && y >= mb.sy0 && y <= mb.sy1 && x >= mb.sx0 && x <= mb.sx1) {
-                    any_edge_ball = true;
-                    break;
+                if (!mb.on_table || !mb.edge_valid_mask ||
+                    y < mb.sy0 || y > mb.sy1 || x < mb.sx0 || x > mb.sx1) continue;
+                const std::uint16_t bit = static_cast<std::uint16_t>(1u << b);
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    if (((mb.edge_valid_mask >> e) & 1u) &&
+                        qx >= mb.ex0[e] && qx <= mb.ex1[e] &&
+                        qz >= mb.ez0[e] && qz <= mb.ez1[e]) {
+                        edge_masks[e] = static_cast<std::uint16_t>(edge_masks[e] | bit);
+                    }
                 }
             }
-            if (any_edge_ball) {
+            if ((edge_masks[0] | edge_masks[1] | edge_masks[2] | edge_masks[3]) != 0u) {
                 constexpr float L_edge = acg_scene_detail::rail_top + 0.05f;
                 acg_svgf::EdgeLightWakeEval ev = acg_svgf::init_edge_light_wake_eval(
                     qx, qz,
@@ -1743,11 +1773,18 @@ ACG_HD inline std::uint8_t gpu_disocclude_classify_pixel(
                     (cur_mid == 0) ? 1.f : gp.ny,
                     (cur_mid == 0) ? 0.f : gp.nz);
                 const float min_ee = 0.25f * acg_svgf::kEdgeLightWakePenTauRel * ev.e_tot;
+                #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    if (!(ev.ee[e] > min_ee)) continue;
-                    for (int b = 0; b < p.n_moving; ++b) {
+                    std::uint32_t m = edge_masks[e];
+                    if (m == 0u || !(ev.ee[e] > min_ee)) continue;
+                    while (m != 0u) {
+#ifdef __CUDA_ARCH__
+                        const int b = __ffs(static_cast<int>(m)) - 1;
+#else
+                        const int b = __builtin_ctz(m);
+#endif
+                        m &= (m - 1u);
                         const GpuMovingBallWake& mb = p.moving[b];
-                        if (!mb.on_table || y < mb.sy0 || y > mb.sy1 || x < mb.sx0 || x > mb.sx1) continue;
                         acg_svgf::accum_edge_light_wake_one(
                             ev, e, qx, qz, mb.cpx, mb.cpz, mb.ccx, mb.ccz, mb.R,
                             acg_scene_detail::rail_x, acg_scene_detail::rail_z, L_edge,
