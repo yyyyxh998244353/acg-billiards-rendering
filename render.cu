@@ -1569,14 +1569,17 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     const int* dis_budget_dev = nullptr,
     acg_launch::CudaHotSample* hot_samples = nullptr,
     unsigned long long* hot_count = nullptr,
+    unsigned int* hot_cursor = nullptr,
     std::uint32_t hot_capacity = 0,
     int split_spp_thresh = 0,
     acg_launch::CudaHotSample* glass_samples = nullptr,
     unsigned long long* glass_count = nullptr,
+    unsigned int* glass_cursor = nullptr,
     std::uint32_t glass_capacity = 0,
     const std::uint8_t* pca_pixel_role = nullptr,
     const std::uint32_t* pca_fallback_pixels = nullptr,
     const unsigned int* pca_fallback_count = nullptr,
+    unsigned int* pca_fallback_cursor = nullptr,
     int pca_anchor_spp = 0,
     std::uint32_t pca_fallback_cap = 0u) {
     acg_launch::CudaFrameParams fp{};
@@ -1600,11 +1603,14 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     fp.dis_budget_dev = dis_budget_dev;
     fp.hot_samples = hot_samples;
     fp.hot_count = hot_count;
+    fp.hot_cursor = hot_cursor;
     fp.glass_samples = glass_samples;
     fp.glass_count = glass_count;
+    fp.glass_cursor = glass_cursor;
     fp.pca_pixel_role = pca_pixel_role;
     fp.pca_fallback_pixels = pca_fallback_pixels;
     fp.pca_fallback_count = pca_fallback_count;
+    fp.pca_fallback_cursor = pca_fallback_cursor;
     fp.count = count;
     fp.w = w;
     fp.h = h;
@@ -2032,30 +2038,32 @@ __device__ inline void device_trace_split_pixel(
     std::uint16_t stbn_frame, float* direct_out, bool direct_all_static) {
     using namespace acg_scene_detail;
     if (!fp.linear_hdr || px_spp <= 0) return;
-    PenumbraHint penumbra_hint{};
-    if (fp.penumbra.cells) penumbra_hint = lookup_penumbra_hint(fp.penumbra, x, y);
-    if constexpr (SharedPose) {
-        if (fp.primary_ball_tiles) {
-            const PrimaryBallTileGrid bt{fp.primary_ball_tiles, fp.primary_ball_gx, fp.primary_ball_gy};
-            penumbra_hint.primary_ball_mask = lookup_primary_ball_mask(bt, x, y);
-        }
-    }
-    const RowSeed row = row_seed(y, fp.sample_seed);
-    const auto column = static_cast<u32>(x);
-    const u32 first = mix_bits(row.sample_key ^ column);
-    const u32 path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
-    const u32 light_key = mix_bits(first ^ 0x9e764389u);
-    const float cached = fp.shadow_cache ? fp.shadow_cache[i] : -1.f;
-    const bool use_analytic = (fp.penumbra.mode != AnalyticMode::Off);
-    const TemporalShadowAccess empty_temporal{};
     float r = 0.f, g = 0.f, b = 0.f;
     float dr = 0.f, dg = 0.f, db = 0.f;
     for (int s = 0; s < px_spp; ++s) {
+        // Compute per-sample lookup metadata inside the loop so PenumbraHint (~10 regs) and
+        // RNG keys do not stay live across trace_felt_pass (minimizing Pass1/PcaFb spills).
+        PenumbraHint penumbra_hint{};
+        if (fp.penumbra.cells) penumbra_hint = lookup_penumbra_hint(fp.penumbra, x, y);
+        if constexpr (SharedPose) {
+            if (fp.primary_ball_tiles) {
+                const PrimaryBallTileGrid bt{fp.primary_ball_tiles, fp.primary_ball_gx, fp.primary_ball_gy};
+                penumbra_hint.primary_ball_mask = lookup_primary_ball_mask(bt, x, y);
+            }
+        }
+        const RowSeed row = row_seed(y, fp.sample_seed);
+        const auto column = static_cast<u32>(x);
+        const u32 first = mix_bits(row.sample_key ^ column);
+        const u32 path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
+        const u32 light_key = mix_bits(first ^ 0x9e764389u);
         const u32 seed = mix_bits(first + static_cast<u32>(s));
         Rng rng = {hash32((seed ? seed : base_seed) ^ path_key)};
         const FirstSample light = make_cuda_first_sample(fp, s, light_key, sobol, x, y, stbn_frame);
         // Compile-time kSplitStage matches render_pixel<true, 2> projection/FMA codegen (host enforces stage==2).
         const Ray ray = camera(x, y, fp.w, fp.h, kSplitStage, fp.footprint, rng, light);
+        const float cached = fp.shadow_cache ? fp.shadow_cache[i] : -1.f;
+        const bool use_analytic = (fp.penumbra.mode != AnalyticMode::Off);
+        const TemporalShadowAccess empty_temporal{};
         Vec vd{};
         const Vec v = trace_felt_pass<FeltPass::Full, kSplitStage, false>(
             ray, *device_balls, kSplitStage, 0.f, rng, use_analytic, cached, {}, fp.footprint, light,
@@ -2291,17 +2299,21 @@ template<bool SharedPose, bool IsGlassPass = true>
 __global__ ACG_LAUNCH_BOUNDS(IsGlassPass ? ACG_CUDA_GLASS_BLOCK_THREADS : ACG_CUDA_HOT_BLOCK_THREADS,
                              IsGlassPass ? ACG_CUDA_GLASS_MIN_BLOCKS : ACG_CUDA_HOT_MIN_BLOCKS)
 void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
+    static_assert(ACG_CUDA_HOT_BLOCK_THREADS > 0 && (ACG_CUDA_HOT_BLOCK_THREADS % 32) == 0,
+                  "ACG_CUDA_HOT_BLOCK_THREADS must be a positive multiple of 32 for warp work-stealing");
+    static_assert(ACG_CUDA_GLASS_BLOCK_THREADS > 0 && (ACG_CUDA_GLASS_BLOCK_THREADS % 32) == 0,
+                  "ACG_CUDA_GLASS_BLOCK_THREADS must be a positive multiple of 32 for warp work-stealing");
     const unsigned long long* const cnt_ptr = IsGlassPass ? fp.glass_count : fp.hot_count;
+    unsigned int* const cur_ptr = IsGlassPass ? fp.glass_cursor : fp.hot_cursor;
     const acg_launch::CudaHotSample* const buf_ptr = IsGlassPass ? fp.glass_samples : fp.hot_samples;
     const std::uint32_t cap = IsGlassPass ? fp.glass_capacity : fp.hot_capacity;
-    if (!cnt_ptr || !buf_ptr || !fp.linear_hdr) return;
+    if (!cnt_ptr || !cur_ptr || !buf_ptr || !fp.linear_hdr) return;
     const unsigned long long raw_total = *cnt_ptr;
     const std::uint32_t total = (raw_total < static_cast<unsigned long long>(cap))
         ? static_cast<std::uint32_t>(raw_total) : cap;
     if (total == 0u) return;
-    const unsigned long long block_first =
-        static_cast<unsigned long long>(blockIdx.x) * static_cast<unsigned long long>(blockDim.x);
-    if (block_first >= static_cast<unsigned long long>(total)) return;
+    const std::uint32_t num_warps = ((total - 1u) >> 5) + 1u;
+    if (static_cast<std::uint32_t>(blockIdx.x) >= num_warps) return;
 
     const Balls* device_balls = fp.balls;
     if constexpr (SharedPose) {
@@ -2325,15 +2337,23 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
     }
 
     using namespace acg_scene_detail;
-    const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
+    const unsigned int lane_ws = threadIdx.x & 31u;
     const int d_unc = fp.dis_budget_dev ? fp.dis_budget_dev[0] : fp.dis_uncover_spp;
     const int d_wake = fp.dis_budget_dev ? fp.dis_budget_dev[1] : fp.dis_wake_spp;
     const bool direct_all_static = (fp.direct_all_static != 0u);
 
-    for (std::uint32_t idx = tid; idx < total; idx += stride) {
+    // Warp-ticket persistent work-stealing loop: lane 0 fetches 1 warp ticket (32 consecutive samples)
+    // so __match_any_sync atomic reduction stays intact, cursor cannot wrap 32-bit, and 114-SM tail
+    // imbalance disappears. All 32 lanes unconditionally reconverge at loop footer (ITS deadlock-free).
+    for (;;) {
+        unsigned int ticket = 0u;
+        if (lane_ws == 0u) ticket = atomicAdd(cur_ptr, 1u);
+        ticket = __shfl_sync(0xffffffffu, ticket, 0);
+        if (ticket >= num_warps) break;
+        const std::uint32_t idx = (ticket << 5) + lane_ws;
+        if (idx < total) {
         const acg_launch::CudaHotSample hs = buf_ptr[idx];
-        if (hs.total_spp == 0u) continue;
+        if (hs.total_spp != 0u) {
         const int x = static_cast<int>(hs.x);
         const int y = static_cast<int>(hs.y);
         const int s = static_cast<int>(hs.s);
@@ -2384,12 +2404,12 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
         const u32 seed = mix_bits(first + static_cast<u32>(s));
         Rng rng = {hash32((seed ? seed : base_seed) ^ path_key)};
         const FirstSample light = make_cuda_first_sample(fp, s, light_key, sobol, x, y, fp.stbn_frame);
-        const Ray ray = camera(x, y, fp.w, fp.h, fp.stage, fp.footprint, rng, light);
+        const Ray ray = camera(x, y, fp.w, fp.h, kSplitStage, fp.footprint, rng, light);
         const bool use_analytic = (fp.penumbra.mode != AnalyticMode::Off);
         const TemporalShadowAccess empty_temporal{};
         Vec vd{};
-        const Vec v = trace_felt_pass<FeltPass::Full, 2, IsGlassPass>(
-            ray, *device_balls, fp.stage, 0.f, rng, use_analytic,
+        const Vec v = trace_felt_pass<FeltPass::Full, kSplitStage, IsGlassPass>(
+            ray, *device_balls, kSplitStage, 0.f, rng, use_analytic,
             fp.shadow_cache ? fp.shadow_cache[i] : -1.f, {}, fp.footprint, light,
             penumbra_hint, empty_temporal, px_pc, direct_out ? &vd : nullptr, direct_all_static);
         const float inv = 1.f / static_cast<float>(px_spp_total);
@@ -2453,6 +2473,8 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
         atomicAdd(&fp.linear_hdr[3 * i + 1], add_ly);
         atomicAdd(&fp.linear_hdr[3 * i + 2], add_lz);
 #endif
+        }
+        }
     }
 }
 
@@ -2522,13 +2544,15 @@ __global__ void finalize_hot_samples_cv(const ACG_GRID_CONSTANT acg_launch::Cuda
 template<bool SharedPose>
 __global__ ACG_LAUNCH_BOUNDS(128, ACG_CUDA_PASS1_MIN_BLOCKS)
 void render_pca_fallback_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
-    if (!fp.pca_fallback_count || !fp.pca_fallback_pixels || !fp.linear_hdr) return;
+    static_assert(acg_launch::kTileBlockThreads > 0 && (acg_launch::kTileBlockThreads % 32) == 0,
+                  "kTileBlockThreads must be a positive multiple of 32 for warp work-stealing");
+    unsigned int* const cur_ptr = fp.pca_fallback_cursor;
+    if (!fp.pca_fallback_count || !cur_ptr || !fp.pca_fallback_pixels || !fp.linear_hdr) return;
     const unsigned int raw_total = *fp.pca_fallback_count;
     const std::uint32_t total = (raw_total < fp.pca_fallback_cap) ? raw_total : fp.pca_fallback_cap;
     if (total == 0u) return;
-    const unsigned long long block_first =
-        static_cast<unsigned long long>(blockIdx.x) * static_cast<unsigned long long>(blockDim.x);
-    if (block_first >= static_cast<unsigned long long>(total)) return;
+    const std::uint32_t num_warps = ((total - 1u) >> 5) + 1u;
+    if (static_cast<std::uint32_t>(blockIdx.x) >= num_warps) return;
 
     const Balls* device_balls = fp.balls;
     if constexpr (SharedPose) {
@@ -2550,17 +2574,24 @@ void render_pca_fallback_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         device_balls = block_pose;
     }
 
-    const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
+    const unsigned int lane_ws = threadIdx.x & 31u;
     const int d_unc = fp.dis_budget_dev ? fp.dis_budget_dev[0] : fp.dis_uncover_spp;
     const int d_wake = fp.dis_budget_dev ? fp.dis_budget_dev[1] : fp.dis_wake_spp;
     const bool direct_all_static = (fp.direct_all_static != 0u);
 
-    for (std::uint32_t idx = tid; idx < total; idx += stride) {
+    // Note: gpu_pca_solve_and_reconstruct_kernel already pre-filtered rt_amortize_should_skip
+    // pixels (writing -1.f sentinel directly), so every compacted entry here is an active pixel.
+    for (;;) {
+        unsigned int ticket = 0u;
+        if (lane_ws == 0u) ticket = atomicAdd(cur_ptr, 1u);
+        ticket = __shfl_sync(0xffffffffu, ticket, 0);
+        if (ticket >= num_warps) break;
+        const std::uint32_t idx = (ticket << 5) + lane_ws;
+        if (idx < total) {
         const std::uint32_t packed = fp.pca_fallback_pixels[idx];
         const int x = static_cast<int>(packed & 0xffffu);
         const int y = static_cast<int>(packed >> 16);
-        if (x >= fp.w || y >= fp.h) continue;
+        if (x < fp.w && y < fp.h) {
         const size_t i = static_cast<size_t>(y) * static_cast<size_t>(fp.w) + static_cast<size_t>(x);
 
         bool unocc_cell = false;
@@ -2572,23 +2603,11 @@ void render_pca_fallback_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         const std::uint8_t dis_flg = fp.disocclude != nullptr ? fp.disocclude[i] : static_cast<std::uint8_t>(0u);
         const bool is_ball_halo = fp.ball_halo != nullptr && fp.ball_halo[i] != 0u;
         std::uint16_t px_stbn_frame = fp.stbn_frame;
-        if (fp.rt_amortize_mode > 0 && fp.static_safe != nullptr && fp.prev_hist != nullptr) {
-            const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(fp.w);
-            if (acg_svgf::rt_amortize_should_skip(
-                    x, y, fp.rt_amortize_mode, fp.amort_frame_parity, fp.amort_target4, fp.amort_hist_min,
-                    fp.static_safe + row_off, fp.prev_hist + row_off,
-                    dis_flg, is_ball_halo,
-                    fp.gbuf ? (fp.gbuf + row_off) : nullptr, unocc_cell)) {
-                fp.linear_hdr[3 * i + 0] = -1.f;
-                fp.linear_hdr[3 * i + 1] = 0.f;
-                fp.linear_hdr[3 * i + 2] = 0.f;
-                continue;
-            }
-            if (fp.amort_qmc_cnt && fp.static_safe[i] == 1u) {
-                const std::uint16_t qcnt = fp.amort_qmc_cnt[i];
-                px_stbn_frame = qcnt;
-                fp.amort_qmc_cnt[i] = static_cast<std::uint16_t>(qcnt + 1u);
-            }
+        if (fp.rt_amortize_mode > 0 && fp.static_safe != nullptr && fp.prev_hist != nullptr &&
+            fp.amort_qmc_cnt && fp.static_safe[i] == 1u) {
+            const std::uint16_t qcnt = fp.amort_qmc_cnt[i];
+            px_stbn_frame = qcnt;
+            fp.amort_qmc_cnt[i] = static_cast<std::uint16_t>(qcnt + 1u);
         }
         int px_spp = fp.spp;
         bool px_sobol = (fp.primary_sobol != 0u);
@@ -2614,6 +2633,8 @@ void render_pca_fallback_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         device_trace_split_pixel<SharedPose>(
             fp, device_balls, x, y, i, px_spp, px_sobol, px_pc,
             px_stbn_frame, direct_out, direct_all_static);
+        }
+        }
     }
 }
 
@@ -4618,6 +4639,10 @@ int main(int argc, char** argv) try {
         return 0;
     }
     const bool live_pipe_mode = (argc == 5 && std::strcmp(argv[1], "--live-pipe") == 0);
+    if (live_pipe_mode) {
+        // Avoid double-copying 2.76-6.22 MB RGB frames through glibc's default 4-8 KB stdout buffer.
+        (void)std::setvbuf(stdout, nullptr, _IONBF, 0);
+    }
     if (!live_pipe_mode && (argc < 8 || argc > 71)) {
         std::cerr << "Usage: " << argv[0] << " stage(0..2) width height spp output.ppm time snapshot.txt [shutter_snapshot.txt ...]\n"
                   << "       " << argv[0] << " --live-pipe width height spp\n"
@@ -5465,10 +5490,16 @@ int main(int argc, char** argv) try {
     CudaBuffer<std::uint8_t> device_prev_penumbra_unocc;
     CudaBuffer<std::uint16_t> device_prev_blocker_mask;
     CudaBuffer<acg_svgf::GBufferPixel> device_static_gbuf;
+    // Separate 128B L2 cache lines prevent cross-stream atomic false sharing between P2_Hot & P2_Glass.
+    struct alignas(128) SplitQueueCounters {
+        unsigned long long hot_count;
+        unsigned int hot_cursor;
+        alignas(128) unsigned long long glass_count;
+        unsigned int glass_cursor;
+    };
     CudaBuffer<acg_launch::CudaHotSample> device_hot_samples;
-    CudaBuffer<unsigned long long> device_hot_count;
     CudaBuffer<acg_launch::CudaHotSample> device_glass_samples;
-    CudaBuffer<unsigned long long> device_glass_count;
+    CudaBuffer<SplitQueueCounters> device_split_counters;
     std::uint32_t hot_sample_capacity = 0u;
     std::uint32_t glass_sample_capacity = 0u;
     acg_svgf_cuda::CudaSvgfState cuda_svgf_state;
@@ -5519,7 +5550,6 @@ int main(int argc, char** argv) try {
                 : std::max<std::size_t>(524288u, count * 4u);
             hot_sample_capacity = static_cast<std::uint32_t>(std::min<std::size_t>(cap64, kMaxSplitSamples));
             device_hot_samples.alloc(hot_sample_capacity);
-            device_hot_count.alloc(1);
             const std::size_t glass_need = max_glass_px * max_glass_spp_bound;
             const std::size_t gcap_spp_mult = std::max<std::size_t>(1u, (max_glass_spp_bound + 7u) / 8u);
             const std::size_t gcap_mult = std::max<std::size_t>(
@@ -5532,7 +5562,7 @@ int main(int argc, char** argv) try {
                 : std::max<std::size_t>({262144u, count * gcap_mult, glass_need});
             glass_sample_capacity = static_cast<std::uint32_t>(std::min<std::size_t>(gcap64, kMaxSplitSamples));
             device_glass_samples.alloc(glass_sample_capacity);
-            device_glass_count.alloc(1);
+            device_split_counters.alloc(1);
         }
     }
     // Maximize L1 cache carveout (~228 KB on sm_90) for tracing kernels whose SharedPose SMEM is only ~1 KB,
@@ -5558,6 +5588,7 @@ int main(int argc, char** argv) try {
         set_max_l1(reinterpret_cast<const void*>(render_pixels<true, PixelPass::Fallback>));
         set_max_l1(reinterpret_cast<const void*>(render_pixels<false>));
         set_max_l1(reinterpret_cast<const void*>(render_pca_fallback_pixels<true>));
+        set_max_l1(reinterpret_cast<const void*>(acg_pca_cuda::gpu_pca_classify_tiles_kernel));
     }
     if(svgf_mode || pca_active)
         device_linear_hdr.alloc(count*3);
@@ -5617,6 +5648,7 @@ int main(int argc, char** argv) try {
     end.create();
     CudaEventGuard ev_upload_begin, ev_upload_end, ev_pilot_begin, ev_pilot_end;
     CudaEventGuard ev_dis_begin, ev_dis_end, ev_split_mid, ev_glass_done;
+    CudaEventGuard ev_glass_begin, ev_hot_end, ev_pca_cls_begin, ev_pca_cls_end, ev_pca_solve_begin, ev_pca_solve_end, ev_pca_fb_end;
     CudaEventGuard ev_svgf_begin, ev_svgf_end, ev_d2h_begin, ev_d2h_end;
     ev_d2h_begin.create();
     ev_d2h_end.create();
@@ -5629,6 +5661,17 @@ int main(int argc, char** argv) try {
     if (cuda_timing) {
         ev_upload_begin.create();
         ev_upload_end.create();
+        if (cuda_sample_split) {
+            ev_glass_begin.create();
+            ev_hot_end.create();
+        }
+        if (pca_active) {
+            ev_pca_cls_begin.create();
+            ev_pca_cls_end.create();
+            ev_pca_solve_begin.create();
+            ev_pca_solve_end.create();
+            ev_pca_fb_end.create();
+        }
         if (adaptive_mode != acg_adaptive::Mode::Off) {
             ev_pilot_begin.create();
             ev_pilot_end.create();
@@ -6367,12 +6410,14 @@ int main(int argc, char** argv) try {
         const int split_thresh = (spp <= 1) ? 1 : 2;
         const int pca_eff_anchor_spp = pca_active ? acg_pca::effective_anchor_spp(pca_opt, spp, svgf_mode) : 0;
         if (pca_active) {
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_cls_begin, 0));
             cuda_pca_state.classify_async(
                 prepared[0],
                 (svgf_mode && svgf_have_prev) ? &svgf_prev_balls : nullptr,
                 pca_opt.guard,
                 (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.disocclude_data() : nullptr,
                 0);
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_cls_end, 0));
         }
         const acg_launch::CudaFrameParams frame_fp = make_cuda_frame_params(
             device.get(), nullptr, device_linear_hdr.get(), count, w, h, footprint, stage, spp,
@@ -6400,30 +6445,30 @@ int main(int argc, char** argv) try {
             (poses == 1 && device_primary_ball_tiles) ? primary_ball_gy : 0,
             (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.disocclude_budget_device() : nullptr,
             cuda_sample_split ? device_hot_samples.get() : nullptr,
-            cuda_sample_split ? device_hot_count.get() : nullptr,
+            cuda_sample_split ? &device_split_counters.get()->hot_count : nullptr,
+            cuda_sample_split ? &device_split_counters.get()->hot_cursor : nullptr,
             cuda_sample_split ? hot_sample_capacity : 0u,
             cuda_sample_split ? split_thresh : 0,
             cuda_sample_split ? device_glass_samples.get() : nullptr,
-            cuda_sample_split ? device_glass_count.get() : nullptr,
+            cuda_sample_split ? &device_split_counters.get()->glass_count : nullptr,
+            cuda_sample_split ? &device_split_counters.get()->glass_cursor : nullptr,
             cuda_sample_split ? glass_sample_capacity : 0u,
             pca_active ? cuda_pca_state.d_pixel_role : nullptr,
             pca_active ? cuda_pca_state.d_fallback_pixels : nullptr,
             pca_active ? cuda_pca_state.d_fallback_count : nullptr,
+            pca_active ? cuda_pca_state.d_fallback_cursor : nullptr,
             pca_eff_anchor_spp,
             pca_active ? cuda_pca_state.fallback_cap : 0u);
         if (cuda_sample_split) {
-            CUDA_CHECK(cudaMemsetAsync(device_hot_count.get(), 0, sizeof(unsigned long long), 0));
-            CUDA_CHECK(cudaMemsetAsync(device_glass_count.get(), 0, sizeof(unsigned long long), 0));
+            CUDA_CHECK(cudaMemsetAsync(device_split_counters.get(), 0, sizeof(SplitQueueCounters), 0));
             constexpr unsigned hot_block_threads = static_cast<unsigned>(ACG_CUDA_HOT_BLOCK_THREADS);
             const dim3 hot_block(hot_block_threads);
-            const int hot_per_sm = static_cast<int>(1024u / hot_block_threads);
             const unsigned hot_blocks = static_cast<unsigned>(std::max(
-                128, std::min(132 * hot_per_sm, prop.multiProcessorCount * hot_per_sm)));
+                1, prop.multiProcessorCount * ACG_CUDA_HOT_MIN_BLOCKS));
             constexpr unsigned glass_block_threads = static_cast<unsigned>(ACG_CUDA_GLASS_BLOCK_THREADS);
             const dim3 glass_block(glass_block_threads);
-            const int glass_per_sm = static_cast<int>(1024u / glass_block_threads);
             const unsigned glass_blocks = static_cast<unsigned>(std::max(
-                128, std::min(132 * glass_per_sm, prop.multiProcessorCount * glass_per_sm)));
+                1, prop.multiProcessorCount * ACG_CUDA_GLASS_MIN_BLOCKS));
             const dim3 split_grid_dim = (frame_fp.rt_amortize_mode >= 3) ? amort_grid_dim : tile_grid_dim;
             if (pca_active)
                 render_pixels_split_fast<true, true><<<split_grid_dim, tile_block>>>(frame_fp);
@@ -6432,6 +6477,7 @@ int main(int argc, char** argv) try {
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaEventRecord(ev_split_mid, 0));
             CUDA_CHECK(cudaStreamWaitEvent(stream_glass, ev_split_mid, 0));
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_glass_begin, stream_glass));
             render_hot_samples<true, true><<<glass_blocks, glass_block, 0, stream_glass>>>(frame_fp);
             CUDA_CHECK(cudaGetLastError());
             finalize_hot_samples_cv<true><<<glass_blocks, glass_block, 0, stream_glass>>>(frame_fp);
@@ -6441,7 +6487,7 @@ int main(int argc, char** argv) try {
             CUDA_CHECK(cudaGetLastError());
             finalize_hot_samples_cv<false><<<hot_blocks, hot_block, 0, 0>>>(frame_fp);
             CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaStreamWaitEvent(0, ev_glass_done, 0));
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_hot_end, 0));
         } else {
             if (pca_active)
                 render_pixels<true, PixelPass::Full, true><<<tile_grid_dim, tile_block>>>(frame_fp);
@@ -6451,20 +6497,29 @@ int main(int argc, char** argv) try {
                 render_pixels<false><<<tile_grid_dim, tile_block>>>(frame_fp);
         }
         if (pca_active) {
+            // Candidate PCA tiles are strictly disjoint from P2_Glass pixels (kRoleAnchor/kRolePendingInterior
+            // never enqueue to glass_samples), so PCA solve + fallback overlap concurrently with stream_glass!
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_solve_begin, 0));
             cuda_pca_state.solve_and_reconstruct_async(
                 pca_opt, svgf_mode,
                 device_linear_hdr.get(),
                 (cuda_svgf && svgf_direct_split) ? device_direct_hdr.get() : nullptr,
-                0);
-            const unsigned fb_blocks = static_cast<unsigned>(std::max(128, std::min(1056, prop.multiProcessorCount * 8)));
+                &frame_fp, 0);
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_solve_end, 0));
+            const unsigned fb_blocks = static_cast<unsigned>(std::max(
+                1, prop.multiProcessorCount * ACG_CUDA_PASS1_MIN_BLOCKS));
             render_pca_fallback_pixels<true><<<fb_blocks, tile_block, 0, 0>>>(frame_fp);
             CUDA_CHECK(cudaGetLastError());
-            if (!svgf_mode) {
-                const unsigned tm_blocks = static_cast<unsigned>((count + 255u) / 256u);
-                acg_pca_cuda::gpu_tonemap_linear_to_rgb8_kernel<<<tm_blocks, 256u, 0, 0>>>(
-                    device_linear_hdr.get(), reinterpret_cast<unsigned char*>(device.get()), count);
-                CUDA_CHECK(cudaGetLastError());
-            }
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_fb_end, 0));
+        }
+        if (cuda_sample_split) {
+            CUDA_CHECK(cudaStreamWaitEvent(0, ev_glass_done, 0));
+        }
+        if (pca_active && !svgf_mode) {
+            const unsigned tm_blocks = static_cast<unsigned>((count + 255u) / 256u);
+            acg_pca_cuda::gpu_tonemap_linear_to_rgb8_kernel<<<tm_blocks, 256u, 0, 0>>>(
+                device_linear_hdr.get(), reinterpret_cast<unsigned char*>(device.get()), count);
+            CUDA_CHECK(cudaGetLastError());
         }
     }
     CUDA_CHECK(cudaGetLastError());
@@ -6593,10 +6648,19 @@ int main(int argc, char** argv) try {
     }
     if(cuda_timing) {
         float gpu_upload_ms = 0.f, pass1_ms = 0.f, pass2_ms = 0.f;
+        float p2_glass_ms = 0.f, p2_hot_ms = 0.f;
+        float pca_cls_ms = 0.f, pca_solve_ms = 0.f, pca_fb_ms = 0.f;
         CUDA_CHECK(cudaEventElapsedTime(&gpu_upload_ms, ev_upload_begin, ev_upload_end));
         if (cuda_sample_split) {
             CUDA_CHECK(cudaEventElapsedTime(&pass1_ms, begin, ev_split_mid));
             CUDA_CHECK(cudaEventElapsedTime(&pass2_ms, ev_split_mid, end));
+            CUDA_CHECK(cudaEventElapsedTime(&p2_glass_ms, ev_glass_begin, ev_glass_done));
+            CUDA_CHECK(cudaEventElapsedTime(&p2_hot_ms, ev_split_mid, ev_hot_end));
+        }
+        if (pca_active) {
+            CUDA_CHECK(cudaEventElapsedTime(&pca_cls_ms, ev_pca_cls_begin, ev_pca_cls_end));
+            CUDA_CHECK(cudaEventElapsedTime(&pca_solve_ms, ev_pca_solve_begin, ev_pca_solve_end));
+            CUDA_CHECK(cudaEventElapsedTime(&pca_fb_ms, ev_pca_solve_end, ev_pca_fb_end));
         }
         std::cerr << "cuda_timing=1 frame=" << frame
                   << std::fixed << std::setprecision(3)
@@ -6605,7 +6669,13 @@ int main(int argc, char** argv) try {
                   << " disocclude_ms=" << dis_gpu_ms
                   << " kernel_ms=" << render_gpu_ms;
         if (cuda_sample_split) {
-            std::cerr << " pass1_ms=" << pass1_ms << " pass2_ms=" << pass2_ms;
+            std::cerr << " pass1_ms=" << pass1_ms << " pass2_ms=" << pass2_ms
+                      << " p2_glass_ms=" << p2_glass_ms << " p2_hot_ms=" << p2_hot_ms;
+        }
+        if (pca_active) {
+            std::cerr << " pca_cls_ms=" << pca_cls_ms
+                      << " pca_solve_ms=" << pca_solve_ms
+                      << " pca_fb_ms=" << pca_fb_ms;
         }
         std::cerr << " svgf_ms=" << svgf_gpu_ms
                   << " render_ms=" << render_ms

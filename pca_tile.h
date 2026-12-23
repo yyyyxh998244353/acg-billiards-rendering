@@ -149,70 +149,112 @@ ACG_PCA_HD inline void build_anchor_indices(int tile_px, int out_local_idx[kNumA
 // Pure C++17 / Host-Device FP32 Linear Algebra Primitives (K <= 24, M = 56)
 // ============================================================================
 
-// Solve SPD system G * X = rhs_cols for `n_rhs` columns (n_rhs in {1, 2}) and optionally
-// compute hat diagonal h_ii = b_i^T G^{-1} b_i for each kept anchor in B_in (n_in x K).
-// Uses caller-provided `G_buf` and `L_buf` ([kMaxK * kMaxK]) to avoid GPU per-thread local spills.
-ACG_PCA_HD inline bool cholesky_solve_multi_and_hat(
-    int K, int n_in, const float* B_in, float lam_rel,
-    int n_rhs, const float* rhs_cols, float* c_cols, float* h_diag_out,
-    float* G, float* L) {
-    float tr = 0.f;
-    for (int i = 0; i < K; ++i) {
-        for (int j = 0; j <= i; ++j) {
-            float s = 0.f;
-            for (int m = 0; m < n_in; ++m) s += B_in[m * K + i] * B_in[m * K + j];
-            G[i * K + j] = s;
-            G[j * K + i] = s;
-            if (i == j) tr += s;
-        }
-    }
-    const float lam_eff = fmax_hd(1e-7f, lam_rel * (tr / static_cast<float>(K)));
-    for (int i = 0; i < K; ++i) G[i * K + i] += lam_eff;
+// Exact inverse lower-triangular index map t in [0, K*(K+1)/2) -> (i, j) with 0 <= j <= i < K.
+ACG_PCA_HD inline void tri_index_to_ij(int t, int& out_i, int& out_j) {
+    int i = static_cast<int>(0.5f * (sqrtf(8.f * static_cast<float>(t) + 1.f) - 1.f));
+    while ((i + 1) * (i + 2) <= 2 * t) ++i;
+    while (i * (i + 1) > 2 * t) --i;
+    out_i = i;
+    out_j = t - ((i * (i + 1)) >> 1);
+}
 
-    // Factor G = L L^T once.
-    for (int i = 0; i < K; ++i) {
-        for (int j = 0; j <= i; ++j) {
-            float sum = G[i * K + j];
-            for (int p = 0; p < j; ++p) sum -= L[i * K + p] * L[j * K + p];
-            if (i == j) {
-                if (!(sum > 1e-18f) || !is_finite_hd(sum)) return false;
-                L[i * K + j] = sqrtf(sum);
-            } else {
-                L[i * K + j] = sum / L[j * K + j];
+// Transpose host V_full from [tid][ch][loc][k] -> [tid][ch][k][loc] for 100% coalesced GPU reads.
+inline void transpose_v_full_coalesced(
+    const std::vector<float>& src_all, int num_tiles, int P, int K, std::vector<float>& dst_all) {
+    dst_all.resize(src_all.size());
+    const std::size_t ch_stride = static_cast<std::size_t>(P) * static_cast<std::size_t>(K);
+    for (int tid = 0; tid < num_tiles; ++tid) {
+        for (int ch = 0; ch < 3; ++ch) {
+            const float* src = src_all.data() + (static_cast<std::size_t>(tid) * 3u + ch) * ch_stride;
+            float* dst = dst_all.data() + (static_cast<std::size_t>(tid) * 3u + ch) * ch_stride;
+            for (int loc = 0; loc < P; ++loc) {
+                const float* srow = src + static_cast<std::size_t>(loc) * static_cast<std::size_t>(K);
+                for (int k = 0; k < K; ++k) {
+                    dst[static_cast<std::size_t>(k) * static_cast<std::size_t>(P) + static_cast<std::size_t>(loc)] = srow[k];
+                }
             }
         }
     }
-    // Solve each RHS column (B_in^T * b_col).
+}
+
+// In-place Cholesky factorization & multi-RHS solve on a pre-accumulated lower-triangular Gram
+// matrix `gl` ([K * K], overwritten in place with L). Uses caller-provided `y_buf` ([K]) so GPU
+// callers incur zero .local stack frame.
+ACG_PCA_HD inline bool cholesky_factor_and_solve_inplace(
+    int K, float lam_rel, float* gl,
+    int n_rhs, const float* rhs_cols, float* c_out_0, float* c_out_1, float* y_buf) {
+    float tr = 0.f;
+    for (int i = 0; i < K; ++i) tr += gl[i * K + i];
+    const float lam_eff = fmax_hd(1e-7f, lam_rel * (tr / static_cast<float>(K)));
+    for (int i = 0; i < K; ++i) gl[i * K + i] += lam_eff;
+
+    for (int i = 0; i < K; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            float sum = gl[i * K + j];
+            for (int p = 0; p < j; ++p) sum -= gl[i * K + p] * gl[j * K + p];
+            if (i == j) {
+                if (!(sum > 1e-18f) || !is_finite_hd(sum)) return false;
+                gl[i * K + j] = sqrtf(sum);
+            } else {
+                gl[i * K + j] = sum / gl[j * K + j];
+            }
+        }
+    }
     for (int r = 0; r < n_rhs; ++r) {
-        float y[kMaxK];
         const float* rhs = rhs_cols + r * K;
-        float* c_out = c_cols + r * K;
+        float* c_out = (r == 0) ? c_out_0 : c_out_1;
         for (int i = 0; i < K; ++i) {
             float sum = rhs[i];
-            for (int p = 0; p < i; ++p) sum -= L[i * K + p] * y[p];
-            y[i] = sum / L[i * K + i];
+            for (int p = 0; p < i; ++p) sum -= gl[i * K + p] * y_buf[p];
+            y_buf[i] = sum / gl[i * K + i];
         }
         for (int i = K - 1; i >= 0; --i) {
-            float sum = y[i];
-            for (int p = i + 1; p < K; ++p) sum -= L[p * K + i] * c_out[p];
-            const float val = sum / L[i * K + i];
+            float sum = y_buf[i];
+            for (int p = i + 1; p < K; ++p) sum -= gl[p * K + i] * c_out[p];
+            const float val = sum / gl[i * K + i];
             if (!is_finite_hd(val)) return false;
             c_out[i] = val;
         }
     }
-    // Hat diagonal h_mm = ||L^{-1} b_m||^2 for LOO-PRESS.
+    return true;
+}
+
+// Single-anchor hat diagonal h_mm = ||L^{-1} b_m||^2 using caller-provided `z_buf` ([K]) for 0B stack.
+ACG_PCA_HD inline float hat_diag_from_cholesky(int K, const float* gl, const float* bm, float* z_buf) {
+    float hval = 0.f;
+    for (int i = 0; i < K; ++i) {
+        float sum = bm[i];
+        for (int p = 0; p < i; ++p) sum -= gl[i * K + p] * z_buf[p];
+        const float zi = sum / gl[i * K + i];
+        z_buf[i] = zi;
+        hval += zi * zi;
+    }
+    return hval;
+}
+
+// Solve SPD system G * X = rhs_cols for `n_rhs` columns (n_rhs in {1, 2}) and optionally
+// compute hat diagonal h_ii = b_i^T G^{-1} b_i for each kept anchor in B_in (n_in x K).
+// Delegates directly to cholesky_factor_and_solve_inplace + hat_diag_from_cholesky (single source).
+ACG_PCA_HD inline bool cholesky_solve_multi_and_hat(
+    int K, int n_in, const float* B_in, float lam_rel,
+    int n_rhs, const float* rhs_cols, float* c_cols, float* h_diag_out,
+    float* /*G*/, float* L) {
+    for (int i = 0; i < K; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            float s = 0.f;
+            for (int m = 0; m < n_in; ++m) s += B_in[m * K + i] * B_in[m * K + j];
+            L[i * K + j] = s;
+        }
+    }
+    float y[kMaxK];
+    if (!cholesky_factor_and_solve_inplace(
+            K, lam_rel, L, n_rhs, rhs_cols, c_cols, (n_rhs > 1) ? (c_cols + K) : nullptr, y)) {
+        return false;
+    }
     if (h_diag_out) {
+        float z[kMaxK];
         for (int m = 0; m < n_in; ++m) {
-            float z[kMaxK];
-            const float* bm = B_in + m * K;
-            float hval = 0.f;
-            for (int i = 0; i < K; ++i) {
-                float sum = bm[i];
-                for (int p = 0; p < i; ++p) sum -= L[i * K + p] * z[p];
-                z[i] = sum / L[i * K + i];
-                hval += z[i] * z[i];
-            }
-            h_diag_out[m] = hval;
+            h_diag_out[m] = hat_diag_from_cholesky(K, L, B_in + m * K, z);
         }
     }
     return true;
@@ -297,6 +339,12 @@ ACG_PCA_HD inline bool solve_tile_online(
     // Step 2 (optional Robust Trim-k): drop top `eff_trim` anchors by total RGB residual
     // using ONE shared inlier mask across both direct & indirect (preserves energy conservation).
     if (eff_trim > 0) {
+        for (int m = 0; m < kNumAnchors; ++m) {
+            if (!is_finite_hd(e2_total[m])) {
+                out_rel_err = 1e9f;
+                return false;
+            }
+        }
         int drop_idx[8];
         for (int d = 0; d < eff_trim; ++d) {
             int best_m = -1;
@@ -307,6 +355,10 @@ ACG_PCA_HD inline bool solve_tile_online(
                 if (already) continue;
                 if (e2_total[m] > best_v) { best_v = e2_total[m]; best_m = m; }
             }
+            if (best_m < 0) {
+                out_rel_err = 1e9f;
+                return false;
+            }
             drop_idx[d] = best_m;
         }
         int keep[kNumAnchors];
@@ -315,6 +367,10 @@ ACG_PCA_HD inline bool solve_tile_online(
             bool dropped = false;
             for (int d = 0; d < eff_trim; ++d) if (drop_idx[d] == m) { dropped = true; break; }
             if (!dropped) keep[n_in++] = m;
+        }
+        if (n_in != kNumAnchors - eff_trim) {
+            out_rel_err = 1e9f;
+            return false;
         }
 
         r2_tot = b2_tot = r2_dir = b2_dir = 0.f;
@@ -376,13 +432,23 @@ ACG_PCA_HD inline bool solve_tile_online(
         }
     }
 
-    // Denominator floor avoids false-accepting pitch-black tiles where both r2 and b2 are tiny.
+    // Reject any overflowed/non-finite accumulated energy before division (guards 1e19f -> Inf -> rel=0).
+    if (!is_finite_hd(r2_tot) || !is_finite_hd(b2_tot) ||
+        (dual && (!is_finite_hd(r2_dir) || !is_finite_hd(b2_dir)))) {
+        out_rel_err = 1e9f;
+        return false;
+    }
+    // Denominator floor avoids false-accepting near-zero tiles with nonzero residual.
     const float min_b2 = 1e-4f * static_cast<float>(kNumAnchors);
     const float rel_tot = sqrtf(r2_tot / fmax_hd(b2_tot, min_b2));
     float rel = rel_tot;
     if (dual && b2_dir > min_b2) {
         const float rel_dir = sqrtf(r2_dir / b2_dir);
         // Gate on worst of total and direct so opposing direct/indirect errors cannot cancel out.
+        if (!is_finite_hd(rel_dir)) {
+            out_rel_err = 1e9f;
+            return false;
+        }
         if (rel_dir > rel) rel = rel_dir;
     }
     out_rel_err = rel;

@@ -23761,7 +23761,207 @@ int main() {
                                             }
                                         }
                                     }
-                                    std::printf("Wave-14 H100 Register & Infra Governance regressions (W14-1..W14-6, edge_light=%d, glass_core=%d) passed.\n",
+                                    // (W14-7) Wave-15 PCA CTA-parallel Cholesky/Hat/Tri-index/Transpose & CudaFrameParams cursors
+                                    {
+                                        static_assert(alignof(acg_launch::CudaFrameParams) == 16, "CudaFrameParams alignment");
+                                        static_assert(sizeof(acg_launch::CudaFrameParams) <= 4096, "CudaFrameParams size");
+                                        unsigned int cur_h = 0u, cur_g = 0u, cur_p = 0u;
+                                        acg_launch::CudaFrameParams w15_fp{};
+                                        w15_fp.hot_cursor = &cur_h;
+                                        w15_fp.glass_cursor = &cur_g;
+                                        w15_fp.pca_fallback_cursor = &cur_p;
+                                        if (w15_fp.hot_cursor != &cur_h || w15_fp.glass_cursor != &cur_g || w15_fp.pca_fallback_cursor != &cur_p) {
+                                            std::fputs("W14-7 CudaFrameParams cursor wiring failed.\n", stderr);
+                                            return 1;
+                                        }
+                                        // Verify production acg_pca::tri_index_to_ij(t, di, dj) for every K in [1..kMaxK].
+                                        for (int K = 1; K <= acg_pca::kMaxK; ++K) {
+                                            const int tri_n = (K * (K + 1)) >> 1;
+                                            int exp_t = 0;
+                                            for (int ei = 0; ei < K; ++ei) {
+                                                for (int ej = 0; ej <= ei; ++ej) {
+                                                    int di = -1, dj = -1;
+                                                    acg_pca::tri_index_to_ij(exp_t, di, dj);
+                                                    if (di != ei || dj != ej) {
+                                                        std::fprintf(stderr, "W14-7 tri_index_to_ij mismatch K=%d t=%d got (%d,%d) exp (%d,%d)\n",
+                                                                     K, exp_t, di, dj, ei, ej);
+                                                        return 1;
+                                                    }
+                                                    ++exp_t;
+                                                }
+                                            }
+                                            if (exp_t != tri_n) return 1;
+                                        }
+                                        // Verify cholesky_factor_and_solve_inplace + hat_diag_from_cholesky vs cholesky_solve_multi_and_hat
+                                        // across K={1,8,12,20,24} and n_in={48,53,56}.
+                                        Rng prng{0x20261223u};
+                                        for (int K : {1, 8, 12, 20, 24}) {
+                                            for (int n_in : {48, 53, 56}) {
+                                                for (int n_rhs : {1, 2}) {
+                                                    std::vector<float> B_in(static_cast<size_t>(n_in * K));
+                                                    for (float& v : B_in) v = 2.f * prng.next() - 1.f;
+                                                    float rhs[2 * acg_pca::kMaxK]{};
+                                                    for (int r = 0; r < n_rhs; ++r) {
+                                                        for (int k = 0; k < K; ++k) rhs[r * K + k] = 2.f * prng.next() - 1.f;
+                                                    }
+                                                    float c_ref[2 * acg_pca::kMaxK]{};
+                                                    float h_ref[acg_pca::kNumAnchors]{};
+                                                    float G_ref[acg_pca::kMaxK * acg_pca::kMaxK]{};
+                                                    float L_ref[acg_pca::kMaxK * acg_pca::kMaxK]{};
+                                                    const bool ok_ref = acg_pca::cholesky_solve_multi_and_hat(
+                                                        K, n_in, B_in.data(), 0.015f, n_rhs, rhs, c_ref, h_ref, G_ref, L_ref);
+                                                    float GL[acg_pca::kMaxK * acg_pca::kMaxK]{};
+                                                    for (int i = 0; i < K; ++i) {
+                                                        for (int j = 0; j <= i; ++j) {
+                                                            float s = 0.f;
+                                                            for (int m = 0; m < n_in; ++m) s += B_in[m * K + i] * B_in[m * K + j];
+                                                            GL[i * K + j] = s;
+                                                        }
+                                                    }
+                                                    float c0[acg_pca::kMaxK]{}, c1[acg_pca::kMaxK]{}, ybuf[acg_pca::kMaxK]{};
+                                                    const bool ok_ip = acg_pca::cholesky_factor_and_solve_inplace(
+                                                        K, 0.015f, GL, n_rhs, rhs, c0, n_rhs == 2 ? c1 : nullptr, ybuf);
+                                                    if (!ok_ref || !ok_ip) {
+                                                        std::fprintf(stderr, "W14-7 Cholesky failed unexpectedly K=%d n_in=%d n_rhs=%d\n", K, n_in, n_rhs);
+                                                        return 1;
+                                                    }
+                                                    for (int k = 0; k < K; ++k) {
+                                                        if (c0[k] != c_ref[k] || (n_rhs == 2 && c1[k] != c_ref[K + k])) {
+                                                            std::fprintf(stderr, "W14-7 Cholesky coeff mismatch K=%d k=%d\n", K, k);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                    float zbuf[acg_pca::kMaxK]{};
+                                                    for (int m = 0; m < n_in; ++m) {
+                                                        const float hm = acg_pca::hat_diag_from_cholesky(K, GL, B_in.data() + m * K, zbuf);
+                                                        if (hm != h_ref[m]) {
+                                                            std::fprintf(stderr, "W14-7 hat_diag mismatch K=%d m=%d got=%g ref=%g\n", K, m, hm, h_ref[m]);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // NaN / non-SPD / Trim-k NaN anchor-55 / 1e19f overflow & direct-energy boundary checks.
+                                        {
+                                            float bad_gl[16]{};
+                                            bad_gl[0] = std::numeric_limits<float>::quiet_NaN();
+                                            float bad_rhs[4]{1.f, 1.f, 1.f, 1.f}, bad_c[4]{}, bad_y[4]{};
+                                            if (acg_pca::cholesky_factor_and_solve_inplace(4, 0.015f, bad_gl, 1, bad_rhs, bad_c, nullptr, bad_y)) {
+                                                std::fputs("W14-7 NaN Gram did not fail Cholesky.\n", stderr);
+                                                return 1;
+                                            }
+                                            float neg_gl[16]{};
+                                            neg_gl[0] = -10.f; neg_gl[5] = -10.f; neg_gl[10] = -10.f; neg_gl[15] = -10.f;
+                                            if (acg_pca::cholesky_factor_and_solve_inplace(4, 0.015f, neg_gl, 1, bad_rhs, bad_c, nullptr, bad_y)) {
+                                                std::fputs("W14-7 negative-definite Gram did not fail Cholesky.\n", stderr);
+                                                return 1;
+                                            }
+                                            // Constant K=1 basis fixtures:
+                                            constexpr int M = acg_pca::kNumAnchors;
+                                            float va[3 * M]{}, pa[3 * M]{}, hd[3 * M]{};
+                                            const float bval = 0.125f;
+                                            const float g00 = float(M) * bval * bval;
+                                            const float inv_g = 1.f / (g00 + 0.015f * g00);
+                                            for (int ch = 0; ch < 3; ++ch) {
+                                                for (int m = 0; m < M; ++m) {
+                                                    va[ch * M + m] = bval;
+                                                    pa[ch * M + m] = bval * inv_g;
+                                                    hd[ch * M + m] = bval * bval * inv_g;
+                                                }
+                                            }
+                                            acg_pca::SolveScratch sc{};
+                                            // (a) NaN in anchor 55 under Trim 1..8 must reject (never truncate away the NaN).
+                                            for (int tr = 1; tr <= 8; ++tr) {
+                                                float pri[M * 3]{}, cp[3]{}, rel = 0.f;
+                                                pri[3 * (M - 1) + 0] = std::numeric_limits<float>::quiet_NaN();
+                                                if (acg_pca::solve_tile_online(1, 0.015f, tr, 0, 0.11f, va, pa, hd, pri, nullptr, cp, nullptr, rel, &sc)) {
+                                                    std::fprintf(stderr, "W14-7 Trim-%d accepted NaN anchor 55 (rel=%g)\n", tr, rel);
+                                                    return 1;
+                                                }
+                                            }
+                                            // (b) 1e19f overflow -> b2_tot=+Inf must reject instead of dividing by +Inf to get rel=0.
+                                            {
+                                                float pri[M * 3]{}, cp[3]{}, rel = 0.f;
+                                                for (int m = 0; m < M; ++m) pri[3 * m + 0] = 1e19f;
+                                                if (acg_pca::solve_tile_online(1, 0.015f, 0, 0, 0.0f, va, pa, hd, pri, nullptr, cp, nullptr, rel, &sc)) {
+                                                    std::fprintf(stderr, "W14-7 1e19f overflow accepted falsely (rel=%g)\n", rel);
+                                                    return 1;
+                                                }
+                                            }
+                                            // (c) Direct-energy boundary fixture: exact ordered channel-major/anchor-major parity (InSample & Press).
+                                            for (int gm : {static_cast<int>(acg_pca::GateMode::InSample),
+                                                           static_cast<int>(acg_pca::GateMode::Press)}) {
+                                                float pri[M * 3]{}, sec[M * 3]{}, cp[3]{}, cs[3]{}, rel = 0.f;
+                                                for (int m = 0; m < M; ++m) {
+                                                    pri[3 * m + 0] = (m == 0) ? 0.07483314f : 0x1p-17f;
+                                                    sec[3 * m + 0] = 1.f - pri[3 * m + 0];
+                                                }
+                                                const bool acc_ref = acg_pca::solve_tile_online(
+                                                    1, 0.015f, 0, gm, 0.11f, va, pa, hd, pri, sec, cp, cs, rel, &sc);
+                                                // Mirror GPU ordered s_stat_terms[4][3*M] accumulation identically.
+                                                const bool need_h = (gm == static_cast<int>(acg_pca::GateMode::Press));
+                                                float terms[4][3 * M]{};
+                                                for (int m = 0; m < M; ++m) {
+                                                    for (int ch = 0; ch < 3; ++ch) {
+                                                        const float p1 = va[ch * M + m] * cp[ch];
+                                                        const float p2 = va[ch * M + m] * cs[ch];
+                                                        const float b1 = pri[3 * m + ch];
+                                                        const float bt = b1 + sec[3 * m + ch];
+                                                        const float rt = bt - (p1 + p2);
+                                                        const float dh = need_h ? std::max(1.f - hd[ch * M + m], 0.15f) : 1.f;
+                                                        const float rtg = rt / dh;
+                                                        const float rdg = (b1 - p1) / dh;
+                                                        const int slot = ch * M + m;
+                                                        terms[0][slot] = rtg * rtg;
+                                                        terms[1][slot] = bt * bt;
+                                                        terms[2][slot] = rdg * rdg;
+                                                        terms[3][slot] = b1 * b1;
+                                                    }
+                                                }
+                                                float st[4]{};
+                                                for (int q = 0; q < 4; ++q) for (int i = 0; i < 3 * M; ++i) st[q] += terms[q][i];
+                                                const float min_b2 = 1e-4f * float(M);
+                                                float rel_gpu = std::sqrt(st[0] / std::max(st[1], min_b2));
+                                                if (st[3] > min_b2) rel_gpu = std::max(rel_gpu, std::sqrt(st[2] / st[3]));
+                                                const bool acc_gpu = std::isfinite(rel_gpu) && (rel_gpu <= 0.11f);
+                                                if (acc_gpu != acc_ref || rel_gpu != rel) {
+                                                    std::fprintf(stderr, "W14-7 direct-energy boundary drift (gm=%d): gpu=(%d,%g) ref=(%d,%g)\n",
+                                                                 gm, int(acc_gpu), rel_gpu, int(acc_ref), rel);
+                                                    return 1;
+                                                }
+                                            }
+                                        }
+                                        // Verify production acg_pca::transpose_v_full_coalesced 0-bit parity vs [tid][ch][loc][k].
+                                        for (int P : {400, 1600}) {
+                                            constexpr int K = 12;
+                                            constexpr int num_tiles = 2;
+                                            const size_t ch_stride = static_cast<size_t>(P) * K;
+                                            std::vector<float> vf_orig(num_tiles * 3 * ch_stride), vf_trans;
+                                            for (float& v : vf_orig) v = 2.f * prng.next() - 1.f;
+                                            acg_pca::transpose_v_full_coalesced(vf_orig, num_tiles, P, K, vf_trans);
+                                            float coeffs[3 * K];
+                                            for (float& c : coeffs) c = 2.f * prng.next() - 1.f;
+                                            for (int tid = 0; tid < num_tiles; ++tid) {
+                                                for (int loc = 0; loc < P; ++loc) {
+                                                    for (int ch = 0; ch < 3; ++ch) {
+                                                        float s_orig = 0.f, s_trans = 0.f;
+                                                        const float* r_orig = vf_orig.data() + (size_t(tid) * 3u + ch) * ch_stride + static_cast<size_t>(loc) * K;
+                                                        const float* r_trans = vf_trans.data() + (size_t(tid) * 3u + ch) * ch_stride;
+                                                        for (int k = 0; k < K; ++k) {
+                                                            s_orig += r_orig[k] * coeffs[ch * K + k];
+                                                            s_trans += r_trans[static_cast<size_t>(k) * P + loc] * coeffs[ch * K + k];
+                                                        }
+                                                        if (s_orig != s_trans) {
+                                                            std::fprintf(stderr, "W14-7 V_full transpose drift tid=%d P=%d loc=%d ch=%d\n", tid, P, loc, ch);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    std::printf("Wave-14/15 H100 Register, Infra & Online PCA Governance regressions (W14-1..W14-7, edge_light=%d, glass_core=%d) passed.\n",
                                                 edge_light_gain > 0.f ? 1 : 0, glass_core_light_enabled ? 1 : 0);
                                 }
                             }

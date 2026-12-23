@@ -128,11 +128,14 @@ struct alignas(16) CudaFrameParams {
     const int* dis_budget_dev = nullptr; // optional device [uncover_spp, wake_spp] (zero-sync disocclude)
     CudaHotSample* hot_samples = nullptr;
     unsigned long long* hot_count = nullptr;
+    unsigned int* hot_cursor = nullptr;
     CudaHotSample* glass_samples = nullptr;
     unsigned long long* glass_count = nullptr;
+    unsigned int* glass_cursor = nullptr;
     const std::uint8_t* pca_pixel_role = nullptr;       // Online PCA: 0=normal, 1=anchor, 2=pending_interior
     const std::uint32_t* pca_fallback_pixels = nullptr; // Online PCA: compacted (py<<16)|px of rejected tiles
-    const unsigned int* pca_fallback_count = nullptr;   // Online PCA: device-side count of fallback pixels
+    const unsigned int* pca_fallback_count = nullptr;   // Online PCA: device-side count of active fallback pixels
+    unsigned int* pca_fallback_cursor = nullptr;        // Online PCA: warp work-stealing cursor for fallback pass
     std::size_t count = 0;
 
     // Frame dimensions & dispatch metadata
