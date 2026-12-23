@@ -22423,28 +22423,30 @@ int main() {
                             }
                         }
 
-                        // acg_tile_pixel_amort bijection & exact (pat2, pat4) warp invariance
-                        {
-                            const int tw = 53, th = 37;
+                        // acg_tile_pixel_amort bijection & exact CTA-wide (pat2, pat4) phase invariance
+                        for (const std::pair<int, int> dims : {std::pair<int, int>{1, 1}, std::pair<int, int>{63, 17}, std::pair<int, int>{53, 37}, std::pair<int, int>{100, 41}, std::pair<int, int>{1280, 720}, std::pair<int, int>{1920, 1080}}) {
+                            const int tw = dims.first, th = dims.second;
                             const acg_launch::TileGrid ag = acg_launch::acg_tile_grid_amort(tw, th);
+                            if ((ag.gx & 3) != 0) {
+                                std::fprintf(stderr, "W10 acg_tile_grid_amort gx=%d not multiple of 4\n", ag.gx);
+                                return 1;
+                            }
                             std::vector<int> seen(static_cast<size_t>(tw) * static_cast<size_t>(th), 0);
                             for (int by = 0; by < ag.gy; ++by) {
                                 for (int bx = 0; bx < ag.gx; ++bx) {
-                                    for (int warp = 0; warp < 4; ++warp) {
-                                        int p4_ref = -1, p2_ref = -1;
-                                        for (int lane = 0; lane < 32; ++lane) {
-                                            int px = 0, py = 0;
-                                            acg_launch::acg_tile_pixel_amort(bx, by, warp * 32 + lane, px, py);
-                                            const int p4 = (((px >> 2) + 2 * py) & 3);
-                                            const int p2 = (((px >> 2) ^ py) & 1);
-                                            if (lane == 0) { p4_ref = p4; p2_ref = p2; }
-                                            if (p4 != p4_ref || p2 != p2_ref || p4 != warp) {
-                                                std::fprintf(stderr, "W10 acg_tile_pixel_amort warp invariance failed\n");
-                                                return 1;
-                                            }
-                                            if (px >= 0 && px < tw && py >= 0 && py < th) {
-                                                ++seen[static_cast<size_t>(py) * static_cast<size_t>(tw) + static_cast<size_t>(px)];
-                                            }
+                                    const int expected_p4 = (bx & 3);
+                                    const int expected_p2 = (((bx & 3) ^ (by & 1)) & 1);
+                                    for (int tid = 0; tid < 128; ++tid) {
+                                        int px = 0, py = 0;
+                                        acg_launch::acg_tile_pixel_amort(bx, by, tid, px, py);
+                                        const int p4 = (((px >> 2) + 2 * py) & 3);
+                                        const int p2 = (((px >> 2) ^ py) & 1);
+                                        if (p4 != expected_p4 || p2 != expected_p2) {
+                                            std::fprintf(stderr, "W10 acg_tile_pixel_amort CTA phase invariance failed\n");
+                                            return 1;
+                                        }
+                                        if (px >= 0 && px < tw && py >= 0 && py < th) {
+                                            ++seen[static_cast<size_t>(py) * static_cast<size_t>(tw) + static_cast<size_t>(px)];
                                         }
                                     }
                                 }
@@ -23558,6 +23560,210 @@ int main() {
                                     }
                                 }
                                 std::puts("Wave-13 3D Edge Wake, Equiangular Stratification, Glowing Core & Glass Guard regressions (W13-1..W13-4) passed.");
+                                // Wave-14 H100 Register & Infra Governance unit tests (W14-1..W14-6)
+                                {
+                                    // (W14-1) soft_slice_eval_01 0-ULP parity vs soft_slice + soft_visible across 0 & 1 blockers
+                                    // (covers StageTwoBallRadii=true/false, shadow_dy=eps/0, full-slice occlusion, & exact endpoints)
+                                    Balls b14{};
+                                    place_balls(b14, 0.f, nullptr);
+                                    for (int trial = 0; trial < 220; ++trial) {
+                                        const bool full_occ = (trial >= 200);
+                                        const float px = full_occ ? b14.c[0].x : (-0.9f + 1.8f * float((trial * 37) % 100) / 99.f);
+                                        const float py = full_occ ? (b14.c[0].y * 0.5f) : 0.f;
+                                        const float pz = full_occ ? b14.c[0].z : (-0.45f + 0.9f * float((trial * 53) % 100) / 99.f);
+                                        const Vec pt{px, py, pz};
+                                        const double qz = double(soft_lamp.z) + double(soft_lamp.hz) * (-0.9 + 1.8 * double((trial * 19) % 100) / 99.0);
+                                        const double qx = (trial % 11 == 0) ? -double(soft_lamp.hx)
+                                                        : (trial % 11 == 1) ?  double(soft_lamp.hx)
+                                                        : (double(soft_lamp.hx) * (-0.95 + 1.9 * double((trial * 29) % 100) / 99.0));
+                                        const uint32_t mask = full_occ ? 1u : ((trial % 5 == 0) ? 0u : (1u << (trial % 16)));
+                                        const float sdy = (trial & 1) ? eps : 0.f;
+                                        SoftSlice ref_s{};
+                                        double g01 = -1.0;
+                                        bool v01 = false;
+                                        const bool ok_ref = (trial & 2)
+                                            ? soft_slice<true>(pt, b14.c, qz, ref_s, soft_lamp, radius, sdy, mask)
+                                            : soft_slice<false>(pt, b14.c, qz, ref_s, soft_lamp, radius, sdy, mask);
+                                        const bool ok_01 = (trial & 2)
+                                            ? soft_slice_eval_01<true>(pt, b14.c, qz, qx, g01, v01, soft_lamp, radius, sdy, mask)
+                                            : soft_slice_eval_01<false>(pt, b14.c, qz, qx, g01, v01, soft_lamp, radius, sdy, mask);
+                                        if (ok_ref != ok_01 || (ok_ref && (g01 != ref_s.geometry || v01 != soft_visible(ref_s, qx)))) {
+                                            std::fprintf(stderr, "W14-1 soft_slice_eval_01 mismatch trial=%d mask=0x%x ref=(%d,%.17g,%d) got=(%d,%.17g,%d)\n",
+                                                         trial, mask, int(ok_ref), ref_s.geometry, int(soft_visible(ref_s, qx)), int(ok_01), g01, int(v01));
+                                            return 1;
+                                        }
+                                    }
+                                    // (W14-2) edge_light_direct_diffuse scalar-register path: RNG hygiene (always 2 draws) & finite non-negative output
+                                    {
+                                        const Vec p_d{0.35f, 0.f, 0.20f}, n_d{0.f, 1.f, 0.f}, wo_d{0.f, 0.9781476f, 0.2079117f};
+                                        const Material m_d{{0.08f, 0.45f, 0.25f}, grey(0.03f), 0.75f};
+                                        Rng r_a{0x7a1b2c3du}, r_b{0x7a1b2c3du};
+                                        const Vec e_val = edge_light_direct_diffuse(p_d, n_d, wo_d, n_d, m_d, b14, 2, r_a);
+                                        r_b.advance_pair();
+                                        if (!(isfinite(e_val.x) && isfinite(e_val.y) && isfinite(e_val.z) &&
+                                              e_val.x >= 0.f && e_val.y >= 0.f && e_val.z >= 0.f &&
+                                              r_a.s == r_b.s)) {
+                                            std::fprintf(stderr, "W14-2 edge_light_direct_diffuse RNG/value failed: rng %u vs %u\n", r_a.s, r_b.s);
+                                            return 1;
+                                        }
+                                    }
+                                    // (W14-3) PenumbraBallPrep + update_penumbra_cell_balls parity vs update_penumbra_balls
+                                    {
+                                        const int pw = 160, ph = 90, cpx = 8;
+                                        const int pgx = (pw + cpx - 1) / cpx, pgy = (ph + cpx - 1) / cpx;
+                                        const float pfp = camera_pixel_width(pw, ph);
+                                        std::vector<PenumbraCell> c_a(static_cast<size_t>(pgx * pgy));
+                                        std::vector<PenumbraCell> c_b(static_cast<size_t>(pgx * pgy));
+                                        init_penumbra_static(c_a.data(), pw, ph, cpx, pfp, soft_lamp, true);
+                                        c_b = c_a;
+                                        (void)update_penumbra_balls(c_a.data(), pgx, pgy, b14, soft_lamp, true, true, pw, ph, cpx, pfp);
+                                        PenumbraBallPrep prep{};
+                                        for (int bi = 0; bi < 16; ++bi) prep_penumbra_ball_slot(prep, bi, b14, soft_lamp);
+                                        for (int ci = 0; ci < pgx * pgy; ++ci) {
+                                            update_penumbra_cell_balls(c_b[ci], ci, pgx, prep, soft_lamp, true, true, pw, ph, cpx, pfp);
+                                            if (c_a[ci].blocker_mask != c_b[ci].blocker_mask ||
+                                                c_a[ci].contact_mask != c_b[ci].contact_mask ||
+                                                c_a[ci].edge_ball_clear != c_b[ci].edge_ball_clear) {
+                                                std::fprintf(stderr, "W14-3 penumbra cell mismatch at %d\n", ci);
+                                                return 1;
+                                            }
+                                        }
+                                    }
+                                    // (W14-4) segment_in_open_play_cavity 50,000-ray exact static-free oracle (upward & downward)
+                                    {
+                                        Rng crng{0x51a7c0deu};
+                                        int inside_hits = 0;
+                                        for (int k = 0; k < 50000; ++k) {
+                                            const Vec a{
+                                                (crng.next() * 2.f - 1.f) * (table_nose_x + 0.08f),
+                                                crng.next() * 0.14f,
+                                                (crng.next() * 2.f - 1.f) * (table_nose_z + 0.08f)};
+                                            const Vec b{
+                                                (crng.next() * 2.f - 1.f) * (table_nose_x + 0.08f),
+                                                crng.next() * 0.14f,
+                                                (crng.next() * 2.f - 1.f) * (table_nose_z + 0.08f)};
+                                            if (!segment_in_open_play_cavity(a, b)) continue;
+                                            ++inside_hits;
+                                            const Vec d = b - a;
+                                            const float dist = sqrtf(dot(d, d));
+                                            if (!(dist > 4.f * eps)) continue;
+                                            const Ray r{a, d * (1.f / dist)};
+                                            const float v_ref = visibility_with_inverse(
+                                                r, invdir(r.d), dist - 2.f * eps, b14, 2, false, false, false, true);
+                                            if (v_ref != 1.f) {
+                                                std::fprintf(stderr, "W14-4 open_play_cavity false positive at trial %d: v_ref=%g\n", k, v_ref);
+                                                return 1;
+                                            }
+                                        }
+                                        if (inside_hits < 5000) {
+                                            std::fprintf(stderr, "W14-4 open_play_cavity too few inside hits: %d\n", inside_hits);
+                                            return 1;
+                                        }
+                                    }
+                                    // (W14-5) build_cuda_disocclude_params per-edge box cull 0-bit parity vs un-culled check
+                                    {
+                                        const int dw = 160, dh = 90;
+                                        const float dfp = camera_pixel_width(dw, dh);
+                                        float prev_c[16][3], curr_c[16][3], rads[16];
+                                        for (int s = 0; s < 16; ++s) {
+                                            prev_c[s][0] = b14.c[s].x; prev_c[s][1] = b14.c[s].y; prev_c[s][2] = b14.c[s].z;
+                                            curr_c[s][0] = b14.c[s].x + (s % 3 == 0 ? 0.018f : -0.012f);
+                                            curr_c[s][1] = b14.c[s].y;
+                                            curr_c[s][2] = b14.c[s].z + (s % 2 == 0 ? 0.014f : -0.015f);
+                                            rads[s] = radius;
+                                        }
+                                        Balls empty14{};
+                                        for (int s = 0; s < 16; ++s) empty14.c[s] = {0.f, -10.f, 0.f};
+                                        std::vector<acg_svgf::GBufferPixel> gbuf(static_cast<size_t>(dw * dh));
+                                        std::vector<std::int16_t> prev_mid(static_cast<size_t>(dw * dh), 0);
+                                        for (int y = 0; y < dh; ++y) {
+                                            for (int x = 0; x < dw; ++x) {
+                                                const Ray r = camera_guide(camera_plane(x + 0.5f, y + 0.5f, dw, dh, dfp), 2);
+                                                Hit h{};
+                                                auto& g = gbuf[static_cast<size_t>(y * dw + x)];
+                                                if (intersect(r, empty14, 2, eps, 1e6f, h)) {
+                                                    g.mesh_id = (h.mat == Felt) ? 0 : static_cast<std::int16_t>(1 + static_cast<int>(h.mat));
+                                                    g.nx = h.normal.x; g.ny = h.normal.y; g.nz = h.normal.z; g.depth = h.t;
+                                                } else {
+                                                    g.mesh_id = -1;
+                                                }
+                                                prev_mid[static_cast<size_t>(y * dw + x)] = g.mesh_id;
+                                            }
+                                        }
+                                        std::vector<std::uint8_t> dis_a(static_cast<size_t>(dw * dh), 0u);
+                                        std::vector<std::uint8_t> dis_b(static_cast<size_t>(dw * dh), 0u);
+                                        auto dp_culled = acg_svgf_cuda::build_cuda_disocclude_params(
+                                            dw, dh, dfp, 2, 2, true, gbuf.data(), prev_mid.data(), nullptr,
+                                            dis_a.data(), nullptr, nullptr, prev_c, curr_c, rads);
+                                        auto dp_wide = dp_culled;
+                                        dp_wide.disocclude = dis_b.data();
+                                        for (int b = 0; b < dp_wide.n_moving; ++b) {
+                                            dp_wide.moving[b].edge_valid_mask = 0x0Fu;
+                                            for (int e = 0; e < 4; ++e) {
+                                                dp_wide.moving[b].ex0[e] = -10.f; dp_wide.moving[b].ex1[e] = 10.f;
+                                                dp_wide.moving[b].ez0[e] = -10.f; dp_wide.moving[b].ez1[e] = 10.f;
+                                            }
+                                        }
+                                        for (int y = 0; y < dh; ++y) {
+                                            for (int x = 0; x < dw; ++x) {
+                                                unsigned u1 = 0u, w1 = 0u, u2 = 0u, w2 = 0u;
+                                                const std::uint8_t r1 = acg_svgf_cuda::gpu_disocclude_classify_pixel(x, y, dp_culled, u1, w1);
+                                                const std::uint8_t r2 = acg_svgf_cuda::gpu_disocclude_classify_pixel(x, y, dp_wide, u2, w2);
+                                                if (r1 != r2 || u1 != u2 || w1 != w2) {
+                                                    std::fprintf(stderr, "W14-5 edge disocclude cull mismatch at (%d,%d): %u vs %u\n", x, y, r1, r2);
+                                                    return 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // (W14-6) glass_core_point_visibility BallBVH traversal 0-bit parity vs independent 16-sphere oracle
+                                    {
+                                        Balls b_tree = b14;
+                                        // Place a pocketed ball (y <= -0.5f) directly along rays from below-table probes
+                                        // so any broken pocketed-ball skip is caught immediately.
+                                        const Vec center = b_tree.c[glass_core_light_slot];
+                                        b_tree.c[3] = {center.x, -0.55f, center.z};
+                                        sync_ball_bounds(b_tree);
+                                        BallBVH tree14{};
+                                        build_ball_bvh_sah(tree14, b_tree);
+                                        b_tree.tree = &tree14;
+                                        Balls b_lin = b_tree;
+                                        b_lin.tree = nullptr;
+                                        auto oracle_vis = [&](Vec origin, int recv) -> float {
+                                            if constexpr (!glass_core_light_enabled) return 0.f;
+                                            const Vec delta = center - origin;
+                                            const float d2 = dot(delta, delta);
+                                            if (!(d2 > 4.f * eps * eps)) return 0.f;
+                                            const float dist = sqrtf(d2);
+                                            const Ray ray{origin, delta * (1.f / dist)};
+                                            const float lim = dist - 2.f * eps;
+                                            if (!(lim > eps)) return 0.f;
+                                            for (int s = 0; s < 16; ++s) {
+                                                if (s == glass_core_light_slot || s == recv || !(b_tree.c[s].y > -0.5f)) continue;
+                                                float t_hit;
+                                                if (sphere_t(ray, b_tree.c[s], ball_surface_radius(s, 2), eps, lim, t_hit)) return 0.f;
+                                            }
+                                            return visibility_with_inverse(ray, invdir(ray.d), lim, b_tree, 2, false, false, false, true);
+                                        };
+                                        for (int k = 0; k < 500; ++k) {
+                                            const float ox = -1.25f + 2.50f * float((k * 41) % 100) / 99.f;
+                                            const float oy = (k < 20) ? -0.80f : (0.001f + 0.14f * float((k * 17) % 100) / 99.f);
+                                            const float oz = -0.62f + 1.24f * float((k * 67) % 100) / 99.f;
+                                            const Vec orig = (k == 0) ? Vec{center.x, -0.80f, center.z} : Vec{ox, oy, oz};
+                                            const int recv = (k % 17 == 0) ? -1 : (k % 16);
+                                            const float vt = glass_core_point_visibility(orig, b_tree, 2, center, recv);
+                                            const float vl = glass_core_point_visibility(orig, b_lin, 2, center, recv);
+                                            const float vo = oracle_vis(orig, recv);
+                                            if (vt != vl || vt != vo) {
+                                                std::fprintf(stderr, "W14-6 glass_core_point_visibility mismatch k=%d recv=%d vt=%g vl=%g vo=%g\n",
+                                                             k, recv, vt, vl, vo);
+                                                return 1;
+                                            }
+                                        }
+                                    }
+                                    std::printf("Wave-14 H100 Register & Infra Governance regressions (W14-1..W14-6, edge_light=%d, glass_core=%d) passed.\n",
+                                                edge_light_gain > 0.f ? 1 : 0, glass_core_light_enabled ? 1 : 0);
+                                }
                             }
                         }
                     }
