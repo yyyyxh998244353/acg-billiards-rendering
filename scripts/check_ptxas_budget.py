@@ -9,20 +9,22 @@ import re
 import sys
 from pathlib import Path
 
-# Budgets reflect Hopper sm_90 default launch bounds (Pass1/Hot/Glass=255r, C0_Raw/Pilot=168r)
-# with small headroom to catch accidental register/spill regressions early.
+# Budgets reflect Hopper sm_90 default launch bounds (Pass1/Hot/Glass=255r, C0_Raw/Pilot=168r,
+# PcaSolve=96r, PcaCls=48r) with small headroom to catch accidental register/spill regressions early.
 KERNEL_BUDGETS = {
-    "Pass1":     ("render_pixels_split_fastILb1ELb0",         255, 1280, 220, 240),
-    "Pass1_PCA": ("render_pixels_split_fastILb1ELb1",         255, 1280, 220, 240),
-    "P2_Glass":  ("render_hot_samplesILb1ELb1",               255, 1280,  96, 112),
+    "Pass1":     ("render_pixels_split_fastILb1ELb0",         255, 1152,  64,  80),
+    "Pass1_PCA": ("render_pixels_split_fastILb1ELb1",         255, 1152,  64,  80),
+    "P2_Glass":  ("render_hot_samplesILb1ELb1",               255, 1216,  48,  48),
     "P2_Hot":    ("render_hot_samplesILb1ELb0",               255, 1152,   8,   8),
-    "PcaFb":     ("render_pca_fallback_pixelsILb1",           255, 1152, 220, 240),
+    "PcaFb":     ("render_pca_fallback_pixelsILb1",           255, 1152,  80,  80),
     "C0_Raw":    ("render_pixelsILb1ELNS_9PixelPassE0ELb0",   168, 1920, 720, 520),
     "Pilot":     ("pilot_pixel_stats",                        168, 1664, 320, 320),
     "CoreDir":   ("eval_glass_core_direct_kernel",            128,  256,   0,   0),
     "Disocc":    ("gpu_disocclude_classify_kernel",            64,   64,   0,   0),
     "PenUpd":    ("update_penumbra_balls_gpu_kernel",          64,    0,   0,   0),
     "BallTile":  ("build_primary_ball_tile_mask_gpu_kernel",   48,    0,   0,   0),
+    "PcaCls":    ("gpu_pca_classify_tiles_kernel",             48,    0,   0,   0),
+    "PcaSolve":  ("gpu_pca_solve_and_reconstruct_kernel",      96,    0,   0,   0),
 }
 
 TARGET_ARCH = "sm_90"

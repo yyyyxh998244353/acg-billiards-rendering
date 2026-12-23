@@ -27,6 +27,7 @@
 //     velocity/cap-adaptive ball/glass SPP table (ACG_RT_BALL_ADAPT=1..3),
 //     stationary ball SPP reallocation (ACG_RT_STATIC_BALL_SPP), and certified table direct/indirect split + wake-safe L2 (ACG_SVGF_DIRECT_SPLIT=1..4)
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -4421,6 +4422,7 @@ public:
             throw;
         }
         has_prev_ = false;
+        configure_max_l1_for_current_device();
     }
 
     bool has_prev() const { return has_prev_; }
@@ -4575,6 +4577,7 @@ public:
         if (!d_linear_rgb || !d_gbuf) {
             throw std::invalid_argument("CudaSvgfState::process requires non-null linear_rgb and gbuf");
         }
+        configure_max_l1_for_current_device();
         if (use_fp16) {
             ensure_fp16_buffers();
             process_impl<true>(d_linear_rgb, d_gbuf, ball_dx, ball_dy, mode, levels,
@@ -4610,6 +4613,58 @@ private:
     void ensure_fp16_buffers() {
         if (!d_ping_col16_ && n_ > 0) alloc_buf(d_ping_col16_, n_);
         if (!d_pong_col16_ && n_ > 0) alloc_buf(d_pong_col16_, n_);
+    }
+
+    static void configure_max_l1_for_current_device() {
+        int dev = 0;
+        const cudaError_t derr = cudaGetDevice(&dev);
+        if (derr != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        static std::atomic<std::uint64_t> configured_mask{0ull};
+        const bool trackable = (dev >= 0 && dev < 64);
+        const std::uint64_t bit = trackable ? (1ull << static_cast<unsigned>(dev)) : 0ull;
+        if (trackable && (configured_mask.load(std::memory_order_acquire) & bit) != 0ull) return;
+        auto set_l1 = [](const void* fn) {
+            const cudaError_t err = cudaFuncSetAttribute(
+                fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxL1);
+            if (err == cudaErrorInvalidValue || err == cudaErrorNotSupported) {
+                (void)cudaGetLastError();
+            } else if (err != cudaSuccess) {
+                cuda_check(err, "cudaFuncSetAttribute(MaxL1)");
+            }
+        };
+        set_l1(reinterpret_cast<const void*>(gpu_disocclude_classify_kernel<0>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_demod_kernel<0>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_ring_tag_kernel<0>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_temporal_kernel<false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_temporal_kernel<true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_wake_dir_bilat_kernel<0>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_short_hist_kernel<false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_short_hist_kernel<true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_ds4_l2_flags_kernel<0>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_smooth_var_kernel<0>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_h_kernel<1, true, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_h_kernel<1, false, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_v_kernel<1, true, false, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_v_kernel<1, false, true, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_h_kernel<2, true, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_h_kernel<2, false, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_v_kernel<2, true, false, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_v_kernel<2, false, true, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_h_kernel<1, true, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_h_kernel<1, false, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_v_kernel<1, true, false, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_v_kernel<1, false, true, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_h_kernel<2, true, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_h_kernel<2, false, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_v_kernel<2, true, false, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_atrous_v_kernel<2, false, true, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_remod_kernel<false>));
+        set_l1(reinterpret_cast<const void*>(cuda_svgf_remod_kernel<true>));
+        if (trackable) configured_mask.fetch_or(bit, std::memory_order_release);
     }
 
     void ensure_disocclude_buffers() {

@@ -2,21 +2,38 @@
 #define ACG_PCA_TILE_CUDA_CUH_INCLUDED
 
 // Zero-host-sync CUDA implementation of acg_pca::PcaTileBasis online classification,
-// solve + reconstruction, fallback pixel compaction, and linear HDR tonemap.
+// CTA-parallel solve + coalesced reconstruction, amortization-prefiltered deterministic
+// fallback compaction, and linear HDR tonemap.
 // Shares exact ACG_PCA_HD solver math with pca_tile.h.
 
 #ifdef __CUDACC__
 
+#include "launch_map.h"
 #include "pca_tile.h"
 #include "scene.h"
+#include "svgf.h"
 
 #include <algorithm>
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace acg_pca_cuda {
+
+// Single contiguous device counter layout (5 uints = 20B, reset in 1 cudaMemsetAsync):
+//   [0] = accepted tiles
+//   [1] = fallback tiles
+//   [2] = candidate tiles
+//   [3] = compacted active fallback pixel count
+//   [4] = warp work-stealing cursor for render_pca_fallback_pixels
+static constexpr int kCtrAccepted = 0;
+static constexpr int kCtrFallback = 1;
+static constexpr int kCtrCandidates = 2;
+static constexpr int kCtrFallbackCount = 3;
+static constexpr int kCtrFallbackCursor = 4;
+static constexpr int kNumCounters = 5;
 
 struct GpuClassifyParams {
     int w = 0;
@@ -32,7 +49,7 @@ struct GpuClassifyParams {
     const std::uint8_t* disocclude = nullptr;
     std::uint8_t* tile_state = nullptr;
     std::uint8_t* pixel_role = nullptr;
-    unsigned int* stats = nullptr; // [0]=accepted, [1]=fallback, [2]=candidates
+    unsigned int* counters = nullptr;
 };
 
 struct GpuSolveParams {
@@ -50,20 +67,32 @@ struct GpuSolveParams {
     std::uint32_t fallback_cap = 0u;
     const acg_pca::TileCoord* tiles = nullptr;
     const int* anchor_local_idx = nullptr;
-    const float* V_full = nullptr;
-    const float* V_anchor = nullptr;
-    const float* P_anchor = nullptr;
-    const float* h_diag = nullptr;
+    const float* V_full = nullptr;   // Device-coalesced layout: [tid][ch][k][loc]
+    const float* V_anchor = nullptr; // [tid][ch][m][k]
+    const float* P_anchor = nullptr; // [tid][ch][k][m]
+    const float* h_diag = nullptr;   // [tid][ch][m]
     float* linear_hdr = nullptr;
     float* direct_hdr = nullptr;
     std::uint8_t* tile_state = nullptr;
     const std::uint8_t* pixel_role = nullptr;
     std::uint32_t* fallback_pixels = nullptr;
-    unsigned int* fallback_count = nullptr;
-    unsigned int* stats = nullptr; // [0]=accepted, [1]=fallback, [2]=candidates
+    unsigned int* counters = nullptr;
+    // Optional amortization pre-filter fields (active when rt_amortize_mode > 0 && static_safe && prev_hist).
+    const acg_svgf::GBufferPixel* gbuf = nullptr;
+    const std::uint8_t* static_safe = nullptr;
+    const acg_svgf::HistoryPixel* prev_hist = nullptr;
+    const std::uint8_t* disocclude = nullptr;
+    const std::uint8_t* ball_halo = nullptr;
+    acg_scene_detail::PenumbraGridView penumbra{};
+    int rt_adaptive = 0;
+    int rt_amortize_mode = 0;
+    int amort_frame_parity = 0;
+    int amort_target4 = 0;
+    float amort_hist_min = 4.f;
 };
 
-__global__ void gpu_pca_classify_tiles_kernel(const GpuClassifyParams p) {
+__global__ __launch_bounds__(128, 8)
+void gpu_pca_classify_tiles_kernel(const GpuClassifyParams p) {
     const int tid = static_cast<int>(blockIdx.x);
     if (tid >= p.num_tiles) return;
     const acg_pca::TileCoord tc = p.tiles[tid];
@@ -111,7 +140,7 @@ __global__ void gpu_pca_classify_tiles_kernel(const GpuClassifyParams p) {
 
     if (threadIdx.x == 0) {
         p.tile_state[tid] = acg_pca::kTileCandidate;
-        atomicAdd(&p.stats[2], 1u);
+        atomicAdd(&p.counters[kCtrCandidates], 1u);
     }
     for (int loc = static_cast<int>(threadIdx.x); loc < p.P; loc += static_cast<int>(blockDim.x)) {
         const int lx = loc % p.tile_px;
@@ -127,100 +156,368 @@ __global__ void gpu_pca_classify_tiles_kernel(const GpuClassifyParams p) {
     }
 }
 
-__global__ void gpu_pca_solve_and_reconstruct_kernel(const GpuSolveParams p) {
+// 128-thread CTA-parallel online Ridge + Trim-k Cholesky + Hat-diagonal solver, coalesced
+// reconstruction, and deterministic spatial-order amortization-prefiltered fallback compaction.
+// Zero .local stack frame (all per-tile scratch lives in __shared__, ~19.5 KB/CTA).
+// Preserves exact channel-major, anchor-major FP32 gate-statistic accumulation order of CPU solve_tile_online.
+__global__ __launch_bounds__(128, 4)
+void gpu_pca_solve_and_reconstruct_kernel(const GpuSolveParams p) {
+    constexpr int M = acg_pca::kNumAnchors;
+    constexpr int kMaxK = acg_pca::kMaxK;
+    static_assert(3 * kMaxK <= 128, "Step 1A/2B require 3 * kMaxK <= 128 threads per CTA");
     const int tid = static_cast<int>(blockIdx.x);
     if (tid >= p.num_tiles) return;
+    if (p.K <= 0 || p.K > kMaxK) return;
+
+    const int tx = static_cast<int>(threadIdx.x);
+    const int warp = tx >> 5;
+    const int lane = tx & 31;
 
     __shared__ int s_active;
     __shared__ int s_accept;
-    __shared__ float s_anc_pri[acg_pca::kNumAnchors * 3];
-    __shared__ float s_anc_sec[acg_pca::kNumAnchors * 3];
-    __shared__ float s_c_pri[3 * acg_pca::kMaxK];
-    __shared__ float s_c_sec[3 * acg_pca::kMaxK];
-    __shared__ acg_pca::SolveScratch s_scratch;
-    __shared__ unsigned int s_fb_base;
+    __shared__ int s_trim_valid;
+    __shared__ int s_chol_ok[3];
+    __shared__ float s_anc_pri[3 * M];         // channel-major [ch][m]
+    __shared__ float s_anc_sec[3 * M];         // channel-major [ch][m]
+    __shared__ float s_c_pri[3 * kMaxK];       // [ch][k]
+    __shared__ float s_c_sec[3 * kMaxK];       // [ch][k]
+    __shared__ float s_e2_total[M];
+    __shared__ int s_drop_idx[8];
+    __shared__ std::uint8_t s_keep[M];
+    __shared__ float s_GL[3][kMaxK * kMaxK];   // in-place G -> L per channel
+    __shared__ float s_rhs[3][2 * kMaxK];
+    __shared__ float s_y[3][kMaxK];
+    __shared__ float s_h_in[3][M];
+    __shared__ float s_z[64][kMaxK + 1];       // padded +1 to eliminate 8-way SMEM bank conflicts (0B stack)
+    __shared__ float s_stat_terms[4][3 * M];   // ordered [r2_tot, b2_tot, r2_dir, b2_dir] terms [ch][m]
+    __shared__ float s_tot_stats[4];
+    __shared__ unsigned int s_warp_cnt[4];
+    __shared__ unsigned int s_warp_off[4];
+    __shared__ unsigned int s_chunk_base;
 
-    if (threadIdx.x == 0) {
+    if (tx == 0) {
         s_active = (p.tile_state[tid] == acg_pca::kTileCandidate) ? 1 : 0;
     }
     __syncthreads();
     if (!s_active) return;
 
     const acg_pca::TileCoord tc = p.tiles[tid];
+    const int K = p.K;
     const bool dual = (p.direct_hdr != nullptr);
+    const bool need_hat = (p.gate_mode == static_cast<int>(acg_pca::GateMode::Press));
+    const int eff_trim = (p.trim > 0 && p.trim <= 8 && (M - p.trim) > K + 4) ? p.trim : 0;
 
-    // Cooperative load of all 56 traced anchor values into shared memory.
-    if (threadIdx.x < acg_pca::kNumAnchors) {
-        const int m = static_cast<int>(threadIdx.x);
-        const int loc = p.anchor_local_idx[m];
+    // Cooperative load of all M=56 traced anchor values into channel-major SMEM.
+    if (tx < M) {
+        const int loc = p.anchor_local_idx[tx];
         const int px = tc.x0 + (loc % p.tile_px);
         const int py = tc.y0 + (loc / p.tile_px);
         const std::size_t idx = static_cast<std::size_t>(py) * p.w + px;
         if (dual) {
-            s_anc_pri[3 * m + 0] = p.direct_hdr[3 * idx + 0];
-            s_anc_pri[3 * m + 1] = p.direct_hdr[3 * idx + 1];
-            s_anc_pri[3 * m + 2] = p.direct_hdr[3 * idx + 2];
-            s_anc_sec[3 * m + 0] = p.linear_hdr[3 * idx + 0];
-            s_anc_sec[3 * m + 1] = p.linear_hdr[3 * idx + 1];
-            s_anc_sec[3 * m + 2] = p.linear_hdr[3 * idx + 2];
+            s_anc_pri[0 * M + tx] = p.direct_hdr[3 * idx + 0];
+            s_anc_pri[1 * M + tx] = p.direct_hdr[3 * idx + 1];
+            s_anc_pri[2 * M + tx] = p.direct_hdr[3 * idx + 2];
+            s_anc_sec[0 * M + tx] = p.linear_hdr[3 * idx + 0];
+            s_anc_sec[1 * M + tx] = p.linear_hdr[3 * idx + 1];
+            s_anc_sec[2 * M + tx] = p.linear_hdr[3 * idx + 2];
         } else {
-            s_anc_pri[3 * m + 0] = p.linear_hdr[3 * idx + 0];
-            s_anc_pri[3 * m + 1] = p.linear_hdr[3 * idx + 1];
-            s_anc_pri[3 * m + 2] = p.linear_hdr[3 * idx + 2];
+            s_anc_pri[0 * M + tx] = p.linear_hdr[3 * idx + 0];
+            s_anc_pri[1 * M + tx] = p.linear_hdr[3 * idx + 1];
+            s_anc_pri[2 * M + tx] = p.linear_hdr[3 * idx + 2];
         }
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
-        const float* va = p.V_anchor + static_cast<std::size_t>(tid) * 3 * acg_pca::kNumAnchors * p.K;
-        const float* pa = p.P_anchor + static_cast<std::size_t>(tid) * 3 * p.K * acg_pca::kNumAnchors;
-        const float* hd = p.h_diag + static_cast<std::size_t>(tid) * 3 * acg_pca::kNumAnchors;
-        float rel_err = 0.f;
-        bool acc = acg_pca::solve_tile_online(
-            p.K, p.lam_rel, p.trim, p.gate_mode, p.threshold,
-            va, pa, hd,
-            s_anc_pri, dual ? s_anc_sec : nullptr,
-            s_c_pri, dual ? s_c_sec : nullptr,
-            rel_err, &s_scratch);
+    const float* const va_tile = p.V_anchor + static_cast<std::size_t>(tid) * 3 * M * K;
+    const float* const pa_tile = p.P_anchor + static_cast<std::size_t>(tid) * 3 * K * M;
+    const float* const hd_tile = p.h_diag + static_cast<std::size_t>(tid) * 3 * M;
+
+    // Step 1A: parallel projection c = P_anchor * b across all 3 * K <= 72 threads.
+    if (tx < 3 * K) {
+        const int ch = tx / K;
+        const int k = tx - ch * K;
+        const float* const prow = pa_tile + (static_cast<std::size_t>(ch) * K + k) * M;
+        const float* const ap = s_anc_pri + ch * M;
+        const float* const as = s_anc_sec + ch * M;
+        float s1 = 0.f, s2 = 0.f;
+        for (int m = 0; m < M; ++m) {
+            const float pw = prow[m];
+            s1 += pw * ap[m];
+            if (dual) s2 += pw * as[m];
+        }
+        s_c_pri[ch * K + k] = s1;
+        if (dual) s_c_sec[ch * K + k] = s2;
+    }
+    __syncthreads();
+
+    // Step 1B: parallel 56-anchor prediction and e2_total[m].
+    // When eff_trim == 0, accumulate the 4 gate statistics in exact channel-major, anchor-major
+    // FP32 order matching CPU solve_tile_online bit-for-bit; skip when eff_trim > 0 (overwritten in 2F).
+    {
+        if (tx < M) {
+            float e2_m = 0.f;
+            for (int ch = 0; ch < 3; ++ch) {
+                const float* const brow = va_tile + (static_cast<std::size_t>(ch) * M + tx) * K;
+                const float* const c1 = s_c_pri + ch * K;
+                const float* const c2 = s_c_sec + ch * K;
+                float p1 = 0.f, p2 = 0.f;
+                for (int k = 0; k < K; ++k) {
+                    const float bv = brow[k];
+                    p1 += bv * c1[k];
+                    if (dual) p2 += bv * c2[k];
+                }
+                const float b1 = s_anc_pri[ch * M + tx];
+                const float b_tot = dual ? (b1 + s_anc_sec[ch * M + tx]) : b1;
+                const float r_tot = b_tot - (dual ? (p1 + p2) : p1);
+                e2_m += r_tot * r_tot;
+                if (eff_trim == 0) {
+                    const float denom_h = need_hat ? fmaxf(1.f - hd_tile[ch * M + tx], 0.15f) : 1.f;
+                    const float rt_g = r_tot / denom_h;
+                    const int slot = ch * M + tx;
+                    s_stat_terms[0][slot] = rt_g * rt_g;
+                    s_stat_terms[1][slot] = b_tot * b_tot;
+                    if (dual) {
+                        const float rd_g = (b1 - p1) / denom_h;
+                        s_stat_terms[2][slot] = rd_g * rd_g;
+                        s_stat_terms[3][slot] = b1 * b1;
+                    }
+                }
+            }
+            s_e2_total[tx] = e2_m;
+        }
+        __syncthreads();
+        if (eff_trim == 0) {
+            if (tx < (dual ? 4 : 2)) {
+                float acc_s = 0.f;
+                for (int i = 0; i < 3 * M; ++i) acc_s += s_stat_terms[tx][i];
+                s_tot_stats[tx] = acc_s;
+            } else if (tx < 4) {
+                s_tot_stats[tx] = 0.f;
+            }
+            __syncthreads();
+        }
+    }
+
+    // Step 2 (optional Robust Trim-k): drop top `eff_trim` anchors and refit all 3 channels in parallel.
+    bool trim_failed = false;
+    if (eff_trim > 0) {
+        const int n_in = M - eff_trim;
+        // 2A: Deterministic top-eff_trim selection matching CPU solve_tile_online tie-break & NaN guard.
+        if (tx == 0) {
+            int valid = 1;
+            for (int m = 0; m < M; ++m) {
+                if (!acg_pca::is_finite_hd(s_e2_total[m])) {
+                    valid = 0;
+                    break;
+                }
+            }
+            if (valid) {
+                for (int d = 0; d < eff_trim; ++d) {
+                    int best_m = -1;
+                    float best_v = -1.f;
+                    for (int m = 0; m < M; ++m) {
+                        bool already = false;
+                        for (int j = 0; j < d; ++j) if (s_drop_idx[j] == m) { already = true; break; }
+                        if (already) continue;
+                        if (s_e2_total[m] > best_v) { best_v = s_e2_total[m]; best_m = m; }
+                    }
+                    if (best_m < 0) {
+                        valid = 0;
+                        break;
+                    }
+                    s_drop_idx[d] = best_m;
+                }
+            }
+            if (valid) {
+                int cnt = 0;
+                for (int m = 0; m < M; ++m) {
+                    bool dropped = false;
+                    for (int d = 0; d < eff_trim; ++d) if (s_drop_idx[d] == m) { dropped = true; break; }
+                    if (!dropped) s_keep[cnt++] = static_cast<std::uint8_t>(m);
+                }
+                if (cnt != n_in) valid = 0;
+            }
+            s_trim_valid = valid;
+        }
+        __syncthreads();
+
+        if (!s_trim_valid) {
+            trim_failed = true;
+        } else {
+        // 2B: Parallel RHS accumulation across 3 * K threads.
+        if (tx < 3 * K) {
+            const int ch = tx / K;
+            const int k = tx - ch * K;
+            const float* const Bc = va_tile + static_cast<std::size_t>(ch) * M * K;
+            const float* const ap = s_anc_pri + ch * M;
+            const float* const as = s_anc_sec + ch * M;
+            float r0 = 0.f, r1 = 0.f;
+            for (int ii = 0; ii < n_in; ++ii) {
+                const int m = static_cast<int>(s_keep[ii]);
+                const float bv = Bc[m * K + k];
+                r0 += bv * ap[m];
+                if (dual) r1 += bv * as[m];
+            }
+            s_rhs[ch][k] = r0;
+            if (dual) s_rhs[ch][K + k] = r1;
+        }
+
+        // 2C: Parallel 3-channel lower-triangular Gram G = B_in^T B_in across all 128 threads.
+        const int tri_n = (K * (K + 1)) >> 1;
+        const int total_tri = 3 * tri_n;
+        for (int u = tx; u < total_tri; u += 128) {
+            const int ch = u / tri_n;
+            const int t = u - ch * tri_n;
+            int i = 0, j = 0;
+            acg_pca::tri_index_to_ij(t, i, j);
+            const float* const Bc = va_tile + static_cast<std::size_t>(ch) * M * K;
+            float s = 0.f;
+            for (int ii = 0; ii < n_in; ++ii) {
+                const int m = static_cast<int>(s_keep[ii]);
+                s += Bc[m * K + i] * Bc[m * K + j];
+            }
+            s_GL[ch][i * K + j] = s;
+        }
+        __syncthreads();
+
+        // 2D: 3-channel parallel in-place Cholesky factorization & solve (0B local stack).
+        if (tx < 3) {
+            const int ch = tx;
+            const bool ok = acg_pca::cholesky_factor_and_solve_inplace(
+                K, p.lam_rel, s_GL[ch], dual ? 2 : 1, s_rhs[ch],
+                s_c_pri + ch * K, dual ? (s_c_sec + ch * K) : nullptr, s_y[ch]);
+            s_chol_ok[ch] = ok ? 1 : 0;
+        }
+        __syncthreads();
+
+        if (!(s_chol_ok[0] && s_chol_ok[1] && s_chol_ok[2])) {
+            trim_failed = true;
+        } else {
+            // 2E: 64-thread parallel hat-matrix diagonal h_in[ch][ii] = ||L_ch^{-1} b_{ch,m}||^2.
+            if (need_hat && tx < 64) {
+                const int total_h = 3 * n_in;
+                float* const zbuf = s_z[tx];
+                for (int t = tx; t < total_h; t += 64) {
+                    const int ch = t / n_in;
+                    const int ii = t - ch * n_in;
+                    const int m = static_cast<int>(s_keep[ii]);
+                    const float* const bm = va_tile + (static_cast<std::size_t>(ch) * M + m) * K;
+                    s_h_in[ch][ii] = acg_pca::hat_diag_from_cholesky(K, s_GL[ch], bm, zbuf);
+                }
+            }
+            __syncthreads();
+
+            // 2F: Parallel post-trim residual evaluation + exact ordered FP32 gate-statistic sum.
+            if (tx < n_in) {
+                const int m = static_cast<int>(s_keep[tx]);
+                for (int ch = 0; ch < 3; ++ch) {
+                    const float* const brow = va_tile + (static_cast<std::size_t>(ch) * M + m) * K;
+                    const float* const c1 = s_c_pri + ch * K;
+                    const float* const c2 = s_c_sec + ch * K;
+                    float p1 = 0.f, p2 = 0.f;
+                    for (int k = 0; k < K; ++k) {
+                        const float bv = brow[k];
+                        p1 += bv * c1[k];
+                        if (dual) p2 += bv * c2[k];
+                    }
+                    const float b1 = s_anc_pri[ch * M + m];
+                    const float b_tot = dual ? (b1 + s_anc_sec[ch * M + m]) : b1;
+                    const float r_tot = b_tot - (dual ? (p1 + p2) : p1);
+                    const float denom_h = need_hat ? fmaxf(1.f - s_h_in[ch][tx], 0.15f) : 1.f;
+                    const float rt_g = r_tot / denom_h;
+                    const int slot = ch * n_in + tx;
+                    s_stat_terms[0][slot] = rt_g * rt_g;
+                    s_stat_terms[1][slot] = b_tot * b_tot;
+                    if (dual) {
+                        const float rd_g = (b1 - p1) / denom_h;
+                        s_stat_terms[2][slot] = rd_g * rd_g;
+                        s_stat_terms[3][slot] = b1 * b1;
+                    }
+                }
+            }
+            __syncthreads();
+            if (tx < (dual ? 4 : 2)) {
+                float acc_s = 0.f;
+                for (int i = 0; i < 3 * n_in; ++i) acc_s += s_stat_terms[tx][i];
+                s_tot_stats[tx] = acc_s;
+            } else if (tx < 4) {
+                s_tot_stats[tx] = 0.f;
+            }
+            __syncthreads();
+        }
+        }
+    }
+
+    // Final residual gate & tile state update (exact finiteness + threshold parity with CPU solve_tile_online).
+    if (tx == 0) {
+        float rel_err = 1e9f;
+        bool acc = false;
+        if (!trim_failed) {
+            const float r2_tot = s_tot_stats[0];
+            const float b2_tot = s_tot_stats[1];
+            const float r2_dir = s_tot_stats[2];
+            const float b2_dir = s_tot_stats[3];
+            const bool stats_finite =
+                acg_pca::is_finite_hd(r2_tot) && acg_pca::is_finite_hd(b2_tot) &&
+                (!dual || (acg_pca::is_finite_hd(r2_dir) && acg_pca::is_finite_hd(b2_dir)));
+            if (stats_finite) {
+                const float min_b2 = 1e-4f * static_cast<float>(M);
+                float rel = sqrtf(r2_tot / fmaxf(b2_tot, min_b2));
+                bool dir_ok = true;
+                if (dual && b2_dir > min_b2) {
+                    const float rel_dir = sqrtf(r2_dir / b2_dir);
+                    if (!acg_pca::is_finite_hd(rel_dir)) {
+                        dir_ok = false;
+                    } else if (rel_dir > rel) {
+                        rel = rel_dir;
+                    }
+                }
+                if (dir_ok && acg_pca::is_finite_hd(rel)) {
+                    rel_err = rel;
+                    acc = (rel <= p.threshold);
+                }
+            }
+        }
         if (p.force_mode == 1) acc = false;
-        else if (p.force_mode == 2 && isfinite(rel_err) && rel_err < 1e8f) acc = true;
+        else if (p.force_mode == 2 && acg_pca::is_finite_hd(rel_err) && rel_err < 1e8f) acc = true;
 
         s_accept = acc ? 1 : 0;
         if (acc) {
             p.tile_state[tid] = acg_pca::kTileAccepted;
-            atomicAdd(&p.stats[0], 1u);
+            atomicAdd(&p.counters[kCtrAccepted], 1u);
         } else {
             p.tile_state[tid] = acg_pca::kTileFallback;
-            atomicAdd(&p.stats[1], 1u);
-            // Reserve exact fallback pixel slots for this tile in one atomicAdd (zero warp contention).
-            const unsigned int need = static_cast<unsigned int>(p.P - acg_pca::kNumAnchors);
-            s_fb_base = atomicAdd(p.fallback_count, need);
+            atomicAdd(&p.counters[kCtrFallback], 1u);
         }
     }
     __syncthreads();
 
     if (s_accept != 0) {
-        const float* vf_base = p.V_full + static_cast<std::size_t>(tid) * 3 * p.P * p.K;
-        const float* vf0 = vf_base + static_cast<std::size_t>(0) * p.P * p.K;
-        const float* vf1 = vf_base + static_cast<std::size_t>(1) * p.P * p.K;
-        const float* vf2 = vf_base + static_cast<std::size_t>(2) * p.P * p.K;
-        for (int loc = static_cast<int>(threadIdx.x); loc < p.P; loc += static_cast<int>(blockDim.x)) {
+        // 100% coalesced reconstruction using device-transposed V_full[tid][ch][k][loc].
+        const std::size_t ch_stride = static_cast<std::size_t>(p.P) * static_cast<std::size_t>(K);
+        const float* const vf_base = p.V_full + static_cast<std::size_t>(tid) * 3u * ch_stride;
+        const float* const vf0 = vf_base;
+        const float* const vf1 = vf_base + ch_stride;
+        const float* const vf2 = vf_base + 2u * ch_stride;
+        for (int loc = tx; loc < p.P; loc += 128) {
             const int lx = loc % p.tile_px;
             const int ly = loc / p.tile_px;
             const std::size_t idx = static_cast<std::size_t>(tc.y0 + ly) * p.w + (tc.x0 + lx);
-            const float* r0 = vf0 + static_cast<std::size_t>(loc) * p.K;
-            const float* r1 = vf1 + static_cast<std::size_t>(loc) * p.K;
-            const float* r2 = vf2 + static_cast<std::size_t>(loc) * p.K;
             float p0 = 0.f, p1 = 0.f, p2 = 0.f;
             float s0 = 0.f, s1 = 0.f, s2 = 0.f;
-            for (int k = 0; k < p.K; ++k) {
-                p0 += r0[k] * s_c_pri[0 * p.K + k];
-                p1 += r1[k] * s_c_pri[1 * p.K + k];
-                p2 += r2[k] * s_c_pri[2 * p.K + k];
+            for (int k = 0; k < K; ++k) {
+                const std::size_t off = static_cast<std::size_t>(k) * static_cast<std::size_t>(p.P) +
+                                        static_cast<std::size_t>(loc);
+                const float v0 = vf0[off];
+                const float v1 = vf1[off];
+                const float v2 = vf2[off];
+                p0 += v0 * s_c_pri[0 * K + k];
+                p1 += v1 * s_c_pri[1 * K + k];
+                p2 += v2 * s_c_pri[2 * K + k];
                 if (dual) {
-                    s0 += r0[k] * s_c_sec[0 * p.K + k];
-                    s1 += r1[k] * s_c_sec[1 * p.K + k];
-                    s2 += r2[k] * s_c_sec[2 * p.K + k];
+                    s0 += v0 * s_c_sec[0 * K + k];
+                    s1 += v1 * s_c_sec[1 * K + k];
+                    s2 += v2 * s_c_sec[2 * K + k];
                 }
             }
             if (dual) {
@@ -237,23 +534,68 @@ __global__ void gpu_pca_solve_and_reconstruct_kernel(const GpuSolveParams p) {
             }
         }
     } else {
-        // Compact ONLY non-anchor (role == kRolePendingInterior) pixels into the reserved block slice.
-        __shared__ unsigned int s_local_pos;
-        if (threadIdx.x == 0) s_local_pos = 0u;
-        __syncthreads();
-        for (int loc = static_cast<int>(threadIdx.x); loc < p.P; loc += static_cast<int>(blockDim.x)) {
-            const int lx = loc % p.tile_px;
-            const int ly = loc / p.tile_px;
-            const int px = tc.x0 + lx;
-            const int py = tc.y0 + ly;
-            if (p.pixel_role[static_cast<std::size_t>(py) * p.w + px] == acg_pca::kRolePendingInterior) {
-                const unsigned int off = atomicAdd(&s_local_pos, 1u);
-                const unsigned int dst = s_fb_base + off;
+        // Deterministic spatial-order warp-ballot fallback compaction with amortization pre-filter:
+        // static-safe skipped pixels get the -1.f SVGF sentinel immediately and NEVER dilute warps
+        // in render_pca_fallback_pixels (up to 4x higher SIMT lane efficiency under pat4).
+        const bool pre_filter = (p.rt_amortize_mode > 0 && p.static_safe != nullptr && p.prev_hist != nullptr);
+        for (int base_loc = 0; base_loc < p.P; base_loc += 128) {
+            const int loc = base_loc + tx;
+            bool keep_px = false;
+            int px = 0, py = 0;
+            if (loc < p.P) {
+                px = tc.x0 + (loc % p.tile_px);
+                py = tc.y0 + (loc / p.tile_px);
+                const std::size_t idx = static_cast<std::size_t>(py) * p.w + px;
+                if (p.pixel_role[idx] == acg_pca::kRolePendingInterior) {
+                    if (pre_filter) {
+                        bool unocc_cell = false;
+                        if (p.rt_adaptive > 0 && p.penumbra.cells) {
+                            const acg_scene_detail::PenumbraHint ph =
+                                acg_scene_detail::lookup_penumbra_hint(p.penumbra, px, py);
+                            unocc_cell = (ph.certified_cell && !ph.clipped_cell &&
+                                          ph.blocker_mask == 0 && ph.contact_mask == 0);
+                        }
+                        const std::uint8_t dis_flg = p.disocclude ? p.disocclude[idx] : static_cast<std::uint8_t>(0u);
+                        const bool is_ball_halo = p.ball_halo != nullptr && p.ball_halo[idx] != 0u;
+                        const std::size_t row_off = static_cast<std::size_t>(py) * static_cast<std::size_t>(p.w);
+                        if (acg_svgf::rt_amortize_should_skip(
+                                px, py, p.rt_amortize_mode, p.amort_frame_parity, p.amort_target4, p.amort_hist_min,
+                                p.static_safe + row_off, p.prev_hist + row_off,
+                                dis_flg, is_ball_halo,
+                                p.gbuf ? (p.gbuf + row_off) : nullptr, unocc_cell)) {
+                            p.linear_hdr[3 * idx + 0] = -1.f;
+                            p.linear_hdr[3 * idx + 1] = 0.f;
+                            p.linear_hdr[3 * idx + 2] = 0.f;
+                        } else {
+                            keep_px = true;
+                        }
+                    } else {
+                        keep_px = true;
+                    }
+                }
+            }
+            const unsigned wmask = __ballot_sync(0xffffffffu, keep_px);
+            const unsigned wcnt = static_cast<unsigned>(__popc(wmask));
+            const unsigned woff = static_cast<unsigned>(__popc(wmask & ((1u << lane) - 1u)));
+            if (lane == 0) s_warp_cnt[warp] = wcnt;
+            __syncthreads();
+            if (tx == 0) {
+                unsigned acc_off = 0u;
+                for (int w = 0; w < 4; ++w) {
+                    s_warp_off[w] = acc_off;
+                    acc_off += s_warp_cnt[w];
+                }
+                s_chunk_base = (acc_off > 0u) ? atomicAdd(&p.counters[kCtrFallbackCount], acc_off) : 0u;
+            }
+            __syncthreads();
+            if (keep_px) {
+                const unsigned dst = s_chunk_base + s_warp_off[warp] + woff;
                 if (dst < p.fallback_cap) {
                     p.fallback_pixels[dst] = (static_cast<std::uint32_t>(py) << 16) |
                                              static_cast<std::uint32_t>(px);
                 }
             }
+            __syncthreads();
         }
     }
 }
@@ -288,8 +630,9 @@ struct CudaPcaState {
     std::uint8_t* d_tile_state = nullptr;
     std::uint8_t* d_pixel_role = nullptr;
     std::uint32_t* d_fallback_pixels = nullptr;
+    unsigned int* d_counters = nullptr; // [0]=acc, [1]=fb, [2]=cand, [3]=fb_count, [4]=fb_cursor
     unsigned int* d_fallback_count = nullptr;
-    unsigned int* d_stats = nullptr; // [0]=accepted, [1]=fallback, [2]=candidates
+    unsigned int* d_fallback_cursor = nullptr;
     std::uint32_t fallback_cap = 0u;
     int w = 0, h = 0, tile_px = 0, P = 0, K = 0, num_tiles = 0;
     float lam_rel = 0.015f;
@@ -314,8 +657,9 @@ struct CudaPcaState {
         fre(d_tile_state);
         fre(d_pixel_role);
         fre(d_fallback_pixels);
-        fre(d_fallback_count);
-        fre(d_stats);
+        fre(d_counters);
+        d_fallback_count = nullptr;
+        d_fallback_cursor = nullptr;
         fallback_cap = 0u;
         num_tiles = 0;
     }
@@ -333,21 +677,26 @@ struct CudaPcaState {
         lam_rel = b.lam_rel;
         fallback_cap = static_cast<std::uint32_t>(w) * static_cast<std::uint32_t>(h);
 
+        // Transpose V_full once from [tid][ch][loc][k] -> [tid][ch][k][loc] for 100% coalesced GPU reads.
+        std::vector<float> vf_coalesced;
+        acg_pca::transpose_v_full_coalesced(b.V_full, num_tiles, P, K, vf_coalesced);
+
         chk(cudaMalloc(&d_tiles, b.tiles.size() * sizeof(acg_pca::TileCoord)), "malloc tiles");
         chk(cudaMalloc(&d_anchor_idx, sizeof(b.anchor_local_idx)), "malloc anchor_idx");
-        chk(cudaMalloc(&d_V_full, b.V_full.size() * sizeof(float)), "malloc V_full");
+        chk(cudaMalloc(&d_V_full, vf_coalesced.size() * sizeof(float)), "malloc V_full");
         chk(cudaMalloc(&d_V_anchor, b.V_anchor.size() * sizeof(float)), "malloc V_anchor");
         chk(cudaMalloc(&d_P_anchor, b.P_anchor.size() * sizeof(float)), "malloc P_anchor");
         chk(cudaMalloc(&d_h_diag, b.h_diag.size() * sizeof(float)), "malloc h_diag");
         chk(cudaMalloc(&d_tile_state, static_cast<std::size_t>(num_tiles)), "malloc tile_state");
         chk(cudaMalloc(&d_pixel_role, static_cast<std::size_t>(w) * h), "malloc pixel_role");
         chk(cudaMalloc(&d_fallback_pixels, static_cast<std::size_t>(fallback_cap) * sizeof(std::uint32_t)), "malloc fallback_pixels");
-        chk(cudaMalloc(&d_fallback_count, sizeof(unsigned int)), "malloc fallback_count");
-        chk(cudaMalloc(&d_stats, 3 * sizeof(unsigned int)), "malloc stats");
+        chk(cudaMalloc(&d_counters, kNumCounters * sizeof(unsigned int)), "malloc counters");
+        d_fallback_count = d_counters + kCtrFallbackCount;
+        d_fallback_cursor = d_counters + kCtrFallbackCursor;
 
         chk(cudaMemcpy(d_tiles, b.tiles.data(), b.tiles.size() * sizeof(acg_pca::TileCoord), cudaMemcpyHostToDevice), "copy tiles");
         chk(cudaMemcpy(d_anchor_idx, b.anchor_local_idx, sizeof(b.anchor_local_idx), cudaMemcpyHostToDevice), "copy anchor_idx");
-        chk(cudaMemcpy(d_V_full, b.V_full.data(), b.V_full.size() * sizeof(float), cudaMemcpyHostToDevice), "copy V_full");
+        chk(cudaMemcpy(d_V_full, vf_coalesced.data(), vf_coalesced.size() * sizeof(float), cudaMemcpyHostToDevice), "copy V_full");
         chk(cudaMemcpy(d_V_anchor, b.V_anchor.data(), b.V_anchor.size() * sizeof(float), cudaMemcpyHostToDevice), "copy V_anchor");
         chk(cudaMemcpy(d_P_anchor, b.P_anchor.data(), b.P_anchor.size() * sizeof(float), cudaMemcpyHostToDevice), "copy P_anchor");
         chk(cudaMemcpy(d_h_diag, b.h_diag.data(), b.h_diag.size() * sizeof(float), cudaMemcpyHostToDevice), "copy h_diag");
@@ -361,15 +710,14 @@ struct CudaPcaState {
         cudaStream_t stream = 0) {
         if (num_tiles <= 0) return;
         chk(cudaMemsetAsync(d_pixel_role, 0, static_cast<std::size_t>(w) * h, stream), "memset pixel_role");
-        chk(cudaMemsetAsync(d_fallback_count, 0, sizeof(unsigned int), stream), "memset fb_count");
-        chk(cudaMemsetAsync(d_stats, 0, 3 * sizeof(unsigned int), stream), "memset stats");
+        chk(cudaMemsetAsync(d_counters, 0, kNumCounters * sizeof(unsigned int), stream), "memset counters");
 
         GpuClassifyParams cp{};
         cp.w = w; cp.h = h; cp.tile_px = tile_px; cp.P = P; cp.num_tiles = num_tiles;
         cp.guard_mode = guard_mode;
         cp.tiles = d_tiles; cp.anchor_local_idx = d_anchor_idx;
         cp.disocclude = d_disocclude;
-        cp.tile_state = d_tile_state; cp.pixel_role = d_pixel_role; cp.stats = d_stats;
+        cp.tile_state = d_tile_state; cp.pixel_role = d_pixel_role; cp.counters = d_counters;
         cp.num_ex_boxes = acg_pca::detail::build_ball_exclusion_boxes(
             w, h, curr_balls, prev_balls, guard_mode, cp.ex_boxes);
 
@@ -382,6 +730,7 @@ struct CudaPcaState {
         int svgf_mode,
         float* d_linear_hdr,
         float* d_direct_hdr,
+        const acg_launch::CudaFrameParams* amort_fp,
         cudaStream_t stream = 0) {
         if (num_tiles <= 0) return;
         GpuSolveParams sp{};
@@ -396,21 +745,32 @@ struct CudaPcaState {
         sp.V_full = d_V_full; sp.V_anchor = d_V_anchor; sp.P_anchor = d_P_anchor; sp.h_diag = d_h_diag;
         sp.linear_hdr = d_linear_hdr; sp.direct_hdr = d_direct_hdr;
         sp.tile_state = d_tile_state; sp.pixel_role = d_pixel_role;
-        sp.fallback_pixels = d_fallback_pixels; sp.fallback_count = d_fallback_count; sp.stats = d_stats;
+        sp.fallback_pixels = d_fallback_pixels; sp.counters = d_counters;
+        if (amort_fp && amort_fp->rt_amortize_mode > 0 && amort_fp->static_safe && amort_fp->prev_hist) {
+            sp.gbuf = amort_fp->gbuf;
+            sp.static_safe = amort_fp->static_safe;
+            sp.prev_hist = amort_fp->prev_hist;
+            sp.disocclude = amort_fp->disocclude;
+            sp.ball_halo = amort_fp->ball_halo;
+            sp.penumbra = amort_fp->penumbra;
+            sp.rt_adaptive = amort_fp->rt_adaptive;
+            sp.rt_amortize_mode = amort_fp->rt_amortize_mode;
+            sp.amort_frame_parity = amort_fp->amort_frame_parity;
+            sp.amort_target4 = amort_fp->amort_target4;
+            sp.amort_hist_min = amort_fp->amort_hist_min;
+        }
 
         gpu_pca_solve_and_reconstruct_kernel<<<static_cast<unsigned>(num_tiles), 128u, 0, stream>>>(sp);
         chk(cudaGetLastError(), "launch solve");
     }
 
     void readback_stats(int& out_cand, int& out_acc, int& out_fb, unsigned int& out_fb_px) const {
-        unsigned int h_st[3] = {0u, 0u, 0u};
-        unsigned int h_fb = 0u;
-        if (d_stats) cudaMemcpy(h_st, d_stats, sizeof(h_st), cudaMemcpyDeviceToHost);
-        if (d_fallback_count) cudaMemcpy(&h_fb, d_fallback_count, sizeof(h_fb), cudaMemcpyDeviceToHost);
-        out_acc = static_cast<int>(h_st[0]);
-        out_fb = static_cast<int>(h_st[1]);
-        out_cand = static_cast<int>(h_st[2]);
-        out_fb_px = h_fb;
+        unsigned int h_cnt[kNumCounters]{};
+        if (d_counters) chk(cudaMemcpy(h_cnt, d_counters, sizeof(h_cnt), cudaMemcpyDeviceToHost), "readback counters");
+        out_acc = static_cast<int>(h_cnt[kCtrAccepted]);
+        out_fb = static_cast<int>(h_cnt[kCtrFallback]);
+        out_cand = static_cast<int>(h_cnt[kCtrCandidates]);
+        out_fb_px = h_cnt[kCtrFallbackCount];
     }
 };
 

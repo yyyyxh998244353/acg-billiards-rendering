@@ -1746,6 +1746,54 @@ while True:
             finally:
                 worker.close()
 
+    def test_read_exact_readinto_partial_eof_nonblocking_and_fallback(self):
+        class PartialReadInto:
+            def __init__(self, payload, step=3):
+                self._data = payload
+                self._pos = 0
+                self._step = step
+
+            def readinto(self, mv):
+                if self._pos >= len(self._data):
+                    return 0
+                n = min(len(mv), self._step, len(self._data) - self._pos)
+                mv[:n] = self._data[self._pos:self._pos + n]
+                self._pos += n
+                return n
+
+        class NonBlockingReadInto:
+            def readinto(self, _mv):
+                return None
+
+        class LegacyReadOnly:
+            def __init__(self, payload, step=4):
+                self._data = payload
+                self._pos = 0
+                self._step = step
+
+            def read(self, n):
+                if self._pos >= len(self._data):
+                    return b''
+                k = min(n, self._step, len(self._data) - self._pos)
+                out = self._data[self._pos:self._pos + k]
+                self._pos += k
+                return out
+
+        payload = bytes(range(48))
+        self.assertEqual(live_server._read_exact(PartialReadInto(payload), 0), b'')
+        got = live_server._read_exact(PartialReadInto(payload, step=5), 48)
+        self.assertEqual(bytes(got), payload)
+        enc, ctype = live_server.encode_rgb8(got, 4, 4)
+        self.assertGreater(len(enc), 0)
+        self.assertIn(ctype, ('image/jpeg', 'image/bmp'))
+        with self.assertRaises(EOFError):
+            live_server._read_exact(PartialReadInto(payload[:10], step=4), 16)
+        with self.assertRaises(BlockingIOError):
+            live_server._read_exact(NonBlockingReadInto(), 8)
+        self.assertEqual(live_server._read_exact(LegacyReadOnly(payload, step=7), 48), payload)
+        with self.assertRaises(EOFError):
+            live_server._read_exact(LegacyReadOnly(payload[:5], step=3), 10)
+
 
 if __name__ == '__main__':
     unittest.main()

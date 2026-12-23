@@ -349,6 +349,20 @@ def _build_mjpeg_part(frame_bytes, content_type):
 
 
 def _read_exact(stream, size):
+    if size <= 0:
+        return b''
+    if hasattr(stream, 'readinto'):
+        buf = bytearray(size)
+        with memoryview(buf) as mv:
+            pos = 0
+            while pos < size:
+                got = stream.readinto(mv[pos:])
+                if got is None:
+                    raise BlockingIOError(f'non-blocking read returned None ({pos}/{size} bytes)')
+                if got == 0:
+                    raise EOFError(f'unexpected EOF from path-trace worker ({pos}/{size} bytes)')
+                pos += got
+        return buf
     chunks = []
     remaining = size
     while remaining > 0:
@@ -507,6 +521,7 @@ class PathTraceWorker:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            bufsize=1024 * 1024,
             env=self._build_env(),
         )
         if _fcntl is not None and sys.platform.startswith('linux') and proc.stdout is not None:
