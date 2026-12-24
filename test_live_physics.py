@@ -20,9 +20,11 @@ from live_server import (
     PT_COMMON_ENV,
     PT_ENV_KEY_RE,
     PT_FLAG_HAS_3D_XYZ,
+    PT_FLAG_HAS_QUATS,
     PT_FLAG_RESET_HISTORY,
     PT_MAX_SPP,
     PT_PRESETS,
+    PT_QUATS_STRUCT,
     PT_RAW_MC_ENV,
     PT_REMOVED_BALL_XYZ,
     PT_REQ_MAGIC,
@@ -32,6 +34,7 @@ from live_server import (
     LiveServer,
     encode_rgb8_bmp,
     pack_pt_balls,
+    pack_pt_quats,
     run_clock,
 )
 from physics import D, LENGTH, R, WIDTH, rack
@@ -94,6 +97,13 @@ def solo(x, y, vx, vy):
     ball = simulation.balls[0] = LiveBall(x, y)
     ball.vx, ball.vy = vx, vy
     return simulation, ball
+
+
+def _q_rotate(q, v):
+    w, x, y, z = q
+    t = live_physics._q_mul(q, (0.0, v[0], v[1], v[2]))
+    r = live_physics._q_mul(t, (w, -x, -y, -z))
+    return r[1], r[2], r[3]
 
 
 class ContinuousPoolTest(unittest.TestCase):
@@ -196,6 +206,71 @@ class ContinuousPoolTest(unittest.TestCase):
                     self.assertGreaterEqual(math.hypot(ball.x-other.x, ball.y-other.y), D-1e-7)
         self.assertEqual(sim.shots, 12)
         self.assertTrue(any(number != 0 for number in sim.pocketed) or sim.racks > 1)
+
+    def test_no_slip_quaternion_rolling_direction_and_unit_norm(self):
+        # Rolling +X by pi/2 * R must rotate top (0, 1, 0) to (+1, 0, 0) in scene.h Y-up coords.
+        q_x = live_physics._q_roll_step((1.0, 0.0, 0.0, 0.0), 0.5 * math.pi * R, 0.0, R)
+        rx, ry, rz = _q_rotate(q_x, (0.0, 1.0, 0.0))
+        self.assertAlmostEqual(rx, 1.0, delta=1e-6)
+        self.assertAlmostEqual(ry, 0.0, delta=1e-6)
+        self.assertAlmostEqual(rz, 0.0, delta=1e-6)
+
+        # Rolling +Y (scene.h +Z) by pi/2 * R must rotate top (0, 1, 0) to (0, 0, +1).
+        q_y = live_physics._q_roll_step((1.0, 0.0, 0.0, 0.0), 0.0, 0.5 * math.pi * R, R)
+        yx, yy, yz = _q_rotate(q_y, (0.0, 1.0, 0.0))
+        self.assertAlmostEqual(yx, 0.0, delta=1e-6)
+        self.assertAlmostEqual(yy, 0.0, delta=1e-6)
+        self.assertAlmostEqual(yz, 1.0, delta=1e-6)
+
+        # Degenerate displacement / radius leaves q unchanged; zero-norm result falls back to identity.
+        self.assertEqual(live_physics._q_roll_step(q_x, 0.0, 0.0, R), q_x)
+        self.assertEqual(live_physics._q_roll_step(q_x, 0.01, 0.0, 0.0), q_x)
+        self.assertEqual(live_physics._q_roll_step((0.0, 0.0, 0.0, 0.0), 0.01, 0.0, R), (1.0, 0.0, 0.0, 0.0))
+
+        # 1000 rolling steps along varying directions preserve unit norm.
+        q = (1.0, 0.0, 0.0, 0.0)
+        for step in range(1000):
+            angle = step * 0.07
+            q = live_physics._q_roll_step(q, 0.005 * math.cos(angle), 0.005 * math.sin(angle), R)
+        self.assertAlmostEqual(math.hypot(*q), 1.0, delta=1e-6)
+
+        # Simulation._step integrates rolling quaternions and snapshot exposes them for active balls.
+        sim, ball = solo(0.0, 0.0, 1.0, 0.0)
+        self.assertEqual(ball.q, (1.0, 0.0, 0.0, 0.0))
+        sim.advance(0.05)
+        traveled = ball.x
+        expected_q = live_physics._q_roll_step((1.0, 0.0, 0.0, 0.0), traveled, 0.0, R)
+        for got, exp in zip(ball.q, expected_q):
+            self.assertAlmostEqual(got, exp, delta=1e-6)
+        snap = sim.snapshot()
+        self.assertEqual(len(snap['quats']), 1)
+        self.assertEqual(snap['quats'][0][0], 0)
+        self.assertEqual(tuple(snap['quats'][0][1:]), ball.q)
+        sim.trigger_break()
+        self.assertEqual(len(sim.snapshot()['quats']), 16)
+        for row in sim.snapshot()['quats']:
+            self.assertEqual(tuple(row[1:]), (1.0, 0.0, 0.0, 0.0))
+
+    def test_no_slip_quaternion_rolling_is_path_dependent(self):
+        quarter = 0.5 * math.pi * R
+        q_xy = live_physics._q_roll_step((1.0, 0.0, 0.0, 0.0), quarter, 0.0, R)
+        q_xy = live_physics._q_roll_step(q_xy, 0.0, quarter, R)
+
+        q_yx = live_physics._q_roll_step((1.0, 0.0, 0.0, 0.0), 0.0, quarter, R)
+        q_yx = live_physics._q_roll_step(q_yx, quarter, 0.0, R)
+
+        top_xy = _q_rotate(q_xy, (0.0, 1.0, 0.0))
+        top_yx = _q_rotate(q_yx, (0.0, 1.0, 0.0))
+        self.assertAlmostEqual(top_xy[0], 1.0, delta=1e-6)
+        self.assertAlmostEqual(top_xy[1], 0.0, delta=1e-6)
+        self.assertAlmostEqual(top_xy[2], 0.0, delta=1e-6)
+        self.assertAlmostEqual(top_yx[0], 0.0, delta=1e-6)
+        self.assertAlmostEqual(top_yx[1], 0.0, delta=1e-6)
+        self.assertAlmostEqual(top_yx[2], 1.0, delta=1e-6)
+
+        # Genuine SO(3) orientation difference (not merely q vs -q).
+        dot = sum(a * b for a, b in zip(q_xy, q_yx))
+        self.assertLess(abs(dot), 0.9)
 
 
 class BreakReplaySimulationTest(unittest.TestCase):
@@ -703,7 +778,9 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
     def test_wire_contract_sizes_and_presets(self):
         # Binary wire ABI shared with `<pt_bin> --live-pipe`.
         self.assertEqual(PT_REQ_STRUCT.size, 220)
+        self.assertEqual(PT_QUATS_STRUCT.size, 256)
         self.assertEqual(PT_RESP_STRUCT.size, 36)
+        self.assertEqual(PT_FLAG_HAS_QUATS, 4)
         self.assertEqual(PT_REQ_MAGIC, 0x41434751)
         self.assertEqual(PT_RESP_MAGIC, 0x41434752)
 
@@ -748,6 +825,42 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         # Removed balls -> (0.0, -0.35, 0.0)
         for slot in (5, 12):
             self.assertEqual(tuple(coords[slot * 3:(slot + 1) * 3]), PT_REMOVED_BALL_XYZ)
+
+    def test_pack_pt_quats_defaults_normalization_and_nonfinite_fallback(self):
+        # Missing quats defaults every slot to identity (1, 0, 0, 0).
+        default_q = pack_pt_quats({})
+        self.assertEqual(len(default_q), 64)
+        for slot in range(16):
+            self.assertEqual(default_q[slot * 4:(slot + 1) * 4], [1.0, 0.0, 0.0, 0.0])
+
+        snap = {
+            'quats': [
+                [0, 3.0, 0.0, 4.0, 0.0],             # unnormalized -> (0.6, 0, 0.8, 0)
+                [1, 0.0, 0.0, 0.0, 0.0],             # zero norm -> identity
+                [2, 1e-13, 0.0, 0.0, 0.0],           # tiny norm <= 1e-12 -> identity
+                [3, float('nan'), 0.0, 0.0, 0.0],    # NaN -> identity
+                [4, 1.0, float('inf'), 0.0, 0.0],    # +Inf -> identity
+                [5, 0.0, 0.0, float('-inf'), 0.0],   # -Inf -> identity
+                [-1, 0.0, 1.0, 0.0, 0.0],            # out-of-range ignored
+                [16, 0.0, 1.0, 0.0, 0.0],            # out-of-range ignored
+            ],
+        }
+        packed = pack_pt_quats(snap)
+        self.assertEqual(len(packed), 64)
+        self.assertAlmostEqual(packed[0], 0.6, places=6)
+        self.assertAlmostEqual(packed[1], 0.0, places=6)
+        self.assertAlmostEqual(packed[2], 0.8, places=6)
+        self.assertAlmostEqual(packed[3], 0.0, places=6)
+        for slot in range(1, 16):
+            self.assertEqual(packed[slot * 4:(slot + 1) * 4], [1.0, 0.0, 0.0, 0.0])
+
+        # Active rolled ball packs unit quaternion while removed ball falls back to identity.
+        sim, ball = solo(0.0, 0.0, 1.0, 0.0)
+        sim.advance(0.05)
+        packed_sim = pack_pt_quats(sim.snapshot())
+        for got, exp in zip(packed_sim[0:4], ball.q):
+            self.assertAlmostEqual(got, exp, places=6)
+        self.assertEqual(packed_sim[4:8], [1.0, 0.0, 0.0, 0.0])
 
     def test_bmp_fallback_encoder_padding_and_bgr_pixels(self):
         # 5x3 image: row_bytes = 15, stride = 16 (1 pad byte per row).
@@ -1793,6 +1906,141 @@ while True:
         self.assertEqual(live_server._read_exact(LegacyReadOnly(payload, step=7), 48), payload)
         with self.assertRaises(EOFError):
             live_server._read_exact(LegacyReadOnly(payload[:5], step=3), 10)
+
+    def test_pt_quats_wire_backward_compatibility_and_forbidden_macros(self):
+        for macro in ('ACG_PBR_FINAL=1', 'ACG_PHYS_EDGE_LIGHTS=1', 'ACG_FELT_MICRO_WEAVE=1'):
+            with self.subTest(macro=macro):
+                with self.assertRaises(ValueError):
+                    live_server.parse_pt_env_overrides([macro])
+
+        def _make_probe(name, build_info, trace_path):
+            script_path = Path(self.tmpdir.name) / name
+            script_path.write_text(
+                f"#!{sys.executable}\n"
+                "import json, struct, sys\n"
+                f"BUILD_INFO = {build_info!r}\n"
+                "if len(sys.argv) == 2 and sys.argv[1] == '--print-build-info':\n"
+                "    print(json.dumps(BUILD_INFO))\n"
+                "    sys.exit(0)\n"
+                "REQ = struct.Struct('<IIIQII48f')\n"
+                "QUATS = struct.Struct('<64f')\n"
+                "RESP = struct.Struct('<IIIIQfff')\n"
+                f"TRACE = {str(trace_path)!r}\n"
+                "def log(ev):\n"
+                "    with open(TRACE, 'a', encoding='utf-8') as f:\n"
+                "        f.write(json.dumps(ev) + '\\n')\n"
+                "def read_exact(stream, size):\n"
+                "    chunks = []\n"
+                "    rem = size\n"
+                "    while rem > 0:\n"
+                "        c = stream.read(rem)\n"
+                "        if not c:\n"
+                "            return b''.join(chunks)\n"
+                "        chunks.append(c)\n"
+                "        rem -= len(c)\n"
+                "    return b''.join(chunks)\n"
+                "w, h = int(sys.argv[2]), int(sys.argv[3])\n"
+                "stdin, stdout = sys.stdin.buffer, sys.stdout.buffer\n"
+                "while True:\n"
+                "    raw = read_exact(stdin, REQ.size)\n"
+                "    if not raw:\n"
+                "        log({'type': 'eof', 'trailing': 0})\n"
+                "        sys.exit(0)\n"
+                "    if len(raw) != REQ.size:\n"
+                "        log({'type': 'short_req', 'got': len(raw)})\n"
+                "        sys.exit(4)\n"
+                "    magic, fid, flags, ts, stage, spp = REQ.unpack(raw)[:6]\n"
+                "    if magic != 0x41434751:\n"
+                "        log({'type': 'bad_magic', 'magic': magic})\n"
+                "        sys.exit(3)\n"
+                "    req_bytes = len(raw)\n"
+                "    quats = None\n"
+                "    if flags & 4:\n"
+                "        qraw = read_exact(stdin, QUATS.size)\n"
+                "        if len(qraw) != QUATS.size:\n"
+                "            log({'type': 'short_quats', 'got': len(qraw)})\n"
+                "            sys.exit(5)\n"
+                "        req_bytes += len(qraw)\n"
+                "        quats = list(QUATS.unpack(qraw))\n"
+                "    log({'type': 'frame', 'frame_id': fid, 'flags': flags, 'req_bytes': req_bytes, 'quats': quats})\n"
+                "    stdout.write(RESP.pack(0x41434752, fid, w, h, ts, 2.0, 0.5, 2.5))\n"
+                "    stdout.write(bytes([32, 128, 64]) * (w * h))\n"
+                "    stdout.flush()\n",
+                encoding='utf-8',
+            )
+            script_path.chmod(0o755)
+            return str(script_path)
+
+        sim = Simulation(seed=42)
+        sim.balls[0].q = live_physics._q_roll_step((1.0, 0.0, 0.0, 0.0), 0.5 * math.pi * R, 0.0, R)
+
+        # 1. Legacy binary omitting has_quats (and explicit has_quats=False) -> exact 220-byte request.
+        for tag, info in (
+            ('omitted', {'backend': 'cpu', 'scene': 'canonical'}),
+            ('false', {'backend': 'cpu', 'scene': 'canonical', 'has_quats': False}),
+        ):
+            with self.subTest(legacy_case=tag):
+                trace = Path(self.tmpdir.name) / f'legacy_{tag}.jsonl'
+                probe_bin = _make_probe(f'legacy_{tag}_pt.py', info, trace)
+                worker = live_server.PathTraceWorker(
+                    lambda: (sim.snapshot(), time.monotonic_ns()),
+                    pt_bin=probe_bin,
+                    width=16,
+                    height=12,
+                    spp=1,
+                    preset='fast',
+                )
+                try:
+                    for _ in range(2):
+                        img, ctype, err = worker.render_frame()
+                        self.assertIsNone(err)
+                        _assert_valid_encoded_image(self, img, ctype)
+                finally:
+                    worker.close()
+                events = _read_trace_events(trace)
+                frames = [e for e in events if e['type'] == 'frame']
+                self.assertEqual(len(frames), 2)
+                self.assertEqual([f['req_bytes'] for f in frames], [220, 220])
+                self.assertEqual([f['flags'] for f in frames], [
+                    PT_FLAG_RESET_HISTORY | PT_FLAG_HAS_3D_XYZ,
+                    PT_FLAG_HAS_3D_XYZ,
+                ])
+                self.assertEqual([e for e in events if e['type'] == 'eof'], [{'type': 'eof', 'trailing': 0}])
+
+        # 2. Quats-capable binary (has_quats: true) -> 476-byte request with PT_FLAG_HAS_QUATS + packed quats.
+        q_trace = Path(self.tmpdir.name) / 'quats_true.jsonl'
+        q_bin = _make_probe(
+            'quats_true_pt.py',
+            {'backend': 'cpu', 'scene': 'canonical', 'has_quats': True},
+            q_trace,
+        )
+        worker = live_server.PathTraceWorker(
+            lambda: (sim.snapshot(), time.monotonic_ns()),
+            pt_bin=q_bin,
+            width=16,
+            height=12,
+            spp=1,
+            preset='fast',
+        )
+        try:
+            for _ in range(2):
+                img, ctype, err = worker.render_frame()
+                self.assertIsNone(err)
+                _assert_valid_encoded_image(self, img, ctype)
+        finally:
+            worker.close()
+        q_events = _read_trace_events(q_trace)
+        q_frames = [e for e in q_events if e['type'] == 'frame']
+        self.assertEqual(len(q_frames), 2)
+        self.assertEqual([f['req_bytes'] for f in q_frames], [476, 476])
+        self.assertEqual([f['flags'] for f in q_frames], [
+            PT_FLAG_RESET_HISTORY | PT_FLAG_HAS_3D_XYZ | PT_FLAG_HAS_QUATS,
+            PT_FLAG_HAS_3D_XYZ | PT_FLAG_HAS_QUATS,
+        ])
+        for got, exp in zip(q_frames[0]['quats'][0:4], sim.balls[0].q):
+            self.assertAlmostEqual(got, exp, places=5)
+        self.assertEqual(q_frames[0]['quats'][4:8], [1.0, 0.0, 0.0, 0.0])
+        self.assertEqual([e for e in q_events if e['type'] == 'eof'], [{'type': 'eof', 'trailing': 0}])
 
 
 if __name__ == '__main__':

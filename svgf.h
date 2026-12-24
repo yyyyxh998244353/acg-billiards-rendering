@@ -429,26 +429,27 @@ ACG_SVGF_HD inline EdgeLightWakeEval init_edge_light_wake_eval(
 }
 
 // Fast single-(light, ball) shadow-side + exact 3D segment occlusion accumulation.
-ACG_SVGF_HD inline void accum_edge_light_wake_one(
+// Returns true iff light e experienced a non-zero occlusion change (df != 0).
+ACG_SVGF_HD inline bool accum_edge_light_wake_one(
     EdgeLightWakeEval& ev, int e,
     float qx, float qz, float cpx, float cpz, float ccx, float ccz, float R,
     float rail_x, float rail_z, float L_edge, float half_x, float half_z,
     float qy = 0.f) noexcept {
     const float min_ee = 0.25f * kEdgeLightWakePenTauRel * ev.e_tot;
-    if (!(ev.ee[e] > min_ee)) return;
+    if (!(ev.ee[e] > min_ee)) return false;
     // Exact 1-compare shadow-side early reject: ball must lie between q and light e along the primary axis.
     if (e == 0) {
         const float max_x = (cpx > ccx) ? cpx : ccx;
-        if (qx > max_x + R) return;
+        if (qx > max_x + R) return false;
     } else if (e == 1) {
         const float min_x = (cpx < ccx) ? cpx : ccx;
-        if (qx < min_x - R) return;
+        if (qx < min_x - R) return false;
     } else if (e == 2) {
         const float max_z = (cpz > ccz) ? cpz : ccz;
-        if (qz > max_z + R) return;
+        if (qz > max_z + R) return false;
     } else {
         const float min_z = (cpz < ccz) ? cpz : ccz;
-        if (qz < min_z - R) return;
+        if (qz < min_z - R) return false;
     }
     const EdgeLightSegment seg = edge_light_segment(e, rail_x, rail_z, half_x, half_z);
     const float fp = eval_edge_line_occ_frac_3d(qx, qy, qz, cpx, R, cpz, R, seg.x0, seg.x1, seg.z0, seg.z1, L_edge);
@@ -458,7 +459,9 @@ ACG_SVGF_HD inline void accum_edge_light_wake_one(
         const float adf = (df < 0.f) ? -df : df;
         ev.dE_abs += ev.ee[e] * adf;
         ev.dE_signed += ev.ee[e] * df;
+        return true;
     }
+    return false;
 }
 
 ACG_SVGF_HD inline std::uint8_t finalize_edge_light_wake_bits(const EdgeLightWakeEval& ev) noexcept {
@@ -653,12 +656,12 @@ struct Options {
     int gbuf_dirty_count = 0;
     bool ball_temporal = false;
     int ball_temporal_cap[16] = {};     // per-slot cap (0..15) for opaque balls (mid=100+slot, !is_glass)
-    int adaptive_levels = 0; // 0=off, 1=skip lvl>=1 on converged Felt/Cushion, 2=+skip lvl>=0 on converged Felt, 3=+variance-gated lvl>=1 skip on converged static_safe==1 flat-top Timber, 4=+direct-lit flat Floor lvl>=1 skip & tighter L0 edge-stop on converged flat-top Timber, 5=+variance-gated lvl>=1 skip & tighter L0 edge-stop on converged static_safe==2 Felt penumbra
-    std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12); // mesh_id mask (0=Felt, 12=CushionCloth; mode 3 adds 2=Timber, mode 4 adds 6=Floor)
+    int adaptive_levels = 0; // 0=off, 1=skip lvl>=1 on converged Felt/Cushion, 2=+skip lvl>=0 on converged Felt, 3=+variance-gated lvl>=1 skip on converged static_safe==1 flat-top Timber, 4=+direct-lit flat Floor lvl>=1 skip & tighter L0 edge-stop on converged flat-top Timber, 5=+variance-gated lvl>=1 skip & tighter L0 edge-stop on converged static_safe==2 Felt penumbra, 6=same as 5 but keeps Floor L1 denoising active
+    std::uint32_t adaptive_lvl1_mask = (1u << 0) | (1u << 12); // mesh_id mask (0=Felt, 12=CushionCloth; mode 3 adds 2=Timber, mode 4|5 adds 6=Floor, mode 6 omits Floor)
     std::uint32_t adaptive_lvl0_mask = (1u << 0);              // mesh_id mask (0=Felt)
-    int ball_reproj = 0;     // 0=legacy stationary-only, 1=+motion-compensated opaque ball reprojection, 2=+slow glass ball reprojection, 3=+anti-bias neighbor-motion cap, glossy reflection clamp, rolling-lag cap & parallax-safe glass, 4=+medium-fast opaque (<=20px) dead-zone confidence rejection, reduced slow-glass lag & read-only moving-glass 3x3 micro-filter, 5=+8R reflection cap & read-only albedo-demodulated 3x3 opaque-ball micro-filter
-    const float* direct_rgb = nullptr; // optional depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on split static surfaces (mesh_id==0 for mode 1|2, masked static 0<=mesh_id<31 for mode 3|4)
-    int direct_split_mode = 0;         // 0=off, 1=Felt L0 indirect (keeps L1 skip), 2=Felt full L0+L1 indirect, 3=certified table surfaces (Felt/Cushion/Timber_Top) full L0+L1 indirect, 4=+wake-safe L2 indirect pass (promotes levels==2 to 3, skipping lvl>=2 on static_safe==0u)
+    int ball_reproj = 0;     // 0=legacy stationary-only, 1=+motion-compensated opaque ball reprojection, 2=+slow glass ball reprojection, 3=+anti-bias neighbor-motion cap, glossy reflection clamp, rolling-lag cap & parallax-safe glass, 4=+medium-fast opaque (<=20px) dead-zone confidence rejection, reduced slow-glass lag & read-only moving-glass 3x3 micro-filter, 5=+8R reflection cap & read-only albedo-demodulated 3x3 opaque-ball micro-filter, 6=+relaxed glass firefly clamp (6*support+0.15) to preserve physical LED glints
+    const float* direct_rgb = nullptr; // optional depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on split static surfaces (mesh_id==0 for mode 1|2, masked static 0<=mesh_id<31 for mode 3..5)
+    int direct_split_mode = 0;         // 0=off, 1=Felt L0 indirect (keeps L1 skip), 2=Felt full L0+L1 indirect, 3=certified table surfaces (Felt/Cushion/Timber_Top) full L0+L1 indirect, 4=+wake-safe L2 indirect pass (promotes levels==2 to 3, skipping lvl>=2 on static_safe==0u), 5=+include Floor in static direct split & route depth-1 BSDF->Lamp/EdgeLamp MIS into direct_rgb
     bool disocclude_has_wake = true;   // false when opts.disocclude carries geometry-only flags (e.g. ACG_RT_DISOCCLUDE=1) without shadow-wake bits
     std::uint32_t direct_split_mask = (1u << 0) | (1u << 2) | (1u << 12); // static mesh_id mask (<31) split under mode 3|4 (default: Felt=0, Timber=2, CushionCloth=12)
     bool direct_split_timber_top_only = true; // when true under mode 3|4, split flat-top Timber (ny>0.99f) while keeping unstratified Timber_Side in SVGF
@@ -1737,10 +1740,11 @@ private:
         const bool ball_temporal = opts.ball_temporal;
         int ball_cap[16];
         for (int b = 0; b < 16; ++b) ball_cap[b] = std::max(1, opts.ball_temporal_cap[b]);
-        const int ball_reproj = (opts.ball_reproj >= 5) ? 5
-            : ((opts.ball_reproj == 4) ? 4
-               : ((opts.ball_reproj == 3) ? 3
-                  : ((opts.ball_reproj == 2) ? 2 : ((opts.ball_reproj == 1) ? 1 : 0))));
+        const int ball_reproj = (opts.ball_reproj >= 6) ? 6
+            : ((opts.ball_reproj == 5) ? 5
+               : ((opts.ball_reproj == 4) ? 4
+                  : ((opts.ball_reproj == 3) ? 3
+                     : ((opts.ball_reproj == 2) ? 2 : ((opts.ball_reproj == 1) ? 1 : 0)))));
         ball_glass_micro_filter_ = (ball_reproj >= 4 && glass_temporal);
         ball_opaque_micro_filter_ = (ball_reproj >= 5 && ball_temporal);
         if (ball_opaque_micro_filter_) {
@@ -1763,14 +1767,17 @@ private:
             }
         }
         const int adaptive_levels = (levels > 0)
-            ? ((opts.adaptive_levels >= 5) ? 5
-               : ((opts.adaptive_levels >= 4) ? 4
-                  : ((opts.adaptive_levels >= 3) ? 3
-                     : ((opts.adaptive_levels == 2) ? 2 : ((opts.adaptive_levels == 1) ? 1 : 0)))))
+            ? ((opts.adaptive_levels >= 6) ? 6
+               : ((opts.adaptive_levels == 5) ? 5
+                  : ((opts.adaptive_levels == 4) ? 4
+                     : ((opts.adaptive_levels == 3) ? 3
+                        : ((opts.adaptive_levels == 2) ? 2 : ((opts.adaptive_levels == 1) ? 1 : 0))))))
             : 0;
-        std::uint32_t adaptive_lvl1_mask = (adaptive_levels >= 4)
-            ? (opts.adaptive_lvl1_mask | (1u << 2) | (1u << 6))
-            : ((adaptive_levels >= 3) ? (opts.adaptive_lvl1_mask | (1u << 2)) : opts.adaptive_lvl1_mask);
+        std::uint32_t adaptive_lvl1_mask = (adaptive_levels >= 6)
+            ? ((opts.adaptive_lvl1_mask | (1u << 2)) & ~(1u << 6))
+            : ((adaptive_levels >= 4)
+                ? (opts.adaptive_lvl1_mask | (1u << 2) | (1u << 6))
+                : ((adaptive_levels >= 3) ? (opts.adaptive_lvl1_mask | (1u << 2)) : opts.adaptive_lvl1_mask));
         std::uint32_t adaptive_lvl0_mask = opts.adaptive_lvl0_mask;
         if (direct_split_mode >= 3) {
             adaptive_lvl0_mask &= ~direct_mid_mask;
@@ -2986,7 +2993,9 @@ private:
                     const float raw_hlum = raw_htl / std::max(5e-3f, 1.f - raw_htl);
                     const float spatial_ref = (n_nbr >= 4) ? top2_lum : top1_lum;
                     const float support_lum = std::max(spatial_ref, raw_hlum);
-                    const float ff_cap = 2.0f * support_lum + 0.04f;
+                    const float ff_cap = (ball_reproj >= 6)
+                        ? (6.0f * support_lum + 0.15f)
+                        : (2.0f * support_lum + 0.04f);
                     if (c_lum_raw > ff_cap && c_lum_raw > 0.f) {
                         const float sc = ff_cap / c_lum_raw;
                         cr *= sc; cg *= sc; cb *= sc;
@@ -3424,7 +3433,7 @@ private:
                                                     vceq_u8(vreinterpret_u8_u32(vdup_n_u32(s4)), vdup_n_u8(1u))), 0);
                                             const bool vgated_mesh =
                                                 (adaptive_levels >= 3 && mid == 2) ||
-                                                (adaptive_levels >= 4 && mid == 6);
+                                                (adaptive_levels >= 4 && adaptive_levels < 6 && mid == 6);
                                             std::uint32_t af4 = 0u;
                                             if (m1) {
                                                 if (vgated_mesh) {
@@ -3687,7 +3696,7 @@ private:
                                         if (adaptive_levels > 0) {
                                             const bool vgated_mesh =
                                                 (adaptive_levels >= 3 && mid == 2) ||
-                                                (adaptive_levels >= 4 && mid == 6);
+                                                (adaptive_levels >= 4 && adaptive_levels < 6 && mid == 6);
                                             const bool tf_blocked = vgated_mesh && (static_safe != nullptr);
                                             const bool m1 = !tf_blocked && (((adaptive_lvl1_mask >> mid) & 1u) != 0u);
                                             const bool m0 = (adaptive_levels >= 2) && (((adaptive_lvl0_mask >> mid) & 1u) != 0u);
@@ -4059,7 +4068,9 @@ private:
                             if (nn < 2) return;
                             const float spatial_ref = (nn >= 4) ? t2 : t1;
                             const float support_lum = std::max(spatial_ref, hist_lum);
-                            const float ff_cap = 2.0f * support_lum + 0.04f;
+                            const float ff_cap = (ball_reproj >= 6)
+                                ? (6.0f * support_lum + 0.15f)
+                                : (2.0f * support_lum + 0.04f);
                             if (c_lum_raw > ff_cap && c_lum_raw > 0.f) {
                                 const float sc = ff_cap / c_lum_raw;
                                 r_io *= sc; g_io *= sc; b_io *= sc;
@@ -4560,7 +4571,7 @@ private:
                             const bool allow_adapt = (!static_safe || ss != 2u);
                             const bool vgated_mesh =
                                 (adaptive_levels >= 3 && mid == 2) ||
-                                (adaptive_levels >= 4 && mid == 6);
+                                (adaptive_levels >= 4 && adaptive_levels < 6 && mid == 6);
                             const float lum2_eps = std::fmaf(ol_s, ol_s, 1.e-4f);
                             const bool flat_ss1 = (!static_safe || ss == 1u) && (geoms_all[i].ny > 0.99f);
                             const bool vgated_ok = !vgated_mesh ||

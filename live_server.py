@@ -48,7 +48,9 @@ PT_REQ_MAGIC = 0x41434751
 PT_RESP_MAGIC = 0x41434752
 PT_FLAG_RESET_HISTORY = 1
 PT_FLAG_HAS_3D_XYZ = 2
+PT_FLAG_HAS_QUATS = 4
 PT_REQ_STRUCT = struct.Struct('<IIIQII48f')
+PT_QUATS_STRUCT = struct.Struct('<64f')
 PT_RESP_STRUCT = struct.Struct('<IIIIQfff')
 PT_REMOVED_BALL_XYZ = (0.0, -0.35, 0.0)
 PT_DEFAULT_STAGE = 2
@@ -85,6 +87,9 @@ PT_FORBIDDEN_ENV_KEYS = frozenset({
     'ACG_PACKED_ROOM',
     'ACG_FLAT_SURFACES',
     'ACG_NO_REFRACTION',
+    'ACG_PBR_FINAL',
+    'ACG_PHYS_EDGE_LIGHTS',
+    'ACG_FELT_MICRO_WEAVE',
     # Managed exclusively via --pt-denoise and live set_pt_denoise control.
     'ACG_SVGF',
 })
@@ -121,11 +126,11 @@ PT_COMMON_ENV = {
     'ACG_SVGF_SEPARABLE': '1',
     'ACG_SVGF_FP16': '1',
     'ACG_SVGF_SPEC_DEMOD': '2',
-    'ACG_SVGF_DIRECT_SPLIT': '4',
+    'ACG_SVGF_DIRECT_SPLIT': '5',
     'ACG_SVGF_STATIC_CAP': '1',
     'ACG_SVGF_STATIC_ALPHA_MIN': '0.05',
     'ACG_SVGF_STATIC_PENUMBRA': '4',
-    'ACG_SVGF_ADAPTIVE_LEVELS': '5',
+    'ACG_SVGF_ADAPTIVE_LEVELS': '6',
     'ACG_SVGF_GLASS_TEMPORAL': '1',
     'ACG_SVGF_BALL_TEMPORAL': '1',
     'ACG_SVGF_BALL_REPROJ': '5',
@@ -140,7 +145,7 @@ PT_COMMON_ENV = {
     'ACG_ANALYTIC_MODE': 'hybrid',
     'ACG_PENUMBRA_CLIP': '1',
     'ACG_UNOCC_AREA_SPP': '2',
-    'ACG_GLASS_SPLIT': '3',
+    'ACG_GLASS_SPLIT': '4',
     'ACG_FLUX_NEE': '1',
     'ACG_AREA_STRATIFY': '1',
     'ACG_ANALYTIC_STRATIFY': '1',
@@ -153,8 +158,10 @@ PT_COMMON_ENV = {
     'ACG_TEMPORAL_SEED_ROTATE': '1',
     'ACG_RR_START': '0',
     'ACG_RR_MODE': '4',
-    # Frozen C3 reference traversal for cross-platform (H100 + M5 Pro CPU) consistency.
-    # Optional H100 variant ACG_BVH=auto ACG_BVH_SAH=1 (L04) measured -3.4% frame time at 720p.
+    'ACG_CAUSTICS': '1',
+    'ACG_CAUSTIC_PHOTONS': '262144',
+    # Frozen cross-platform reference traversal default (H100 + M5 Pro CPU).
+    # Pass --pt-bvh sah on H100 for ACG_BVH=auto ACG_BVH_SAH=1 (Wave-16 measured -7.4% / -2.14 ms at 720p).
     'ACG_BVH': 'scan',
 }
 
@@ -182,6 +189,7 @@ PT_PRESETS = {
             'ACG_RT_BALL_SPP': '12',
             'ACG_RT_WAKE_SPP': '6',
             'ACG_RT_AMORTIZE': '0',
+            'ACG_RR_MODE': '6',
         },
     },
 }
@@ -301,6 +309,31 @@ def pack_pt_balls(snapshot):
             coords[base + 1] = float(row[3])
             coords[base + 2] = float(row[2])
     return coords
+
+
+def pack_pt_quats(snapshot):
+    """Pack 16 unit (qw, qx, qy, qz) quaternions for PT_FLAG_HAS_QUATS."""
+    quats = [1.0, 0.0, 0.0, 0.0] * 16
+    for row in snapshot.get('quats') or ():
+        if len(row) < 5:
+            continue
+        idx = int(row[0])
+        if 0 <= idx < 16:
+            base = idx * 4
+            qw, qx, qy, qz = float(row[1]), float(row[2]), float(row[3]), float(row[4])
+            if not (math.isfinite(qw) and math.isfinite(qx) and math.isfinite(qy) and math.isfinite(qz)):
+                quats[base:base + 4] = (1.0, 0.0, 0.0, 0.0)
+                continue
+            norm = math.hypot(qw, qx, qy, qz)
+            if norm > 1e-12 and math.isfinite(norm):
+                inv = 1.0 / norm
+                quats[base] = qw * inv
+                quats[base + 1] = qx * inv
+                quats[base + 2] = qy * inv
+                quats[base + 3] = qz * inv
+            else:
+                quats[base:base + 4] = (1.0, 0.0, 0.0, 0.0)
+    return quats
 
 
 def encode_rgb8_bmp(raw, width, height):
@@ -676,7 +709,10 @@ class PathTraceWorker:
             snap, pose_ts_ns = self._pose_provider()
             rack = snap.get('racks', 1)
             reset = self._reset_history or (self._last_rack is None) or (rack != self._last_rack)
+            has_quats = bool(self._build_info.get('has_quats'))
             flags = PT_FLAG_HAS_3D_XYZ | (PT_FLAG_RESET_HISTORY if reset else 0)
+            if has_quats:
+                flags |= PT_FLAG_HAS_QUATS
             self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
             if self._frame_id == 0:
                 self._frame_id = 1
@@ -691,6 +727,8 @@ class PathTraceWorker:
                 self._spp,
                 *balls,
             )
+            if has_quats:
+                req += PT_QUATS_STRUCT.pack(*pack_pt_quats(snap))
             proc.stdin.write(req)
             proc.stdin.flush()
 

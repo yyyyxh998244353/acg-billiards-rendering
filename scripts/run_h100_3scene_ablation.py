@@ -526,7 +526,7 @@ def build_binaries(work_dir, skip_build=False):
             '--ptxas-options=-v',
             '-Xcompiler', '-fopenmp',
             *cuda_flags,
-            '-DACG_CUDA_MIN_BLOCKS=3',
+            '-DACG_CUDA_MIN_BLOCKS=2',
             '-DACG_CUDA_ARCH_STR="sm_90"',
             '-DACG_CUDA_FAST_MATH=1',
             *sc['macros'],
