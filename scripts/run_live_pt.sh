@@ -15,10 +15,10 @@ Usage: ./scripts/run_live_pt.sh <mac|h100> [options]
 
 Targets:
   mac         Build multi-core CPU OpenMP Wave-10 path tracer (default 960x540; works on macOS & Linux CPU)
-  h100        Build CUDA sm_90 Wave-10 path tracer matching benchmark flags (-DACG_CUDA_MIN_BLOCKS=3 -Xcompiler -fopenmp)
+  h100        Build CUDA sm_90 path tracer matching benchmark flags (-DACG_CUDA_MIN_BLOCKS=2 -Xcompiler -fopenmp)
 
 Options:
-  --scene canonical|lhf     Scene profile (default: canonical; lhf = Haifeng v15 1.5x/4-glass/edge-lights)
+  --scene canonical|lhf     Scene profile (default: canonical; lhf = 4-glass + 4 physical LED rails PBR Final)
   --preset fast|balanced|hq Quality preset (default: balanced)
   --res WxH                 Output resolution (default: 960x540 on mac, 1280x720 on h100)
   --bvh scan|sah            Ball intersection traversal (default: scan; sah = H100 L04 SAH BVH)
@@ -161,7 +161,7 @@ fi
 
 SAFE_USER="$(id -un 2>/dev/null | tr -cd 'A-Za-z0-9_-' || echo user)"
 CUDA_ARCH="${ACG_CUDA_ARCH:-sm_90}"
-CUDA_MIN_BLOCKS="${ACG_CUDA_MIN_BLOCKS:-3}"
+CUDA_MIN_BLOCKS="${ACG_CUDA_MIN_BLOCKS:-2}"
 CUDA_CACHE="${ACG_CUDA_CACHE:-${HOME}/.cache/acg-cuda12}"
 PY_TAG="$(python3 -c 'import platform, sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}-{platform.machine().lower()}")' 2>/dev/null || echo py)"
 PYDEPS_CACHE="${CUDA_CACHE}/pydeps/${PY_TAG}"

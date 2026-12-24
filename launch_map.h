@@ -132,6 +132,7 @@ struct alignas(16) CudaFrameParams {
     CudaHotSample* glass_samples = nullptr;
     unsigned long long* glass_count = nullptr;
     unsigned int* glass_cursor = nullptr;
+    const std::uint8_t* edge_wake_mask = nullptr;        // Per-pixel 0x10|4-bit edge lamp wake mask
     const std::uint8_t* pca_pixel_role = nullptr;       // Online PCA: 0=normal, 1=anchor, 2=pending_interior
     const std::uint32_t* pca_fallback_pixels = nullptr; // Online PCA: compacted (py<<16)|px of rejected tiles
     const unsigned int* pca_fallback_count = nullptr;   // Online PCA: device-side count of active fallback pixels
@@ -182,8 +183,8 @@ struct alignas(16) CudaFrameParams {
     std::uint16_t rt_ball_spp_table[16]{};
     std::uint8_t has_rt_ball_spp_table = 0;
     std::uint8_t direct_all_static = 0;
+    std::uint8_t direct_include_floor = 0;
     std::uint8_t motion_interp = 0;
-    std::uint8_t _pad_ctrl = 0;
     int primary_ball_gx = 0;
     int primary_ball_gy = 0;
     int rt_amortize_mode = 0;

@@ -116,6 +116,35 @@ def geometry(ball_scale=1.0, table_mode='auto'):
                               opening=POCKET_OPENING, depth=POCKET_FLOOR) for p in POCKETS])
 
 
+def _q_mul(a, b):
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return (
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    )
+
+
+def _q_roll_step(q, dx, dy, ball_r):
+    """Integrate no-slip rolling directly in scene.h's Y-up (x, y_up, z) basis (dx->+X, dy->+Z)."""
+    dist = math.hypot(dx, dy)
+    if dist <= 1e-12 or ball_r <= 0.0:
+        return q
+    ux = dy / dist
+    uz = -dx / dist
+    half = 0.5 * (dist / ball_r)
+    s = math.sin(half)
+    dq = (math.cos(half), ux * s, 0.0, uz * s)
+    nw, nx, ny, nz = _q_mul(dq, q)
+    norm = math.hypot(nw, nx, ny, nz)
+    if not (norm > 1e-12 and math.isfinite(norm)):
+        return (1.0, 0.0, 0.0, 0.0)
+    inv = 1.0 / norm
+    return (nw * inv, nx * inv, ny * inv, nz * inv)
+
+
 class LiveBall(Ball):
     def __init__(self, x, y, z=R):
         super().__init__(x, y)
@@ -123,6 +152,7 @@ class LiveBall(Ball):
         self.vz = 0.
         self.pocket = None
         self.removed = False
+        self.q = (1.0, 0.0, 0.0, 0.0)
 
     @property
     def rolling(self):
@@ -334,6 +364,7 @@ class Simulation:
             paused=self.paused,
             pocketed=self.pocketed.copy(),
             balls=[[i, b.x, b.y, b.z, b.vx, b.vy] for i, b in enumerate(self.balls) if not b.removed],
+            quats=[[i, b.q[0], b.q[1], b.q[2], b.q[3]] for i, b in enumerate(self.balls) if not b.removed],
         )
 
     def _clear_line(self, x, y, tx, ty, *ignored):
@@ -506,8 +537,11 @@ class Simulation:
                     moving_earlier.append(b)
             for i, ball in enumerate(self.balls):
                 if ball.rolling:
-                    ball.x += ball.vx*best
-                    ball.y += ball.vy*best
+                    dx = ball.vx * best
+                    dy = ball.vy * best
+                    ball.x += dx
+                    ball.y += dy
+                    ball.q = _q_roll_step(ball.q, dx, dy, ball_r)
                 elif not ball.removed:
                     self._fall(i, ball, best)
             remaining -= best
