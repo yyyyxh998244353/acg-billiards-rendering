@@ -1210,8 +1210,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
                             edge_pen_block = ((dis_flg & acg_svgf::kDisWakeEdgePen) != 0u);
                         }
-                        const bool low_var=(mid==svgf_mesh_floor) || (mid==svgf_mesh_felt && unocc_cell && !edge_pen_block) ||
-                            (rt_adaptive>=2 && !edge_pen_block && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
+                        const bool low_var=(mid==svgf_mesh_floor) ||
+                            (rt_adaptive<=2 && mid==svgf_mesh_felt && unocc_cell && !edge_pen_block) ||
+                            (rt_adaptive==2 && !edge_pen_block && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
                         if(low_var) px_spp=1;
                     }
                     if(dis_flg && !is_glass_px) {
@@ -1298,7 +1299,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                             ((dis_flg & (acg_svgf::kDisWakeMask | acg_svgf::kDisWakeEdgePen)) != 0u)) {
                             px_pc.edge_wake_strat = 2u;
                         } else if constexpr (acg_scene_detail::phys_edge_lights_enabled) {
-                            if (mid >= 0 && (!is_glass_px || mid == 0)) {
+                            if (rt_adaptive <= 2 &&
+                                (mid == 0 || (mid > 0 && mid < 100 && !is_glass_px && gb_row[x].ny > 0.99f))) {
                                 px_pc.edge_wake_strat = 3u;
                             }
                         }
@@ -1439,8 +1441,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
                         edge_pen_block = ((dis_flg & acg_svgf::kDisWakeEdgePen) != 0u);
                     }
-                    const bool low_var=(mid==svgf_mesh_floor) || (mid==svgf_mesh_felt && unocc_cell && !edge_pen_block) ||
-                        (rt_adaptive>=2 && !edge_pen_block && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
+                    const bool low_var=(mid==svgf_mesh_floor) ||
+                        (rt_adaptive<=2 && mid==svgf_mesh_felt && unocc_cell && !edge_pen_block) ||
+                        (rt_adaptive==2 && !edge_pen_block && (mid==svgf_mesh_timber || mid==svgf_mesh_cushion));
                     if(low_var) px_spp=1;
                 }
                 if(dis_flg && !gb.is_glass) {
@@ -1485,7 +1488,8 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         ((dis_flg & (acg_svgf::kDisWakeMask | acg_svgf::kDisWakeEdgePen)) != 0u)) {
                         px_pc.edge_wake_strat = 2u;
                     } else if constexpr (acg_scene_detail::phys_edge_lights_enabled) {
-                        if (mid >= 0 && (!gb.is_glass || mid == 0)) {
+                        if (rt_adaptive <= 2 &&
+                            (mid == 0 || (mid > 0 && mid < 100 && !gb.is_glass && gb.ny > 0.99f))) {
                             px_pc.edge_wake_strat = 3u;
                         }
                     }
@@ -5185,7 +5189,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF_SPEC_DEMOD requires ACG_SVGF=1|2");
     }
     if(const char* rta=std::getenv("ACG_RT_ADAPTIVE")) {
-        rt_adaptive=integer(rta,0,2,"real-time G-buffer adaptive mode");
+        rt_adaptive=integer(rta,0,3,"real-time G-buffer adaptive mode");
         if(rt_adaptive) {
             if(!svgf_mode) throw std::runtime_error("ACG_RT_ADAPTIVE requires ACG_SVGF=1|2");
             if(adaptive_mode!=acg_adaptive::Mode::Off || temporal_window>1 ||
@@ -5198,7 +5202,7 @@ int main(int argc, char** argv) try {
     if(const char* rtam=std::getenv("ACG_RT_AMORTIZE")) {
         rt_amortize=integer(rtam,0,5,"real-time amortized static sampling");
         if(rt_amortize && (!rt_adaptive || !svgf_static_cap))
-            throw std::runtime_error("ACG_RT_AMORTIZE requires ACG_RT_ADAPTIVE=1|2 and ACG_SVGF_STATIC_CAP=1");
+            throw std::runtime_error("ACG_RT_AMORTIZE requires ACG_RT_ADAPTIVE=1..3 and ACG_SVGF_STATIC_CAP=1");
     }
     if(const char* rtd=std::getenv("ACG_RT_DISOCCLUDE")) {
         rt_disocclude=integer(rtd,0,2,"real-time disocclusion and shadow-wake mode");
@@ -5217,24 +5221,24 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_RT_WAKE_SPP requires ACG_RT_DISOCCLUDE=2");
     }
     if(const char* rtgs=std::getenv("ACG_RT_GLASS_SPP")) {
-        if(!rt_adaptive) throw std::runtime_error("ACG_RT_GLASS_SPP requires ACG_RT_ADAPTIVE=1|2");
+        if(!rt_adaptive) throw std::runtime_error("ACG_RT_GLASS_SPP requires ACG_RT_ADAPTIVE=1..3");
         rt_glass_spp=integer(rtgs,0,256,"real-time glass spp");
     } else if(rt_adaptive) {
         rt_glass_spp=16;
     }
     if(const char* rtgh=std::getenv("ACG_RT_GLASS_HALO")) {
-        if(!rt_adaptive) throw std::runtime_error("ACG_RT_GLASS_HALO requires ACG_RT_ADAPTIVE=1|2");
+        if(!rt_adaptive) throw std::runtime_error("ACG_RT_GLASS_HALO requires ACG_RT_ADAPTIVE=1..3");
         const int parsed=integer(rtgh,0,2,"real-time glass halo pixels");
         if(parsed>0 && rt_glass_spp<=0)
             throw std::runtime_error("ACG_RT_GLASS_HALO requires ACG_RT_GLASS_SPP > 0");
         rt_glass_halo=parsed;
     }
     if(const char* rtbs=std::getenv("ACG_RT_BALL_SPP")) {
-        if(!rt_adaptive) throw std::runtime_error("ACG_RT_BALL_SPP requires ACG_RT_ADAPTIVE=1|2");
+        if(!rt_adaptive) throw std::runtime_error("ACG_RT_BALL_SPP requires ACG_RT_ADAPTIVE=1..3");
         rt_ball_spp=integer(rtbs,0,64,"real-time opaque ball spp");
     }
     if(const char* rtbh=std::getenv("ACG_RT_BALL_HALO")) {
-        if(!rt_adaptive) throw std::runtime_error("ACG_RT_BALL_HALO requires ACG_RT_ADAPTIVE=1|2");
+        if(!rt_adaptive) throw std::runtime_error("ACG_RT_BALL_HALO requires ACG_RT_ADAPTIVE=1..3");
         const int parsed=integer(rtbh,0,2,"real-time opaque ball halo pixels");
         if(parsed>0 && rt_ball_spp<=0)
             throw std::runtime_error("ACG_RT_BALL_HALO requires ACG_RT_BALL_SPP > 0");
@@ -5243,7 +5247,7 @@ int main(int argc, char** argv) try {
     if(const char* rtsbs=std::getenv("ACG_RT_STATIC_BALL_SPP")) {
         rt_static_ball_spp=integer(rtsbs,0,16,"real-time stationary opaque ball spp");
         if(rt_static_ball_spp && (!rt_adaptive || rt_ball_spp<=0 || !svgf_ball_temporal))
-            throw std::runtime_error("ACG_RT_STATIC_BALL_SPP requires ACG_RT_ADAPTIVE=1|2, ACG_RT_BALL_SPP > 0, and ACG_SVGF_BALL_TEMPORAL=1");
+            throw std::runtime_error("ACG_RT_STATIC_BALL_SPP requires ACG_RT_ADAPTIVE=1..3, ACG_RT_BALL_SPP > 0, and ACG_SVGF_BALL_TEMPORAL=1");
         if(rt_static_ball_spp && rt_static_ball_spp>rt_ball_spp)
             throw std::runtime_error("ACG_RT_STATIC_BALL_SPP cannot exceed ACG_RT_BALL_SPP");
     }
@@ -5251,7 +5255,7 @@ int main(int argc, char** argv) try {
         rt_ball_adapt=integer(rtba,0,4,"real-time velocity-adaptive ball/glass spp reallocation");
         if(rt_ball_adapt && (!rt_adaptive || svgf_mode!=2 || (rt_ball_spp<=0 && rt_glass_spp<=0) ||
                              (!svgf_ball_temporal && !svgf_glass_temporal)))
-            throw std::runtime_error("ACG_RT_BALL_ADAPT requires ACG_RT_ADAPTIVE=1|2, ACG_SVGF=2, ACG_RT_BALL_SPP or ACG_RT_GLASS_SPP > 0, and ACG_SVGF_BALL_TEMPORAL=1 or ACG_SVGF_GLASS_TEMPORAL=1");
+            throw std::runtime_error("ACG_RT_BALL_ADAPT requires ACG_RT_ADAPTIVE=1..3, ACG_SVGF=2, ACG_RT_BALL_SPP or ACG_RT_GLASS_SPP > 0, and ACG_SVGF_BALL_TEMPORAL=1 or ACG_SVGF_GLASS_TEMPORAL=1");
     }
     if(svgf_mode) {
         if(stage!=2 || poses!=1 || filter_preview || sampling.far_rail_filter || std::getenv("ACG_FELT_CACHE"))
@@ -6737,7 +6741,9 @@ int main(int argc, char** argv) try {
         const int cuda_frame_parity = static_cast<int>((rt_amortize == 2 ? (frame >> 1) : frame) & 1u);
         const int cuda_amort_target4 = static_cast<int>(((frame & 1u) << 1) | ((frame >> 1) & 1u));
         const float cuda_amort_hist_min = (rt_amortize == 2) ? 20.f : 12.f;
-        const int split_thresh = (spp <= 1) ? 1 : 2;
+        // Trace base static pixels (<= min(spp, 4)) directly in Pass-1 registers without atomic
+        // hot_samples queue contention; only elevated pixels (balls/wakes > split_thresh) & glass split.
+        const int split_thresh = (spp <= 1) ? 1 : std::min(spp, 4);
         const int pca_eff_anchor_spp = pca_active ? acg_pca::effective_anchor_spp(pca_opt, spp, svgf_mode) : 0;
         if (pca_active) {
             if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_cls_begin, 0));
@@ -7900,8 +7906,9 @@ int main(int argc, char** argv) try {
                     if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
                         edge_pen_block = ((dis_flg & acg_svgf::kDisWakeEdgePen) != 0u);
                     }
-                    const bool low_var = (mid == kMeshFloor) || (mid == kMeshFelt && unocc_cell && !edge_pen_block) ||
-                        (rt_adaptive >= 2 && (mid == kMeshTimber || mid == kMeshCushion));
+                    const bool low_var = (mid == kMeshFloor) ||
+                        (rt_adaptive <= 2 && mid == kMeshFelt && unocc_cell && !edge_pen_block) ||
+                        (rt_adaptive == 2 && (mid == kMeshTimber || mid == kMeshCushion));
                     if (low_var) px_spp = 1;
                 }
                 if (dis_flg && !gb.is_glass) {

@@ -3,8 +3,8 @@ set -euo pipefail
 
 # One-command real-time Wave-10 path-tracing builder & live server launcher.
 # Supports:
-#   ./scripts/run_live_pt.sh mac  [--scene canonical|lhf] [--preset fast|balanced|hq] [--res WxH] [--bvh scan|sah] [--denoise on|off] [--port N]
-#   ./scripts/run_live_pt.sh h100 [--scene canonical|lhf] [--preset fast|balanced|hq] [--res WxH] [--bvh scan|sah] [--denoise on|off] [--port N]
+#   ./scripts/run_live_pt.sh mac  [--scene canonical|lhf] [--preset fast|balanced|hq] [--res WxH] [--bvh scan|sah] [--pca on|off] [--denoise on|off] [--port N]
+#   ./scripts/run_live_pt.sh h100 [--scene canonical|lhf] [--preset fast|balanced|hq] [--res WxH] [--bvh scan|sah] [--pca on|off] [--denoise on|off] [--port N]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -21,8 +21,9 @@ Options:
   --scene canonical|lhf     Scene profile (default: canonical; lhf = 4-glass + 4 physical LED rails PBR Final)
   --preset fast|balanced|hq Quality preset (default: balanced)
   --res WxH                 Output resolution (default: 960x540 on mac, 1280x720 on h100)
-  --bvh scan|sah            Ball intersection traversal (default: scan; sah = H100 L04 SAH BVH)
-  --denoise on|off          Initial denoiser state (default: on = Wave-10 SVGF; off = raw MC noise)
+  --bvh scan|sah            Ball intersection traversal (default: scan on mac, sah on h100)
+  --pca on|off              Online local-light PCA sparse felt acceleration (default: off on mac, on on h100)
+  --denoise on|off          Initial denoiser state (default: on = SVGF; off = raw MC noise)
   --host ADDR               HTTP bind address (default: 127.0.0.1)
   --port N                  HTTP port (default: 8765)
   --pt-env ACG_KEY=VAL      [debug] Repeatable runtime ACG_* env override forwarded to live_server.py
@@ -53,7 +54,8 @@ fi
 SCENE="canonical"
 PRESET="balanced"
 RES=""
-BVH="scan"
+BVH=""
+PCA=""
 DENOISE="on"
 HOST="127.0.0.1"
 PORT="8765"
@@ -62,38 +64,59 @@ REBUILD=0
 BOOTSTRAP_CUDA=0
 PT_ENV_ARGS=()
 
+require_opt_arg() {
+  if [[ "$2" -lt 2 ]]; then
+    echo "ERROR: option '$1' requires an argument" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --scene)
-      SCENE="${2:-}"
+      require_opt_arg "$1" "$#"
+      SCENE="$2"
       shift 2
       ;;
     --preset)
-      PRESET="${2:-}"
+      require_opt_arg "$1" "$#"
+      PRESET="$2"
       shift 2
       ;;
     --res)
-      RES="${2:-}"
+      require_opt_arg "$1" "$#"
+      RES="$2"
       shift 2
       ;;
     --bvh)
-      BVH="${2:-}"
+      require_opt_arg "$1" "$#"
+      BVH="$2"
+      shift 2
+      ;;
+    --pca)
+      require_opt_arg "$1" "$#"
+      PCA="$2"
       shift 2
       ;;
     --denoise)
-      DENOISE="${2:-}"
+      require_opt_arg "$1" "$#"
+      DENOISE="$2"
       shift 2
       ;;
     --host)
-      HOST="${2:-}"
+      require_opt_arg "$1" "$#"
+      HOST="$2"
       shift 2
       ;;
     --port)
-      PORT="${2:-}"
+      require_opt_arg "$1" "$#"
+      PORT="$2"
       shift 2
       ;;
     --pt-env)
-      PT_ENV_ARGS+=("--pt-env" "${2:-}")
+      require_opt_arg "$1" "$#"
+      PT_ENV_ARGS+=("--pt-env" "$2")
       shift 2
       ;;
     --bootstrap-cuda)
@@ -129,9 +152,27 @@ case "$PRESET" in
   fast|balanced|hq) ;;
   *) echo "ERROR: --preset must be 'fast', 'balanced', or 'hq'" >&2; exit 2 ;;
 esac
+if [[ -z "$BVH" ]]; then
+  if [[ "$TARGET" == "h100" ]]; then
+    BVH="sah"
+  else
+    BVH="scan"
+  fi
+fi
+if [[ -z "$PCA" ]]; then
+  if [[ "$TARGET" == "h100" ]]; then
+    PCA="on"
+  else
+    PCA="off"
+  fi
+fi
 case "$BVH" in
   scan|sah) ;;
   *) echo "ERROR: --bvh must be 'scan' or 'sah'" >&2; exit 2 ;;
+esac
+case "$PCA" in
+  on|off) ;;
+  *) echo "ERROR: --pca must be 'on' or 'off'" >&2; exit 2 ;;
 esac
 case "$DENOISE" in
   on|off) ;;
@@ -447,6 +488,7 @@ CMD=(
   --pt-width "$WIDTH"
   --pt-height "$HEIGHT"
   --pt-bvh "$BVH"
+  --pt-pca "$PCA"
   --pt-denoise "$DENOISE"
 )
 if [[ ${#PT_ENV_ARGS[@]} -gt 0 ]]; then

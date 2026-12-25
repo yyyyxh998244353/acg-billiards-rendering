@@ -4,6 +4,7 @@ import math
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -814,6 +815,56 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertNotEqual(PT_COMMON_ENV['ACG_SVGF'], '0')
         self.assertEqual(PT_RAW_MC_ENV['ACG_SVGF'], '0')
 
+        # Wave-18 real-time quality defaults & monotonic preset ladder.
+        self.assertEqual(PT_COMMON_ENV['ACG_RT_ADAPTIVE'], '3')
+        self.assertEqual(PT_COMMON_ENV['ACG_SVGF_DIRECT_SPLIT'], '5')
+        self.assertEqual(PT_COMMON_ENV['ACG_SVGF_STATIC_PENUMBRA'], '4')
+        self.assertEqual(PT_COMMON_ENV['ACG_SVGF_KERNEL'], '5')
+        self.assertEqual(PT_COMMON_ENV['ACG_SVGF_LEVELS'], '3')
+        self.assertEqual(set(PT_PRESETS['balanced']['env']) & set(PT_COMMON_ENV), set())
+        self.assertLess(PT_PRESETS['fast']['spp'], PT_PRESETS['balanced']['spp'])
+        self.assertLess(PT_PRESETS['balanced']['spp'], PT_PRESETS['hq']['spp'])
+        self.assertLess(
+            int(PT_PRESETS['fast']['env']['ACG_RT_GLASS_SPP']),
+            int(PT_PRESETS['balanced']['env']['ACG_RT_GLASS_SPP']),
+        )
+        self.assertLess(
+            int(PT_PRESETS['balanced']['env']['ACG_RT_GLASS_SPP']),
+            int(PT_PRESETS['hq']['env']['ACG_RT_GLASS_SPP']),
+        )
+        self.assertGreater(
+            int(PT_PRESETS['fast']['env']['ACG_RT_AMORTIZE']),
+            int(PT_PRESETS['balanced']['env']['ACG_RT_AMORTIZE']),
+        )
+        self.assertGreater(
+            int(PT_PRESETS['balanced']['env']['ACG_RT_AMORTIZE']),
+            int(PT_PRESETS['hq']['env']['ACG_RT_AMORTIZE']),
+        )
+
+    def test_run_live_pt_launcher_pca_option_and_validation(self):
+        launcher = Path(__file__).resolve().parent / 'scripts' / 'run_live_pt.sh'
+        self.assertTrue(launcher.is_file())
+        help_res = subprocess.run(
+            ['bash', str(launcher), '--help'],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn('--pca on|off', help_res.stdout)
+        self.assertIn('sah on h100', help_res.stdout)
+        self.assertIn('on on h100', help_res.stdout)
+        bad_pca = subprocess.run(
+            ['bash', str(launcher), 'h100', '--pca', 'bogus'],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertEqual(bad_pca.returncode, 2)
+        self.assertIn('--pca', bad_pca.stderr)
+        missing_pca = subprocess.run(
+            ['bash', str(launcher), 'h100', '--pca'],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        self.assertEqual(missing_pca.returncode, 2)
+        self.assertIn('requires an argument', missing_pca.stderr)
+
     def test_pack_pt_balls_maps_axes_and_removed_slots(self):
         sim = Simulation(seed=5, mode='break_replay')
         sim.balls[0].x, sim.balls[0].y, sim.balls[0].z = 0.25, -0.15, 0.028575
@@ -1585,6 +1636,18 @@ while True:
         code2, res2 = self._post_control(host, port, {'action': 'set_pt_denoise', 'denoise': True})
         self.assertEqual(code2, 200)
         self.assertTrue(res2['denoise'])
+
+        # Exercise Wave-18 preset ladder (balanced -> hq -> fast) on the real binary.
+        for preset_name in ('balanced', 'hq', 'fast'):
+            c_p, r_p = self._post_control(host, port, {'action': 'set_pt_preset', 'preset': preset_name})
+            self.assertEqual(c_p, 200)
+            self.assertEqual(r_p['preset'], preset_name)
+            conn.request('GET', '/pt/frame')
+            rp = conn.getresponse()
+            bp = rp.read()
+            self.assertEqual(rp.status, 200)
+            _assert_valid_encoded_image(self, bp, rp.getheader('Content-Type'))
+            self.assertEqual(server.pt_stats()['preset'], preset_name)
         conn.close()
 
     def test_pipeline_generation_cutover_and_reconnect_freshness(self):

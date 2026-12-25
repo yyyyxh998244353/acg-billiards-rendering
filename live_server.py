@@ -130,9 +130,9 @@ PT_RAW_MC_ENV = {
 
 PT_COMMON_ENV = {
     'ACG_SVGF': '2',
-    'ACG_SVGF_LEVELS': '2',
-    'ACG_SVGF_STEP_BASE': '3',
-    'ACG_SVGF_KERNEL': '3',
+    'ACG_SVGF_LEVELS': '3',
+    'ACG_SVGF_STEP_BASE': '2',
+    'ACG_SVGF_KERNEL': '5',
     'ACG_SVGF_SEPARABLE': '1',
     'ACG_SVGF_FP16': '1',
     'ACG_SVGF_SPEC_DEMOD': '2',
@@ -144,18 +144,18 @@ PT_COMMON_ENV = {
     'ACG_SVGF_GLASS_TEMPORAL': '1',
     'ACG_SVGF_BALL_TEMPORAL': '1',
     'ACG_SVGF_BALL_REPROJ': '6',
-    'ACG_RT_ADAPTIVE': '2',
+    'ACG_RT_ADAPTIVE': '3',
     'ACG_RT_GLASS_HALO': '2',
     'ACG_RT_BALL_ADAPT': '4',
     'ACG_RT_DISOCCLUDE': '2',
     'ACG_RT_WAKE_SPP': '4',
-    'ACG_RT_STATIC_BALL_SPP': '4',
+    'ACG_RT_STATIC_BALL_SPP': '6',
     'ACG_PRIMARY_NEE': '2',
     'ACG_INDIRECT_NEE': '2',
     'ACG_ANALYTIC_MODE': 'hybrid',
     'ACG_PENUMBRA_CLIP': '1',
     'ACG_UNOCC_AREA_SPP': '2',
-    'ACG_GLASS_SPLIT': '4',
+    'ACG_GLASS_SPLIT': '3',
     'ACG_FLUX_NEE': '1',
     'ACG_AREA_STRATIFY': '1',
     'ACG_ANALYTIC_STRATIFY': '1',
@@ -167,11 +167,11 @@ PT_COMMON_ENV = {
     'ACG_BOUNCE_STBN': '1',
     'ACG_TEMPORAL_SEED_ROTATE': '1',
     'ACG_RR_START': '0',
-    'ACG_RR_MODE': '4',
+    'ACG_RR_MODE': '6',
     'ACG_CAUSTICS': '1',
-    'ACG_CAUSTIC_PHOTONS': '262144',
+    'ACG_CAUSTIC_PHOTONS': '524288',
     # Frozen cross-platform reference traversal default (H100 + M5 Pro CPU).
-    # Pass --pt-bvh sah on H100 for ACG_BVH=auto ACG_BVH_SAH=1 (Wave-16 measured -7.4% / -2.14 ms at 720p).
+    # Pass --pt-bvh sah (default in scripts/run_live_pt.sh h100) for ACG_BVH=auto ACG_BVH_SAH=1.
     'ACG_BVH': 'scan',
 }
 
@@ -179,27 +179,31 @@ PT_PRESETS = {
     'fast': {
         'spp': 1,
         'env': {
+            'ACG_RT_ADAPTIVE': '2',
             'ACG_RT_GLASS_SPP': '8',
             'ACG_RT_BALL_SPP': '6',
+            'ACG_RT_STATIC_BALL_SPP': '4',
             'ACG_RT_AMORTIZE': '5',
+            'ACG_CAUSTIC_PHOTONS': '262144',
         },
     },
     'balanced': {
         'spp': 2,
         'env': {
-            'ACG_RT_GLASS_SPP': '8',
-            'ACG_RT_BALL_SPP': '8',
-            'ACG_RT_AMORTIZE': '5',
+            'ACG_RT_GLASS_SPP': '20',
+            'ACG_RT_BALL_SPP': '12',
+            'ACG_RT_AMORTIZE': '3',
         },
     },
     'hq': {
-        'spp': 2,
+        'spp': 3,
         'env': {
-            'ACG_RT_GLASS_SPP': '16',
-            'ACG_RT_BALL_SPP': '12',
+            'ACG_RT_GLASS_SPP': '24',
+            'ACG_RT_BALL_SPP': '16',
+            'ACG_RT_STATIC_BALL_SPP': '8',
             'ACG_RT_WAKE_SPP': '6',
-            'ACG_RT_AMORTIZE': '0',
-            'ACG_RR_MODE': '6',
+            'ACG_RT_AMORTIZE': '1',
+            'ACG_CAUSTIC_PHOTONS': '1048576',
         },
     },
 }

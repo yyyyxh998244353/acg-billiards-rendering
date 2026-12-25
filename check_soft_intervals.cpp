@@ -21261,7 +21261,7 @@ int main() {
                                                     ((dflg & (acg_svgf::kDisWakeMask | acg_svgf::kDisWakeEdgePen)) != 0u)) {
                                                     c_pc.edge_wake_strat = 2u;
                                                 } else if constexpr (acg_scene_detail::phys_edge_lights_enabled) {
-                                                    if (mid >= 0 && (!is_gl || mid == 0)) {
+                                                    if (mid == 0 || (mid > 0 && mid < 100 && !is_gl && gbp.ny > 0.99f)) {
                                                         c_pc.edge_wake_strat = 3u;
                                                     }
                                                 }
@@ -24750,6 +24750,253 @@ int main() {
                                         }
                                         std::printf("Wave-17 PCA/Umbra/Cavity/SoftFP32 regressions (W17-1..W17-4, pbr=%d) passed.\n",
                                                     pbr_final_enabled ? 1 : 0);
+                                        // Wave-18 Quality-First Real-Time Seam Tests (W18-1..W18-3):
+                                        {
+                                            // W18-1: rt_adaptive=3 preserves base_spp & disables 1-of-4 edge_wake_strat=3u;
+                                            // rt_adaptive=2 restricts edge_wake_strat=3u strictly to flat upward static surfaces.
+                                            {
+                                                const PathControl base_pc{};
+                                                int out_spp = 0; bool out_sob = false; PathControl out_pc{};
+                                                const acg_svgf::GBufferPixel g_felt{0.f, 1.f, 0.f, 1.f, 0.3f, 0.5f, 0.3f, 0, 1u, 0u};
+                                                const acg_svgf::GBufferPixel g_timber_flat{0.f, 1.f, 0.f, 1.f, 0.4f, 0.25f, 0.15f, 2, 1u, 0u};
+                                                const acg_svgf::GBufferPixel g_timber_bevel{0.7f, 0.714f, 0.f, 1.f, 0.4f, 0.25f, 0.15f, 2, 1u, 0u};
+                                                const acg_svgf::GBufferPixel g_cushion{-1.f, 0.f, 0.f, 1.f, 0.2f, 0.4f, 0.2f, 12, 1u, 0u};
+                                                const acg_svgf::GBufferPixel g_ball{0.f, 1.f, 0.f, 1.f, 0.7f, 0.2f, 0.2f, 102, 1u, 0u};
+                                                // rt_adaptive=3: never clamps Felt/Timber/Cushion to 1 spp, clamps Floor to 1 spp, always edge_wake_strat=0.
+                                                for (const auto& gb : {g_felt, g_timber_flat, g_timber_bevel, g_cushion}) {
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(
+                                                        gb, false, true, 3, 3, 16, 12, false, true, base_pc,
+                                                        out_spp, out_sob, out_pc, 0u, 0, 0, 0, 0u, nullptr, 0x10u);
+                                                    if (out_spp != 3 || out_pc.edge_wake_strat != 0u) {
+                                                        std::fprintf(stderr, "W18-1 rta=3 budget mismatch mid=%d spp=%d strat=%u\n",
+                                                                     int(gb.mesh_id), out_spp, unsigned(out_pc.edge_wake_strat));
+                                                        return 1;
+                                                    }
+                                                }
+                                                {
+                                                    const acg_svgf::GBufferPixel g_floor{0.f, 1.f, 0.f, 2.f, 0.1f, 0.1f, 0.1f, 6, 1u, 0u};
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(
+                                                        g_floor, false, true, 3, 3, 16, 12, false, true, base_pc,
+                                                        out_spp, out_sob, out_pc, 0u, 0, 0, 0, 0u, nullptr, 0x10u);
+                                                    if (out_spp != 1 || out_pc.edge_wake_strat != 0u) {
+                                                        std::fprintf(stderr, "W18-1 rta=3 floor budget mismatch spp=%d strat=%u\n",
+                                                                     out_spp, unsigned(out_pc.edge_wake_strat));
+                                                        return 1;
+                                                    }
+                                                }
+                                                // rt_adaptive=2 under phys_edge_lights: flat Felt/Timber get 3u; bevel/cushion/ball keep 0u.
+                                                if constexpr (phys_edge_lights_enabled) {
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(
+                                                        g_timber_flat, false, true, 2, 2, 16, 12, false, true, base_pc,
+                                                        out_spp, out_sob, out_pc, 0u, 0, 0, 0, 0u, nullptr, 0x10u);
+                                                    if (out_spp != 1 || out_pc.edge_wake_strat != 3u) {
+                                                        std::fprintf(stderr, "W18-1 rta=2 flat timber expected spp=1 strat=3u got spp=%d strat=%u\n",
+                                                                     out_spp, unsigned(out_pc.edge_wake_strat));
+                                                        return 1;
+                                                    }
+                                                    for (const auto& gb : {g_timber_bevel, g_cushion, g_ball}) {
+                                                        acg_svgf_cuda::gpu_rt_adaptive_budget(
+                                                            gb, false, true, 2, 2, 16, 12, false, true, base_pc,
+                                                            out_spp, out_sob, out_pc, 0u, 0, 0, 0, 0u, nullptr, 0x10u);
+                                                        if (out_pc.edge_wake_strat != 0u) {
+                                                            std::fprintf(stderr, "W18-1 rta=2 non-flat/ball mid=%d ny=%g leaked edge_wake_strat=%u\n",
+                                                                         int(gb.mesh_id), gb.ny, unsigned(out_pc.edge_wake_strat));
+                                                            return 1;
+                                                        }
+                                                    }
+                                                    // Overhead-only wake (edge_wmask=0x10, wm=0): must honor allow_1of4_pbr
+                                                    // (strat=0 on rta=3 Felt and rta=2 Cushion/Bevel; strat=2 on shadowed wake wm!=0).
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(
+                                                        g_felt, false, true, 2, 3, 16, 12, false, true, base_pc,
+                                                        out_spp, out_sob, out_pc, acg_svgf::kDisWakeArea, 0, 4, 0, 0u, nullptr, 0x10u);
+                                                    if (out_pc.edge_wake_strat != 0u) {
+                                                        std::fprintf(stderr, "W18-1 rta=3 overhead-only wake leaked strat=%u\n",
+                                                                     unsigned(out_pc.edge_wake_strat));
+                                                        return 1;
+                                                    }
+                                                    for (const auto& gb : {g_timber_bevel, g_cushion}) {
+                                                        acg_svgf_cuda::gpu_rt_adaptive_budget(
+                                                            gb, false, true, 2, 2, 16, 12, false, true, base_pc,
+                                                            out_spp, out_sob, out_pc, acg_svgf::kDisWakeArea, 0, 4, 0, 0u, nullptr, 0x10u);
+                                                        if (out_pc.edge_wake_strat != 0u) {
+                                                            std::fprintf(stderr, "W18-1 rta=2 non-flat overhead wake mid=%d leaked strat=%u\n",
+                                                                         int(gb.mesh_id), unsigned(out_pc.edge_wake_strat));
+                                                            return 1;
+                                                        }
+                                                    }
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(
+                                                        g_felt, false, true, 2, 3, 16, 12, false, true, base_pc,
+                                                        out_spp, out_sob, out_pc, acg_svgf::kDisWakeArea, 0, 4, 0, 0u, nullptr, 0x13u);
+                                                    if (out_pc.edge_wake_strat != 2u || out_pc.edge_wake_mask != 3u) {
+                                                        std::fprintf(stderr, "W18-1 rta=3 shadowed wake expected strat=2 mask=3 got strat=%u mask=%u\n",
+                                                                     unsigned(out_pc.edge_wake_strat), unsigned(out_pc.edge_wake_mask));
+                                                        return 1;
+                                                    }
+                                                }
+                                            }
+                                            // W18-2: direct_split_mode=5 Pass-2 3x3 neighborhood-supported indirect firefly clamp:
+                                            // kills isolated Felt spike while leaving uniformly bright dark-Floor indirect 100% unbiased,
+                                            // and matches CPU FilterState vs EmuSvgfState to 0-LSB.
+                                            {
+                                                constexpr int cw = 16, ch = 12, cn = cw * ch;
+                                                std::vector<acg_svgf::GBufferPixel> gb(cn);
+                                                std::vector<std::uint8_t> ssafe(cn, 1u);
+                                                std::vector<float> dir(cn * 3u, 0.25f);
+                                                for (int y = 0; y < ch; ++y) {
+                                                    for (int x = 0; x < cw; ++x) {
+                                                        const size_t idx = static_cast<size_t>(y) * cw + x;
+                                                        if (x < 8) {
+                                                            gb[idx] = {0.f, 1.f, 0.f, 1.f, 0.5f, 0.5f, 0.5f, 0, 1u, 0u}; // Felt
+                                                        } else {
+                                                            gb[idx] = {0.f, 1.f, 0.f, 1.5f, 0.1f, 0.1f, 0.1f, 6, 1u, 0u}; // Dark Floor
+                                                        }
+                                                    }
+                                                }
+                                                const size_t p_spike = 6u * cw + 4u;  // isolated Felt spike (aligned for NEON too)
+                                                const size_t p_flr   = 6u * cw + 12u; // supported bright dark-Floor indirect
+                                                auto make_frame = [&](int f) {
+                                                    std::vector<float> lin(cn * 3u);
+                                                    for (int y = 0; y < ch; ++y) {
+                                                        for (int x = 0; x < cw; ++x) {
+                                                            const size_t idx = static_cast<size_t>(y) * cw + x;
+                                                            if (x < 8) {
+                                                                // Felt true indirect = 0.08 -> demod irrad = 0.16
+                                                                lin[3 * idx] = lin[3 * idx + 1] = lin[3 * idx + 2] = 0.08f;
+                                                            } else {
+                                                                // Floor true indirect = 0.16 -> demod irrad = 1.60 (> 0.85 legacy cap!)
+                                                                lin[3 * idx] = lin[3 * idx + 1] = lin[3 * idx + 2] = 0.16f;
+                                                            }
+                                                        }
+                                                    }
+                                                    if (f == 1) {
+                                                        // 40x isolated Felt metallic-ball->LED firefly (demod irrad = 6.40)
+                                                        lin[3 * p_spike] = lin[3 * p_spike + 1] = lin[3 * p_spike + 2] = 3.20f;
+                                                    }
+                                                    return lin;
+                                                };
+                                                acg_svgf::FilterState cpu_st;
+                                                cpu_st.reset(cw, ch);
+#ifdef ACG_CUDA_EMU
+                                                acg_svgf_cuda::EmuSvgfState emu_st;
+                                                emu_st.reset(cw, ch);
+#endif
+                                                float z16[16]{};
+                                                std::vector<float> lc, le;
+                                                for (int f = 0; f < 2; ++f) {
+                                                    lc = make_frame(f);
+                                                    le = lc;
+                                                    acg_svgf::Options co{};
+                                                    co.separable = true; co.static_safe = ssafe.data();
+                                                    co.static_alpha_min = 0.05f;
+                                                    co.direct_rgb = dir.data(); co.direct_split_mode = 5;
+                                                    co.direct_split_mask = acg_svgf_cuda::kGpuDirectSplitMaskWithFloor;
+                                                    co.direct_split_timber_top_only = true;
+                                                    (void)cpu_st.process(lc.data(), gb.data(), z16, z16, 2, 0, 3, co);
+#ifdef ACG_CUDA_EMU
+                                                    acg_svgf_cuda::GpuSvgfExtOptions ge{};
+                                                    ge.direct_rgb = dir.data(); ge.direct_split_mode = 5;
+                                                    ge.direct_split_mask = acg_svgf_cuda::kGpuDirectSplitMaskWithFloor;
+                                                    ge.direct_split_timber_top_only = true;
+                                                    emu_st.process(le.data(), gb.data(), z16, z16, 2, 0, 3, false, 2, ssafe.data(), 0.05f, nullptr, ge);
+#endif
+                                                }
+                                                // Expected at p_spike (f=1, alpha=0.5): clamped irrad = 3.5*0.16+0.15 = 0.71 -> EMA = 0.5*(0.16+0.71)=0.435 -> remod = 0.2175 + direct 0.25 = 0.4675 (vs uncapped 1.89!)
+                                                // Expected at p_flr (f=1): 100% unbiased 1.60*0.10 + 0.25 = 0.410 (never touched by Felt-only clamp!)
+                                                const float got_spike = lc[3 * p_spike];
+                                                const float got_flr   = lc[3 * p_flr];
+                                                if (!(got_spike < 0.50f && std::fabs(got_flr - 0.41f) < 1e-4f)) {
+                                                    std::fprintf(stderr, "W18-2 ds=5 3x3 firefly clamp failed: spike=%.4f flr=%.4f\n", got_spike, got_flr);
+                                                    return 1;
+                                                }
+#ifdef ACG_CUDA_EMU
+                                                for (size_t k = 0; k < lc.size(); ++k) {
+                                                    if (std::fabs(lc[k] - le[k]) > 1e-5f) {
+                                                        std::fprintf(stderr, "W18-2 CPU vs Emu ds=5 parity drift at %zu: cpu=%.6f emu=%.6f\n", k, lc[k], le[k]);
+                                                        return 1;
+                                                    }
+                                                }
+#endif
+                                            }
+                                            // W18-3: sp=4 scale-invariant 3x3 fresh DirectHist bilateral on bright LED-lit Felt & flat Timber
+                                            // (no bevel bleed across ny<=0.99, exact CPU vs Emu parity).
+                                            {
+                                                constexpr int bw = 16, bh = 12, bn = bw * bh;
+                                                std::vector<acg_svgf::GBufferPixel> gb(bn);
+                                                std::vector<std::uint8_t> ssafe(bn, 0u);
+                                                std::vector<std::uint8_t> dis(bn, 0u);
+                                                for (int y = 0; y < bh; ++y) {
+                                                    for (int x = 0; x < bw; ++x) {
+                                                        const size_t idx = static_cast<size_t>(y) * bw + x;
+                                                        if (x < 8) {
+                                                            gb[idx] = {0.f, 1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 0, 1u, 0u}; // Bright LED-lit Felt
+                                                        } else if (x == 8 || x >= 12) {
+                                                            gb[idx] = {0.7f, 0.714f, 0.f, 1.f, 1.f, 1.f, 1.f, 2, 1u, 0u}; // Beveled Timber (incl. NEON lane 0 at x=8!)
+                                                        } else {
+                                                            gb[idx] = {0.f, 1.f, 0.f, 1.f, 1.f, 1.f, 1.f, 2, 1u, 0u}; // Flat Timber top (x=9..11)
+                                                        }
+                                                    }
+                                                }
+                                                const size_t p_bright = 6u * bw + 4u;
+                                                const size_t p_tflat  = 6u * bw + 11u; // adjacent to beveled Timber at x=12
+                                                acg_svgf::FilterState cpu_st; cpu_st.reset(bw, bh);
+#ifdef ACG_CUDA_EMU
+                                                acg_svgf_cuda::EmuSvgfState emu_st; emu_st.reset(bw, bh);
+#endif
+                                                float z16[16]{};
+                                                std::vector<float> lc, le;
+                                                for (int f = 0; f < 2; ++f) {
+                                                    std::fill(dis.begin(), dis.end(), 0u);
+                                                    std::vector<float> dir(bn * 3u, 1.0f);
+                                                    if (f == 1) {
+                                                        dis[p_bright] = acg_svgf::kDisWakeArea;
+                                                        dis[p_tflat]  = acg_svgf::kDisWakeArea;
+                                                        // Bright Felt center 1.20 surrounded by 1.00 (dl=0.20, old fixed sig=0.08 rejected!)
+                                                        dir[3 * p_bright] = dir[3 * p_bright + 1] = dir[3 * p_bright + 2] = 1.20f;
+                                                        // Flat Timber 1.15 next to flat 1.00 on left and bevel 10.0 on right (must ignore bevel!)
+                                                        dir[3 * p_tflat] = dir[3 * p_tflat + 1] = dir[3 * p_tflat + 2] = 1.15f;
+                                                        for (int y = 0; y < bh; ++y) {
+                                                            const size_t bv = static_cast<size_t>(y) * bw + 12u;
+                                                            dir[3 * bv] = dir[3 * bv + 1] = dir[3 * bv + 2] = 10.0f;
+                                                        }
+                                                    }
+                                                    lc.assign(bn * 3u, 0.f);
+                                                    le = lc;
+                                                    acg_svgf::Options co{};
+                                                    co.separable = true; co.static_safe = ssafe.data();
+                                                    co.disocclude = dis.data(); co.disocclude_has_wake = true;
+                                                    co.direct_rgb = dir.data(); co.direct_split_mode = 5;
+                                                    co.direct_split_mask = acg_svgf_cuda::kGpuDirectSplitMaskWithFloor;
+                                                    co.direct_split_timber_top_only = true;
+                                                    co.static_penumbra_mode = 4;
+                                                    (void)cpu_st.process(lc.data(), gb.data(), z16, z16, 2, 0, 3, co);
+#ifdef ACG_CUDA_EMU
+                                                    acg_svgf_cuda::GpuSvgfExtOptions ge{};
+                                                    ge.disocclude = dis.data(); ge.disocclude_has_wake = true;
+                                                    ge.direct_rgb = dir.data(); ge.direct_split_mode = 5;
+                                                    ge.direct_split_mask = acg_svgf_cuda::kGpuDirectSplitMaskWithFloor;
+                                                    ge.direct_split_timber_top_only = true;
+                                                    ge.static_penumbra_mode = 4;
+                                                    emu_st.process(le.data(), gb.data(), z16, z16, 2, 0, 3, false, 2, ssafe.data(), 0.05f, nullptr, ge);
+#endif
+                                                }
+                                                if (!(lc[3 * p_bright] < 1.10f && lc[3 * p_tflat] < 1.09f)) {
+                                                    std::fprintf(stderr, "W18-3 sp=4 scale-invariant 3x3 direct bilateral failed: bright=%.4f tflat=%.4f\n",
+                                                                 lc[3 * p_bright], lc[3 * p_tflat]);
+                                                    return 1;
+                                                }
+#ifdef ACG_CUDA_EMU
+                                                for (size_t k = 0; k < lc.size(); ++k) {
+                                                    if (std::fabs(lc[k] - le[k]) > 1e-5f) {
+                                                        std::fprintf(stderr, "W18-3 CPU vs Emu sp=4 direct bilateral drift at %zu: cpu=%.6f emu=%.6f\n",
+                                                                     k, lc[k], le[k]);
+                                                        return 1;
+                                                    }
+                                                }
+#endif
+                                            }
+                                            std::printf("Wave-18 quality-first budget, 3x3 firefly clamp & scale-invariant DirectHist bilateral (W18-1..W18-3, pbr=%d) passed.\n",
+                                                        pbr_final_enabled ? 1 : 0);
+                                        }
                                     }
                                 }
                             }
