@@ -1861,8 +1861,11 @@ ACG_HD inline void gpu_rt_adaptive_budget(
         if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
             edge_pen_block = ((dis_flg & acg_svgf::kDisWakeEdgePen) != 0u);
         }
-        const bool low_var = (mid == svgf_mesh_floor) || (mid == svgf_mesh_felt && unocc_cell && !edge_pen_block) ||
-            (rt_adaptive >= 2 && !edge_pen_block && (mid == svgf_mesh_timber || mid == svgf_mesh_cushion));
+        // rt_adaptive == 3 (quality-first): keep full base_spp on Felt/Timber/Cushion (plus all visible LEDs);
+        // only Floor (30% screen area, dark under-table shadow) stays at 1 spp where k=5 SVGF + rr_mode=6 already saturates.
+        const bool low_var = (mid == svgf_mesh_floor) ||
+            (rt_adaptive <= 2 && mid == svgf_mesh_felt && unocc_cell && !edge_pen_block) ||
+            (rt_adaptive == 2 && !edge_pen_block && (mid == svgf_mesh_timber || mid == svgf_mesh_cushion));
         if (low_var) px_spp = 1;
     }
     if (dis_flg && !gb.is_glass) {
@@ -1903,23 +1906,27 @@ ACG_HD inline void gpu_rt_adaptive_budget(
         px_pc.edge_wake_strat = 0; px_pc.edge_wake_mask = 0;
     }
     if constexpr (acg_scene_detail::edge_light_gain > 0.f) {
+        // rt_adaptive >= 3 (quality-first): keep edge_wake_strat = 0u (all visible horizon-culled LEDs).
+        // For rt_adaptive <= 2: restrict position-only 1-of-4 MIS strictly to flat upward static surfaces
+        // (Felt or flat ny > 0.99 static) — never opaque balls, cushions, or beveled timber where the
+        // nearest LED can lie behind the surface normal and blow up 1/pmf variance 10-30x.
+        const bool allow_1of4_pbr = acg_scene_detail::phys_edge_lights_enabled &&
+            rt_adaptive <= 2 &&
+            (mid == 0 || (mid > 0 && mid < 100 && !gb.is_glass && gb.ny > 0.99f));
         if (mid >= 0 && mid < 100 && !gb.is_glass &&
             ((dis_flg & (acg_svgf::kDisWakeMask | acg_svgf::kDisWakeEdgePen)) != 0u)) {
             if ((edge_wmask & 0x10u) != 0u) {
                 const std::uint8_t wm = static_cast<std::uint8_t>(edge_wmask & 0x0Fu);
                 px_pc.edge_wake_mask = wm;
-                // Stratify 4x ONLY on shadowed edge lamp bits; overhead-only wakes use 1-of-4 MIS on PBR Final.
-                px_pc.edge_wake_strat = (wm != 0u) ? 2u : (acg_scene_detail::phys_edge_lights_enabled ? 3u : 0u);
+                // Stratify 4x ONLY on shadowed edge lamp bits; overhead-only wakes follow allow_1of4_pbr.
+                px_pc.edge_wake_strat = (wm != 0u) ? 2u : (allow_1of4_pbr ? 3u : 0u);
             } else {
                 px_pc.edge_wake_mask = 0u;
                 px_pc.edge_wake_strat = 2u; // legacy fallback when per-light mask is not supplied
             }
-        } else if constexpr (acg_scene_detail::phys_edge_lights_enabled) {
-            if (mid >= 0 && (!gb.is_glass || mid == 0)) {
-                // Non-wake static surfaces & opaque balls use exact 1-of-4 irradiance-weighted MIS (-75% edge rays).
-                px_pc.edge_wake_mask = 0u;
-                px_pc.edge_wake_strat = 3u;
-            }
+        } else if (allow_1of4_pbr) {
+            px_pc.edge_wake_mask = 0u;
+            px_pc.edge_wake_strat = 3u;
         }
     }
     out_spp = px_spp;
@@ -1971,16 +1978,16 @@ ACG_HD inline void gpu_svgf_demod_pixel(
             ir = gpu_safe_div(r, g.ar);
             ig = gpu_safe_div(gr, g.ag);
             ib = gpu_safe_div(b, g.ab);
-            // Soft chromaticity-preserving firefly cap on split indirect irradiance (direct_split_mode >= 5)
-            // suppresses 2-spp metallic-ball -> physical-LED reflective-caustic blotches without touching direct light or GT.
+            if (!gpu_isfinite(ir)) ir = 0.f;
+            if (!gpu_isfinite(ig)) ig = 0.f;
+            if (!gpu_isfinite(ib)) ib = 0.f;
+            // Optional caller-requested chromaticity-preserving firefly cap (pass 0.f when Pass-2
+            // 3x3 neighborhood-supported firefly clamp handles direct_split_mode >= 5).
             const bool is_split_static = has_direct_rgb && !g.is_glass &&
                 g.mesh_id >= 0 && g.mesh_id < 32 &&
                 ((direct_mid_mask & (1u << g.mesh_id)) != 0u) &&
                 (!direct_timber_top_only || g.mesh_id != (1 + static_cast<int>(acg_scene_detail::Timber)) || g.ny > 0.99f);
             if (indirect_ff_cap > 0.f && is_split_static) {
-                if (!gpu_isfinite(ir)) ir = 0.f;
-                if (!gpu_isfinite(ig)) ig = 0.f;
-                if (!gpu_isfinite(ib)) ib = 0.f;
                 const float pk_ir = gpu_max(ir, gpu_max(ig, ib));
                 if (pk_ir > indirect_ff_cap) {
                     const float sc = indirect_ff_cap / pk_ir;
@@ -2376,9 +2383,10 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     const bool is_uncover = (dis_flg & acg_svgf::kDisGeoUncover) != 0u;
     const bool is_wake = (dis_flg & acg_svgf::kDisWakeMask) != 0u;
     const int eff_ds_mode = (direct_rgb != nullptr && direct_mid_mask != 0u)
-        ? ((direct_split_mode >= 4) ? 4
-            : ((direct_split_mode == 3) ? 3
-                : ((direct_split_mode == 2) ? 2 : 1)))
+        ? ((direct_split_mode >= 5) ? 5
+            : ((direct_split_mode == 4) ? 4
+                : ((direct_split_mode == 3) ? 3
+                    : ((direct_split_mode == 2) ? 2 : 1))))
         : 0;
     const std::uint32_t eff_direct_mid_mask = (eff_ds_mode >= 3)
         ? (direct_mid_mask & 0x7FFFFFFFu)
@@ -2424,7 +2432,7 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     }
 
     const acg_svgf::AtrousColor cur_ir = irrad[i];
-    const float cr = cur_ir.r, cg = cur_ir.g, cb = cur_ir.b, clum = cur_ir.lum;
+    float cr = cur_ir.r, cg = cur_ir.g, cb = cur_ir.b, clum = cur_ir.lum;
 
     bool valid_hist = false;
     float pr = 0.f, pg = 0.f, pb = 0.f, pm1 = 0.f, pm2 = 0.f, plen = 0.f;
@@ -2501,6 +2509,49 @@ ACG_HD inline void gpu_svgf_temporal_pixel(
     const bool is_static_safe = (static_safe != nullptr && static_safe[i] != 0u &&
                                  !is_wake && !is_uncover &&
                                  mid >= 0 && mid < 100 && !is_glass);
+
+    // Fast-path 3x3 neighborhood-supported indirect firefly clamp (direct_split_mode >= 5, Felt only):
+    // clamps isolated 10-40x metallic-ball -> physical-LED reflective-caustic spikes on Felt (mid == 0)
+    // before temporal EMA and 3-level a-trous, while leaving dark Floor/Timber RR survivors 100% unbiased
+    // and keeping 3.5x headroom above unoccluded Felt RR survival (1/0.45 = 2.22x).
+    if (!is_bypass && !skip_amort && eff_ds_mode >= 5 && mid == 0 &&
+        gpu_is_direct_px(mid, geom[i].ny, direct_rgb, eff_direct_mid_mask, eff_direct_timber_top)) {
+        const float pk_ir = gpu_max(cr, gpu_max(cg, cb));
+        if (pk_ir > 0.35f && gpu_isfinite(clum) && clum > 0.f) {
+            float t1 = 0.f, t2 = 0.f;
+            int nn = 0;
+            const int y0_n = y > 0 ? y - 1 : 0;
+            const int y1_n = y + 1 < h ? y + 1 : h - 1;
+            const int x0_n = x > 0 ? x - 1 : 0;
+            const int x1_n = x + 1 < w ? x + 1 : w - 1;
+            for (int ny = y0_n; ny <= y1_n; ++ny) {
+                const std::size_t n_row = static_cast<std::size_t>(ny) * sw;
+                for (int nx = x0_n; nx <= x1_n; ++nx) {
+                    if (nx == x && ny == y) continue;
+                    const std::size_t ni = n_row + static_cast<std::size_t>(nx);
+                    if (mesh_id[ni] != mid) continue;
+                    const acg_svgf::AtrousColor v = irrad[ni];
+                    if (!gpu_isfinite(v.lum)) continue;
+                    const float vl = gpu_max0(v.lum);
+                    if (vl >= t1) { t2 = t1; t1 = vl; }
+                    else if (vl > t2) { t2 = vl; }
+                    ++nn;
+                }
+            }
+            if (nn >= 2) {
+                const float spatial_ref = (nn >= 4) ? t2 : t1;
+                const float hist_lum = (valid_hist && gpu_isfinite(pr) && gpu_isfinite(pg) && gpu_isfinite(pb))
+                    ? gpu_max0(gpu_luma(pr, pg, pb)) : 0.f;
+                const float support_lum = gpu_max(spatial_ref, hist_lum);
+                const float ff_cap = gpu_max(3.5f * support_lum + 0.15f, 0.35f);
+                if (clum > ff_cap) {
+                    const float sc = ff_cap / clum;
+                    cr *= sc; cg *= sc; cb *= sc;
+                    clum = ff_cap;
+                }
+            }
+        }
+    }
 
     acg_svgf::HistoryPixel out{};
     bool glass_halo_acc = false;
@@ -3199,7 +3250,8 @@ ACG_HD inline void gpu_svgf_wake_dir_bilat_pixel(
     const std::uint8_t* disocclude,
     std::uint8_t dw_mask,
     int static_penumbra_mode = 0,
-    bool has_prev = true) {
+    bool has_prev = true,
+    const acg_svgf::AtrousGeom* geom = nullptr) {
     const std::size_t sw = static_cast<std::size_t>(w);
     const std::size_t i = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
     const acg_svgf::DirectHist c = src_dhist[i];
@@ -3209,7 +3261,9 @@ ACG_HD inline void gpu_svgf_wake_dir_bilat_pixel(
     const bool use_wake_taper = use_sp4 && has_prev;
     const bool is_glass_felt = use_wake_taper && (cmid == 0) && is_g && (c.len > 0.f && c.len <= 1.5f);
     const bool dw_surf = (cmid == 0) ||
-        (!is_g && cmid == 12 && ((disocclude[i] & (acg_svgf::kDisWakeMask | acg_svgf::kDisWakeEdgePen)) != 0u));
+        (!is_g && cmid == 12 &&
+            (use_wake_taper || ((disocclude[i] & (acg_svgf::kDisWakeMask | acg_svgf::kDisWakeEdgePen)) != 0u))) ||
+        (use_wake_taper && !is_g && cmid == 2 && geom != nullptr && geom[i].ny > 0.99f);
     const bool is_wake_felt = dw_surf && !is_g &&
         (use_wake_taper ? (c.len > 0.f && c.len <= 2.5f)
                         : (((disocclude[i] & (dw_mask | acg_svgf::kDisWakeEdgePen)) != 0u) && (c.len > 0.f && c.len <= 1.5f)));
@@ -3223,29 +3277,64 @@ ACG_HD inline void gpu_svgf_wake_dir_bilat_pixel(
         dst_dhist[i] = c;
         return;
     }
-    constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
-    constexpr int ox[4] = {-1, 1, 0, 0};
-    constexpr int oy[4] = {0, 0, -1, 1};
-    const float tap_w = (use_wake_taper && c.len > 1.5f) ? 0.10f : 0.25f;
     float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, wsum = 0.5f;
-    for (int t = 0; t < 4; ++t) {
-        const int nx = x + ox[t];
-        const int ny = y + oy[t];
-        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
-        const std::size_t ni = static_cast<std::size_t>(ny) * sw + static_cast<std::size_t>(nx);
-        if (mesh_id[ni] != cmid || (!use_sp4 && !is_glass_felt && (flags[ni] & 2u) != 0u)) continue;
-        const acg_svgf::DirectHist nb = src_dhist[ni];
-        if (!(nb.len > 0.f) || !gpu_isfinite(nb.r) || !gpu_isfinite(nb.g) || !gpu_isfinite(nb.b)) continue;
-        const float nl = gpu_luma(nb.r, nb.g, nb.b);
-        if (!gpu_isfinite(nl)) continue;
-        const float dl = nl - cl;
-        const float expo = dl * dl * inv_2sig2;
-        if (expo >= 16.f) continue;
-        const float wt = tap_w * gpu_fast_exp_neg(expo);
-        sr += wt * nb.r;
-        sg += wt * nb.g;
-        sb += wt * nb.b;
-        wsum += wt;
+    if (use_wake_taper) {
+        // Wave-18 scale-invariant 3x3 cross-bilateral on fresh DirectHist (len <= 2.5):
+        // preserves dark shadow transitions while smoothing bright LED-adjacent MC grain.
+        const float sig = gpu_max(0.08f, 0.13f * gpu_max0(cl));
+        const float inv_2sig2 = 0.5f / (sig * sig);
+        const float card_w = (c.len <= 1.5f) ? 0.20f : 0.08f;
+        const int y0 = y > 0 ? y - 1 : 0;
+        const int y1 = y + 1 < h ? y + 1 : h - 1;
+        const int x0 = x > 0 ? x - 1 : 0;
+        const int x1 = x + 1 < w ? x + 1 : w - 1;
+        for (int ny = y0; ny <= y1; ++ny) {
+            const std::size_t row = static_cast<std::size_t>(ny) * sw;
+            const int ady = gpu_iabs(ny - y);
+            for (int nx = x0; nx <= x1; ++nx) {
+                const int adx = gpu_iabs(nx - x);
+                if (adx == 0 && ady == 0) continue;
+                const std::size_t ni = row + static_cast<std::size_t>(nx);
+                if (mesh_id[ni] != cmid) continue;
+                if (cmid == 2 && geom != nullptr && !(geom[ni].ny > 0.99f)) continue;
+                const acg_svgf::DirectHist nb = src_dhist[ni];
+                if (!(nb.len > 0.f) || !gpu_isfinite(nb.r) || !gpu_isfinite(nb.g) || !gpu_isfinite(nb.b)) continue;
+                const float nl = gpu_luma(nb.r, nb.g, nb.b);
+                if (!gpu_isfinite(nl)) continue;
+                const float dl = nl - cl;
+                const float expo = dl * dl * inv_2sig2;
+                if (expo >= 16.f) continue;
+                const float base_w = (adx + ady == 1) ? card_w : (0.5f * card_w);
+                const float wt = base_w * gpu_fast_exp_neg(expo);
+                sr += wt * nb.r;
+                sg += wt * nb.g;
+                sb += wt * nb.b;
+                wsum += wt;
+            }
+        }
+    } else {
+        constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
+        constexpr int ox[4] = {-1, 1, 0, 0};
+        constexpr int oy[4] = {0, 0, -1, 1};
+        for (int t = 0; t < 4; ++t) {
+            const int nx = x + ox[t];
+            const int ny = y + oy[t];
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            const std::size_t ni = static_cast<std::size_t>(ny) * sw + static_cast<std::size_t>(nx);
+            if (mesh_id[ni] != cmid || (!use_sp4 && !is_glass_felt && (flags[ni] & 2u) != 0u)) continue;
+            const acg_svgf::DirectHist nb = src_dhist[ni];
+            if (!(nb.len > 0.f) || !gpu_isfinite(nb.r) || !gpu_isfinite(nb.g) || !gpu_isfinite(nb.b)) continue;
+            const float nl = gpu_luma(nb.r, nb.g, nb.b);
+            if (!gpu_isfinite(nl)) continue;
+            const float dl = nl - cl;
+            const float expo = dl * dl * inv_2sig2;
+            if (expo >= 16.f) continue;
+            const float wt = 0.25f * gpu_fast_exp_neg(expo);
+            sr += wt * nb.r;
+            sg += wt * nb.g;
+            sb += wt * nb.b;
+            wsum += wt;
+        }
     }
     const float inv_w = 1.f / wsum;
     dst_dhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
@@ -4072,13 +4161,12 @@ ACG_HD inline void kernel_body_demod(int bx, int by, int tid, const CudaSvgfPara
     int x = 0, y = 0;
     acg_launch::acg_tile_pixel(bx, by, tid, x, y);
     if (x >= p.w || y >= p.h) return;
-    // Tight chromaticity-preserving firefly cap on demodulated indirect-only irradiance (typical Felt
-    // indirect ~0.15-0.25; 0.85f is ~4-5x true indirect while completely removing metallic-ball->LED dots).
-    const float ind_ff_cap = (p.direct_split_mode >= 5 && p.direct_rgb != nullptr) ? 0.85f : 0.f;
+    // Indirect firefly suppression for direct_split_mode >= 5 runs in Pass 2 using 3x3 neighborhood
+    // + temporal support (zero darkening bias on bright dark-Floor/Timber indirect irradiance).
     gpu_svgf_demod_pixel(x, y, p.w, p.linear_rgb, p.gbuf, p.static_safe,
                          p.has_prev != 0u, p.prev_mesh_id, p.prev_hist,
                          p.irrad, p.geom, p.mesh_id, p.flags, p.disocclude,
-                         ind_ff_cap, p.direct_mid_mask, p.direct_timber_top_only != 0u,
+                         0.f, p.direct_mid_mask, p.direct_timber_top_only != 0u,
                          p.direct_rgb != nullptr);
 }
 
@@ -4121,7 +4209,7 @@ ACG_HD inline void kernel_body_wake_dir_bilat(int bx, int by, int tid, const Cud
     gpu_svgf_wake_dir_bilat_pixel(
         x, y, p.w, p.h, p.direct_hist, p.tmp_direct_hist,
         p.mesh_id, p.flags, p.disocclude, p.dw_mask,
-        static_cast<int>(p.static_penumbra_mode), p.has_prev != 0u);
+        static_cast<int>(p.static_penumbra_mode), p.has_prev != 0u, p.geom);
 }
 
 ACG_HD inline void kernel_body_ds4_l2_flags(int bx, int by, int tid, const CudaSvgfParams& p) {
@@ -4798,9 +4886,10 @@ private:
         }
 
         const int direct_split_mode = use_direct_split
-            ? ((ext.direct_split_mode >= 4) ? 4
-                : ((ext.direct_split_mode == 3) ? 3
-                    : ((ext.direct_split_mode == 2) ? 2 : 1)))
+            ? ((ext.direct_split_mode >= 5) ? 5
+                : ((ext.direct_split_mode == 4) ? 4
+                    : ((ext.direct_split_mode == 3) ? 3
+                        : ((ext.direct_split_mode == 2) ? 2 : 1))))
             : 0;
         const std::uint32_t direct_mid_mask = direct_split_key & 0x7FFFFFFFu;
         const bool direct_timber_top_only = (direct_split_mode >= 3) && ext.direct_split_timber_top_only;
@@ -5259,9 +5348,10 @@ private:
         }
 
         const int direct_split_mode = use_direct_split
-            ? ((ext.direct_split_mode >= 4) ? 4
-                : ((ext.direct_split_mode == 3) ? 3
-                    : ((ext.direct_split_mode == 2) ? 2 : 1)))
+            ? ((ext.direct_split_mode >= 5) ? 5
+                : ((ext.direct_split_mode == 4) ? 4
+                    : ((ext.direct_split_mode == 3) ? 3
+                        : ((ext.direct_split_mode == 2) ? 2 : 1))))
             : 0;
         const std::uint32_t direct_mid_mask = direct_split_key & 0x7FFFFFFFu;
         const bool direct_timber_top_only = (direct_split_mode >= 3) && ext.direct_split_timber_top_only;

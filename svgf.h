@@ -1698,9 +1698,10 @@ private:
         const std::uint32_t direct_split_key = compute_direct_split_key(opts);
         const float* const direct_rgb = (direct_split_key != 0u) ? opts.direct_rgb : nullptr;
         const int direct_split_mode = direct_rgb
-            ? ((opts.direct_split_mode >= 4) ? 4
-               : ((opts.direct_split_mode == 3) ? 3
-                  : ((opts.direct_split_mode == 2) ? 2 : 1)))
+            ? ((opts.direct_split_mode >= 5) ? 5
+               : ((opts.direct_split_mode == 4) ? 4
+                  : ((opts.direct_split_mode == 3) ? 3
+                     : ((opts.direct_split_mode == 2) ? 2 : 1))))
             : 0;
         const int direct_split_scope = (direct_split_mode >= 3) ? 2 : ((direct_split_mode >= 1) ? 1 : 0);
         const std::uint32_t direct_mid_mask = direct_split_key & 0x7FFFFFFFu;
@@ -2837,6 +2838,9 @@ private:
                     ir = safe_div(r, a.r);
                     ig = safe_div(gr, a.g);
                     ib = safe_div(b, a.b);
+                    if (!std::isfinite(ir)) ir = 0.f;
+                    if (!std::isfinite(ig)) ig = 0.f;
+                    if (!std::isfinite(ib)) ib = 0.f;
                 }
                 return {ir, ig, ib, (px < (w & ~3)) ? luma_neon_order(ir, ig, ib) : luma(ir, ig, ib)};
             };
@@ -2855,6 +2859,9 @@ private:
                     rv = safe_div4(rv, alb.val[0]);
                     gv = safe_div4(gv, alb.val[1]);
                     bv = safe_div4(bv, alb.val[2]);
+                    rv = vbslq_f32(vcltq_f32(vabsq_f32(rv), inf_v), rv, zero_v);
+                    gv = vbslq_f32(vcltq_f32(vabsq_f32(gv), inf_v), gv, zero_v);
+                    bv = vbslq_f32(vcltq_f32(vabsq_f32(bv), inf_v), bv, zero_v);
                 }
                 if (static_safe && has_prev_) {
                     const uint32x4_t neg_r = vandq_u32(vcltq_f32(rgb.val[0], zero_v),
@@ -2888,6 +2895,44 @@ private:
                 return {{rv, gv, bv, lv}};
             };
 #endif
+            auto clamp_split_indirect_3x3 = [&](int x, int y, std::int16_t mid,
+                                                bool has_hist, float h_pr, float h_pg, float h_pb,
+                                                float& cr_io, float& cg_io, float& cb_io, float& clum_io) {
+                if (mid != 0) return;
+                const float pk_ir = std::max(cr_io, std::max(cg_io, cb_io));
+                if (!(pk_ir > 0.35f) || !std::isfinite(clum_io) || !(clum_io > 0.f)) return;
+                float t1 = 0.f, t2 = 0.f;
+                int nn = 0;
+                const int y0_n = y > 0 ? y - 1 : 0;
+                const int y1_n = y + 1 < h ? y + 1 : h - 1;
+                const int x0_n = x > 0 ? x - 1 : 0;
+                const int x1_n = x + 1 < w ? x + 1 : w - 1;
+                for (int ny = y0_n; ny <= y1_n; ++ny) {
+                    const size_t n_row = static_cast<size_t>(ny) * w;
+                    for (int nx = x0_n; nx <= x1_n; ++nx) {
+                        if (nx == x && ny == y) continue;
+                        const size_t ni = n_row + static_cast<size_t>(nx);
+                        if (mids_all[ni] != mid) continue;
+                        const AtrousColor v = eval_irrad_pixel(ni, nx);
+                        if (!std::isfinite(v.lum)) continue;
+                        const float vl = std::max(0.f, v.lum);
+                        if (vl >= t1) { t2 = t1; t1 = vl; }
+                        else if (vl > t2) { t2 = vl; }
+                        ++nn;
+                    }
+                }
+                if (nn < 2) return;
+                const float spatial_ref = (nn >= 4) ? t2 : t1;
+                const float hist_lum = (has_hist && std::isfinite(h_pr) && std::isfinite(h_pg) && std::isfinite(h_pb))
+                    ? std::max(0.f, luma(h_pr, h_pg, h_pb)) : 0.f;
+                const float support_lum = std::max(spatial_ref, hist_lum);
+                const float ff_cap = std::max(3.5f * support_lum + 0.15f, 0.35f);
+                if (clum_io > ff_cap) {
+                    const float sc = ff_cap / clum_io;
+                    cr_io *= sc; cg_io *= sc; cb_io *= sc;
+                    clum_io = ff_cap;
+                }
+            };
             auto reproject_moving_ball = [&](int x, int y, size_t i, std::int16_t mid, float gz,
                                              float cr, float cg, float cb,
                                              float dx, float dy, float spd,
@@ -3303,8 +3348,25 @@ private:
                                             rv = safe_div4(rv, alb.val[0]);
                                             gv = safe_div4(gv, alb.val[1]);
                                             bv = safe_div4(bv, alb.val[2]);
+                                            rv = vbslq_f32(vcltq_f32(vabsq_f32(rv), inf_v), rv, zero_v);
+                                            gv = vbslq_f32(vcltq_f32(vabsq_f32(gv), inf_v), gv, zero_v);
+                                            bv = vbslq_f32(vcltq_f32(vabsq_f32(bv), inf_v), bv, zero_v);
                                         }
-                                        const float32x4_t clum4 = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(rv, 0.2126f), gv, 0.7152f), bv, 0.0722f);
+                                        float32x4_t clum4 = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(rv, 0.2126f), gv, 0.7152f), bv, 0.0722f);
+                                        if (direct_split_mode >= 5 && direct_rgb && mid == 0 && (((direct_mid_mask >> 0) & 1u) != 0u) &&
+                                            vmaxvq_f32(vmaxnmq_f32(rv, vmaxnmq_f32(gv, bv))) > 0.35f) {
+                                            alignas(16) float tr[4], tg[4], tb[4], tl[4], hpr[4], hpg[4], hpb[4];
+                                            alignas(16) std::uint32_t sm_k[4];
+                                            vst1q_f32(tr, rv); vst1q_f32(tg, gv); vst1q_f32(tb, bv); vst1q_f32(tl, clum4);
+                                            vst1q_f32(hpr, pr4); vst1q_f32(hpg, pg4); vst1q_f32(hpb, pb4);
+                                            vst1q_u32(sm_k, skip_m);
+                                            for (int k = 0; k < 4; ++k) {
+                                                if (sm_k[k] == 0u) {
+                                                    clamp_split_indirect_3x3(x + k, y, mid, true, hpr[k], hpg[k], hpb[k], tr[k], tg[k], tb[k], tl[k]);
+                                                }
+                                            }
+                                            rv = vld1q_f32(tr); gv = vld1q_f32(tg); bv = vld1q_f32(tb); clum4 = vld1q_f32(tl);
+                                        }
                                         new_len = vminnmq_f32(vaddq_f32(plen, one_v), vdupq_n_f32(s_hist_cap));
                                         const float32x4_t alpha = vmaxnmq_f32(vdupq_n_f32(s_alpha_min), vdivq_f32(one_v, new_len));
                                         const float32x4_t inv_a = vsubq_f32(one_v, alpha);
@@ -3383,7 +3445,8 @@ private:
                                                 const std::uint8_t dw_m_eff = static_cast<std::uint8_t>(dw_mask | kDisWakeEdgePen);
                                                 const std::uint32_t dw_m4_eff = static_cast<std::uint32_t>(dw_m_eff) * 0x01010101u;
                                                 const bool dw_mid_cand = (mid == 0) ||
-                                                    (mid == 12 && ((d4_r & 0x4C4C4C4Cu) != 0u));
+                                                    (mid == 12 && (use_wake_taper || ((d4_r & 0x4C4C4C4Cu) != 0u))) ||
+                                                    (use_wake_taper && mid == 2);
                                                 if (use_wake_dir_bilat && dw_mid_cand &&
                                                     ((d4_r & dw_m4_eff) != 0u || (use_wake_taper && vminvq_f32(dnl) <= 2.5f))) {
                                                     alignas(16) std::uint32_t sm_arr[4];
@@ -3393,7 +3456,8 @@ private:
                                                         const float dlen_k = dhist_all[i + k].len;
                                                         const std::uint8_t dk = disocclude[i + k];
                                                         const bool dw_surf_k = (mid == 0) ||
-                                                            (mid == 12 && ((dk & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
+                                                            (mid == 12 && (use_wake_taper || ((dk & (kDisWakeMask | kDisWakeEdgePen)) != 0u))) ||
+                                                            (use_wake_taper && mid == 2 && geoms_all[i + k].ny > 0.99f);
                                                         if (sm_arr[k] == 0u && dw_surf_k &&
                                                             (use_wake_taper || ((dk & dw_m_eff) != 0u)) &&
                                                             dlen_k > 0.f && dlen_k <= max_dlen) {
@@ -3584,6 +3648,18 @@ private:
                                         if (pb_dm) {
                                             // Under direct/indirect split, skip zero-inflated 3x3 clamp on indirect GI.
                                             cur_ir_c4 = eval_irrad_4(i);
+                                            if (direct_split_mode >= 5 && mid == 0 &&
+                                                vmaxvq_f32(vmaxnmq_f32(cur_ir_c4.val[0], vmaxnmq_f32(cur_ir_c4.val[1], cur_ir_c4.val[2]))) > 0.35f) {
+                                                alignas(16) float tr[4], tg[4], tb[4], tl[4], hpr[4], hpg[4], hpb[4];
+                                                vst1q_f32(tr, cur_ir_c4.val[0]); vst1q_f32(tg, cur_ir_c4.val[1]);
+                                                vst1q_f32(tb, cur_ir_c4.val[2]); vst1q_f32(tl, cur_ir_c4.val[3]);
+                                                vst1q_f32(hpr, pr4); vst1q_f32(hpg, pg4); vst1q_f32(hpb, pb4);
+                                                for (int k = 0; k < 4; ++k) {
+                                                    clamp_split_indirect_3x3(x + k, y, mid, true, hpr[k], hpg[k], hpb[k], tr[k], tg[k], tb[k], tl[k]);
+                                                }
+                                                cur_ir_c4.val[0] = vld1q_f32(tr); cur_ir_c4.val[1] = vld1q_f32(tg);
+                                                cur_ir_c4.val[2] = vld1q_f32(tb); cur_ir_c4.val[3] = vld1q_f32(tl);
+                                            }
                                         } else {
                                             if (vec_win_x == x - 4) {
                                                 vp1r = vc1r; vp1g = vc1g; vp1b = vc1b;
@@ -3672,9 +3748,11 @@ private:
                                                     vbslq_f32(dreset_m, one_v, dnew_len)
                                                 }};
                                                 vst4q_f32(&dhist_all[i].r, dout);
-                                                if (use_wake_taper && use_wake_dir_bilat && mid == 0 &&
+                                                if (use_wake_taper && use_wake_dir_bilat &&
+                                                    (mid == 0 || mid == 12 || mid == 2) &&
                                                     vminvq_f32(dnew_len) <= 2.5f) {
                                                     for (int k = 0; k < 4; ++k) {
+                                                        if (mid == 2 && !(geoms_all[i + k].ny > 0.99f)) continue;
                                                         const float dlen_k = dhist_all[i + k].len;
                                                         if (dlen_k > 0.f && dlen_k <= 2.5f) {
                                                             const int lx = x + k;
@@ -3804,7 +3882,7 @@ private:
 
                     bool skip_amort = false;
                     const AtrousColor cur_ir = eval_irrad_pixel(i, x, &skip_amort);
-                    const float cr = cur_ir.r, cg = cur_ir.g, cb = cur_ir.b, clum = cur_ir.lum;
+                    float cr = cur_ir.r, cg = cur_ir.g, cb = cur_ir.b, clum = cur_ir.lum;
 
                     bool valid_hist = false;
                     float pr = 0.f, pg = 0.f, pb = 0.f, pm1 = 0.f, pm2 = 0.f, plen = 0.f;
@@ -3882,6 +3960,10 @@ private:
                                 valid_hist = true;
                             }
                         }
+                    }
+
+                    if (!is_bypass && !skip_amort && direct_split_mode >= 5 && mid == 0 && is_direct_px(i, mid)) {
+                        clamp_split_indirect_3x3(x, y, mid, valid_hist, pr, pg, pb, cr, cg, cb, clum);
                     }
 
                     HistoryPixel out{};
@@ -4538,7 +4620,8 @@ private:
                                         dh.len = dlen;
                                     }
                                     const bool dw_surf = (mid == 0) ||
-                                        (mid == 12 && ((dflg & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
+                                        (mid == 12 && (use_wake_taper || ((dflg & (kDisWakeMask | kDisWakeEdgePen)) != 0u))) ||
+                                        (use_wake_taper && mid == 2 && geoms_all[i].ny > 0.99f);
                                     const bool dw_hit = use_wake_taper
                                         ? (dh.len > 0.f && dh.len <= 2.5f)
                                         : (((dflg & (dw_mask | kDisWakeEdgePen)) != 0u) && dh.len > 0.f && dh.len <= 1.5f);
@@ -4723,7 +4806,8 @@ private:
                                     const std::int16_t cmid_w = mids_all[i];
                                     const bool is_g = ((in_flgs_r[i] & 2u) != 0u);
                                     const bool dw_surf = (cmid_w == 0) ||
-                                        (!is_g && cmid_w == 12 && ((disocclude[i] & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
+                                        (!is_g && cmid_w == 12) ||
+                                        (!is_g && cmid_w == 2 && geoms_all[i].ny > 0.99f);
                                     if (!dw_surf) continue;
                                     const DirectHist c = dhist_all[i];
                                     const bool wake_elig = is_g
@@ -4739,30 +4823,38 @@ private:
                                         tdhist[i] = c;
                                         continue;
                                     }
-                                    constexpr float inv_2sig2 = 1.f / (2.f * 0.08f * 0.08f);
-                                    const float nb_base_w = (c.len <= 1.5f) ? 0.25f : 0.10f;
+                                    const float sig = std::max(0.08f, 0.13f * std::max(0.f, cl));
+                                    const float inv_2sig2 = 0.5f / (sig * sig);
+                                    const float card_w = (c.len <= 1.5f) ? 0.20f : 0.08f;
                                     float sr = 0.5f * c.r, sg = 0.5f * c.g, sb = 0.5f * c.b, sw = 0.5f;
-                                    auto tap_dw = [&](int nx, int ny) {
-                                        if (nx < 0 || nx >= w || ny < 0 || ny >= h) return;
-                                        const size_t ni = static_cast<size_t>(ny) * w + static_cast<size_t>(nx);
-                                        if (mids_all[ni] != cmid_w || ((in_flgs_r[ni] & 2u) && !use_sp4)) return;
-                                        const DirectHist& nb = dhist_all[ni];
-                                        if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) return;
-                                        const float nl = luma(nb.r, nb.g, nb.b);
-                                        if (!std::isfinite(nl)) return;
-                                        const float dl = nl - cl;
-                                        const float expo = dl * dl * inv_2sig2;
-                                        if (expo >= 16.f) return;
-                                        const float wt = nb_base_w * fast_exp_neg(expo);
-                                        sr += wt * nb.r;
-                                        sg += wt * nb.g;
-                                        sb += wt * nb.b;
-                                        sw += wt;
-                                    };
-                                    tap_dw(x - 1, y);
-                                    tap_dw(x + 1, y);
-                                    tap_dw(x, y - 1);
-                                    tap_dw(x, y + 1);
+                                    const int y0_d = y > 0 ? y - 1 : 0;
+                                    const int y1_d = y + 1 < h ? y + 1 : h - 1;
+                                    const int x0_d = x > 0 ? x - 1 : 0;
+                                    const int x1_d = x + 1 < w ? x + 1 : w - 1;
+                                    for (int ny = y0_d; ny <= y1_d; ++ny) {
+                                        const size_t n_row = static_cast<size_t>(ny) * w;
+                                        const int ady = std::abs(ny - y);
+                                        for (int nx = x0_d; nx <= x1_d; ++nx) {
+                                            const int adx = std::abs(nx - x);
+                                            if (adx == 0 && ady == 0) continue;
+                                            const size_t ni = n_row + static_cast<size_t>(nx);
+                                            if (mids_all[ni] != cmid_w) continue;
+                                            if (cmid_w == 2 && !(geoms_all[ni].ny > 0.99f)) continue;
+                                            const DirectHist& nb = dhist_all[ni];
+                                            if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) continue;
+                                            const float nl = luma(nb.r, nb.g, nb.b);
+                                            if (!std::isfinite(nl)) continue;
+                                            const float dl = nl - cl;
+                                            const float expo = dl * dl * inv_2sig2;
+                                            if (expo >= 16.f) continue;
+                                            const float base_w = (adx + ady == 1) ? card_w : (0.5f * card_w);
+                                            const float wt = base_w * fast_exp_neg(expo);
+                                            sr += wt * nb.r;
+                                            sg += wt * nb.g;
+                                            sb += wt * nb.b;
+                                            sw += wt;
+                                        }
+                                    }
                                     const float inv_w = 1.f / sw;
                                     tdhist[i] = {sr * inv_w, sg * inv_w, sb * inv_w, c.len};
                                 }
@@ -4892,7 +4984,8 @@ private:
                             const std::int16_t cmid_w = mids_all[i];
                             const bool is_g = ((in_flgs_r[i] & 2u) != 0u);
                             const bool dw_surf = (cmid_w == 0) ||
-                                (!is_g && cmid_w == 12 && ((disocclude[i] & (kDisWakeMask | kDisWakeEdgePen)) != 0u));
+                                (!is_g && cmid_w == 12) ||
+                                (!is_g && cmid_w == 2 && geoms_all[i].ny > 0.99f);
                             if (dw_surf) {
                                 const float clen = dhist_all[i].len;
                                 const bool wake_elig = is_g
