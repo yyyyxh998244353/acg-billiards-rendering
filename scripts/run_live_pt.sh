@@ -163,10 +163,17 @@ SAFE_USER="$(id -un 2>/dev/null | tr -cd 'A-Za-z0-9_-' || echo user)"
 CUDA_ARCH="${ACG_CUDA_ARCH:-sm_90}"
 CUDA_MIN_BLOCKS="${ACG_CUDA_MIN_BLOCKS:-2}"
 CUDA_CACHE="${ACG_CUDA_CACHE:-${HOME}/.cache/acg-cuda12}"
+EXTRA_NVCC_FLAGS=()
+EXTRA_NVCC_TAG=""
+if [[ -n "${ACG_EXTRA_NVCC_FLAGS:-}" ]]; then
+  read -r -a EXTRA_NVCC_FLAGS <<< "${ACG_EXTRA_NVCC_FLAGS}"
+  EXTRA_HASH="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' "${ACG_EXTRA_NVCC_FLAGS}" 2>/dev/null || printf '%s' "${ACG_EXTRA_NVCC_FLAGS}" | cksum | awk '{print $1}')"
+  EXTRA_NVCC_TAG="_xf${EXTRA_HASH}"
+fi
 PY_TAG="$(python3 -c 'import platform, sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}-{platform.machine().lower()}")' 2>/dev/null || echo py)"
 PYDEPS_CACHE="${CUDA_CACHE}/pydeps/${PY_TAG}"
 if [[ "$TARGET" == "h100" ]]; then
-  CACHE_TAG="${CUDA_ARCH}_mb${CUDA_MIN_BLOCKS}_${GIT_SHA}_d${GIT_DIRTY}"
+  CACHE_TAG="${CUDA_ARCH}_mb${CUDA_MIN_BLOCKS}${EXTRA_NVCC_TAG}_${GIT_SHA}_d${GIT_DIRTY}"
   BIN_CACHE_DIR="${CUDA_CACHE}/bin_cache"
   mkdir -p "$BIN_CACHE_DIR"
   BIN_PATH="${BIN_CACHE_DIR}/render_live_${SAFE_USER}_${TARGET}_${SCENE}_${CACHE_TAG}"
@@ -210,6 +217,7 @@ if needs_build; then
   if [[ "$TARGET" == "mac" ]]; then
     ARCH_FLAGS=()
     OMP_FLAGS=()
+    LD_LIBS=()
     CXX_BIN="clang++"
     if [[ "$(uname -s)" == "Darwin" ]]; then
       if [[ "$(uname -m)" == "arm64" ]]; then
@@ -227,14 +235,16 @@ if needs_build; then
       CXX_BIN="${CXX:-g++}"
       ARCH_FLAGS+=("-march=native")
       OMP_FLAGS+=("-fopenmp")
+      LD_LIBS+=("-lrt")
       echo "[run_live_pt] Building Linux OpenMP CPU path tracer (scene=${SCENE}, sha=${GIT_SHA}, cxx=${CXX_BIN})..."
     fi
     "$CXX_BIN" -O3 -std=c++17 "${ARCH_FLAGS[@]}" \
       "-DACG_SCENE_LHF=${LHF_FLAG}" \
       "-DACG_GIT_SHA=\"${GIT_SHA}\"" \
       "-DACG_GIT_DIRTY=${GIT_DIRTY}" \
-      "${OMP_FLAGS[@]}" \
-      -x c++ "${REPO_ROOT}/render.cu" -o "$TMP_BIN"
+      ${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"} \
+      -x c++ "${REPO_ROOT}/render.cu" -o "$TMP_BIN" \
+      ${LD_LIBS[@]+"${LD_LIBS[@]}"}
   else
     NVCC_BIN="${NVCC:-$(command -v nvcc || true)}"
     if [[ -z "$NVCC_BIN" ]]; then
@@ -277,17 +287,30 @@ if needs_build; then
     [[ -d "${CUDA_ROOT_DIR}/include/cccl" ]] && CUDA_INC_FLAGS+=("-I${CUDA_ROOT_DIR}/include/cccl")
     [[ -d "${CUDA_ROOT_DIR}/lib64" ]] && CUDA_LIB_FLAGS+=("-L${CUDA_ROOT_DIR}/lib64")
     [[ -d "${CUDA_ROOT_DIR}/lib" ]] && CUDA_LIB_FLAGS+=("-L${CUDA_ROOT_DIR}/lib")
-    echo "[run_live_pt] Building CUDA (${CUDA_ARCH}, mb=${CUDA_MIN_BLOCKS}, OpenMP host) Wave-10 path tracer (scene=${SCENE}, sha=${GIT_SHA}, nvcc=${NVCC_BIN})..."
-    "$NVCC_BIN" -O3 -std=c++17 "-arch=${CUDA_ARCH}" --use_fast_math \
-      -Xcompiler -fopenmp \
-      "${CUDA_INC_FLAGS[@]}" "${CUDA_LIB_FLAGS[@]}" \
-      "-DACG_CUDA_MIN_BLOCKS=${CUDA_MIN_BLOCKS}" \
-      "-DACG_CUDA_FAST_MATH=1" \
-      "-DACG_CUDA_ARCH_STR=\"${CUDA_ARCH}\"" \
-      "-DACG_GIT_SHA=\"${GIT_SHA}\"" \
-      "-DACG_GIT_DIRTY=${GIT_DIRTY}" \
-      "-DACG_SCENE_LHF=${LHF_FLAG}" \
-      "${REPO_ROOT}/render.cu" -o "$TMP_BIN"
+    echo "[run_live_pt] Building CUDA (${CUDA_ARCH}, mb=${CUDA_MIN_BLOCKS}, OpenMP host${ACG_EXTRA_NVCC_FLAGS:+, extra=${ACG_EXTRA_NVCC_FLAGS}}) Wave-10 path tracer (scene=${SCENE}, sha=${GIT_SHA}, nvcc=${NVCC_BIN})..."
+    NVCC_CMD=(
+      "$NVCC_BIN" -O3 -std=c++17 "-arch=${CUDA_ARCH}" --use_fast_math
+      -Xcompiler -fopenmp
+    )
+    if [[ ${#CUDA_INC_FLAGS[@]} -gt 0 ]]; then
+      NVCC_CMD+=("${CUDA_INC_FLAGS[@]}")
+    fi
+    if [[ ${#CUDA_LIB_FLAGS[@]} -gt 0 ]]; then
+      NVCC_CMD+=("${CUDA_LIB_FLAGS[@]}")
+    fi
+    NVCC_CMD+=(
+      "-DACG_CUDA_MIN_BLOCKS=${CUDA_MIN_BLOCKS}"
+      "-DACG_CUDA_FAST_MATH=1"
+      "-DACG_CUDA_ARCH_STR=\"${CUDA_ARCH}\""
+      "-DACG_GIT_SHA=\"${GIT_SHA}\""
+      "-DACG_GIT_DIRTY=${GIT_DIRTY}"
+      "-DACG_SCENE_LHF=${LHF_FLAG}"
+    )
+    if [[ ${#EXTRA_NVCC_FLAGS[@]} -gt 0 ]]; then
+      NVCC_CMD+=("${EXTRA_NVCC_FLAGS[@]}")
+    fi
+    NVCC_CMD+=("${REPO_ROOT}/render.cu" -o "$TMP_BIN" -lrt)
+    "${NVCC_CMD[@]}"
   fi
   mv -f "$TMP_BIN" "$BIN_PATH"
   trap - EXIT

@@ -20,6 +20,13 @@
 #include <string>
 #include <type_traits>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #include <new>
@@ -1606,7 +1613,9 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     int pca_anchor_spp = 0,
     std::uint32_t pca_fallback_cap = 0u,
     bool direct_include_floor = false,
-    const std::uint8_t* edge_wake_mask = nullptr) {
+    const std::uint8_t* edge_wake_mask = nullptr,
+    unsigned int* split_overflow_count = nullptr,
+    bool pca_anchor_edge_all = false) {
     acg_launch::CudaFrameParams fp{};
     fp.pixels = pixels;
     fp.pilot_stats = pilot_stats;
@@ -1632,6 +1641,7 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     fp.glass_samples = glass_samples;
     fp.glass_count = glass_count;
     fp.glass_cursor = glass_cursor;
+    fp.split_overflow_count = split_overflow_count;
     fp.edge_wake_mask = edge_wake_mask;
     fp.pca_pixel_role = pca_pixel_role;
     fp.pca_fallback_pixels = pca_fallback_pixels;
@@ -1682,6 +1692,7 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     fp.glass_capacity = glass_capacity;
     fp.pca_anchor_spp = pca_anchor_spp;
     fp.pca_fallback_cap = pca_fallback_cap;
+    fp.pca_anchor_edge_all = pca_anchor_edge_all ? 1u : 0u;
     fp.dis_uncover_spp = dis_uncover_spp;
     fp.dis_wake_spp = dis_wake_spp;
     fp.stbn_seed = sampling.stbn_seed;
@@ -1893,6 +1904,9 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
             block_tree.tag[node] = device_balls->tree->tag[node];
         }
         if (node == 0) {
+#ifdef ACG_PACKED_ROOM
+            if (has_tree) block_tree.packed_safe = device_balls->tree->packed_safe;
+#endif
             auto* pose = ::new (pose_storage) Balls(*device_balls);
             pose->tree = has_tree ? &block_tree : nullptr;
             block_pose = pose;
@@ -1963,7 +1977,13 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
             sampling.path_control = px_pc;
         }
         if constexpr (PcaActive) {
-            if (pca_role == acg_pca::kRoleAnchor) px_spp = fp.pca_anchor_spp;
+            if (pca_role == acg_pca::kRoleAnchor) {
+                px_spp = fp.pca_anchor_spp;
+                if (fp.pca_anchor_edge_all != 0u) {
+                    sampling.path_control.edge_wake_strat = 0u;
+                    sampling.path_control.edge_wake_mask = 0u;
+                }
+            }
         }
         const size_t tstride = fp.temporal_state.active
             ? static_cast<size_t>(fp.temporal_state.cached_spp) : 0;
@@ -2157,7 +2177,13 @@ __device__ __forceinline__ void process_split_fast_pixel(
             fp.edge_wake_mask ? fp.edge_wake_mask[i] : static_cast<std::uint8_t>(0u));
     }
     if constexpr (PcaActive) {
-        if (pca_is_anchor) px_spp = fp.pca_anchor_spp;
+        if (pca_is_anchor) {
+            px_spp = fp.pca_anchor_spp;
+            if (fp.pca_anchor_edge_all != 0u) {
+                px_pc.edge_wake_strat = 0u;
+                px_pc.edge_wake_mask = 0u;
+            }
+        }
     }
     const bool direct_all_static = (fp.direct_all_static != 0u);
     const bool direct_include_floor = (fp.direct_include_floor != 0u);
@@ -2196,6 +2222,7 @@ __device__ __forceinline__ void process_split_fast_pixel(
     const bool can_encode_hot = (x >= 0 && x <= 65535 && y >= 0 && y <= 65535 &&
                                  px_spp > 0 && px_spp <= 65535);
     const bool is_hot_opaque = (!is_glass) && (px_spp > fp.split_spp_thresh);
+    bool overflow_from_split = false;
     if (can_encode_hot && is_glass && fp.linear_hdr && fp.glass_samples && fp.glass_count) {
         const std::uint32_t need = static_cast<std::uint32_t>(px_spp);
         const unsigned long long base = device_warp_atomic_add_u64(fp.glass_count, need);
@@ -2224,6 +2251,8 @@ __device__ __forceinline__ void process_split_fast_pixel(
                 fp.glass_samples[k] = {0u, 0u, 0u, 0u};
             }
         }
+        if (fp.split_overflow_count) atomicAdd(&fp.split_overflow_count[0], 1u);
+        overflow_from_split = true;
     } else if (can_encode_hot && is_hot_opaque && fp.linear_hdr && fp.hot_samples && fp.hot_count) {
         const std::uint32_t need = static_cast<std::uint32_t>(px_spp);
         const unsigned long long base = device_warp_atomic_add_u64(fp.hot_count, need);
@@ -2252,9 +2281,11 @@ __device__ __forceinline__ void process_split_fast_pixel(
                 fp.hot_samples[k] = {0u, 0u, 0u, 0u};
             }
         }
+        if (fp.split_overflow_count) atomicAdd(&fp.split_overflow_count[1], 1u);
+        overflow_from_split = true;
     }
     std::uint16_t px_stbn_frame = fp.stbn_frame;
-    if (!pca_is_anchor && fp.rt_amortize_mode > 0 && fp.amort_qmc_cnt && fp.static_safe && fp.static_safe[i] == 1u) {
+    if (!overflow_from_split && !pca_is_anchor && fp.rt_amortize_mode > 0 && fp.amort_qmc_cnt && fp.static_safe && fp.static_safe[i] == 1u) {
         const std::uint16_t qcnt = fp.amort_qmc_cnt[i];
         px_stbn_frame = qcnt;
         fp.amort_qmc_cnt[i] = static_cast<std::uint16_t>(qcnt + 1u);
@@ -2324,6 +2355,9 @@ void render_pixels_split_fast(const ACG_GRID_CONSTANT acg_launch::CudaFrameParam
             block_tree.tag[node] = device_balls->tree->tag[node];
         }
         if (node == 0) {
+#ifdef ACG_PACKED_ROOM
+            if (has_tree) block_tree.packed_safe = device_balls->tree->packed_safe;
+#endif
             auto* pose = ::new (pose_storage) Balls(*device_balls);
             pose->tree = has_tree ? &block_tree : nullptr;
             block_pose = pose;
@@ -2369,6 +2403,9 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
             }
         }
         if (threadIdx.x == 0) {
+#ifdef ACG_PACKED_ROOM
+            if (has_tree) block_tree.packed_safe = device_balls->tree->packed_safe;
+#endif
             auto* pose = ::new (pose_storage) Balls(*device_balls);
             pose->tree = has_tree ? &block_tree : nullptr;
             block_pose = pose;
@@ -2432,6 +2469,13 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
                 fp.rt_static_ball_spp, fp.rt_static_ball_mask,
                 fp.has_rt_ball_spp_table ? fp.rt_ball_spp_table : nullptr,
                 fp.edge_wake_mask ? fp.edge_wake_mask[i] : static_cast<std::uint8_t>(0u));
+        }
+        if constexpr (!IsGlassPass) {
+            if (fp.pca_anchor_edge_all != 0u && fp.pca_pixel_role != nullptr &&
+                fp.pca_pixel_role[i] == acg_pca::kRoleAnchor) {
+                px_pc.edge_wake_strat = 0u;
+                px_pc.edge_wake_mask = 0u;
+            }
         }
         float* direct_out = nullptr;
         if (fp.direct_hdr && fp.gbuf) {
@@ -2610,6 +2654,9 @@ void render_pca_fallback_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
             block_tree.tag[node] = device_balls->tree->tag[node];
         }
         if (node == 0) {
+#ifdef ACG_PACKED_ROOM
+            if (has_tree) block_tree.packed_safe = device_balls->tree->packed_safe;
+#endif
             auto* pose = ::new (pose_storage) Balls(*device_balls);
             pose->tree = has_tree ? &block_tree : nullptr;
             block_pose = pose;
@@ -2801,6 +2848,9 @@ __global__ void eval_glass_core_direct_kernel(
         }
     }
     if (ltid == 0u) {
+#ifdef ACG_PACKED_ROOM
+        if (has_tree) block_tree.packed_safe = balls->tree->packed_safe;
+#endif
         auto* pose = ::new (pose_storage) Balls(*balls);
         pose->tree = has_tree ? &block_tree : nullptr;
         block_pose = pose;
@@ -2903,6 +2953,142 @@ struct CudaPinnedBuffer {
     explicit operator bool() const noexcept { return ptr != nullptr; }
 };
 #endif
+
+// Zero-copy POSIX shared-memory ring producer for `--live-pipe` (ACG_LIVE_SHM_NAME).
+// Maps the consumer-created ring buffer; on CUDA registers it as pinned host memory so
+// cudaMemcpyAsync DMAs straight from the GPU framebuffer into SHM with zero extra memcpy.
+struct LiveShmRing {
+    unsigned char* base = nullptr;
+    std::size_t total_bytes = 0u;
+    std::size_t slot_bytes = 0u;
+    std::uint32_t slots = 0u;
+    bool cuda_registered = false;
+
+    void open_from_env(std::size_t frame_bytes) {
+#ifndef _WIN32
+        const char* raw_name = std::getenv("ACG_LIVE_SHM_NAME");
+        if (!raw_name || !*raw_name) return;
+        std::string name(raw_name);
+        if (name[0] != '/') name.insert(name.begin(), '/');
+        std::uint32_t n_slots = 3u;
+        if (const char* s_env = std::getenv("ACG_LIVE_SHM_SLOTS")) {
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long parsed = std::strtoul(s_env, &end, 10);
+            if (errno == 0 && end != s_env && *end == '\0' && parsed >= 1ul && parsed <= 64ul) {
+                n_slots = static_cast<std::uint32_t>(parsed);
+            }
+        }
+        std::size_t s_bytes = frame_bytes;
+        if (const char* sb_env = std::getenv("ACG_LIVE_SHM_SLOT_BYTES")) {
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long long parsed = std::strtoull(sb_env, &end, 10);
+            if (errno == 0 && end != sb_env && *end == '\0' && parsed > 0ull) {
+                s_bytes = static_cast<std::size_t>(parsed);
+            }
+        }
+        if (frame_bytes == 0u || frame_bytes > s_bytes) {
+            std::cerr << "live-pipe: SHM slot_bytes (" << s_bytes
+                      << ") < frame bytes (" << frame_bytes << "); falling back to stdout pipe\n";
+            return;
+        }
+        if (s_bytes > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(n_slots)) {
+            return;
+        }
+        const std::size_t tot = s_bytes * static_cast<std::size_t>(n_slots);
+        const int fd = ::shm_open(name.c_str(), O_RDWR, 0600);
+        if (fd < 0) {
+            std::cerr << "live-pipe: shm_open(" << name << ") failed (errno=" << errno
+                      << "); falling back to stdout pipe\n";
+            return;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0 ||
+            static_cast<std::uint64_t>(st.st_size) < static_cast<std::uint64_t>(tot)) {
+            std::cerr << "live-pipe: SHM size (" << static_cast<long long>(st.st_size)
+                      << ") < required (" << tot << "); falling back to stdout pipe\n";
+            ::close(fd);
+            return;
+        }
+#ifdef __linux__
+        if (tot > static_cast<std::size_t>(std::numeric_limits<off_t>::max())) {
+            std::cerr << "live-pipe: SHM size (" << tot
+                      << ") exceeds off_t limit; falling back to stdout pipe\n";
+            ::close(fd);
+            return;
+        }
+        const int fa_rc = ::posix_fallocate(fd, 0, static_cast<off_t>(tot));
+        if (fa_rc != 0) {
+            std::cerr << "live-pipe: posix_fallocate(" << name << ", " << tot
+                      << ") failed (rc=" << fa_rc << "); falling back to stdout pipe\n";
+            ::close(fd);
+            return;
+        }
+#endif
+        void* mapped = ::mmap(nullptr, tot, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (mapped == MAP_FAILED || mapped == nullptr) {
+            std::cerr << "live-pipe: mmap(" << name << ") failed (errno=" << errno
+                      << "); falling back to stdout pipe\n";
+            return;
+        }
+        base = static_cast<unsigned char*>(mapped);
+        total_bytes = tot;
+        slot_bytes = s_bytes;
+        slots = n_slots;
+#ifdef __CUDACC__
+        const cudaError_t reg_err = cudaHostRegister(base, total_bytes, cudaHostRegisterDefault);
+        if (reg_err == cudaSuccess) {
+            cuda_registered = true;
+        } else {
+            (void)cudaGetLastError();
+            cuda_registered = false;
+        }
+#endif
+        std::cerr << "live-pipe: POSIX SHM active name=" << name
+                  << " slots=" << slots << " slot_bytes=" << slot_bytes
+                  << " cuda_pinned=" << (cuda_registered ? 1 : 0) << '\n';
+#else
+        (void)frame_bytes;
+#endif
+    }
+
+    bool active_for(std::size_t frame_bytes) const noexcept {
+        return base != nullptr && slots > 0u && frame_bytes <= slot_bytes;
+    }
+
+    std::uint32_t slot_index(std::uint32_t frame_id) const noexcept {
+        return (slots > 0u) ? (frame_id % slots) : 0u;
+    }
+
+    unsigned char* slot_ptr(std::uint32_t slot) const noexcept {
+        return base + static_cast<std::size_t>(slot) * slot_bytes;
+    }
+
+    void close() noexcept {
+#ifndef _WIN32
+        if (base) {
+#ifdef __CUDACC__
+            if (cuda_registered) {
+                (void)cudaHostUnregister(base);
+                cuda_registered = false;
+            }
+#endif
+            (void)::munmap(base, total_bytes);
+            base = nullptr;
+            total_bytes = 0u;
+            slot_bytes = 0u;
+            slots = 0u;
+        }
+#endif
+    }
+
+    ~LiveShmRing() { close(); }
+    LiveShmRing() = default;
+    LiveShmRing(const LiveShmRing&) = delete;
+    LiveShmRing& operator=(const LiveShmRing&) = delete;
+};
 
 int integer(const char* text, int low, int high, const char* name) {
     int v;
@@ -4729,8 +4915,12 @@ int main(int argc, char** argv) try {
     int cuda_sample_split=0;
     if(const char* css=std::getenv("ACG_CUDA_SAMPLE_SPLIT"))
         cuda_sample_split=integer(css,0,1,"CUDA sample-split two-pass path tracing");
+    int split_stats=0;
+    if(const char* s=std::getenv("ACG_SPLIT_STATS"))
+        split_stats=integer(s,0,1,"sample-split queue usage and overflow telemetry");
 #ifndef __CUDACC__
     (void)cuda_sample_split;
+    (void)split_stats;
 #endif
     if(const char* s=std::getenv("ACG_LOCAL_SPP")) sampling.local_spp=integer(s,spp,imax,"ball-neighborhood spp");
     if(const char* s=std::getenv("ACG_LOCAL_CORE_SPP")) {
@@ -5208,6 +5398,10 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_INDIRECT_CV requires stage 2");
         sampling.path_control.indirect_cv=static_cast<std::uint8_t>(v & 3);
     }
+    if(const char* flu=std::getenv("ACG_FLOOR_LED_UMBRA")) {
+        const int v=integer(flu,0,1,"floor LED umbra analytical skip");
+        sampling.path_control.floor_led_umbra=static_cast<std::uint8_t>(v & 1);
+    }
     if(const char* anstr=std::getenv("ACG_ANALYTIC_STRATIFY")) {
         const int v=integer(anstr,0,1,"analytic area-light z-slice stratification");
         if(v && stage!=2)
@@ -5329,6 +5523,12 @@ int main(int argc, char** argv) try {
         pca_opt.k=integer(s,1,acg_pca::kMaxK,"PCA basis rank K");
     if(const char* s=std::getenv("ACG_PCA_TH"))
         pca_opt.threshold=nonnegative_float(s,"PCA residual gate threshold");
+    pca_opt.total_threshold=acg_scene_detail::phys_edge_lights_enabled ? 0.20f : 0.f;
+    if(const char* s=std::getenv("ACG_PCA_TOT_TH")) {
+        const float v=nonnegative_float(s,"PCA dual-channel total residual gate threshold");
+        if(v>1.f) throw std::runtime_error("ACG_PCA_TOT_TH must be in [0, 1]");
+        pca_opt.total_threshold=v;
+    }
     if(const char* s=std::getenv("ACG_PCA_TRIM"))
         pca_opt.trim=integer(s,0,8,"PCA robust Trim-k count");
     if(const char* s=std::getenv("ACG_PCA_GATE")) {
@@ -5344,6 +5544,9 @@ int main(int argc, char** argv) try {
     }
     if(const char* s=std::getenv("ACG_PCA_ANCHOR_SPP"))
         pca_opt.anchor_spp=integer(s,0,256,"PCA anchor sample count");
+    int pca_anchor_edge_all=acg_scene_detail::phys_edge_lights_enabled ? 1 : 0;
+    if(const char* s=std::getenv("ACG_PCA_ANCHOR_EDGE_ALL"))
+        pca_anchor_edge_all=integer(s,0,1,"PCA anchor deterministic all-4 edge LEDs");
     if(const char* s=std::getenv("ACG_PCA_FORCE_MODE"))
         pca_opt.force_mode=integer(s,0,2,"PCA gate force mode (0=normal,1=reject,2=accept)");
     if(const char* s=std::getenv("ACG_PCA_CACHE_DIR"))
@@ -5393,6 +5596,7 @@ int main(int argc, char** argv) try {
 #else
     std::unique_ptr<RGB8[]> image(new RGB8[count]);
 #endif
+    LiveShmRing live_shm;
     std::unique_ptr<unsigned char[]> preview_mask;
     std::unique_ptr<RGB8[]> preview_scratch;
     std::unique_ptr<RGBSum[]> box_scratch;
@@ -5580,10 +5784,12 @@ int main(int argc, char** argv) try {
         unsigned int hot_cursor;
         alignas(128) unsigned long long glass_count;
         unsigned int glass_cursor;
+        alignas(128) unsigned int overflow_count[2]; // [0]=glass, [1]=hot
     };
     CudaBuffer<acg_launch::CudaHotSample> device_hot_samples;
     CudaBuffer<acg_launch::CudaHotSample> device_glass_samples;
     CudaBuffer<SplitQueueCounters> device_split_counters;
+    CudaPinnedBuffer<SplitQueueCounters> pinned_split_counters;
     std::uint32_t hot_sample_capacity = 0u;
     std::uint32_t glass_sample_capacity = 0u;
     acg_svgf_cuda::CudaSvgfState cuda_svgf_state;
@@ -5629,9 +5835,12 @@ int main(int argc, char** argv) try {
             std::cerr << "note: disabling ACG_CUDA_SAMPLE_SPLIT because worst-case glass samples exceed queue capacity\n";
             cuda_sample_split = 0;
         } else {
-            const std::size_t cap64 = (count > kMaxSplitSamples / 4u)
+            const std::size_t max_hot_spp_bound = static_cast<std::size_t>(std::max({
+                4, spp, rt_ball_spp, rt_wake_spp}));
+            const std::size_t hot_mult = std::max<std::size_t>(4u, std::min<std::size_t>(max_hot_spp_bound, 16u));
+            const std::size_t cap64 = (count > kMaxSplitSamples / hot_mult)
                 ? kMaxSplitSamples
-                : std::max<std::size_t>(524288u, count * 4u);
+                : std::max<std::size_t>(524288u, count * hot_mult);
             hot_sample_capacity = static_cast<std::uint32_t>(std::min<std::size_t>(cap64, kMaxSplitSamples));
             device_hot_samples.alloc(hot_sample_capacity);
             const std::size_t glass_need = max_glass_px * max_glass_spp_bound;
@@ -5647,6 +5856,7 @@ int main(int argc, char** argv) try {
             glass_sample_capacity = static_cast<std::uint32_t>(std::min<std::size_t>(gcap64, kMaxSplitSamples));
             device_glass_samples.alloc(glass_sample_capacity);
             device_split_counters.alloc(1);
+            pinned_split_counters.alloc(1);
         }
     }
     // Maximize L1 cache carveout (~228 KB on sm_90) for tracing kernels whose SharedPose SMEM is only ~1 KB,
@@ -5801,6 +6011,9 @@ int main(int argc, char** argv) try {
     if(rt_amortize>=3 && temporal_seed_rotate && sampling.stbn && !sampling.random_light && svgf_mode)
         amort_qmc_cnt.assign(static_cast<size_t>(w)*static_cast<size_t>(h), 0u);
 #endif
+    if (live_pipe_mode) {
+        live_shm.open_from_env(bytes);
+    }
     for(size_t frame=0; live_pipe_mode || frame<(sequence_mode?frames.size():1); ++frame) {
     std::uint32_t live_frame_id = static_cast<std::uint32_t>(frame);
     std::uint64_t live_pose_ts_ns = 0ull;
@@ -5876,6 +6089,14 @@ int main(int argc, char** argv) try {
 #endif
         }
     }
+    const bool use_live_shm = live_pipe_mode && live_shm.active_for(bytes);
+    const std::uint32_t live_shm_slot = use_live_shm ? live_shm.slot_index(live_frame_id) : 0u;
+#ifdef __CUDACC__
+    const bool direct_cuda_to_shm = use_live_shm && live_shm.cuda_registered &&
+        !(svgf_mode && !cuda_svgf) && (filter_preview == 0) && !sampling.far_rail_filter;
+#else
+    constexpr bool direct_cuda_to_shm = false;
+#endif
     const u32 frame_seed=temporal_seed_rotate
         ? mix_bits(sample_seed ^ static_cast<u32>((temporal_window>1 ? (frame/static_cast<size_t>(temporal_window)) : frame) * 0x9e3779b9u))
         : sample_seed;
@@ -6528,6 +6749,8 @@ int main(int argc, char** argv) try {
                 0);
             if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_cls_end, 0));
         }
+        char* const split_ctr_bytes = cuda_sample_split
+            ? reinterpret_cast<char*>(device_split_counters.get()) : nullptr;
         const acg_launch::CudaFrameParams frame_fp = make_cuda_frame_params(
             device.get(), nullptr, device_linear_hdr.get(), count, w, h, footprint, stage, spp,
             device_balls.get(), poses, frame_seed, device_cache.get(), sampling, {},
@@ -6554,13 +6777,13 @@ int main(int argc, char** argv) try {
             (poses == 1 && device_primary_ball_tiles) ? primary_ball_gy : 0,
             (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.disocclude_budget_device() : nullptr,
             cuda_sample_split ? device_hot_samples.get() : nullptr,
-            cuda_sample_split ? &device_split_counters.get()->hot_count : nullptr,
-            cuda_sample_split ? &device_split_counters.get()->hot_cursor : nullptr,
+            split_ctr_bytes ? reinterpret_cast<unsigned long long*>(split_ctr_bytes + offsetof(SplitQueueCounters, hot_count)) : nullptr,
+            split_ctr_bytes ? reinterpret_cast<unsigned int*>(split_ctr_bytes + offsetof(SplitQueueCounters, hot_cursor)) : nullptr,
             cuda_sample_split ? hot_sample_capacity : 0u,
             cuda_sample_split ? split_thresh : 0,
             cuda_sample_split ? device_glass_samples.get() : nullptr,
-            cuda_sample_split ? &device_split_counters.get()->glass_count : nullptr,
-            cuda_sample_split ? &device_split_counters.get()->glass_cursor : nullptr,
+            split_ctr_bytes ? reinterpret_cast<unsigned long long*>(split_ctr_bytes + offsetof(SplitQueueCounters, glass_count)) : nullptr,
+            split_ctr_bytes ? reinterpret_cast<unsigned int*>(split_ctr_bytes + offsetof(SplitQueueCounters, glass_cursor)) : nullptr,
             cuda_sample_split ? glass_sample_capacity : 0u,
             pca_active ? cuda_pca_state.d_pixel_role : nullptr,
             pca_active ? cuda_pca_state.d_fallback_pixels : nullptr,
@@ -6569,7 +6792,9 @@ int main(int argc, char** argv) try {
             pca_eff_anchor_spp,
             pca_active ? cuda_pca_state.fallback_cap : 0u,
             (cuda_svgf && svgf_direct_split >= 5),
-            (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.edge_wake_mask_data() : nullptr);
+            (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.edge_wake_mask_data() : nullptr,
+            split_ctr_bytes ? reinterpret_cast<unsigned int*>(split_ctr_bytes + offsetof(SplitQueueCounters, overflow_count)) : nullptr,
+            pca_anchor_edge_all != 0);
         if (cuda_sample_split) {
             CUDA_CHECK(cudaMemsetAsync(device_split_counters.get(), 0, sizeof(SplitQueueCounters), 0));
             constexpr unsigned hot_block_threads = static_cast<unsigned>(ACG_CUDA_HOT_BLOCK_THREADS);
@@ -6615,7 +6840,7 @@ int main(int argc, char** argv) try {
                 pca_opt, svgf_mode,
                 device_linear_hdr.get(),
                 (cuda_svgf && svgf_direct_split) ? device_direct_hdr.get() : nullptr,
-                &frame_fp, 0);
+                &frame_fp, 0, pca_opt.total_threshold);
             if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_solve_end, 0));
             const unsigned fb_blocks = static_cast<unsigned>(std::max(
                 1, prop.multiProcessorCount * ACG_CUDA_PASS1_MIN_BLOCKS));
@@ -6743,10 +6968,36 @@ int main(int argc, char** argv) try {
     CUDA_CHECK(cudaEventRecord(ev_d2h_begin));
     if(svgf_mode && !cuda_svgf)
         CUDA_CHECK(cudaMemcpyAsync(svgf_linear.data(), device_linear_hdr.get(), count*3*sizeof(float), cudaMemcpyDeviceToHost, 0));
+    else if (direct_cuda_to_shm)
+        CUDA_CHECK(cudaMemcpyAsync(live_shm.slot_ptr(live_shm_slot), device.get(), bytes, cudaMemcpyDeviceToHost, 0));
     else
         CUDA_CHECK(cudaMemcpyAsync(image.get(), device.get(), bytes, cudaMemcpyDeviceToHost, 0));
     CUDA_CHECK(cudaEventRecord(ev_d2h_end));
+    if (cuda_sample_split && pinned_split_counters) {
+        CUDA_CHECK(cudaMemcpyAsync(pinned_split_counters.get(), device_split_counters.get(),
+                                   sizeof(SplitQueueCounters), cudaMemcpyDeviceToHost, 0));
+    }
     CUDA_CHECK(cudaStreamSynchronize(0));
+    if (cuda_sample_split && pinned_split_counters) {
+        const SplitQueueCounters& sc = *pinned_split_counters.get();
+        const unsigned int ov_glass = sc.overflow_count[0];
+        const unsigned int ov_hot = sc.overflow_count[1];
+        if (ov_glass > 0u || ov_hot > 0u) {
+            std::cerr << "WARNING: sample-split queue overflow on frame=" << frame
+                      << " glass=" << sc.glass_count << "/" << glass_sample_capacity
+                      << " (overflow_px=" << ov_glass << ")"
+                      << " hot=" << sc.hot_count << "/" << hot_sample_capacity
+                      << " (overflow_px=" << ov_hot << "); traced inline in Pass-1\n";
+        }
+        if (split_stats && (!live_pipe_mode || frame == 0 || (frame % 60 == 0))) {
+            std::cerr << "split_stats=1 frame=" << frame
+                      << " glass_used=" << sc.glass_count << "/" << glass_sample_capacity
+                      << " hot_used=" << sc.hot_count << "/" << hot_sample_capacity
+                      << " glass_overflow=" << ov_glass
+                      << " hot_overflow=" << ov_hot
+                      << '\n';
+        }
+    }
     float gpu_d2h_ms = 0.f;
     CUDA_CHECK(cudaEventElapsedTime(&gpu_d2h_ms, ev_d2h_begin, ev_d2h_end));
     const double d2h_ms = static_cast<double>(gpu_d2h_ms);
@@ -6787,6 +7038,7 @@ int main(int argc, char** argv) try {
                   << " gate=" << (pca_opt.gate == acg_pca::GateMode::Press ? "press" : "insample")
                   << " guard=" << pca_opt.guard
                   << " th=" << std::setprecision(3) << acg_pca::effective_threshold(pca_opt, svgf_mode)
+                  << " tot_th=" << pca_opt.total_threshold
                   << " anchor_spp=" << acg_pca::effective_anchor_spp(pca_opt, spp, svgf_mode)
                   << '\n';
     }
@@ -7636,6 +7888,10 @@ int main(int argc, char** argv) try {
             int px_spp = spp;
             if (is_anchor) {
                 px_spp = pca_eff_anchor_spp;
+                if (pca_anchor_edge_all) {
+                    px_sampling.path_control.edge_wake_strat = 0u;
+                    px_sampling.path_control.edge_wake_mask = 0u;
+                }
             } else if (svgf_mode && use_rt_adaptive) {
                 const acg_svgf::GBufferPixel& gb = svgf_gbuf[idx];
                 const std::int16_t mid = gb.mesh_id;
@@ -7730,7 +7986,7 @@ int main(int argc, char** argv) try {
             pca_opt, svgf_mode,
             svgf_linear.data(),
             has_direct_split ? svgf_direct.data() : nullptr,
-            pca_tile_state, pca_acc, pca_fb);
+            pca_tile_state, pca_acc, pca_fb, pca_opt.total_threshold);
         const double pca_solve_ms = elapsed_ms(pca_t1);
 
         // Pass 3: Trace ONLY non-anchor pixels of rejected fallback tiles.
@@ -7791,6 +8047,7 @@ int main(int argc, char** argv) try {
                       << " gate=" << (pca_opt.gate == acg_pca::GateMode::Press ? "press" : "insample")
                       << " guard=" << pca_opt.guard
                       << " th=" << std::setprecision(3) << acg_pca::effective_threshold(pca_opt, svgf_mode)
+                      << " tot_th=" << pca_opt.total_threshold
                       << " anchor_spp=" << pca_eff_anchor_spp
                       << " cls_ms=" << pca_cls_ms
                       << " solve_ms=" << pca_solve_ms
@@ -8209,8 +8466,6 @@ int main(int argc, char** argv) try {
     }
     const double total_ms=elapsed_ms(total_start);
     if (live_pipe_mode) {
-        std::uint8_t hdr[36];
-        const std::uint32_t resp_magic = 0x41434752u;
         const std::uint32_t rw = static_cast<std::uint32_t>(w);
         const std::uint32_t rh = static_cast<std::uint32_t>(h);
 #ifdef __CUDACC__
@@ -8222,6 +8477,29 @@ int main(int argc, char** argv) try {
 #endif
         const float s_ms = static_cast<float>(live_svgf_ms);
         const float t_ms = static_cast<float>(total_ms);
+        if (use_live_shm) {
+            if (!direct_cuda_to_shm) {
+                std::memcpy(live_shm.slot_ptr(live_shm_slot), image.get(), bytes);
+            }
+            std::uint8_t hdr[40];
+            const std::uint32_t resp_magic = 0x41434753u; // 'ACGS'
+            std::memcpy(hdr + 0,  &resp_magic,      4);
+            std::memcpy(hdr + 4,  &live_frame_id,   4);
+            std::memcpy(hdr + 8,  &rw,              4);
+            std::memcpy(hdr + 12, &rh,              4);
+            std::memcpy(hdr + 16, &live_pose_ts_ns, 8);
+            std::memcpy(hdr + 24, &r_ms,            4);
+            std::memcpy(hdr + 28, &s_ms,            4);
+            std::memcpy(hdr + 32, &t_ms,            4);
+            std::memcpy(hdr + 36, &live_shm_slot,   4);
+            if (std::fwrite(hdr, 1, sizeof(hdr), stdout) != sizeof(hdr) ||
+                std::fflush(stdout) != 0) {
+                break;
+            }
+            continue;
+        }
+        std::uint8_t hdr[36];
+        const std::uint32_t resp_magic = 0x41434752u;
         std::memcpy(hdr + 0,  &resp_magic,      4);
         std::memcpy(hdr + 4,  &live_frame_id,   4);
         std::memcpy(hdr + 8,  &rw,              4);

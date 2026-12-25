@@ -1,13 +1,14 @@
 """实时球台入口：运行 python3 live_server.py 后打开打印出的地址。"""
 import argparse
+import atexit
 from collections import deque
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import math
 import os
 from pathlib import Path
-import queue
 import re
 import signal
 import socket
@@ -23,6 +24,11 @@ try:
     import fcntl as _fcntl
 except ImportError:
     _fcntl = None
+
+try:
+    from multiprocessing import shared_memory as _shared_memory
+except ImportError:
+    _shared_memory = None
 
 from live_physics import STEP, VALID_MODES, Simulation, geometry
 
@@ -46,12 +52,16 @@ CLI_MODE_MAP = {
 # Frozen binary wire contract for `<pt_bin> --live-pipe <width> <height> <spp>`.
 PT_REQ_MAGIC = 0x41434751
 PT_RESP_MAGIC = 0x41434752
+PT_RESP_SHM_MAGIC = 0x41434753
 PT_FLAG_RESET_HISTORY = 1
 PT_FLAG_HAS_3D_XYZ = 2
 PT_FLAG_HAS_QUATS = 4
 PT_REQ_STRUCT = struct.Struct('<IIIQII48f')
 PT_QUATS_STRUCT = struct.Struct('<64f')
 PT_RESP_STRUCT = struct.Struct('<IIIIQfff')
+PT_SHM_SLOT_STRUCT = struct.Struct('<I')
+PT_SHM_SLOTS = 3
+PT_SHM_DEFAULT_SLOT_BYTES = 1920 * 1080 * 3
 PT_REMOVED_BALL_XYZ = (0.0, -0.35, 0.0)
 PT_DEFAULT_STAGE = 2
 PT_DEFAULT_WIDTH = 960
@@ -133,7 +143,7 @@ PT_COMMON_ENV = {
     'ACG_SVGF_ADAPTIVE_LEVELS': '6',
     'ACG_SVGF_GLASS_TEMPORAL': '1',
     'ACG_SVGF_BALL_TEMPORAL': '1',
-    'ACG_SVGF_BALL_REPROJ': '5',
+    'ACG_SVGF_BALL_REPROJ': '6',
     'ACG_RT_ADAPTIVE': '2',
     'ACG_RT_GLASS_HALO': '2',
     'ACG_RT_BALL_ADAPT': '4',
@@ -351,24 +361,27 @@ def encode_rgb8_bmp(raw, width, height):
     bgr = bytearray(raw)
     bgr[0::3] = raw[2::3]
     bgr[2::3] = raw[0::3]
-    mv = memoryview(bgr)
-    if pad == 0:
-        rows = [mv[y * row_bytes:(y + 1) * row_bytes] for y in range(height - 1, -1, -1)]
-        return header + b''.join(rows)
-    pad_bytes = b'\x00' * pad
-    parts = [header]
-    for y in range(height - 1, -1, -1):
-        parts.append(mv[y * row_bytes:(y + 1) * row_bytes])
-        parts.append(pad_bytes)
-    return b''.join(parts)
+    with memoryview(bgr) as mv:
+        if pad == 0:
+            rows = [mv[y * row_bytes:(y + 1) * row_bytes] for y in range(height - 1, -1, -1)]
+            return header + b''.join(rows)
+        pad_bytes = b'\x00' * pad
+        parts = [header]
+        for y in range(height - 1, -1, -1):
+            parts.append(mv[y * row_bytes:(y + 1) * row_bytes])
+            parts.append(pad_bytes)
+        return b''.join(parts)
 
 
 def encode_rgb8(raw, width, height, use_pillow=True):
     if use_pillow and _PILImage is not None:
         img = _PILImage.frombuffer('RGB', (width, height), raw, 'raw', 'RGB', 0, 1)
-        buf = io.BytesIO()
-        img.save(buf, format='JPEG', quality=PT_JPEG_QUALITY, subsampling=PT_JPEG_SUBSAMPLING)
-        return buf.getvalue(), 'image/jpeg'
+        try:
+            buf = io.BytesIO()
+            img.save(buf, format='JPEG', quality=PT_JPEG_QUALITY, subsampling=PT_JPEG_SUBSAMPLING)
+            return buf.getvalue(), 'image/jpeg'
+        finally:
+            img.close()
     return encode_rgb8_bmp(raw, width, height), 'image/bmp'
 
 
@@ -381,11 +394,11 @@ def _build_mjpeg_part(frame_bytes, content_type):
     )
 
 
-def _read_exact(stream, size):
+def _read_exact(stream, size, out=None):
     if size <= 0:
         return b''
     if hasattr(stream, 'readinto'):
-        buf = bytearray(size)
+        buf = out if (out is not None and len(out) == size) else bytearray(size)
         with memoryview(buf) as mv:
             pos = 0
             while pos < size:
@@ -405,6 +418,257 @@ def _read_exact(stream, size):
         chunks.append(chunk)
         remaining -= len(chunk)
     return chunks[0] if len(chunks) == 1 else b''.join(chunks)
+
+
+_SHM_SEQ_LOCK = threading.Lock()
+_SHM_SEQ = 0
+_ACTIVE_SHM_LOCK = threading.Lock()
+_ACTIVE_SHM_RINGS = set()
+
+
+class _LegacyBufRing:
+    """Per-slot refcounted reusable bytearray ring for legacy ACGR pipe responses."""
+
+    def __init__(self, slots, nbytes):
+        self.slots = int(slots)
+        self.nbytes = int(nbytes)
+        self.bufs = [bytearray(self.nbytes) for _ in range(self.slots)]
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._refs = [0] * self.slots
+        self._cursor = 0
+        self._closed = False
+
+    def acquire_free_buf(self):
+        with self._cond:
+            for k in range(self.slots):
+                slot = (self._cursor + k) % self.slots
+                if self._refs[slot] == 0:
+                    self._refs[slot] += 1
+                    self._cursor = (slot + 1) % self.slots
+                    return slot, self.bufs[slot]
+            return None, bytearray(self.nbytes)
+
+    def release_view(self, _mv, slot=None):
+        with self._cond:
+            if slot is not None and 0 <= slot < self.slots and self._refs[slot] > 0:
+                self._refs[slot] -= 1
+                if self._refs[slot] == 0:
+                    self._cond.notify_all()
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+
+class _ShmRing:
+    """Refcounted POSIX shared-memory ring buffer with deterministic unlink on close/atexit."""
+
+    def __init__(self, slots=PT_SHM_SLOTS, slot_bytes=PT_SHM_DEFAULT_SLOT_BYTES):
+        if _shared_memory is None:
+            raise RuntimeError('multiprocessing.shared_memory unavailable')
+        self.slots = int(slots)
+        self.slot_bytes = int(slot_bytes)
+        if self.slots <= 0 or self.slot_bytes <= 0:
+            raise ValueError('slots and slot_bytes must be positive')
+        total_bytes = self.slots * self.slot_bytes
+        shm = None
+        last_exc = None
+        for _ in range(8):
+            with _SHM_SEQ_LOCK:
+                global _SHM_SEQ
+                _SHM_SEQ = (_SHM_SEQ + 1) & 0xFFFF
+                tag = ((id(self) ^ _SHM_SEQ) & 0xFFFF)
+            posix_name = f'/acg_live_{os.getpid()}_{tag:04x}'
+            try:
+                shm = _shared_memory.SharedMemory(
+                    name=posix_name.lstrip('/'),
+                    create=True,
+                    size=total_bytes,
+                )
+                break
+            except FileExistsError as exc:
+                last_exc = exc
+        if shm is None:
+            raise RuntimeError(f'failed to allocate unique POSIX shared memory ring: {last_exc}')
+        if sys.platform.startswith('linux') and hasattr(os, 'posix_fallocate'):
+            shm_fd = getattr(shm, '_fd', None)
+            if isinstance(shm_fd, int) and shm_fd >= 0:
+                try:
+                    os.posix_fallocate(shm_fd, 0, total_bytes)
+                except OSError:
+                    try:
+                        shm.close()
+                    except Exception:
+                        pass
+                    try:
+                        shm.unlink()
+                    except Exception:
+                        pass
+                    raise
+        self._shm = shm
+        self.name = '/' + shm.name.lstrip('/')
+        self._lock = threading.Lock()
+        self._slot_cond = threading.Condition(self._lock)
+        self._slot_refs = [0] * self.slots
+        self._refs = 1
+        self._owner_closed = False
+        self._unlinked = False
+        self._finalized = False
+        with _ACTIVE_SHM_LOCK:
+            _ACTIVE_SHM_RINGS.add(self)
+
+    def _unlink_once(self):
+        with self._lock:
+            if self._unlinked or self._shm is None:
+                return
+            shm = self._shm
+            self._unlinked = True
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(
+                f'[live_server] WARNING: failed to unlink SHM {self.name}: {exc}',
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def wait_slot_free(self, slot, stop_check=None):
+        if slot < 0 or slot >= self.slots:
+            return False
+        with self._slot_cond:
+            while self._slot_refs[slot] > 0:
+                if self._finalized or self._owner_closed or (stop_check is not None and stop_check()):
+                    return False
+                self._slot_cond.wait(timeout=0.05)
+            return not (self._finalized or self._owner_closed)
+
+    def next_free_frame_id(self, prev_frame_id, stop_check=None, on_wait=None):
+        """Return next non-zero frame_id whose (frame_id % slots) has zero active views, or None if cancelled."""
+        while True:
+            with self._slot_cond:
+                if self._finalized or self._owner_closed or (stop_check is not None and stop_check()):
+                    return None
+                fid = prev_frame_id
+                # Scanning 2*slots - 1 consecutive nonzero u32 candidates guarantees at least one
+                # uninterrupted span of `slots` values even across the 0xFFFFFFFF -> 1 wraparound.
+                for _ in range(2 * self.slots - 1):
+                    fid = (fid + 1) & 0xFFFFFFFF
+                    if fid == 0:
+                        fid = 1
+                    if self._slot_refs[fid % self.slots] == 0:
+                        return fid
+                self._slot_cond.wait(timeout=0.05)
+            # Run deferred reclamation callback strictly outside _slot_cond (non-reentrant lock).
+            if on_wait is not None:
+                on_wait()
+
+    def acquire_slice(self, slot, nbytes):
+        if slot < 0 or slot >= self.slots:
+            raise ValueError(f'invalid SHM slot: {slot} (slots={self.slots})')
+        if nbytes < 0 or nbytes > self.slot_bytes:
+            raise ValueError(f'frame size {nbytes} exceeds SHM slot size {self.slot_bytes}')
+        with self._lock:
+            if self._finalized or self._shm is None:
+                raise RuntimeError('shared memory ring already closed')
+            if self._slot_refs[slot] != 0:
+                raise RuntimeError(
+                    f'SHM slot {slot} already has {self._slot_refs[slot]} active view(s)'
+                )
+            self._refs += 1
+            self._slot_refs[slot] += 1
+            shm = self._shm
+        off = slot * self.slot_bytes
+        try:
+            return memoryview(shm.buf)[off:off + nbytes]
+        except Exception:
+            self._dec_ref(slot)
+            raise
+
+    def release_view(self, mv, slot=None):
+        if mv is not None:
+            mv.release()
+        self._dec_ref(slot)
+
+    def _dec_ref(self, slot=None):
+        do_finalize = False
+        with self._lock:
+            if slot is not None:
+                if not (0 <= slot < self.slots) or self._slot_refs[slot] <= 0:
+                    raise RuntimeError(f'duplicate or invalid SHM slot release: slot={slot}')
+                self._slot_refs[slot] -= 1
+                if self._slot_refs[slot] == 0:
+                    self._slot_cond.notify_all()
+            if self._refs > 0:
+                self._refs -= 1
+            if self._refs == 0 and not self._finalized:
+                do_finalize = True
+        if do_finalize:
+            self._finalize(force=False)
+
+    def close(self):
+        do_finalize = False
+        with self._lock:
+            if self._owner_closed:
+                return
+            self._owner_closed = True
+            self._slot_cond.notify_all()
+            if self._refs > 0:
+                self._refs -= 1
+            if self._refs == 0 and not self._finalized:
+                do_finalize = True
+        # POSIX unlink removes the directory entry immediately while keeping existing mappings valid.
+        self._unlink_once()
+        if do_finalize:
+            self._finalize(force=False)
+
+    def _finalize(self, force=False):
+        self._unlink_once()
+        with self._lock:
+            shm = self._shm
+            if shm is None:
+                self._finalized = True
+                self._slot_cond.notify_all()
+                with _ACTIVE_SHM_LOCK:
+                    _ACTIVE_SHM_RINGS.discard(self)
+                return
+        try:
+            shm.close()
+        except BufferError:
+            if not force:
+                # Retain handle and registry membership so a later retry or atexit can close it.
+                raise
+        except OSError:
+            if not force:
+                with self._lock:
+                    self._shm = None
+                    self._finalized = True
+                    self._slot_cond.notify_all()
+                with _ACTIVE_SHM_LOCK:
+                    _ACTIVE_SHM_RINGS.discard(self)
+                raise
+        with self._lock:
+            self._shm = None
+            self._finalized = True
+            self._slot_cond.notify_all()
+        with _ACTIVE_SHM_LOCK:
+            _ACTIVE_SHM_RINGS.discard(self)
+
+
+def _cleanup_active_shm_rings():
+    with _ACTIVE_SHM_LOCK:
+        rings = list(_ACTIVE_SHM_RINGS)
+    for ring in rings:
+        try:
+            ring._finalize(force=True)
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_active_shm_rings)
 
 
 def _finite_float(value, default=0.0):
@@ -488,7 +752,21 @@ class PathTraceWorker:
         self._encode_failed = False
         self._gen = 1
         self._pipeline_enabled = (os.environ.get('ACG_LIVE_PIPELINE', '1') != '0')
-        self._raw_q = queue.Queue(maxsize=1)
+        shm_env = self._extra_env.get('ACG_LIVE_SHM', os.environ.get('ACG_LIVE_SHM', '1'))
+        self._shm_enabled = (
+            (shm_env != '0')
+            and (_shared_memory is not None)
+            and (sys.platform.startswith('linux') or sys.platform == 'darwin')
+        )
+        self._shm_ring = None
+        self._shm_used = False
+        self._hdr_buf = bytearray(PT_RESP_STRUCT.size)
+        self._slot_buf = bytearray(PT_SHM_SLOT_STRUCT.size)
+        self._legacy_bufs = None
+        self._legacy_buf_bytes = 0
+        self._legacy_slot = 0
+        self._pending_raw = None
+        self._deferred_releases = []
         self._latest_frame_seq = 0
         self._latest_frame_bytes = None
         self._latest_frame_ctype = None
@@ -511,7 +789,7 @@ class PathTraceWorker:
     def build_info(self):
         return dict(self._build_info)
 
-    def _build_env(self):
+    def _build_env(self, shm_ring=None):
         # Scrub inherited ACG_* variables so ambient shell settings never contaminate live presets.
         env = {k: v for k, v in os.environ.items() if not k.startswith('ACG_')}
         if self._denoise:
@@ -527,6 +805,14 @@ class PathTraceWorker:
             env.pop('ACG_BVH_SAH', None)
         if self._extra_env:
             env.update(self._extra_env)
+        if shm_ring is not None:
+            env['ACG_LIVE_SHM_NAME'] = shm_ring.name
+            env['ACG_LIVE_SHM_SLOTS'] = str(shm_ring.slots)
+            env['ACG_LIVE_SHM_SLOT_BYTES'] = str(shm_ring.slot_bytes)
+        else:
+            env.pop('ACG_LIVE_SHM_NAME', None)
+            env.pop('ACG_LIVE_SHM_SLOTS', None)
+            env.pop('ACG_LIVE_SHM_SLOT_BYTES', None)
         return env
 
     def _drain_stderr(self, pipe):
@@ -548,15 +834,30 @@ class PathTraceWorker:
             return self._proc
         if self._proc is not None:
             self._stop_proc_locked()
+        if not (1 <= self._width <= PT_MAX_DIMENSION and 1 <= self._height <= PT_MAX_DIMENSION):
+            raise ValueError(f'invalid path-trace dimensions: {self._width}x{self._height}')
+        shm_ring = None
+        if self._shm_enabled:
+            slot_bytes = self._width * self._height * 3
+            try:
+                shm_ring = _ShmRing(slots=PT_SHM_SLOTS, slot_bytes=slot_bytes)
+            except (OSError, MemoryError, RuntimeError):
+                shm_ring = None
         cmd = [self._pt_bin, '--live-pipe', str(self._width), str(self._height), str(self._spp)]
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=1024 * 1024,
-            env=self._build_env(),
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=1024 * 1024,
+                env=self._build_env(shm_ring=shm_ring),
+            )
+        except Exception:
+            if shm_ring is not None:
+                shm_ring.close()
+            raise
+        self._shm_ring = shm_ring
         if _fcntl is not None and sys.platform.startswith('linux') and proc.stdout is not None:
             f_setpipe_sz = getattr(_fcntl, 'F_SETPIPE_SZ', 1031)
             for pipe_sz in (4 * 1024 * 1024, 1024 * 1024):
@@ -581,41 +882,47 @@ class PathTraceWorker:
     def _stop_proc_locked(self):
         proc = self._proc
         self._proc = None
+        shm_ring = self._shm_ring
+        self._shm_ring = None
         with self._state_lock:
             self._proc_running = False
-        if proc is None:
-            return
+            self._shm_used = False
         try:
-            if proc.stdin is not None and not proc.stdin.closed:
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
+            if proc is not None:
                 try:
-                    proc.kill()
+                    if proc.stdin is not None and not proc.stdin.closed:
+                        proc.stdin.close()
                 except OSError:
                     pass
-                proc.wait()
-        finally:
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
                     try:
-                        pipe.close()
+                        proc.terminate()
                     except OSError:
                         pass
-        stderr_thread = self._stderr_thread
-        self._stderr_thread = None
-        if stderr_thread is not None and stderr_thread.is_alive():
-            stderr_thread.join(timeout=1.0)
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        proc.wait()
+                finally:
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                stderr_thread = self._stderr_thread
+                self._stderr_thread = None
+                if stderr_thread is not None and stderr_thread.is_alive():
+                    stderr_thread.join(timeout=1.0)
+        finally:
+            if shm_ring is not None:
+                shm_ring.close()
 
     def ensure_started(self):
         if not self.available or self._closed:
@@ -626,32 +933,76 @@ class PathTraceWorker:
             self._ensure_proc_locked()
             return True
 
-    def _drain_raw_queue(self):
-        while True:
-            try:
-                self._raw_q.get_nowait()
-            except queue.Empty:
-                return
+    @staticmethod
+    def _release_payload_raw(payload):
+        if payload is None or len(payload) < 9:
+            return
+        release_box = payload[8]
+        if release_box is None:
+            return
+        ring = release_box[0]
+        mv = release_box[1]
+        slot = release_box[2] if len(release_box) > 2 else None
+        if mv is not None:
+            # Release view BEFORE clearing ownership so a direct-export BufferError preserves retry state.
+            mv.release()
+            release_box[1] = None
+        release_box[0] = None
+        if len(release_box) > 2:
+            release_box[2] = None
+        if ring is not None:
+            ring.release_view(None, slot)
 
-    def _enqueue_raw(self, item):
-        while True:
-            try:
-                self._raw_q.put_nowait(item)
+    def _release_payload(self, payload):
+        if payload is None or len(payload) < 9:
+            return
+        release_box = payload[8]
+        ring = release_box[0] if release_box is not None else None
+        try:
+            self._release_payload_raw(payload)
+        except BufferError:
+            with self._state_lock:
+                self._deferred_releases.append((payload, ring))
+            raise
+
+    def _retry_deferred_releases(self):
+        with self._state_lock:
+            if not self._deferred_releases:
                 return
-            except queue.Full:
+            pending = list(self._deferred_releases)
+            self._deferred_releases.clear()
+        still_pending = []
+        idx = 0
+        try:
+            while idx < len(pending):
+                payload, ring = pending[idx]
+                idx += 1
+                release_box = payload[8] if (payload is not None and len(payload) >= 9) else None
                 try:
-                    self._raw_q.get_nowait()
-                except queue.Empty:
-                    pass
+                    if release_box is not None and release_box[0] is not None:
+                        self._release_payload_raw(payload)
+                    elif ring is not None and hasattr(ring, '_finalize'):
+                        ring._finalize(force=False)
+                except BufferError:
+                    still_pending.append((payload, ring))
+        finally:
+            remainder = still_pending + pending[idx:]
+            if remainder:
+                with self._state_lock:
+                    self._deferred_releases[:0] = remainder
 
-    def _bump_generation_locked(self):
+    def _bump_generation_locked(self, clear_encode_failed=False):
         self._gen += 1
-        self._encode_failed = False
+        if clear_encode_failed or self._stream_clients <= 0:
+            self._encode_failed = False
         self._latest_frame_bytes = None
         self._latest_frame_ctype = None
         self._latest_frame_part = None
         self._latest_frame_gen = self._gen
-        self._drain_raw_queue()
+        dropped = self._pending_raw
+        self._pending_raw = None
+        self._frame_cond.notify_all()
+        return dropped
 
     def set_preset(self, preset):
         if preset not in PT_PRESETS:
@@ -660,7 +1011,9 @@ class PathTraceWorker:
             changed = (preset != self._preset) or (self._spp != PT_PRESETS[preset]['spp'])
             if changed:
                 with self._frame_cond:
-                    self._bump_generation_locked()
+                    dropped = self._bump_generation_locked()
+                if dropped is not None:
+                    self._release_payload(dropped[1])
                 self._stop_proc_locked()
             with self._state_lock:
                 self._preset = preset
@@ -680,7 +1033,9 @@ class PathTraceWorker:
             changed = (enabled != self._denoise)
             if changed:
                 with self._frame_cond:
-                    self._bump_generation_locked()
+                    dropped = self._bump_generation_locked()
+                if dropped is not None:
+                    self._release_payload(dropped[1])
                 self._stop_proc_locked()
             with self._state_lock:
                 self._denoise = enabled
@@ -702,8 +1057,10 @@ class PathTraceWorker:
             self._delivered_window.append(ts)
 
     def _render_raw_locked(self):
+        self._retry_deferred_releases()
         if self._closed:
             return None, 'path-trace worker closed'
+        release_box = None
         try:
             proc = self._ensure_proc_locked()
             snap, pose_ts_ns = self._pose_provider()
@@ -713,9 +1070,19 @@ class PathTraceWorker:
             flags = PT_FLAG_HAS_3D_XYZ | (PT_FLAG_RESET_HISTORY if reset else 0)
             if has_quats:
                 flags |= PT_FLAG_HAS_QUATS
-            self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
-            if self._frame_id == 0:
-                self._frame_id = 1
+            if self._shm_ring is not None:
+                next_fid = self._shm_ring.next_free_frame_id(
+                    self._frame_id,
+                    stop_check=lambda: self._closed,
+                    on_wait=self._retry_deferred_releases,
+                )
+                if next_fid is None:
+                    return None, 'path-trace worker closed'
+                self._frame_id = next_fid
+            else:
+                self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
+                if self._frame_id == 0:
+                    self._frame_id = 1
             frame_id = self._frame_id
             balls = pack_pt_balls(snap)
             req = PT_REQ_STRUCT.pack(
@@ -729,10 +1096,11 @@ class PathTraceWorker:
             )
             if has_quats:
                 req += PT_QUATS_STRUCT.pack(*pack_pt_quats(snap))
+            ipc_start_ns = time.monotonic_ns()
             proc.stdin.write(req)
             proc.stdin.flush()
 
-            raw_hdr = _read_exact(proc.stdout, PT_RESP_STRUCT.size)
+            raw_hdr = _read_exact(proc.stdout, PT_RESP_STRUCT.size, out=self._hdr_buf)
             (
                 resp_magic,
                 resp_frame_id,
@@ -743,18 +1111,61 @@ class PathTraceWorker:
                 svgf_ms,
                 cpp_total_ms,
             ) = PT_RESP_STRUCT.unpack(raw_hdr)
-            if resp_magic != PT_RESP_MAGIC:
+            if resp_magic not in (PT_RESP_MAGIC, PT_RESP_SHM_MAGIC):
                 raise ValueError(f'invalid response magic: 0x{resp_magic:08x}')
             if resp_frame_id != frame_id:
                 raise ValueError(f'response frame_id mismatch: got {resp_frame_id}, expected {frame_id}')
             if resp_w != self._width or resp_h != self._height or resp_w <= 0 or resp_h <= 0 or resp_w > 8192 or resp_h > 8192:
                 raise ValueError(f'invalid response dimensions: {resp_w}x{resp_h} (expected {self._width}x{self._height})')
-            raw_rgb = _read_exact(proc.stdout, resp_w * resp_h * 3)
+            nbytes = resp_w * resp_h * 3
+            used_shm = False
+            if resp_magic == PT_RESP_SHM_MAGIC:
+                shm_ring = self._shm_ring
+                if shm_ring is None:
+                    raise ValueError('received SHM response (ACGS) without active SHM ring')
+                raw_slot = _read_exact(proc.stdout, PT_SHM_SLOT_STRUCT.size, out=self._slot_buf)
+                (shm_slot,) = PT_SHM_SLOT_STRUCT.unpack(raw_slot)
+                expected_slot = frame_id % shm_ring.slots
+                if shm_slot != expected_slot:
+                    raise ValueError(
+                        f'invalid SHM slot: got {shm_slot}, expected {expected_slot} for frame {frame_id}'
+                    )
+                raw_rgb = shm_ring.acquire_slice(shm_slot, nbytes)
+                release_box = [shm_ring, raw_rgb, shm_slot]
+                used_shm = True
+            else:
+                if self._legacy_bufs is None or self._legacy_buf_bytes != nbytes:
+                    if self._legacy_bufs is not None:
+                        self._legacy_bufs.close()
+                    self._legacy_bufs = _LegacyBufRing(PT_SHM_SLOTS, nbytes)
+                    self._legacy_buf_bytes = nbytes
+                    self._legacy_slot = 0
+                legacy_ring = self._legacy_bufs
+                lslot, buf = legacy_ring.acquire_free_buf()
+                release_box = [legacy_ring, None, lslot] if lslot is not None else None
+                raw_rgb = _read_exact(proc.stdout, nbytes, out=buf)
+            ipc_end_ns = time.monotonic_ns()
+            ipc_wait_ms = max(0.0, (ipc_end_ns - ipc_start_ns) / 1e6)
             self._reset_history = False
             self._last_rack = rack
+            with self._state_lock:
+                self._shm_used = used_shm
             pose_ref_ns = resp_pose_ts if resp_pose_ts else pose_ts_ns
-            return (raw_rgb, resp_w, resp_h, pose_ref_ns, render_ms, svgf_ms, cpp_total_ms), None
+            return (
+                raw_rgb, resp_w, resp_h, pose_ref_ns,
+                render_ms, svgf_ms, cpp_total_ms, ipc_wait_ms, release_box,
+            ), None
         except Exception as exc:
+            if release_box is not None:
+                ring = release_box[0]
+                mv = release_box[1]
+                slot = release_box[2] if len(release_box) > 2 else None
+                release_box[0] = None
+                release_box[1] = None
+                if len(release_box) > 2:
+                    release_box[2] = None
+                if ring is not None:
+                    ring.release_view(mv, slot)
             self._stop_proc_locked()
             self._reset_history = True
             with self._state_lock:
@@ -764,10 +1175,13 @@ class PathTraceWorker:
             return None, err
 
     def _encode_and_publish(self, gen, payload, force_return=False):
-        raw_rgb, resp_w, resp_h, pose_ref_ns, render_ms, svgf_ms, cpp_total_ms = payload
+        raw_rgb, resp_w, resp_h, pose_ref_ns, render_ms, svgf_ms, cpp_total_ms, ipc_wait_ms, _release_box = payload
         try:
             enc_start_ns = time.monotonic_ns()
-            encoded, ctype = encode_rgb8(raw_rgb, resp_w, resp_h)
+            try:
+                encoded, ctype = encode_rgb8(raw_rgb, resp_w, resp_h)
+            finally:
+                self._release_payload(payload)
             part = _build_mjpeg_part(encoded, ctype)
             enc_end_ns = time.monotonic_ns()
         except Exception as exc:
@@ -789,6 +1203,7 @@ class PathTraceWorker:
             _finite_float(encode_ms),
             _finite_float(e2e_ms),
             len(encoded),
+            _finite_float(ipc_wait_ms),
         )
         with self._frame_cond:
             if self._closed or gen != self._gen:
@@ -822,36 +1237,46 @@ class PathTraceWorker:
         me = threading.current_thread()
         try:
             while True:
-                try:
-                    item = self._raw_q.get(timeout=0.25)
-                except queue.Empty:
-                    with self._frame_cond:
+                item = None
+                skip = False
+                with self._frame_cond:
+                    while self._pending_raw is None:
                         pump_alive = self._pump_thread is not None and self._pump_thread.is_alive()
-                        if self._closed or (self._stream_clients <= 0 and not pump_alive and self._raw_q.empty()):
+                        if self._closed or (self._stream_clients <= 0 and not pump_alive):
                             if self._encode_thread is me:
                                 self._encode_thread = None
                             self._frame_cond.notify_all()
                             return
-                    continue
-                if item is None:
-                    return
-                gen, payload = item
-                with self._frame_cond:
+                        self._frame_cond.wait(timeout=0.25)
+                    item = self._pending_raw
+                    self._pending_raw = None
+                    gen, payload = item
                     if self._closed or gen != self._gen:
-                        continue
-                    self._encode_inflight = True
+                        skip = True
+                    else:
+                        self._encode_inflight = True
+                if skip:
+                    self._release_payload(payload)
+                    continue
                 encoded = None
                 enc_err = None
                 failed_current = False
                 try:
                     encoded, _, enc_err = self._encode_and_publish(gen, payload, force_return=False)
                 finally:
+                    dropped = None
                     with self._frame_cond:
                         self._encode_inflight = False
                         if encoded is None and enc_err is not None and not self._closed and gen == self._gen:
                             self._encode_failed = True
                             failed_current = True
+                            dropped = self._pending_raw
+                            self._pending_raw = None
+                            if self._encode_thread is me:
+                                self._encode_thread = None
                         self._frame_cond.notify_all()
+                    if dropped is not None:
+                        self._release_payload(dropped[1])
                 if failed_current:
                     return
         finally:
@@ -882,12 +1307,20 @@ class PathTraceWorker:
                     payload, err = self._render_raw_locked()
                 if payload is None:
                     return
+                discard = False
+                dropped = None
                 with self._frame_cond:
-                    if self._closed or self._stream_clients <= 0:
-                        continue
-                    if gen != self._gen:
-                        continue
-                self._enqueue_raw((gen, payload))
+                    if self._closed or self._stream_clients <= 0 or self._encode_failed or gen != self._gen:
+                        discard = True
+                    else:
+                        dropped = self._pending_raw
+                        self._pending_raw = (gen, payload)
+                        self._frame_cond.notify_all()
+                if discard:
+                    self._release_payload(payload)
+                    continue
+                if dropped is not None:
+                    self._release_payload(dropped[1])
         finally:
             with self._frame_cond:
                 if self._pump_thread is me:
@@ -895,6 +1328,7 @@ class PathTraceWorker:
                 self._frame_cond.notify_all()
 
     def acquire_stream(self):
+        dropped = None
         with self._frame_cond:
             if self._closed or not self.available:
                 return False
@@ -902,8 +1336,8 @@ class PathTraceWorker:
             self._stream_clients += 1
             pump_alive = self._pump_thread is not None and self._pump_thread.is_alive()
             enc_alive = self._encode_thread is not None and self._encode_thread.is_alive()
-            if first_client or (self._encode_failed and not pump_alive and not enc_alive):
-                self._bump_generation_locked()
+            if first_client or self._encode_failed:
+                dropped = self._bump_generation_locked(clear_encode_failed=True)
                 with self._state_lock:
                     self._delivered_window.clear()
                     self._delivered_last_seq = 0
@@ -921,7 +1355,9 @@ class PathTraceWorker:
                     daemon=True,
                 )
                 self._pump_thread.start()
-            return True
+        if dropped is not None:
+            self._release_payload(dropped[1])
+        return True
 
     def release_stream(self):
         with self._frame_cond:
@@ -940,7 +1376,7 @@ class PathTraceWorker:
                     return self._latest_frame_seq, self._latest_frame_bytes, self._latest_frame_ctype
                 pump_alive = self._pump_thread is not None and self._pump_thread.is_alive()
                 enc_alive = self._encode_thread is not None and self._encode_thread.is_alive()
-                if not pump_alive and not (enc_alive and (self._encode_inflight or not self._raw_q.empty())):
+                if not pump_alive and not (enc_alive and (self._encode_inflight or self._pending_raw is not None)):
                     return None
                 self._frame_cond.wait(timeout=0.5)
 
@@ -955,7 +1391,7 @@ class PathTraceWorker:
                     return self._latest_frame_seq, self._latest_frame_part
                 pump_alive = self._pump_thread is not None and self._pump_thread.is_alive()
                 enc_alive = self._encode_thread is not None and self._encode_thread.is_alive()
-                if not pump_alive and not (enc_alive and (self._encode_inflight or not self._raw_q.empty())):
+                if not pump_alive and not (enc_alive and (self._encode_inflight or self._pending_raw is not None)):
                     return None
                 self._frame_cond.wait(timeout=0.5)
 
@@ -969,6 +1405,7 @@ class PathTraceWorker:
             spp = self._spp
             denoise = self._denoise
             proc_alive = self._proc_running
+            shm_used = self._shm_used
         if proc_alive and self._io_lock.acquire(blocking=False):
             try:
                 proc = self._proc
@@ -976,6 +1413,8 @@ class PathTraceWorker:
                 if not proc_alive:
                     with self._state_lock:
                         self._proc_running = False
+                        self._shm_used = False
+                        shm_used = False
             finally:
                 self._io_lock.release()
         with self._frame_cond:
@@ -989,9 +1428,12 @@ class PathTraceWorker:
             encode_ms = sum(s[4] for s in window) / n
             pose_to_display_ms = sum(s[5] for s in window) / n
             avg_frame_kb = (sum(s[6] for s in window) / n) / 1024.0
+            ipc_wait_ms = sum(s[7] for s in window) / n
             e2e_sorted = sorted(s[5] for s in window)
+            enc_sorted = sorted(s[4] for s in window)
             p50_e2e_ms = _percentile(e2e_sorted, 0.50)
             p95_e2e_ms = _percentile(e2e_sorted, 0.95)
+            p95_encode_ms = _percentile(enc_sorted, 0.95)
             compute_ms = render_ms + svgf_ms
             if compute_ms <= 0.01:
                 compute_ms = cpp_total_ms
@@ -1003,6 +1445,7 @@ class PathTraceWorker:
                 pump_fps = 1000.0 / window[0][5] if window[0][5] > 0.01 else 0.0
         else:
             render_ms = svgf_ms = cpp_total_ms = encode_ms = pose_to_display_ms = avg_frame_kb = 0.0
+            ipc_wait_ms = p95_encode_ms = 0.0
             p50_e2e_ms = p95_e2e_ms = render_fps = pump_fps = 0.0
 
         if stream_clients > 0 and len(delivered_window) >= 2:
@@ -1045,7 +1488,10 @@ class PathTraceWorker:
             'render_ms': round(_finite_float(render_ms), 2),
             'svgf_ms': round(_finite_float(svgf_ms), 2),
             'cpp_total_ms': round(_finite_float(cpp_total_ms), 2),
+            'ipc_wait_ms': round(_finite_float(ipc_wait_ms), 2),
             'encode_ms': round(_finite_float(encode_ms), 2),
+            'p95_encode_ms': round(_finite_float(p95_encode_ms), 2),
+            'shm_active': bool(shm_used and proc_alive),
             'pose_to_display_ms': round(_finite_float(pose_to_display_ms), 2),
             'p50_e2e_ms': round(_finite_float(p50_e2e_ms), 2),
             'p95_e2e_ms': round(_finite_float(p95_e2e_ms), 2),
@@ -1056,11 +1502,12 @@ class PathTraceWorker:
         with self._frame_cond:
             self._closed = True
             self._stream_clients = 0
-            self._bump_generation_locked()
+            dropped = self._bump_generation_locked()
             pump = self._pump_thread
             enc = self._encode_thread
             self._frame_cond.notify_all()
-        self._enqueue_raw(None)
+        if dropped is not None:
+            self._release_payload(dropped[1])
         if pump is not None and pump.is_alive():
             pump.join(timeout=1.0)
         # Acquire _io_lock with bounded waits; if an in-flight /pt/frame or pump read
@@ -1086,11 +1533,21 @@ class PathTraceWorker:
             self._stop_proc_locked()
         finally:
             self._io_lock.release()
-        self._enqueue_raw(None)
+        with self._frame_cond:
+            self._frame_cond.notify_all()
         if pump is not None and pump.is_alive():
             pump.join(timeout=1.0)
         if enc is not None and enc.is_alive():
             enc.join(timeout=1.0)
+        with self._frame_cond:
+            residual = self._pending_raw
+            self._pending_raw = None
+        if residual is not None:
+            try:
+                self._release_payload(residual[1])
+            except BufferError:
+                pass
+        self._retry_deferred_releases()
 
 
 class LiveHandler(BaseHTTPRequestHandler):

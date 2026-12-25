@@ -30,6 +30,18 @@ ACG_HD inline Box store_box(Box b) { return b; }
 ACG_HD inline Box load_box(const Box& b) { return b; }
 #endif
 
+constexpr bool verify_ball_surface_radii_bounded() {
+    for(int s=0;s<BallBVH::slot_count;++s) {
+        for(int st=0;st<=2;++st) {
+            if(!(ball_surface_radius(s,st)<=radius))
+                return false;
+        }
+    }
+    return true;
+}
+static_assert(verify_ball_surface_radii_bounded(),
+              "ball_surface_radius(slot, stage) must never exceed nominal radius / BallBVH leaf bounds");
+
 inline Box bounds(Vec c) {
     const Vec pad=grey(radius+eps);
     return {c-pad,c+pad};

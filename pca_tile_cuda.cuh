@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace acg_pca_cuda {
@@ -35,7 +36,7 @@ static constexpr int kCtrFallbackCount = 3;
 static constexpr int kCtrFallbackCursor = 4;
 static constexpr int kNumCounters = 5;
 
-struct GpuClassifyParams {
+struct alignas(16) GpuClassifyParams {
     int w = 0;
     int h = 0;
     int tile_px = 0;
@@ -52,7 +53,10 @@ struct GpuClassifyParams {
     unsigned int* counters = nullptr;
 };
 
-struct GpuSolveParams {
+static_assert(std::is_trivially_copyable_v<GpuClassifyParams> && sizeof(GpuClassifyParams) <= 4096,
+              "GpuClassifyParams must be trivially copyable and <= 4096 bytes for __grid_constant__");
+
+struct alignas(16) GpuSolveParams {
     int w = 0;
     int h = 0;
     int tile_px = 0;
@@ -63,6 +67,7 @@ struct GpuSolveParams {
     int gate_mode = 0;
     int force_mode = 0;
     float threshold = 0.065f;
+    float total_threshold = 0.f;
     float lam_rel = 0.015f;
     std::uint32_t fallback_cap = 0u;
     const acg_pca::TileCoord* tiles = nullptr;
@@ -91,8 +96,11 @@ struct GpuSolveParams {
     float amort_hist_min = 4.f;
 };
 
+static_assert(std::is_trivially_copyable_v<GpuSolveParams> && sizeof(GpuSolveParams) <= 4096,
+              "GpuSolveParams must be trivially copyable and <= 4096 bytes for __grid_constant__");
+
 __global__ __launch_bounds__(128, 8)
-void gpu_pca_classify_tiles_kernel(const GpuClassifyParams p) {
+void gpu_pca_classify_tiles_kernel(const ACG_GRID_CONSTANT GpuClassifyParams p) {
     const int tid = static_cast<int>(blockIdx.x);
     if (tid >= p.num_tiles) return;
     const acg_pca::TileCoord tc = p.tiles[tid];
@@ -105,7 +113,7 @@ void gpu_pca_classify_tiles_kernel(const GpuClassifyParams p) {
         const float tx1 = static_cast<float>(tc.x0 + p.tile_px);
         const float ty1 = static_cast<float>(tc.y0 + p.tile_px);
         for (int i = 0; i < p.num_ex_boxes; ++i) {
-            const acg_pca::ExBox& b = p.ex_boxes[i];
+            const acg_pca::ExBox b = p.ex_boxes[i];
             if (b.x1 >= tx0 && b.x0 <= tx1 && b.y1 >= ty0 && b.y0 <= ty1) {
                 blk = 1;
                 break;
@@ -161,7 +169,7 @@ void gpu_pca_classify_tiles_kernel(const GpuClassifyParams p) {
 // Zero .local stack frame (all per-tile scratch lives in __shared__, ~19.5 KB/CTA).
 // Preserves exact channel-major, anchor-major FP32 gate-statistic accumulation order of CPU solve_tile_online.
 __global__ __launch_bounds__(128, 4)
-void gpu_pca_solve_and_reconstruct_kernel(const GpuSolveParams p) {
+void gpu_pca_solve_and_reconstruct_kernel(const ACG_GRID_CONSTANT GpuSolveParams p) {
     constexpr int M = acg_pca::kNumAnchors;
     constexpr int kMaxK = acg_pca::kMaxK;
     static_assert(3 * kMaxK <= 128, "Step 1A/2B require 3 * kMaxK <= 128 threads per CTA");
@@ -462,19 +470,27 @@ void gpu_pca_solve_and_reconstruct_kernel(const GpuSolveParams p) {
                 (!dual || (acg_pca::is_finite_hd(r2_dir) && acg_pca::is_finite_hd(b2_dir)));
             if (stats_finite) {
                 const float min_b2 = 1e-4f * static_cast<float>(M);
-                float rel = sqrtf(r2_tot / fmaxf(b2_tot, min_b2));
-                bool dir_ok = true;
-                if (dual && b2_dir > min_b2) {
+                const float rel_tot = sqrtf(r2_tot / acg_pca::fmax_hd(b2_tot, min_b2));
+                const bool has_direct_anchor = dual && (b2_dir > min_b2);
+                const float eff_tot_th = (has_direct_anchor && p.total_threshold > p.threshold)
+                    ? p.total_threshold : p.threshold;
+                bool ok = acg_pca::is_finite_hd(rel_tot) && (rel_tot <= eff_tot_th);
+                float rel = rel_tot;
+                bool dir_finite = true;
+                if (has_direct_anchor) {
                     const float rel_dir = sqrtf(r2_dir / b2_dir);
                     if (!acg_pca::is_finite_hd(rel_dir)) {
-                        dir_ok = false;
-                    } else if (rel_dir > rel) {
-                        rel = rel_dir;
+                        dir_finite = false;
+                    } else {
+                        if (rel_dir > p.threshold) ok = false;
+                        const float scaled_tot = (p.threshold > 0.f && eff_tot_th > p.threshold)
+                            ? (rel_tot * (p.threshold / eff_tot_th)) : rel_tot;
+                        rel = (rel_dir > scaled_tot) ? rel_dir : scaled_tot;
                     }
                 }
-                if (dir_ok && acg_pca::is_finite_hd(rel)) {
+                if (dir_finite && acg_pca::is_finite_hd(rel)) {
                     rel_err = rel;
-                    acc = (rel <= p.threshold);
+                    acc = ok;
                 }
             }
         }
@@ -731,7 +747,8 @@ struct CudaPcaState {
         float* d_linear_hdr,
         float* d_direct_hdr,
         const acg_launch::CudaFrameParams* amort_fp,
-        cudaStream_t stream = 0) {
+        cudaStream_t stream = 0,
+        float total_threshold = 0.f) {
         if (num_tiles <= 0) return;
         GpuSolveParams sp{};
         sp.w = w; sp.h = h; sp.tile_px = tile_px; sp.P = P; sp.K = K; sp.num_tiles = num_tiles;
@@ -739,6 +756,7 @@ struct CudaPcaState {
         sp.gate_mode = static_cast<int>(opt.gate);
         sp.force_mode = opt.force_mode;
         sp.threshold = acg_pca::effective_threshold(opt, svgf_mode);
+        sp.total_threshold = (total_threshold > 0.f) ? total_threshold : opt.total_threshold;
         sp.lam_rel = lam_rel;
         sp.fallback_cap = fallback_cap;
         sp.tiles = d_tiles; sp.anchor_local_idx = d_anchor_idx;

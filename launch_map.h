@@ -132,6 +132,7 @@ struct alignas(16) CudaFrameParams {
     CudaHotSample* glass_samples = nullptr;
     unsigned long long* glass_count = nullptr;
     unsigned int* glass_cursor = nullptr;
+    unsigned int* split_overflow_count = nullptr;        // [0]=glass overflow px, [1]=hot overflow px
     const std::uint8_t* edge_wake_mask = nullptr;        // Per-pixel 0x10|4-bit edge lamp wake mask
     const std::uint8_t* pca_pixel_role = nullptr;       // Online PCA: 0=normal, 1=anchor, 2=pending_interior
     const std::uint32_t* pca_fallback_pixels = nullptr; // Online PCA: compacted (py<<16)|px of rejected tiles
@@ -196,6 +197,7 @@ struct alignas(16) CudaFrameParams {
     std::uint32_t glass_capacity = 0;
     int pca_anchor_spp = 0;
     std::uint32_t pca_fallback_cap = 0;
+    std::uint8_t pca_anchor_edge_all = 0;
 
     // Scene sub-structures
     acg_scene_detail::PenumbraGridView penumbra{};

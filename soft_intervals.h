@@ -110,6 +110,16 @@ inline double soft_atan2_pos(double y, double x) noexcept {
 // rather than subtracting nearly equal antiderivatives for narrow slivers.
 ACG_HD inline double soft_cosine_integral(double a,double b,double h2,double s2,double s) {
     double w=b-a, ab=a*b;
+#if !defined(ACG_SOFT_FP64_STRICT) && (defined(__CUDA_ARCH__) || defined(ACG_SOFT_FP32_WIDE))
+    if(fabs(w)>0.05 && (s2+ab)>0.05*s2 && ab<=s2) {
+        const float h2f=static_cast<float>(h2), s2f=static_cast<float>(s2);
+        if(s2f>1.e-30f) {
+            const float af=static_cast<float>(a), bf=static_cast<float>(b);
+            const float sf=static_cast<float>(s), wf=bf-af, abf=af*bf;
+            return static_cast<double>((.5f*h2f/s2f)*(wf*(s2f-abf)/((af*af+s2f)*(bf*bf+s2f)) + atan2f(sf*wf,s2f+abf)/sf));
+        }
+    }
+#endif
 #if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
     return (.5*h2/s2)*(w*(s2-ab)/((a*a+s2)*(b*b+s2)) + soft_atan2_pos(s*w,s2+ab)/s);
 #else
