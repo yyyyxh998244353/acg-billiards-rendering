@@ -44,7 +44,7 @@ static constexpr int kAnchorGridX = 8;
 static constexpr int kAnchorGridY = 7;
 static constexpr int kNumAnchors = kAnchorGridX * kAnchorGridY; // 56 border-inclusive uniform anchors
 static constexpr std::uint32_t kCacheMagic = 0x41435043u;       // "ACPC"
-static constexpr std::uint32_t kCacheSchemaVersion = 2u;
+static constexpr std::uint32_t kCacheSchemaVersion = 3u;
 
 // Pixel role written by tile classification for Pass 1 / Pass 2 / Pass 3 dispatch.
 static constexpr std::uint8_t kRoleNormal = 0u;           // Non-candidate pixel: trace full normal path
@@ -71,8 +71,9 @@ struct Options {
     int anchor_spp = 0;      // 0=auto (base_spp if SVGF=0; max(base_spp, 4) if SVGF=2)
     int force_mode = 0;      // 0=normal gate, 1=force reject all (P0 overhead), 2=force accept all
     GateMode gate = GateMode::Press;
-    float threshold = -1.f;  // <0 => auto (0.065 for PRESS@SVGF=0, 0.06 for insample@SVGF=0, 0.11 for SVGF=2)
-    float lambda_rel = 0.015f; // Scale-normalized relative ridge lambda_eff = lambda_rel * trace(B^T B) / K
+    float threshold = -1.f;       // <0 => auto (0.065 for PRESS@SVGF=0, 0.06 for insample@SVGF=0, 0.11 for SVGF=2)
+    float total_threshold = 0.f;  // <=0 => use threshold; >0 => relaxed total (direct+indirect) gate when dual_rhs
+    float lambda_rel = 0.015f;    // Scale-normalized relative ridge lambda_eff = lambda_rel * trace(B^T B) / K
     std::string cache_dir = ".acg_pca_cache"; // "none" disables disk caching
 };
 
@@ -279,7 +280,7 @@ ACG_PCA_HD inline bool solve_tile_online(
     const float* V_anchor, const float* P_anchor, const float* h_diag,
     const float* anchor_primary, const float* anchor_secondary,
     float* coeffs_primary, float* coeffs_secondary, float& out_rel_err,
-    SolveScratch* scratch = nullptr) {
+    SolveScratch* scratch = nullptr, float total_threshold = 0.f) {
     const bool dual = (anchor_secondary != nullptr && coeffs_secondary != nullptr);
     const int eff_trim = (trim > 0 && trim <= 8 && (kNumAnchors - trim) > K + 4 && scratch != nullptr) ? trim : 0;
 
@@ -441,18 +442,25 @@ ACG_PCA_HD inline bool solve_tile_online(
     // Denominator floor avoids false-accepting near-zero tiles with nonzero residual.
     const float min_b2 = 1e-4f * static_cast<float>(kNumAnchors);
     const float rel_tot = sqrtf(r2_tot / fmax_hd(b2_tot, min_b2));
+    // Only relax the total (direct+indirect) gate when the direct channel is informative (b2_dir > min_b2)
+    // and total_threshold strictly exceeds threshold; dark/shadowed tiles keep the strict threshold.
+    const bool has_direct_anchor = dual && (b2_dir > min_b2);
+    const float eff_tot_th = (has_direct_anchor && total_threshold > threshold) ? total_threshold : threshold;
+    bool ok = is_finite_hd(rel_tot) && (rel_tot <= eff_tot_th);
     float rel = rel_tot;
-    if (dual && b2_dir > min_b2) {
+    if (has_direct_anchor) {
         const float rel_dir = sqrtf(r2_dir / b2_dir);
-        // Gate on worst of total and direct so opposing direct/indirect errors cannot cancel out.
         if (!is_finite_hd(rel_dir)) {
             out_rel_err = 1e9f;
             return false;
         }
-        if (rel_dir > rel) rel = rel_dir;
+        if (rel_dir > threshold) ok = false;
+        const float scaled_tot = (threshold > 0.f && eff_tot_th > threshold)
+            ? (rel_tot * (threshold / eff_tot_th)) : rel_tot;
+        rel = (rel_dir > scaled_tot) ? rel_dir : scaled_tot;
     }
-    out_rel_err = rel;
-    return is_finite_hd(rel) && (rel <= threshold);
+    out_rel_err = is_finite_hd(rel) ? rel : 1e9f;
+    return ok && is_finite_hd(rel);
 }
 
 // ============================================================================
@@ -481,6 +489,7 @@ static constexpr Shell kLocalShells[] = {
 struct LocalLight {
     Vec pos;
     float weight;
+    int edge_lamp_idx = -1;
 };
 
 inline std::vector<LocalLight> build_scene_local_lights(float cx, float cz) {
@@ -489,9 +498,9 @@ inline std::vector<LocalLight> build_scene_local_lights(float cx, float cz) {
     lights.reserve(430);
     if constexpr (edge_light_gain > 0.f) {
         for (int i = 0; i < 4; ++i) {
-            lights.push_back({edge_line_sample(i, 0.15f), 4.0f});
-            lights.push_back({edge_line_sample(i, 0.50f), 4.0f});
-            lights.push_back({edge_line_sample(i, 0.85f), 4.0f});
+            lights.push_back({edge_line_sample(i, 0.15f), 4.0f, i});
+            lights.push_back({edge_line_sample(i, 0.50f), 4.0f, i});
+            lights.push_back({edge_line_sample(i, 0.85f), 4.0f, i});
         }
     }
     if constexpr (main_light_gain > 0.f) {
@@ -500,11 +509,11 @@ inline std::vector<LocalLight> build_scene_local_lights(float cx, float cz) {
         for (int iz = -1; iz <= 1; ++iz) {
             for (int ix = -1; ix <= 1; ++ix) {
                 Vec lp{0.75f * float(ix) * light_hx, light_y, light_z + 0.75f * float(iz) * light_hz};
-                lights.push_back({lp, w_top});
+                lights.push_back({lp, w_top, -1});
             }
         }
     }
-    lights.push_back({point_light_position, 1.0f});
+    lights.push_back({point_light_position, 1.0f, -1});
     for (const auto& s : kLocalShells) {
         for (int yi = 0; yi < s.n_y; ++yi) {
             const float y = s.ys[yi];
@@ -516,7 +525,7 @@ inline std::vector<LocalLight> build_scene_local_lights(float cx, float cz) {
                     lx = std::clamp(lx, -(table_nose_x - 0.02f), table_nose_x - 0.02f);
                     lz = std::clamp(lz, -(table_nose_z - 0.02f), table_nose_z - 0.02f);
                 }
-                lights.push_back({Vec{lx, y, lz}, 0.5f});
+                lights.push_back({Vec{lx, y, lz}, 0.5f, -1});
             }
         }
     }
@@ -1166,7 +1175,8 @@ struct PcaTileBasis {
                         const float limit = dist - 2.f * eps;
                         if (!(limit > eps)) continue;
                         const float vis = visibility_with_inverse(
-                            ray, invdir(ray.d), limit, empty_balls, 2, false, false, false, true);
+                            ray, invdir(ray.d), limit, empty_balls, 2, false, false, false, true,
+                            lights[li].edge_lamp_idx);
                         if (vis == 0.f) continue;
                         const Vec v = direct_sample(
                             p, sn[idx], wo, org, Lp, unit_white, false, sm[idx], sv[idx],
@@ -1282,11 +1292,13 @@ struct PcaTileBasis {
         float* direct_hdr,
         std::vector<std::uint8_t>& tile_state,
         int& out_accepted,
-        int& out_fallback) const {
+        int& out_fallback,
+        float total_threshold = 0.f) const {
         const int nt = num_tiles();
         const bool dual = (direct_hdr != nullptr);
         const int gate_i = static_cast<int>(opt.gate);
         const float th = effective_threshold(opt, svgf_mode);
+        const float tot_th = (total_threshold > 0.f) ? total_threshold : opt.total_threshold;
 
         int acc_cnt = 0;
         int fb_cnt = 0;
@@ -1330,7 +1342,7 @@ struct PcaTileBasis {
                 va, pa, hd,
                 anc_pri, dual ? anc_sec : nullptr,
                 c_pri, dual ? c_sec : nullptr,
-                rel_err, &scratch);
+                rel_err, &scratch, tot_th);
             if (opt.force_mode == 1) accept = false;
             else if (opt.force_mode == 2 && std::isfinite(rel_err) && rel_err < 1e8f) accept = true;
 

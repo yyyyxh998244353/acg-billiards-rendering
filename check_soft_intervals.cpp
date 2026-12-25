@@ -24530,6 +24530,226 @@ int main() {
                                         }
                                         std::printf("Wave-16 PBR Final, EdgeLamp MIS, Caustics, Quaternions & H100 Infra regressions (W16-1..W16-9, pbr=%d) passed.\n",
                                                     pbr_final_enabled ? 1 : 0);
+                                        // Wave-17 regressions (W17-1..W17-4):
+                                        // W17-1: PCA Bug #1 (edge_lamp_idx nonzero training visibility) + Dual-Channel PCA Gate.
+                                        {
+                                            if constexpr (edge_light_gain > 0.f) {
+                                                const auto lights = acg_pca::detail::build_scene_local_lights(0.f, 0.f);
+                                                int edge_cnt = 0;
+                                                Balls eb{};
+                                                for (int bi = 0; bi < 16; ++bi) eb.c[bi] = {0.f, -100.f, 0.f};
+                                                eb.box = {{-0.1f, -100.1f, -0.1f}, {0.1f, -99.9f, 0.1f}};
+                                                const Vec org{0.f, eps, 0.f};
+                                                for (const auto& lt : lights) {
+                                                    if (lt.edge_lamp_idx >= 0) {
+                                                        ++edge_cnt;
+                                                        const Vec d = lt.pos - org;
+                                                        const float dist = sqrtf(dot(d, d));
+                                                        const Ray r{org, d * (1.f / dist)};
+                                                        const float limit = dist - 2.f * eps;
+                                                        const float v_fix = visibility_with_inverse(
+                                                            r, invdir(r.d), limit, eb, 2, false, false, false, true, lt.edge_lamp_idx);
+                                                        if (!(v_fix > 0.f)) {
+                                                            std::fprintf(stderr, "W17-1 PCA EdgeLamp idx=%d unexpectedly occluded (vis=%g)\n",
+                                                                         lt.edge_lamp_idx, v_fix);
+                                                            return 1;
+                                                        }
+                                                        if constexpr (phys_edge_lights_enabled) {
+                                                            const float v_bug = visibility_with_inverse(
+                                                                r, invdir(r.d), limit, eb, 2, false, false, false, true, -1);
+                                                            if (v_bug != 0.f) {
+                                                                std::fprintf(stderr, "W17-1 expected self-occlusion when skip_edge_lamp=-1 (got %g)\n", v_bug);
+                                                                return 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if (edge_cnt != 12) {
+                                                    std::fprintf(stderr, "W17-1 expected 12 EdgeLamp PCA lights, got %d\n", edge_cnt);
+                                                    return 1;
+                                                }
+                                            }
+                                            // Dual-Channel PCA Residual Gate check on synthetic orthonormal 1-mode basis.
+                                            constexpr int M = acg_pca::kNumAnchors;
+                                            constexpr int K = 1;
+                                            float V_anc[3 * M * K]{}, P_anc[3 * K * M]{}, h_diag[3 * M]{};
+                                            const float inv_sqrt_m = 1.f / sqrtf(float(M));
+                                            for (int ch = 0; ch < 3; ++ch) {
+                                                for (int m = 0; m < M; ++m) {
+                                                    V_anc[ch * M * K + m] = inv_sqrt_m;
+                                                    P_anc[ch * K * M + m] = inv_sqrt_m;
+                                                    h_diag[ch * M + m] = 1.f / float(M);
+                                                }
+                                            }
+                                            float anc_dir[M * 3]{}, anc_ind[M * 3]{};
+                                            for (int m = 0; m < M; ++m) {
+                                                const float sgn = (m & 1) ? 1.f : -1.f;
+                                                for (int ch = 0; ch < 3; ++ch) {
+                                                    anc_dir[3 * m + ch] = 1.0f + 0.02f * sgn;  // rel_dir ~ 0.02
+                                                    anc_ind[3 * m + ch] = 0.2f + 0.14f * sgn;  // rel_tot ~ 0.133
+                                                }
+                                            }
+                                            float c1[3 * K]{}, c2[3 * K]{}, rel_leg = 0.f, rel_dual = 0.f;
+                                            const bool acc_leg = acg_pca::solve_tile_online(
+                                                K, 0.015f, 0, static_cast<int>(acg_pca::GateMode::InSample),
+                                                0.065f, V_anc, P_anc, h_diag, anc_dir, anc_ind, c1, c2, rel_leg, nullptr, 0.f);
+                                            const bool acc_dual = acg_pca::solve_tile_online(
+                                                K, 0.015f, 0, static_cast<int>(acg_pca::GateMode::InSample),
+                                                0.065f, V_anc, P_anc, h_diag, anc_dir, anc_ind, c1, c2, rel_dual, nullptr, 0.20f);
+                                            if (acc_leg || !acc_dual) {
+                                                std::fprintf(stderr, "W17-1 Dual-channel gate mismatch: leg=%d(rel=%.4f) dual=%d(rel=%.4f)\n",
+                                                             int(acc_leg), rel_leg, int(acc_dual), rel_dual);
+                                                return 1;
+                                            }
+                                            // Direct-error violation must still reject even when total_threshold is 0.20.
+                                            for (int m = 0; m < M; ++m) {
+                                                const float sgn = (m & 1) ? 1.f : -1.f;
+                                                for (int ch = 0; ch < 3; ++ch) {
+                                                    anc_dir[3 * m + ch] = 1.0f + 0.10f * sgn; // rel_dir ~ 0.10 > 0.065
+                                                    anc_ind[3 * m + ch] = 0.2f;
+                                                }
+                                            }
+                                            float rel_bad_dir = 0.f;
+                                            if (acg_pca::solve_tile_online(
+                                                    K, 0.015f, 0, static_cast<int>(acg_pca::GateMode::InSample),
+                                                    0.065f, V_anc, P_anc, h_diag, anc_dir, anc_ind, c1, c2, rel_bad_dir, nullptr, 0.20f)) {
+                                                std::fprintf(stderr, "W17-1 Dual-channel gate falsely accepted rel_dir=%.4f > 0.065\n", rel_bad_dir);
+                                                return 1;
+                                            }
+                                            // Dark tile (b2_dir <= min_b2) must NOT get relaxed total_threshold=0.20.
+                                            for (int m = 0; m < M; ++m) {
+                                                const float sgn = (m & 1) ? 1.f : -1.f;
+                                                for (int ch = 0; ch < 3; ++ch) {
+                                                    anc_dir[3 * m + ch] = 0.f;
+                                                    anc_ind[3 * m + ch] = 1.0f + 0.12f * sgn; // rel_tot ~ 0.12 > 0.065
+                                                }
+                                            }
+                                            float rel_dark = 0.f;
+                                            if (acg_pca::solve_tile_online(
+                                                    K, 0.015f, 0, static_cast<int>(acg_pca::GateMode::InSample),
+                                                    0.065f, V_anc, P_anc, h_diag, anc_dir, anc_ind, c1, c2, rel_dark, nullptr, 0.20f)) {
+                                                std::fprintf(stderr, "W17-1 Dark tile falsely relaxed to total_threshold (rel=%.4f)\n", rel_dark);
+                                                return 1;
+                                            }
+                                            // total_threshold < threshold must clamp to threshold (never invert strictness).
+                                            for (int m = 0; m < M; ++m) {
+                                                const float sgn = (m & 1) ? 1.f : -1.f;
+                                                for (int ch = 0; ch < 3; ++ch) {
+                                                    anc_dir[3 * m + ch] = 1.0f + 0.02f * sgn;
+                                                    anc_ind[3 * m + ch] = 0.2f + 0.07f * sgn; // rel_tot ~ 0.075 in (0.05, 0.11)
+                                                }
+                                            }
+                                            float rel_clamp = 0.f;
+                                            if (!acg_pca::solve_tile_online(
+                                                    K, 0.015f, 0, static_cast<int>(acg_pca::GateMode::InSample),
+                                                    0.11f, V_anc, P_anc, h_diag, anc_dir, anc_ind, c1, c2, rel_clamp, nullptr, 0.05f)) {
+                                                std::fprintf(stderr, "W17-1 total_threshold < threshold wrongly inverted gate (rel=%.4f)\n", rel_clamp);
+                                                return 1;
+                                            }
+                                        }
+                                        // W17-2: Certified Floor LED umbra rectangle (0 leaks inside, bit-exact outside).
+                                        if constexpr (phys_edge_lights_enabled && floor_table_slab_cert_valid) {
+                                            if (!floor_led_umbra_rect_valid) {
+                                                std::fprintf(stderr, "W17-2 floor_led_umbra_rect_valid unexpectedly false\n");
+                                                return 1;
+                                            }
+                                            Balls eb{};
+                                            for (int bi = 0; bi < 16; ++bi) eb.c[bi] = {0.f, -100.f, 0.f};
+                                            eb.box = {{-0.1f, -100.1f, -0.1f}, {0.1f, -99.9f, 0.1f}};
+                                            const Material fm{{0.4f, 0.4f, 0.4f}, {0.04f, 0.04f, 0.04f}, 0.7f, {}};
+                                            const Vec n_up{0.f, 1.f, 0.f}, wo_v = unit(Vec{0.2f, 0.9f, 0.1f});
+                                            const BrdfView fv = prepare_brdf_view(fm, n_up, wo_v);
+                                            PathControl pc_off{}; pc_off.floor_led_umbra = 0u;
+                                            PathControl pc_on{}; pc_on.floor_led_umbra = 1u;
+                                            // Interior points (including corners of [-1.60,1.60]x[-1.10,1.10]) must have 0 LED energy.
+                                            const Vec in_pts[] = {
+                                                {0.f, room_min_y, 0.f},
+                                                {kFloorLedUmbraX, room_min_y, kFloorLedUmbraZ},
+                                                {-kFloorLedUmbraX, room_min_y, -kFloorLedUmbraZ},
+                                            };
+                                            for (const Vec& fp : in_pts) {
+                                                Rng r0{0x1720u};
+                                                for (int k = 0; k < 64; ++k) {
+                                                    const Vec c = edge_lamp_direct_d0(fp, n_up, wo_v, n_up, fm, fv, eb, 2, r0, pc_off, true);
+                                                    if (c.x != 0.f || c.y != 0.f || c.z != 0.f) {
+                                                        std::fprintf(stderr, "W17-2 Floor LED umbra leak at (%g,%g,%g): (%g,%g,%g)\n",
+                                                                     fp.x, fp.y, fp.z, c.x, c.y, c.z);
+                                                        return 1;
+                                                    }
+                                                }
+                                            }
+                                            // Outside-rail floor point must NOT be culled and must match bit-for-bit.
+                                            const Vec out_fp{2.7f, room_min_y, 0.f};
+                                            Rng ro0{0x1721u}, ro1{0x1721u};
+                                            double sum_out = 0.0;
+                                            for (int k = 0; k < 128; ++k) {
+                                                const Vec c0 = edge_lamp_direct_d0(out_fp, n_up, wo_v, n_up, fm, fv, eb, 2, ro0, pc_off, true);
+                                                const Vec c1 = edge_lamp_direct_d0(out_fp, n_up, wo_v, n_up, fm, fv, eb, 2, ro1, pc_on, true);
+                                                if (c0.x != c1.x || c0.y != c1.y || c0.z != c1.z) {
+                                                    std::fprintf(stderr, "W17-2 Outside-rail floor mismatch: (%g,%g,%g) vs (%g,%g,%g)\n",
+                                                                 c0.x, c0.y, c0.z, c1.x, c1.y, c1.z);
+                                                    return 1;
+                                                }
+                                                sum_out += double(c0.x + c0.y + c0.z);
+                                            }
+                                            if (!(sum_out > 0.0)) {
+                                                std::fprintf(stderr, "W17-2 Expected positive LED radiance on outside-rail floor\n");
+                                                return 1;
+                                            }
+                                        }
+                                        // W17-3: Felt->Lamp inner-cavity early-out exact parity vs visibility_with_inverse.
+                                        if constexpr (phys_edge_lights_enabled) {
+                                            Balls eb{};
+                                            for (int bi = 0; bi < 16; ++bi) eb.c[bi] = {0.f, -100.f, 0.f};
+                                            eb.box = {{-0.1f, -100.1f, -0.1f}, {0.1f, -99.9f, 0.1f}};
+                                            const Vec test_orgs[] = {
+                                                {0.f, eps, 0.f}, {0.9f, eps, 0.4f}, {-1.1f, eps, -0.5f},
+                                                {rail_x + 0.01f, 0.02f, 0.f}, {0.f, 0.02f, rail_z + 0.01f},
+                                            };
+                                            for (const Vec& o : test_orgs) {
+                                                for (int ix = -1; ix <= 1; ++ix) {
+                                                    for (int iz = -1; iz <= 1; ++iz) {
+                                                        const Vec src{float(ix) * light_hx * 0.9f, light_y, light_z + float(iz) * light_hz * 0.9f};
+                                                        const float v_fast = visibility_to_area_light(o, src, eb);
+                                                        const Vec d = src - o;
+                                                        const float dist = sqrtf(dot(d, d));
+                                                        const Ray r{o, d * (1.f / dist)};
+                                                        const float v_ref = visibility_with_inverse(r, invdir(r.d), dist - 3.f * eps, eb, 2, false, true, true, true);
+                                                        if (fabsf(v_fast - v_ref) > 1e-6f) {
+                                                            std::fprintf(stderr, "W17-3 visibility_to_area_light mismatch at (%g,%g,%g): fast=%g ref=%g\n",
+                                                                         o.x, o.y, o.z, v_fast, v_ref);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // W17-4: soft_cosine_integral wide FP32 & narrow/cancellation/degenerate FP64 accuracy & finiteness.
+                                        {
+                                            const struct { double a, b, h2, s2; } cases[] = {
+                                                {-0.8, 0.9, 1.2, 1.5},
+                                                {0.1, 0.7, 0.5, 0.8},
+                                                {0.3, 0.301, 0.5, 0.8},
+                                                {1e-18, 0.2, 1e-34, 1e-34},
+                                                // GPT CUDA P1.1 analytical counterexample (ab >> s2 catastrophic cancellation guard):
+                                                {1.0, 1.3, 0x1p-30, 0x1p-30},
+                                            };
+                                            for (const auto& c : cases) {
+                                                const double s = sqrt(c.s2);
+                                                const double got = soft_cosine_integral(c.a, c.b, c.h2, c.s2, s);
+                                                const double w = c.b - c.a, ab = c.a * c.b;
+                                                const double ref = (0.5 * c.h2 / c.s2) *
+                                                    (w * (c.s2 - ab) / ((c.a * c.a + c.s2) * (c.b * c.b + c.s2)) +
+                                                     atan2(s * w, c.s2 + ab) / s);
+                                                if (!std::isfinite(got) || !(got > 0.0) ||
+                                                    std::fabs(got - ref) > 1e-5 * std::max(1e-12, std::fabs(ref))) {
+                                                    std::fprintf(stderr, "W17-4 soft_cosine_integral drift: got=%.10g ref=%.10g\n", got, ref);
+                                                    return 1;
+                                                }
+                                            }
+                                        }
+                                        std::printf("Wave-17 PCA/Umbra/Cavity/SoftFP32 regressions (W17-1..W17-4, pbr=%d) passed.\n",
+                                                    pbr_final_enabled ? 1 : 0);
                                     }
                                 }
                             }

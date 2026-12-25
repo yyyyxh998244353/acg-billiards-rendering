@@ -2525,14 +2525,14 @@ static constexpr bool floor_point_light_valid=
     (point_light_position.y>floor_rail_outer_top+.01f) && (point_light_position.y<room_max_y-.001f) &&
     (point_light_position.z>room_min_z+.001f) && (point_light_position.z<room_max_z-.001f);
 
-ACG_HD inline bool floor_org_inside_room(Vec org) {
+ACG_HD constexpr bool floor_org_inside_room(Vec org) {
     return org.y>room_min_y && org.y<pocket_floor_y-1.e-3f &&
            org.x>room_min_x+.001f && org.x<room_max_x-.001f &&
            org.z>room_min_z+.001f && org.z<room_max_z-.001f;
 }
 
 // Zero-sqrt NaN-safe upward segment-vs-AABB test against `floor_solid_table_box`.
-ACG_HD inline bool floor_seg_hits_solid_table(Vec org,Vec target) {
+ACG_HD constexpr bool floor_seg_hits_solid_table(Vec org,Vec target) {
     constexpr Box b=floor_solid_table_box;
     const float dy=target.y-org.y;
     if(!(org.y<pocket_floor_y-1.e-3f && target.y>b.b.y+1.e-3f && dy>1.e-3f)) return false;
@@ -2541,7 +2541,7 @@ ACG_HD inline bool floor_seg_hits_solid_table(Vec org,Vec target) {
     float exit =(b.b.y-org.y)*inv_dy;
     if(!(enter>0.f && exit<1.f && enter<=exit)) return false;
     const float dx=target.x-org.x;
-    if(fabsf(dx)>1.e-12f) {
+    if(dx>1.e-12f || dx<-1.e-12f) {
         const float inv_dx=1.f/dx;
         const float t0=(b.a.x-org.x)*inv_dx, t1=(b.b.x-org.x)*inv_dx;
         const float tx0=t0<t1?t0:t1, tx1=t0<t1?t1:t0;
@@ -2551,7 +2551,7 @@ ACG_HD inline bool floor_seg_hits_solid_table(Vec org,Vec target) {
         return false;
     }
     const float dz=target.z-org.z;
-    if(fabsf(dz)>1.e-12f) {
+    if(dz>1.e-12f || dz<-1.e-12f) {
         const float inv_dz=1.f/dz;
         const float t0=(b.a.z-org.z)*inv_dz, t1=(b.b.z-org.z)*inv_dz;
         const float tz0=t0<t1?t0:t1, tz1=t0<t1?t1:t0;
@@ -2568,6 +2568,62 @@ ACG_HD inline bool floor_point_light_umbra(Vec org) {
     if constexpr(!floor_point_light_valid) return false;
     return floor_org_inside_room(org) && floor_seg_hits_solid_table(org,point_light_position);
 }
+
+// Compile-time certified inner Floor LED umbra rectangle (0 runtime stack/ALU overhead).
+// Proves every upward segment from [-ux, +ux] x [room_min_y + eps, -0.5] x [-uz, +uz]
+// to every point in all 4 physical EdgeLamp bounding boxes pierces the horizontal top
+// slice of `floor_solid_table_box` (projective convexity guarantees 0 leaks everywhere inside).
+constexpr float kFloorLedUmbraX = 1.60f;
+constexpr float kFloorLedUmbraZ = 1.10f;
+
+constexpr bool certify_floor_led_umbra_rect(float ux, float uz) {
+    if (!floor_table_slab_cert_valid) return false;
+    if (!(ux > 0.f && uz > 0.f)) return false;
+    if (!(ux < room_max_x - .001f && -ux > room_min_x + .001f &&
+          uz < room_max_z - .001f && -uz > room_min_z + .001f)) return false;
+    constexpr float y_lo = room_min_y;
+    constexpr float y_hi = -0.5f;
+    constexpr Box sb = floor_solid_table_box;
+    constexpr float fp_margin = 1.e-4f;
+    if (!(y_lo < y_hi && y_hi + 1.e-3f < sb.b.y && y_hi < pocket_floor_y - 1.e-3f)) return false;
+    const float ys[2] = {y_lo, y_hi};
+    for (int iy = 0; iy < 2; ++iy) {
+        for (int sx = -1; sx <= 1; sx += 2) {
+            for (int sz = -1; sz <= 1; sz += 2) {
+                const Vec org{float(sx) * ux, ys[iy], float(sz) * uz};
+                const Vec org_in{org.x, iy == 0 ? (room_min_y + eps) : org.y, org.z};
+                if (!floor_org_inside_room(org_in)) return false;
+                for (int e = 0; e < 4; ++e) {
+                    const Box b = edge_lamp_box(e);
+                    if (!strictly_inside_room(b)) return false;
+                    if (!(b.a.y > sb.b.y + 1.e-3f)) return false;
+                    for (int cx = 0; cx < 2; ++cx) {
+                        for (int cy = 0; cy < 2; ++cy) {
+                            for (int cz = 0; cz < 2; ++cz) {
+                                const Vec corner{cx ? b.b.x : b.a.x, cy ? b.b.y : b.a.y, cz ? b.b.z : b.a.z};
+                                if (!floor_seg_hits_solid_table(org, corner)) return false;
+                                const float dy = corner.y - org.y;
+                                if (!(dy > 1.e-3f)) return false;
+                                const float t = (sb.b.y - org.y) / dy;
+                                if (!(t > 0.f && t < 1.f)) return false;
+                                const float px = org.x + t * (corner.x - org.x);
+                                const float pz = org.z + t * (corner.z - org.z);
+                                if (!(px >= sb.a.x + fp_margin && px <= sb.b.x - fp_margin &&
+                                      pz >= sb.a.z + fp_margin && pz <= sb.b.z - fp_margin))
+                                    return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+static constexpr bool floor_led_umbra_rect_valid =
+    certify_floor_led_umbra_rect(kFloorLedUmbraX, kFloorLedUmbraZ);
+static_assert(!phys_edge_lights_enabled || !floor_table_slab_cert_valid || floor_led_umbra_rect_valid,
+              "Inner Floor LED umbra rectangle must certify under phys_edge_lights_enabled");
 
 // Conservative 0-leak overhead area-lamp classifier for flat Floor hits:
 //   0 = general/uncertified (use standard shadow rays),
@@ -2705,11 +2761,13 @@ inline void certify_glass_exits(Balls& balls) {
     constexpr float room_clearance=radius+.001f;
     for(int k=0;k<kGlassSlotCount;++k) {
         const int slot=glass_slot_at(k);
+        const float gr=ball_surface_radius(slot,2);
+        if(!(gr>eps && gr<=radius+1.e-6f)) continue;
         const Vec c=balls.c[slot];
         if(!(fabsf(c.x)<table_clear_x-room_clearance &&
              fabsf(c.z)<table_clear_z-room_clearance)) continue;
         // Keep at least two ray epsilons between the two analytic surfaces.
-        const float separation=ball_surface_radius(slot,2)+radius+2*eps;
+        const float separation=gr+radius+2*eps;
         bool isolated=true;
         for(int other=0;other<16;++other) {
             if(other==slot) continue;
@@ -2726,11 +2784,13 @@ inline void certify_glass_exits(Balls& balls) {
 ACG_HD inline bool intersect_glass_exit(Ray ray,const Balls& balls,int slot,Hit& hit) {
     if(!(balls.glass_exit_mask&(1u<<slot))) return false;
     const Vec offset=ray.o-balls.c[slot];
-    const float interior=ball_surface_radius(slot,2)-.25f*eps;
+    const float gr=ball_surface_radius(slot,2);
+    const float interior=gr-.25f*eps;
     if(!(dot(offset,offset)<interior*interior)) return false;
-    hit.t=2*radius;
+    const float max_chord=2.f*gr;
+    hit.t=max_chord;
     intersect_ball_slot(balls,ray,slot,2,eps,hit);
-    return hit.t<2*radius;
+    return hit.t<max_chord;
 }
 #endif
 constexpr float light_area=4*light_hx*light_hz;
@@ -5632,7 +5692,25 @@ ACG_HD ACG_NOINLINE inline float visibility_to_area_light(Vec origin,Vec source,
             return visibility_with_inverse(ray,inv,limit,balls,2,false,true,true,skip_balls);
         }
         if constexpr(phys_edge_lights_enabled) {
-            if(any_hit_edge_lamps({origin,dir},eps,limit,-1)) return 0.f;
+            // Convex inner cavity strictly disjoint from all 4 EdgeLamp AABBs (including endcaps).
+            constexpr float edge_cavity_x=rail_x-edge_lamp_r-8.f*eps;
+            constexpr float edge_cavity_z=rail_z-edge_lamp_r-8.f*eps;
+            constexpr auto cavity_disjoint = [&]() {
+                if (!(edge_cavity_x > 0.f && edge_cavity_z > 0.f)) return false;
+                for (int e = 0; e < 4; ++e) {
+                    const Box eb = edge_lamp_box(e);
+                    const bool sep_x = (eb.a.x >= edge_cavity_x) || (eb.b.x <= -edge_cavity_x);
+                    const bool sep_z = (eb.a.z >= edge_cavity_z) || (eb.b.z <= -edge_cavity_z);
+                    if (!(sep_x || sep_z)) return false;
+                }
+                return true;
+            };
+            static_assert(cavity_disjoint(),
+                          "EdgeLamp inner cavity must be strictly disjoint from all 4 EdgeLamp AABBs");
+            if(!(fabsf(origin.x)<edge_cavity_x && fabsf(source.x)<edge_cavity_x &&
+                 fabsf(origin.z)<edge_cavity_z && fabsf(source.z)<edge_cavity_z)) {
+                if(any_hit_edge_lamps({origin,dir},eps,limit,-1)) return 0.f;
+            }
         }
         bool test_balls=!skip_balls && !((origin.y>balls.box.b.y && dir.y>=0.f) || (origin.y<balls.box.a.y && dir.y<=0.f));
 #ifdef ACG_PACKED_ROOM
@@ -5725,7 +5803,8 @@ struct PathControl {
     int8_t glass_split=0;        // 0=stochastic Fresnel, 1=depth==0 split, 2=+depth==1 exit split, 3=+skip depth>=3 RR on delta glass, 4=depth==0 split only + delta RR at depth>=4 (q>=0.25).
     uint8_t unocc_area_spp:4;    // 0=baseline, 2=2x1 antithetic / 4=2x2 multi-jittered zero-shadow-ray area samples on certified unoccluded Felt.
     uint8_t caustic_suppress:1;  // 1=suppress Felt->Glass(refract)->Lamp/EdgeLamp direct emission when caustic photon map is active.
-    uint8_t pad_hi_:3;
+    uint8_t floor_led_umbra:1;   // 1=compile-time certified inner Floor LED umbra culling (0 bias, 0 stack).
+    uint8_t pad_hi_:2;
     uint8_t area_stratify:1;     // 0=baseline, 1=unbiased symmetry-adaptive antithetic 2x1 area-light pairing.
     uint8_t flux_nee:1;          // 0=fixed p_area/p_pt, 1=unbiased flux-proportional light selection on inee=2/pnee=2.
     uint8_t analytic_stratify:1; // 0=baseline, 1=2 strictly unbiased stratified/antithetic z-slices on analytic penumbra.
@@ -5738,11 +5817,12 @@ struct PathControl {
     uint8_t indirect_cv:2;       // 0=off, 1=strictly unbiased static-room indirect CV, 2=CV + lowered residual RR.
     uint8_t edge_wake_strat:2;   // 0=1 sample/edge, 1=2, 2=4, 3=8 shifted-grid stratified equiangular edge samples.
     uint8_t edge_wake_mask:4;    // per-light 4-bit wake mask (bits 0..3): stratify ONLY shadowed edge lamps!
-    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0,int uas=0,int utim=0,int anstr=0,int bstbn=0,int rrm=0,int ucush=0,int icv=0,int aacv=0,int uflr=0,int ews=0,int ewm=0,int csup=0)
+    ACG_HD constexpr PathControl(int rr=3,int inee=0,int pnee=0,int gs=0,int astr=0,int fnee=0,int uas=0,int utim=0,int anstr=0,int bstbn=0,int rrm=0,int ucush=0,int icv=0,int aacv=0,int uflr=0,int ews=0,int ewm=0,int csup=0,int flu=1)
         : rr_start(static_cast<int8_t>(rr)), indirect_nee(static_cast<int8_t>(inee)),
           primary_nee(static_cast<int8_t>(pnee)), glass_split(static_cast<int8_t>(gs)),
           unocc_area_spp(static_cast<uint8_t>(uas & 15)),
           caustic_suppress(static_cast<uint8_t>(csup & 1)),
+          floor_led_umbra(static_cast<uint8_t>(flu & 1)),
           pad_hi_(0u),
           area_stratify(static_cast<uint8_t>(astr & 1)),
           flux_nee(static_cast<uint8_t>(fnee & 1)),
@@ -6238,16 +6318,23 @@ ACG_HD inline Vec eval_edge_lamp_one_mis(
 // Also reused at depth-0 when control.edge_wake_strat == 3u (non-wake SVGF fast 1-of-4 MIS).
 ACG_HD inline Vec edge_lamp_direct_bounce(
     Vec p, Vec n, Vec wo, Vec geometric, const Material& m, const BrdfView& view,
-    const Balls& balls, int stage, Rng& rng, bool compete);
+    const Balls& balls, int stage, Rng& rng, bool compete, bool floor_led_umbra = true);
 
 // Depth-0 NEE across physical cylindrical edge lamps with exact per-light wake stratification & MIS.
 ACG_HD inline Vec edge_lamp_direct_d0(
     Vec p, Vec n, Vec wo, Vec geometric, const Material& m, const BrdfView& view,
     const Balls& balls, int stage, Rng& rng, const PathControl& control, bool compete) {
     if (control.edge_wake_strat == 3u)
-        return edge_lamp_direct_bounce(p, n, wo, geometric, m, view, balls, stage, rng, compete);
-    Vec out{};
+        return edge_lamp_direct_bounce(p, n, wo, geometric, m, view, balls, stage, rng, compete,
+                                       control.floor_led_umbra != 0);
     const Vec origin = p + geometric * eps;
+    if constexpr (phys_edge_lights_enabled && floor_led_umbra_rect_valid) {
+        if (control.floor_led_umbra && stage == 2 &&
+            origin.y >= room_min_y && origin.y < -0.5f &&
+            fabsf(origin.x) <= kFloorLedUmbraX && fabsf(origin.z) <= kFloorLedUmbraZ)
+            return {};
+    }
+    Vec out{};
     for (int i = 0; i < 4; ++i) {
         const float u_s = rng.next();
         const float u_phi = rng.next();
@@ -6283,7 +6370,16 @@ ACG_HD inline Vec edge_lamp_direct_d0(
 // Depth>=1 full-BRDF 1-of-4 irradiance-weighted NEE + exact Power-Heuristic MIS (replaces diffuse-only hack).
 ACG_HD inline Vec edge_lamp_direct_bounce(
     Vec p, Vec n, Vec wo, Vec geometric, const Material& m, const BrdfView& view,
-    const Balls& balls, int stage, Rng& rng, bool compete) {
+    const Balls& balls, int stage, Rng& rng, bool compete, bool floor_led_umbra) {
+    const Vec origin = p + geometric * eps;
+    if constexpr (phys_edge_lights_enabled && floor_led_umbra_rect_valid) {
+        if (floor_led_umbra && stage == 2 &&
+            origin.y >= room_min_y && origin.y < -0.5f &&
+            fabsf(origin.x) <= kFloorLedUmbraX && fabsf(origin.z) <= kFloorLedUmbraZ)
+            return {};
+    } else {
+        (void)floor_led_umbra;
+    }
     const float u_sel = rng.next();
     const float u_s = rng.next();
     const float u_phi = rng.next();
@@ -6303,7 +6399,6 @@ ACG_HD inline Vec edge_lamp_direct_bounce(
     if (chosen < 0) return {};
     const float pmf = w_chosen / sum_w;
     if (!(pmf > 0.f)) return {};
-    const Vec origin = p + geometric * eps;
     return eval_edge_lamp_one_mis(chosen, p, n, wo, geometric, origin, m, view, balls, stage,
                                   u_s, u_phi, pmf, compete);
 }
@@ -8572,7 +8667,7 @@ ACG_HD ACG_NOINLINE inline Vec trace_glass_reflection_branch(
 #endif
             if constexpr (phys_edge_lights_enabled) {
                 if(stage==2)
-                    out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path);
+                    out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path,control.floor_led_umbra!=0);
             } else if constexpr (edge_light_gain > 0.f) {
                 if(stage==2)
                     out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
@@ -8869,7 +8964,7 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
             }
             if constexpr (phys_edge_lights_enabled) {
                 if(stage==2)
-                    out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path);
+                    out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path,control.floor_led_umbra!=0);
             } else if constexpr (edge_light_gain > 0.f) {
                 if(stage==2)
                     out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
@@ -9156,7 +9251,7 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry(
         }
         if constexpr (phys_edge_lights_enabled) {
             if(stage==2)
-                out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path);
+                out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path,control.floor_led_umbra!=0);
         } else if constexpr (edge_light_gain > 0.f) {
             if(stage==2)
                 out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
@@ -9362,7 +9457,7 @@ ACG_ALWAYS_INLINE Vec trace_bounce_loop_dry_cv(
         }
         if constexpr (phys_edge_lights_enabled) {
             if(stage==2)
-                out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path);
+                out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path,control.floor_led_umbra!=0);
         } else if constexpr (edge_light_gain > 0.f) {
             if(stage==2)
                 out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
@@ -10129,7 +10224,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                         if constexpr(Pass!=FeltPass::Basis)
                             out=out+beta*edge_lamp_direct_d0(p,n,wo,geometric,m,view,balls,stage,rng,control,continue_path);
                     } else {
-                        out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path);
+                        out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path,control.floor_led_umbra!=0);
                     }
                 }
             } else if constexpr (edge_light_gain > 0.f) {
@@ -10586,7 +10681,7 @@ inline void build_indirect_cv_table(IndirectCvTable& tbl) {
                                      sec_pen,empty_tmp,build_pc.indirect_nee,&next_area_scale,
                                      0,build_pc.flux_nee);
             if constexpr (phys_edge_lights_enabled) {
-                out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,empty_balls,2,rng,continue_path);
+                out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,empty_balls,2,rng,continue_path,build_pc.floor_led_umbra!=0);
             }
             if(!continue_path) break;
             if(depth>=2) {
@@ -10643,6 +10738,9 @@ inline void build_indirect_cv_table(IndirectCvTable& tbl) {
         const ShadePoint sp{p,n,wo,geometric,next_origin};
         float next_area_scale=1.f;
         Vec out=lighting_indirect_nee_sp(sp,m,view,empty_balls,2,rng,-1.f,continue_path,1,&next_area_scale,false,nullptr);
+        if constexpr (phys_edge_lights_enabled) {
+            out=out+edge_lamp_direct_bounce(p,n,wo,geometric,m,view,empty_balls,2,rng,continue_path,build_pc.floor_led_umbra!=0);
+        }
         if constexpr(max_hits>2) {
             if((hit.mat==Ceiling || hit.mat==Wall) && view.cosine>0.f && peak(m.diffuse)>0.f) {
                 const RoomAnalyticCell* const rc=indirect_cv_room_lookup(tbl,hit.mat,p,geometric,n);

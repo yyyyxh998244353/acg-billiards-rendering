@@ -30,7 +30,11 @@ from live_server import (
     PT_REQ_MAGIC,
     PT_REQ_STRUCT,
     PT_RESP_MAGIC,
+    PT_RESP_SHM_MAGIC,
     PT_RESP_STRUCT,
+    PT_SHM_DEFAULT_SLOT_BYTES,
+    PT_SHM_SLOTS,
+    PT_SHM_SLOT_STRUCT,
     LiveServer,
     encode_rgb8_bmp,
     pack_pt_balls,
@@ -2041,6 +2045,824 @@ while True:
             self.assertAlmostEqual(got, exp, places=5)
         self.assertEqual(q_frames[0]['quats'][4:8], [1.0, 0.0, 0.0, 0.0])
         self.assertEqual([e for e in q_events if e['type'] == 'eof'], [{'type': 'eof', 'trailing': 0}])
+
+    def _write_shm_mock(self, trace_path, script_name='mock_shm_pt.py'):
+        shm_mock = Path(self.tmpdir.name) / script_name
+        shm_mock.write_text(f"""#!{sys.executable}
+import json, os, struct, sys
+from multiprocessing import resource_tracker, shared_memory
+
+REQ = struct.Struct('<IIIQII48f')
+RESP = struct.Struct('<IIIIQfff')
+SLOT = struct.Struct('<I')
+TRACE = {str(trace_path)!r}
+
+def log(ev):
+    with open(TRACE, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(ev) + '\\n')
+
+def read_exact(stream, size):
+    chunks = []
+    rem = size
+    while rem > 0:
+        c = stream.read(rem)
+        if not c:
+            return None
+        chunks.append(c)
+        rem -= len(c)
+    return b''.join(chunks)
+
+w, h = int(sys.argv[2]), int(sys.argv[3])
+nbytes = w * h * 3
+shm_name = os.environ.get('ACG_LIVE_SHM_NAME')
+shm_slots = int(os.environ.get('ACG_LIVE_SHM_SLOTS', '0'))
+shm_slot_bytes = int(os.environ.get('ACG_LIVE_SHM_SLOT_BYTES', '0'))
+bad_slot = os.environ.get('ACG_TEST_BAD_SLOT') == '1'
+wrong_inrange_slot = os.environ.get('ACG_TEST_WRONG_INRANGE_SLOT') == '1'
+embed_fid_hdr = os.environ.get('ACG_TEST_HDR_FID') == '1'
+
+shm = None
+if shm_name and shm_slots > 0 and shm_slot_bytes >= nbytes:
+    shm = shared_memory.SharedMemory(name=shm_name.lstrip('/'), create=False)
+    try:
+        resource_tracker.unregister(shm._name, 'shared_memory')
+    except Exception:
+        pass
+
+log({{
+    'type': 'start',
+    'pid': os.getpid(),
+    'shm_name': shm_name,
+    'shm_slots': shm_slots,
+    'shm_slot_bytes': shm_slot_bytes,
+    'attached': shm is not None,
+}})
+
+stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+try:
+    while True:
+        raw = read_exact(stdin, REQ.size)
+        if raw is None:
+            log({{'type': 'eof', 'pid': os.getpid()}})
+            break
+        magic, fid, flags, ts, stage, spp = REQ.unpack(raw)[:6]
+        if magic != 0x41434751:
+            sys.exit(3)
+        if flags & 4:
+            if read_exact(stdin, struct.calcsize('<64f')) is None:
+                sys.exit(4)
+        if embed_fid_hdr:
+            pattern = struct.pack('<I', fid) + bytes(
+                ((fid * 31 + (fid >> 8) * 17 + i * 7) & 0xFF) for i in range(4, nbytes)
+            )
+        else:
+            pattern = bytes(((fid * 31 + i * 7) & 0xFF) for i in range(nbytes))
+        if shm is not None:
+            # Matches render.cu LiveShmRing::slot_index(frame_id) = frame_id % slots.
+            if bad_slot:
+                slot = 99
+            elif wrong_inrange_slot:
+                slot = (fid + 1) % shm_slots
+            else:
+                slot = fid % shm_slots
+            if not bad_slot and not wrong_inrange_slot:
+                off = slot * shm_slot_bytes
+                shm.buf[off:off + nbytes] = pattern
+            log({{'type': 'frame', 'mode': 'acgs', 'frame_id': fid, 'slot': slot}})
+            stdout.write(RESP.pack(0x41434753, fid, w, h, ts, 5.0, 1.5, 6.5))
+            stdout.write(SLOT.pack(slot))
+            stdout.flush()
+        else:
+            log({{'type': 'frame', 'mode': 'acgr', 'frame_id': fid}})
+            stdout.write(RESP.pack(0x41434752, fid, w, h, ts, 5.0, 1.5, 6.5))
+            stdout.write(pattern)
+            stdout.flush()
+finally:
+    if shm is not None:
+        shm.close()
+""", encoding='utf-8')
+        shm_mock.chmod(0o755)
+        return shm_mock
+
+    def test_pt_shm_ring_acgs_zero_copy_fallback_and_clean_unlink(self):
+        try:
+            from multiprocessing import shared_memory
+        except ImportError:
+            self.skipTest('multiprocessing.shared_memory unavailable')
+
+        self.assertEqual(PT_RESP_SHM_MAGIC, 0x41434753)
+        self.assertEqual(PT_SHM_SLOT_STRUCT.size, 4)
+        self.assertEqual(PT_SHM_SLOTS, 3)
+        self.assertEqual(PT_SHM_DEFAULT_SLOT_BYTES, 1920 * 1080 * 3)
+
+        shm_trace = Path(self.tmpdir.name) / 'shm_trace.jsonl'
+        shm_mock = self._write_shm_mock(shm_trace)
+
+        sim = Simulation(seed=42)
+        w, h = 16, 12
+        nbytes = w * h * 3
+
+        # 1. Default SHM enabled: verify ACGS 40B header, zero-copy memoryview integrity,
+        #    ring wrap-around across 5 frames, timing telemetry, and clean unlink on close().
+        observed_raw_types = []
+        observed_bytes = []
+        orig_encode = live_server.encode_rgb8
+
+        def spy_encode(raw, ew, eh, use_pillow=True):
+            observed_raw_types.append(type(raw))
+            observed_bytes.append(bytes(raw))
+            return orig_encode(raw, ew, eh, use_pillow=False)
+
+        with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '1'}):
+            worker = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(shm_mock),
+                width=w,
+                height=h,
+                spp=1,
+                preset='fast',
+            )
+            with mock.patch.object(live_server, 'encode_rgb8', side_effect=spy_encode):
+                try:
+                    for fid in range(1, 6):
+                        img, ctype, err = worker.render_frame()
+                        self.assertIsNone(err)
+                        _assert_valid_encoded_image(self, img, ctype)
+                        expected = bytes(((fid * 31 + i * 7) & 0xFF) for i in range(nbytes))
+                        self.assertEqual(observed_bytes[-1], expected)
+                    st = worker.stats()
+                    self.assertTrue(st['shm_active'])
+                    self.assertGreaterEqual(st['ipc_wait_ms'], 0.0)
+                    self.assertGreaterEqual(st['encode_ms'], 0.0)
+                    self.assertGreaterEqual(st['p95_encode_ms'], 0.0)
+                    self.assertEqual(st['frames_rendered'], 5)
+                finally:
+                    worker.close()
+
+        self.assertEqual(observed_raw_types, [memoryview] * 5)
+        events1 = _read_trace_events(shm_trace)
+        starts1 = [e for e in events1 if e['type'] == 'start']
+        frames1 = [e for e in events1 if e['type'] == 'frame']
+        self.assertEqual(len(starts1), 1)
+        shm_name1 = starts1[0]['shm_name']
+        self.assertTrue(shm_name1.startswith('/acg_live_'))
+        self.assertEqual(starts1[0]['shm_slots'], 3)
+        self.assertEqual(starts1[0]['shm_slot_bytes'], nbytes)
+        self.assertTrue(starts1[0]['attached'])
+        self.assertEqual([f['slot'] for f in frames1], [1, 2, 0, 1, 2])
+        # SHM segment must be unlinked after close() — zero leaked handles.
+        with self.assertRaises(FileNotFoundError):
+            shared_memory.SharedMemory(name=shm_name1.lstrip('/'), create=False)
+        self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+        # 2. Streaming SHM pipeline with slow encoder + mid-encode denoise cutover + close:
+        #    must never raise BufferError and must unlink BOTH old and new SHM segments.
+        shm_trace.unlink()
+        enc_started = threading.Event()
+        enc_release = threading.Event()
+        enc_state = {'first': True, 'timed_out': False}
+
+        def slow_shm_encode(raw, ew, eh, use_pillow=True):
+            self.assertIsInstance(raw, memoryview)
+            if enc_state['first']:
+                enc_state['first'] = False
+                enc_started.set()
+                if not enc_release.wait(timeout=30.0):
+                    enc_state['timed_out'] = True
+                    raise TimeoutError('slow_shm_encode gate timed out before explicit release')
+            return orig_encode(raw, ew, eh, use_pillow=False)
+
+        with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '1', 'ACG_LIVE_PIPELINE': '1'}):
+            stream_worker = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(shm_mock),
+                width=w,
+                height=h,
+                spp=1,
+                preset='fast',
+            )
+            with mock.patch.object(live_server, 'encode_rgb8', side_effect=slow_shm_encode):
+                try:
+                    self.assertTrue(stream_worker.acquire_stream())
+                    self.assertTrue(enc_started.wait(timeout=3.0))
+                    # Restart subprocess + allocate fresh SHM ring while old view is held by encoder.
+                    stream_worker.set_denoise(False)
+                    enc_release.set()
+                    item = stream_worker.next_stream_part(-1)
+                    self.assertIsNotNone(item)
+                    self.assertTrue(stream_worker.stats()['shm_active'])
+                    stream_worker.release_stream()
+                finally:
+                    enc_release.set()
+                    stream_worker.close()
+
+        self.assertFalse(enc_state['timed_out'])
+        starts2 = [e for e in _read_trace_events(shm_trace) if e['type'] == 'start']
+        self.assertGreaterEqual(len(starts2), 2)
+        for ev in starts2:
+            with self.assertRaises(FileNotFoundError):
+                shared_memory.SharedMemory(name=ev['shm_name'].lstrip('/'), create=False)
+        self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+        # 3. ACG_LIVE_SHM=0 disables SHM cleanly; legacy ACGR path reuses 3-slot bytearray ring.
+        shm_trace.unlink()
+        legacy_ids = []
+        legacy_types = []
+
+        def spy_legacy_encode(raw, ew, eh, use_pillow=True):
+            legacy_types.append(type(raw))
+            legacy_ids.append(id(raw))
+            return orig_encode(raw, ew, eh, use_pillow=False)
+
+        with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '0'}):
+            leg_worker = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(shm_mock),
+                width=w,
+                height=h,
+                spp=1,
+                preset='fast',
+            )
+            with mock.patch.object(live_server, 'encode_rgb8', side_effect=spy_legacy_encode):
+                try:
+                    for _ in range(4):
+                        img, ctype, err = leg_worker.render_frame()
+                        self.assertIsNone(err)
+                        _assert_valid_encoded_image(self, img, ctype)
+                    st_leg = leg_worker.stats()
+                    self.assertFalse(st_leg['shm_active'])
+                    self.assertGreaterEqual(st_leg['ipc_wait_ms'], 0.0)
+                finally:
+                    leg_worker.close()
+
+        starts3 = [e for e in _read_trace_events(shm_trace) if e['type'] == 'start']
+        self.assertEqual(len(starts3), 1)
+        self.assertIsNone(starts3[0]['shm_name'])
+        self.assertFalse(starts3[0]['attached'])
+        self.assertEqual(legacy_types, [bytearray] * 4)
+        # 3-slot reusable bytearray ring wraps cleanly on frame 4 (slot 0 reused without reallocation).
+        self.assertEqual(len(set(legacy_ids[:3])), 3)
+        self.assertEqual(legacy_ids[3], legacy_ids[0])
+
+        # 4. Out-of-range SHM slot returns error and still unlinks SHM cleanly.
+        shm_trace.unlink()
+        with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '1'}):
+            bad_worker = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(shm_mock),
+                width=w,
+                height=h,
+                spp=1,
+                preset='fast',
+                extra_env=['ACG_TEST_BAD_SLOT=1'],
+            )
+            try:
+                img, ctype, err = bad_worker.render_frame()
+                self.assertIsNone(img)
+                self.assertIn('invalid SHM slot', err or '')
+            finally:
+                bad_worker.close()
+
+        starts4 = [e for e in _read_trace_events(shm_trace) if e['type'] == 'start']
+        self.assertEqual(len(starts4), 1)
+        with self.assertRaises(FileNotFoundError):
+            shared_memory.SharedMemory(name=starts4[0]['shm_name'].lstrip('/'), create=False)
+        self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+    def test_pt_shm_ring_single_ring_slow_encoder_no_tearing(self):
+        """Pump 6+ uniquely-patterned frames through a single 3-slot ring while Frame 1 blocks in encode_rgb8."""
+        try:
+            from multiprocessing import shared_memory
+        except ImportError:
+            self.skipTest('multiprocessing.shared_memory unavailable')
+
+        sim = Simulation(seed=29)
+        orig_encode = live_server.encode_rgb8
+        w, h = 24, 16
+        nbytes = w * h * 3
+
+        def expected_pattern(fid):
+            return struct.pack('<I', fid) + bytes(
+                ((fid * 31 + (fid >> 8) * 17 + i * 7) & 0xFF) for i in range(4, nbytes)
+            )
+
+        for mode_name, use_shm in (('shm', True), ('legacy', False)):
+            with self.subTest(ring=mode_name):
+                trace_path = Path(self.tmpdir.name) / f'single_ring_{mode_name}.jsonl'
+                mock_bin = self._write_shm_mock(trace_path, script_name=f'mock_single_{mode_name}.py')
+                blocked_started = threading.Event()
+                release_blocked = threading.Event()
+                pumped_enough = threading.Event()
+                blocked_done = threading.Event()
+                state_lock = threading.Lock()
+                state = {
+                    'blocked_fid': None,
+                    'blocked_raw_type': None,
+                    'blocked_raw_id': None,
+                    'before': None,
+                    'after': None,
+                    'pumped_while_blocked': 0,
+                    'encoded_fids': [],
+                    'encoded_raw_ids': [],
+                    'encode_errors': [],
+                }
+
+                def pose_provider():
+                    with state_lock:
+                        if blocked_started.is_set() and not release_blocked.is_set():
+                            state['pumped_while_blocked'] += 1
+                            # Each pose call after blocked_started proves the previous pumped frame
+                            # completed subprocess write + acquire + drop-oldest enqueue; >= 8 guarantees
+                            # at least 7 distinct frames cycled through the ring while Frame 1 is blocked.
+                            if state['pumped_while_blocked'] >= 8:
+                                pumped_enough.set()
+                    return sim.snapshot(), time.monotonic_ns()
+
+                def gated_encode(raw, ew, eh, use_pillow=True):
+                    before = bytes(raw)
+                    fid = struct.unpack_from('<I', before, 0)[0]
+                    exp = expected_pattern(fid)
+                    is_first = False
+                    with state_lock:
+                        if before != exp:
+                            state['encode_errors'].append(f'corrupt-before fid={fid}')
+                        if state['blocked_fid'] is None:
+                            state['blocked_fid'] = fid
+                            state['blocked_raw_type'] = type(raw)
+                            state['blocked_raw_id'] = id(raw)
+                            state['before'] = before
+                            is_first = True
+                    if is_first:
+                        blocked_started.set()
+                        if not release_blocked.wait(timeout=30.0):
+                            with state_lock:
+                                state['encode_errors'].append('encoder gate timed out before explicit release')
+                            raise TimeoutError('encoder gate timed out')
+                        after = bytes(raw)
+                        with state_lock:
+                            state['after'] = after
+                            if after != before or after != exp:
+                                state['encode_errors'].append(f'tearing-after fid={fid}')
+                        blocked_done.set()
+                    with state_lock:
+                        state['encoded_fids'].append(fid)
+                        state['encoded_raw_ids'].append(id(raw))
+                    return orig_encode(raw, ew, eh, use_pillow=False)
+
+                legacy_ring_buf_ids = None
+                st_active = None
+                with mock.patch.dict(os.environ, {
+                    'ACG_LIVE_SHM': '1' if use_shm else '0',
+                    'ACG_LIVE_PIPELINE': '1',
+                }):
+                    worker = live_server.PathTraceWorker(
+                        pose_provider,
+                        pt_bin=str(mock_bin),
+                        width=w,
+                        height=h,
+                        spp=1,
+                        preset='fast',
+                        extra_env=['ACG_TEST_HDR_FID=1'],
+                    )
+                    with mock.patch.object(live_server, 'encode_rgb8', side_effect=gated_encode):
+                        try:
+                            self.assertTrue(worker.acquire_stream())
+                            self.assertTrue(
+                                blocked_started.wait(timeout=5.0),
+                                f'{mode_name}: encoder never received Frame 1',
+                            )
+                            self.assertTrue(
+                                pumped_enough.wait(timeout=5.0),
+                                f'{mode_name}: pump stalled while encoder was blocked on Frame 1',
+                            )
+                            with state_lock:
+                                blocked_fid = state['blocked_fid']
+                            events_mid = _read_trace_events(trace_path)
+                            starts_mid = [e for e in events_mid if e['type'] == 'start']
+                            self.assertEqual(len(starts_mid), 1)
+                            concurrent_frames = [
+                                e for e in events_mid
+                                if e['type'] == 'frame' and e['frame_id'] > blocked_fid
+                            ]
+                            self.assertGreaterEqual(len(concurrent_frames), 6)
+                            self.assertEqual(
+                                len({f['frame_id'] for f in concurrent_frames}),
+                                len(concurrent_frames),
+                            )
+                            if use_shm:
+                                blocked_slot = blocked_fid % PT_SHM_SLOTS
+                                concurrent_slots = [f['slot'] for f in concurrent_frames]
+                                self.assertNotIn(blocked_slot, concurrent_slots)
+                                self.assertEqual(
+                                    set(concurrent_slots),
+                                    set(range(PT_SHM_SLOTS)) - {blocked_slot},
+                                )
+
+                            self.assertFalse(
+                                blocked_done.is_set(),
+                                f'{mode_name}: Frame 1 encoder finished prematurely before explicit release',
+                            )
+                            release_blocked.set()
+                            self.assertTrue(
+                                blocked_done.wait(timeout=5.0),
+                                f'{mode_name}: Frame 1 encoder did not finish after unblock',
+                            )
+                            self.assertTrue(
+                                _wait_until(
+                                    lambda: len(state['encoded_fids']) >= 2,
+                                    timeout=3.0,
+                                ),
+                                f'{mode_name}: encoder did not process a subsequent frame after unblock',
+                            )
+                            st_active = worker.stats()
+                            if not use_shm:
+                                self.assertIsNotNone(worker._legacy_bufs)
+                                legacy_ring_buf_ids = [id(b) for b in worker._legacy_bufs.bufs]
+                            worker.release_stream()
+                            _drain_stream_until_eof(worker, start_seq=-1)
+                        finally:
+                            release_blocked.set()
+                            worker.close()
+
+                self.assertEqual(state['encode_errors'], [])
+                self.assertIsNotNone(state['before'])
+                self.assertEqual(state['before'], expected_pattern(blocked_fid))
+                self.assertEqual(state['after'], state['before'])
+                self.assertIs(state['blocked_raw_type'], memoryview if use_shm else bytearray)
+                self.assertEqual(st_active['shm_active'], use_shm)
+
+                events = _read_trace_events(trace_path)
+                starts = [e for e in events if e['type'] == 'start']
+                eofs = [e for e in events if e['type'] == 'eof']
+                all_frames = [e for e in events if e['type'] == 'frame']
+                self.assertEqual(len(starts), 1)
+                self.assertEqual(len(eofs), 1)
+                _assert_child_reaped(self, starts[0]['pid'])
+                self.assertGreaterEqual(len(all_frames), 7)
+                self.assertLess(len(state['encoded_fids']), len(all_frames))
+
+                if use_shm:
+                    self.assertTrue(starts[0]['attached'])
+                    self.assertEqual(starts[0]['shm_slots'], PT_SHM_SLOTS)
+                    self.assertEqual(starts[0]['shm_slot_bytes'], nbytes)
+                    with self.assertRaises(FileNotFoundError):
+                        shared_memory.SharedMemory(
+                            name=starts[0]['shm_name'].lstrip('/'),
+                            create=False,
+                        )
+                else:
+                    self.assertFalse(starts[0]['attached'])
+                    self.assertIsNone(starts[0]['shm_name'])
+                    self.assertEqual(len(legacy_ring_buf_ids), PT_SHM_SLOTS)
+                    self.assertIn(state['blocked_raw_id'], legacy_ring_buf_ids)
+                    for raw_id in state['encoded_raw_ids']:
+                        self.assertIn(raw_id, legacy_ring_buf_ids)
+                self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+    def test_pt_shm_ring_protocol_and_lifecycle_regressions(self):
+        """Regression suite for in-range wrong slot, wraparound/cancel, fallocate fallback, shutdown race, alias BufferError, and quats."""
+        try:
+            import errno as _errno
+            from multiprocessing import shared_memory
+        except ImportError:
+            self.skipTest('multiprocessing.shared_memory unavailable')
+
+        sim = Simulation(seed=73)
+        w, h = 16, 12
+        nbytes = w * h * 3
+
+        # 1. Incorrect in-range SHM slot ((fid + 1) % slots) must be rejected (P1.1), child torn down, ring unlinked.
+        trace1 = Path(self.tmpdir.name) / 'wrong_inrange.jsonl'
+        mock1 = self._write_shm_mock(trace1, script_name='mock_wrong_inrange.py')
+        with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '1', 'ACG_LIVE_PIPELINE': '1'}):
+            w_bad = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(mock1),
+                width=w,
+                height=h,
+                spp=1,
+                preset='fast',
+                extra_env=['ACG_TEST_WRONG_INRANGE_SLOT=1'],
+            )
+            try:
+                img, ctype, err = w_bad.render_frame()
+                self.assertIsNone(img)
+                self.assertIn('invalid SHM slot', err or '')
+                self.assertIn('expected 1', err or '')
+            finally:
+                w_bad.close()
+        starts1 = [e for e in _read_trace_events(trace1) if e['type'] == 'start']
+        self.assertEqual(len(starts1), 1)
+        with self.assertRaises(FileNotFoundError):
+            shared_memory.SharedMemory(name=starts1[0]['shm_name'].lstrip('/'), create=False)
+        self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+        # 2. Direct _ShmRing unit checks: exclusive slot ownership, cancellation with all slots busy,
+        #    0xFFFFFFFE/0xFFFFFFFD wraparound (slots=3, 2, and 6), eager unlink & BufferError retry.
+        for nslots, start_fid in ((3, 0xFFFFFFFE), (2, 0xFFFFFFFE), (6, 0xFFFFFFFD)):
+            ring = live_server._ShmRing(slots=nslots, slot_bytes=32)
+            views = [ring.acquire_slice(s, 16) for s in range(nslots)]
+            # Re-acquiring a busy slot must fail even if slot index is in range.
+            with self.assertRaises(RuntimeError):
+                ring.acquire_slice(0, 16)
+            # Cancellation when all slots are busy must return None (never a busy frame_id).
+            self.assertIsNone(ring.next_free_frame_id(0, stop_check=lambda: True))
+            # Release slot 0 and verify wraparound still finds slot 0 (including nslots=6 @ 0xFFFFFFFD!).
+            ring.release_view(views[0], 0)
+            views[0] = None
+            fid = ring.next_free_frame_id(start_fid)
+            self.assertIsNotNone(fid)
+            self.assertEqual(fid % nslots, 0)
+            self.assertNotEqual(fid, 0)
+            # Release remaining slots and verify eager unlink on close + clean finalization.
+            ring_name = ring.name
+            for s in range(1, nslots):
+                ring.release_view(views[s], s)
+            ring.close()
+            with self.assertRaises(FileNotFoundError):
+                shared_memory.SharedMemory(name=ring_name.lstrip('/'), create=False)
+        self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+        # 2c. Direct buffer export (struct.iter_unpack) failing mv.release() preserves ownership and
+        #     worker automatically reclaims the slot & ring once the export is released (P2.3).
+        ring_exp = live_server._ShmRing(slots=3, slot_bytes=32)
+        mv_exp = ring_exp.acquire_slice(1, 16)
+        payload_exp = (mv_exp, 4, 4, 0, 0.0, 0.0, 0.0, 0.0, [ring_exp, mv_exp, 1])
+        export_it = struct.iter_unpack('<B', mv_exp)
+        with self.assertRaises(BufferError):
+            live_server.PathTraceWorker._release_payload_raw(payload_exp)
+        self.assertEqual(ring_exp._slot_refs[1], 1)
+        self.assertIs(payload_exp[8][0], ring_exp)
+        del export_it
+        live_server.PathTraceWorker._release_payload_raw(payload_exp)
+        self.assertEqual(ring_exp._slot_refs[1], 0)
+        self.assertIsNone(payload_exp[8][0])
+        ring_exp.close()
+        self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+        trace2c = Path(self.tmpdir.name) / 'export_auto_reclaim.jsonl'
+        mock2c = self._write_shm_mock(trace2c, script_name='mock_export_reclaim.py')
+        held_exports = []
+        leaked_count = 0
+        orig_encode_2c = live_server.encode_rgb8
+
+        def leak_export_three_times(raw, ew, eh, use_pillow=True):
+            nonlocal leaked_count
+            if leaked_count < PT_SHM_SLOTS:
+                leaked_count += 1
+                held_exports.append(struct.iter_unpack('<B', raw))
+                return b'fake', 'image/bmp'
+            return orig_encode_2c(raw, ew, eh, use_pillow=False)
+
+        with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '1', 'ACG_LIVE_PIPELINE': '1'}):
+            w_exp = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(mock2c),
+                width=w,
+                height=h,
+                spp=1,
+                preset='fast',
+            )
+            with mock.patch.object(live_server, 'encode_rgb8', side_effect=leak_export_three_times):
+                try:
+                    # Pin ALL 3 SHM slots via direct exports.
+                    for _ in range(PT_SHM_SLOTS):
+                        img, ctype, err = w_exp.render_frame()
+                        self.assertIsNone(img)
+                        self.assertIn('encode failed', err or '')
+                    orig_ring = w_exp._shm_ring
+                    self.assertEqual(len(held_exports), PT_SHM_SLOTS)
+                    self.assertEqual(orig_ring._slot_refs, [1, 1, 1])
+                    # Start 4th render in background; it must wait in next_free_frame_id() while all 3 slots are pinned.
+                    fourth_done = threading.Event()
+                    fourth_res = {}
+
+                    def run_fourth():
+                        fourth_res['out'] = w_exp.render_frame()
+                        fourth_done.set()
+
+                    t4 = threading.Thread(target=run_fourth, daemon=True)
+                    cond = orig_ring._slot_cond
+                    with mock.patch.object(cond, 'wait', wraps=cond.wait) as slot_wait:
+                        t4.start()
+                        self.assertTrue(
+                            _wait_until(lambda: slot_wait.called, timeout=5.0),
+                            'Fourth render never entered the SHM slot wait',
+                        )
+                        self.assertFalse(fourth_done.is_set())
+                        # Release external exports; on_wait() must automatically reclaim all 3 slots and unblock 4th render!
+                        held_exports.clear()
+                        self.assertTrue(fourth_done.wait(timeout=5.0))
+                    img4, ctype4, err4 = fourth_res['out']
+                    self.assertIsNone(err4)
+                    _assert_valid_encoded_image(self, img4, ctype4)
+                    self.assertIs(w_exp._shm_ring, orig_ring)
+                    self.assertEqual(orig_ring._slot_refs, [0, 0, 0])
+                    self.assertEqual(len(w_exp._deferred_releases), 0)
+                finally:
+                    held_exports.clear()
+                    w_exp.close()
+        self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+        # 2b. Derived memoryview alias prevents shm.close() until alias is released; unlink still happened eagerly.
+        ring_alias = live_server._ShmRing(slots=3, slot_bytes=32)
+        alias_name = ring_alias.name
+        mv0 = ring_alias.acquire_slice(1, 16)
+        alias = mv0[:]
+        ring_alias.close()
+        # POSIX name is already unlinked while parent mapping remains valid for alias!
+        with self.assertRaises(FileNotFoundError):
+            shared_memory.SharedMemory(name=alias_name.lstrip('/'), create=False)
+        with self.assertRaises(BufferError):
+            ring_alias.release_view(mv0, 1)
+        # Ring remains tracked for retry until alias is released.
+        self.assertIn(ring_alias, live_server._ACTIVE_SHM_RINGS)
+        alias.release()
+        ring_alias._finalize(force=False)
+        self.assertNotIn(ring_alias, live_server._ACTIVE_SHM_RINGS)
+
+        # 3. Linux posix_fallocate ENOSPC & EOPNOTSUPP reservation failures cleanly fall back to ACGR (P1.3 / P2.7).
+        for err_no, err_tag in ((_errno.ENOSPC, 'enospc'), (_errno.EOPNOTSUPP, 'eopnotsupp')):
+            trace3 = Path(self.tmpdir.name) / f'fallocate_{err_tag}.jsonl'
+            mock3 = self._write_shm_mock(trace3, script_name=f'mock_fallocate_{err_tag}.py')
+            fake_err = OSError(err_no, f'injected {err_tag}')
+            with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '1', 'ACG_LIVE_PIPELINE': '1'}), \
+                 mock.patch.object(live_server.sys, 'platform', 'linux'), \
+                 mock.patch.object(os, 'posix_fallocate', side_effect=fake_err, create=True) as mock_fa:
+                w_fb = live_server.PathTraceWorker(
+                    lambda: (sim.snapshot(), time.monotonic_ns()),
+                    pt_bin=str(mock3),
+                    width=w,
+                    height=h,
+                    spp=1,
+                    preset='fast',
+                )
+                try:
+                    img, ctype, err = w_fb.render_frame()
+                    self.assertIsNone(err)
+                    _assert_valid_encoded_image(self, img, ctype)
+                    self.assertFalse(w_fb.stats()['shm_active'])
+                    self.assertTrue(mock_fa.called)
+                finally:
+                    w_fb.close()
+            starts3 = [e for e in _read_trace_events(trace3) if e['type'] == 'start']
+            self.assertEqual(len(starts3), 1)
+            self.assertIsNone(starts3[0]['shm_name'])
+            self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+        # 4. Quaternion-bearing requests (has_quats=True) remain synchronized across multiple SHM frames.
+        trace4 = Path(self.tmpdir.name) / 'quats_shm.jsonl'
+        mock4 = self._write_shm_mock(trace4, script_name='mock_quats_shm.py')
+        with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '1', 'ACG_LIVE_PIPELINE': '1'}):
+            w_q = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(mock4),
+                width=w,
+                height=h,
+                spp=1,
+                preset='fast',
+                build_info={'backend': 'cuda', 'has_quats': True},
+            )
+            try:
+                for _ in range(4):
+                    img, ctype, err = w_q.render_frame()
+                    self.assertIsNone(err)
+                    _assert_valid_encoded_image(self, img, ctype)
+                self.assertTrue(w_q.stats()['shm_active'])
+                self.assertEqual(w_q.stats()['frames_rendered'], 4)
+            finally:
+                w_q.close()
+        self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+
+        # 5. Pump vs shutdown race (P1.2) + encoder failure & immediate reconnect recovery (P1.4).
+        trace5 = Path(self.tmpdir.name) / 'shutdown_race.jsonl'
+        mock5 = self._write_shm_mock(trace5, script_name='mock_shutdown_race.py')
+        rendered_once = threading.Event()
+        resume_pump = threading.Event()
+        race_errs = []
+        with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '1', 'ACG_LIVE_PIPELINE': '1'}):
+            w_race = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(mock5),
+                width=w,
+                height=h,
+                spp=1,
+                preset='fast',
+            )
+            orig_render_raw = w_race._render_raw_locked
+
+            def paused_render_raw():
+                res = orig_render_raw()
+                if not rendered_once.is_set() and res[0] is not None:
+                    rendered_once.set()
+                    if not resume_pump.wait(timeout=10.0):
+                        race_errs.append('resume_pump timed out')
+                return res
+
+            def run_close():
+                try:
+                    w_race.close()
+                except Exception as exc:
+                    race_errs.append(f'close failed: {exc}')
+
+            w_race._render_raw_locked = paused_render_raw
+            try:
+                self.assertTrue(w_race.acquire_stream())
+                self.assertTrue(rendered_once.wait(timeout=5.0))
+                closer = threading.Thread(target=run_close, daemon=True)
+                closer.start()
+                self.assertTrue(_wait_until(lambda: w_race._closed, timeout=3.0))
+                resume_pump.set()
+                closer.join(timeout=10.0)
+                self.assertFalse(closer.is_alive())
+                self.assertEqual(race_errs, [])
+                # Verify first close() postconditions BEFORE defensive finally cleanup.
+                self.assertIsNone(w_race._pending_raw)
+                self.assertIsNone(w_race._pump_thread)
+                self.assertIsNone(w_race._encode_thread)
+                self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
+            finally:
+                resume_pump.set()
+                w_race.close()
+
+        # 6. Encoder failure while pending frame exists + overlapping multi-client reconnect recovery (P1.4).
+        #    Client B stays registered while Client A observes EOF, disconnects, and reconnects during an in-flight pump.
+        trace6 = Path(self.tmpdir.name) / 'enc_fail_recover.jsonl'
+        mock6 = self._write_shm_mock(trace6, script_name='mock_enc_fail.py')
+        orig_encode = live_server.encode_rgb8
+        enc_fail_started = threading.Event()
+        enc_fail_release = threading.Event()
+        pump_gated = threading.Event()
+        pump_release = threading.Event()
+        enc_calls = {'n': 0, 'timed_out': False, 'renders': 0}
+
+        def fail_first_encode(raw, ew, eh, use_pillow=True):
+            enc_calls['n'] += 1
+            if enc_calls['n'] == 1:
+                enc_fail_started.set()
+                if not enc_fail_release.wait(timeout=10.0):
+                    enc_calls['timed_out'] = True
+                    raise TimeoutError('enc_fail_release timed out')
+                raise RuntimeError('injected terminal encoder failure')
+            return orig_encode(raw, ew, eh, use_pillow=False)
+
+        with mock.patch.dict(os.environ, {'ACG_LIVE_SHM': '1', 'ACG_LIVE_PIPELINE': '1'}):
+            w_rec = live_server.PathTraceWorker(
+                lambda: (sim.snapshot(), time.monotonic_ns()),
+                pt_bin=str(mock6),
+                width=w,
+                height=h,
+                spp=1,
+                preset='fast',
+            )
+            orig_render_rec = w_rec._render_raw_locked
+
+            def gated_render_rec():
+                enc_calls['renders'] += 1
+                # Gate render #2 until encoder has entered fail_first_encode on frame 1 (deterministic ordering).
+                if enc_calls['renders'] == 2:
+                    if not enc_fail_started.wait(timeout=10.0):
+                        enc_calls['timed_out'] = True
+                res = orig_render_rec()
+                # Gate the 3rd render (in-flight while encoder fails on frame 1 and frame 2 is pending).
+                if enc_calls['renders'] == 3:
+                    pump_gated.set()
+                    if not pump_release.wait(timeout=10.0):
+                        enc_calls['timed_out'] = True
+                return res
+
+            w_rec._render_raw_locked = gated_render_rec
+            with mock.patch.object(live_server, 'encode_rgb8', side_effect=fail_first_encode):
+                try:
+                    # Register two concurrent clients (A and B).
+                    self.assertTrue(w_rec.acquire_stream())
+                    self.assertTrue(w_rec.acquire_stream())
+                    self.assertTrue(enc_fail_started.wait(timeout=5.0))
+                    self.assertTrue(_wait_until(lambda: w_rec._pending_raw is not None, timeout=5.0))
+                    self.assertTrue(pump_gated.wait(timeout=5.0))
+                    enc_fail_release.set()
+                    # Bounded wait for terminal failure state before consumer EOF check.
+                    self.assertTrue(_wait_until(lambda: w_rec._encode_failed, timeout=5.0))
+                    self.assertIsNone(w_rec.next_stream_part(-1))
+                    # Client A disconnects and immediately reconnects while Client B stays registered
+                    # and pump is still alive (first_client=False, pump_alive=True, enc_alive=False)!
+                    w_rec.release_stream()
+                    self.assertTrue(w_rec.acquire_stream())
+                    pump_release.set()
+                    # Bounded wait for current-generation publication while Client B remains registered.
+                    self.assertTrue(_wait_until(lambda: w_rec._latest_frame_seq > 0, timeout=5.0))
+                    recovered = w_rec.next_stream_part(-1)
+                    self.assertIsNotNone(recovered)
+                    w_rec.release_stream()
+                    w_rec.release_stream()
+                    _drain_stream_until_eof(w_rec, start_seq=recovered[0])
+                finally:
+                    enc_fail_release.set()
+                    pump_release.set()
+                    w_rec.close()
+        self.assertFalse(enc_calls['timed_out'])
+        self.assertIsNone(w_rec._pending_raw)
+        self.assertEqual(len(live_server._ACTIVE_SHM_RINGS), 0)
 
 
 if __name__ == '__main__':
