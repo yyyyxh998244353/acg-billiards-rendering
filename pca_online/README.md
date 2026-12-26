@@ -86,7 +86,7 @@ Result (4-frame mean): the default `new90_24` has the lowest AA seam-gradient er
 - `fit_and_chart.py`: Strict online PCA (`k = 20`, 56 border-inclusive 8×7 uniform samples, Ridge `λ = 2e-3`, `th = 0.06`, no weave-blurring deblock, skipping outermost rail ring), WebP video encoder, and efficiency chart generator.
 - `fit_glowing_glass.py`: Robust Trim-3 strict online PCA (`k = 20`, 56 samples, drop top 3 firefly outliers, `th = 0.040`, `Ridge = 2e-3`) for the moving glowing glass ball scene.
 - `fit_s70.py`: Generic 46-frame runner for the 70-sample border-weighted layout (`--layout old56|new70`, `--trim`, `--threshold`), outputs still PNG (default frame 30), per-frame CSV, stats JSON, and efficiency chart; optional `--save-video` for WebP videos.
-- `results/`: 46-frame WebP videos for the original 56-sample runs, plus new-70 still PNGs (`still-{main,glow}-s70-f0030.png`), efficiency charts, and summary JSON/CSV files.
+- `results/`: 46-frame WebP videos for the original 56-sample runs; still PNGs for 70-sample and 24×24 k=28 runs (`still-{main,glow}-s70-f0030.png`, `still-{main,glow}-24x24-k28-f0030.png`); efficiency charts; 46-frame / 4-frame stats JSON/CSV files (`fit_stats_24x24_k28_46frame.json`, `fit_stats_24x24_k28_4frame.json`, `layout_experiment.json`).
 
 ## Summary Metrics (46 frames, 640×360, 32 spp)
 - Default break angle: **74.66%** interior accept rate, **2.794%** relL2, **64.20%** interior ray savings (**2.79×** interior speedup, **1.30×** whole-frame speedup)
@@ -94,4 +94,5 @@ Result (4-frame mean): the default `new90_24` has the lowest AA seam-gradient er
 - `angle-down` (same untouched bases): **77.67%** accept rate, **2.795%** relL2, **3.01×** interior speedup
 - Moving glowing glass ball 1 (same untouched bases, Robust Trim-3 `th = 0.040`): **62.91%** accept rate, **3.038%** relL2, **54.10%** ray savings (**2.18×** interior speedup, **1.24×** whole-frame speedup)
 - New 70-sample border-weighted layout (`th = 0.045`, Trim-3): default angle **74.67%** / **2.775%** relL2 / **2.60×** interior speedup; glowing ball **69.85%** / **2.944%** / **2.36×**; per-tile border error reduced **12.5%–15.7%** vs old 56-point layout
-- Full reports: `.agents/docs/pca-complete-journey-report.md` (complete journey + 12 figures), `.agents/docs/pca-s70-border-sampling-report.md` (70-sample improvement), `.agents/docs/final-pca-video-report.md`, `.agents/docs/final-glowing-glass-video.md`
+- Final 24×24 halo + feather + k=28 + Ridge=2e-4 (`th = 0.047`), 46 frames: default angle **80.70%** / **2.671%** relL2 / **62.54%** interior ray savings (**2.67×** interior, **1.29×** whole-frame); glowing ball **75.46%** / **2.839%** / **58.48%** (**2.41×** interior, **1.26×** whole-frame)
+- Full reports: `.agents/docs/project-experience-pca.md` (project experience + before/after figure), `.agents/docs/pca-complete-journey-report.md` (complete journey + 12 figures), `.agents/docs/pca-24x24-overlap-k28-report.md`, `.agents/docs/pca-24x24-sampling-layouts-report.md`, `.agents/docs/pca-s70-border-sampling-report.md`, `.agents/docs/final-pca-video-report.md`, `.agents/docs/final-glowing-glass-video.md`

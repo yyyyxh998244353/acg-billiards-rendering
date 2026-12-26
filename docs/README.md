@@ -6,6 +6,7 @@
 - 70 采样点边界加权改进报告：[pca-s70-border-sampling-report.md](../.agents/docs/pca-s70-border-sampling-report.md)
 - 24×24 重叠 + 羽化 + k=28 改进报告：[pca-24x24-overlap-k28-report.md](../.agents/docs/pca-24x24-overlap-k28-report.md)
 - 24×24 下不同采样布局对比报告：[pca-24x24-sampling-layouts-report.md](../.agents/docs/pca-24x24-sampling-layouts-report.md)
+- **项目经历（含 PCA 前后对比图）**：[project-experience-pca.md](../.agents/docs/project-experience-pca.md)
 - 46 帧视频最终报告：[final-pca-video-report.md](../.agents/docs/final-pca-video-report.md)
 - 移动发光透明球 46 帧视频报告：[final-glowing-glass-video.md](../.agents/docs/final-glowing-glass-video.md)
 - 透明球中心点光源试验：[glass-center-pointlight.md](../.agents/docs/glass-center-pointlight.md)
@@ -49,3 +50,4 @@
 | 33 | `figures/33-layout-compare-main-full.png` | 采样布局对比：默认角全图 |
 | 34 | `figures/34-layout-compare-glow-full.png` | 采样布局对比：发光球全图 |
 | 35 | `figures/35-layout-metrics.png` | 采样布局对比：通过率/relL2/AA 梯度误差/加速比 |
+| 36 | `figures/36-before-after-pca.png` | **PCA 前后对比图**（左：直接路径追踪；右：严格在线 PCA + 24×24 重叠羽化；含 4× 放大） |
