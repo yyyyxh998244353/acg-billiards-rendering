@@ -26110,6 +26110,465 @@ int main() {
                                                 }
                                                 std::printf("Wave-21 Apex Quality & Infra (W21-1..W21-6, pbr=%d) passed.\n",
                                                             pbr_final_enabled ? 1 : 0);
+                                                // ---- Wave-22 Apex Bias-Wall & Hopper Infra Tests (W22-1..W22-4) ----
+                                                // W22-1: Thin-lens DoF LED bake ray parity, Grille/PureTimber certification, and d=2 ownership safety
+                                                {
+                                                    // 1a. make_thin_lens_camera_ray matches acg_scene_detail::camera within 1e-6 (L2^2 <= 1e-12) on stage=1 & stage=2
+                                                    constexpr int tw = 640, th = 360;
+                                                    const float tpitch = camera_pixel_width(tw, th);
+                                                    for (int st : {1, 2}) {
+                                                        for (unsigned i = 0; i < 32; ++i) {
+                                                            const int tx = 97 + static_cast<int>(i * 13u) % (tw - 120);
+                                                            const int ty = 51 + static_cast<int>(i * 7u) % (th - 80);
+                                                            Rng r_ref{hash32(0x2201u + i * 37u + static_cast<unsigned>(st) * 997u)};
+                                                            Rng r_cpy = r_ref;
+                                                            const float jx = r_cpy.next();
+                                                            const float jy = r_cpy.next();
+                                                            const float ur = r_cpy.next();
+                                                            const float up = r_cpy.next();
+                                                            const Ray ref_ray = camera(tx, ty, tw, th, st, tpitch, r_ref, {i, 0u, false});
+                                                            const Ray dof_ray = acg_led_direct::make_thin_lens_camera_ray(tx, ty, tw, th, st, tpitch, jx, jy, ur, up);
+                                                            const Vec do_err = dof_ray.o - ref_ray.o;
+                                                            const Vec dd_err = dof_ray.d - ref_ray.d;
+                                                            if (!(std::isfinite(dot(do_err, do_err)) && dot(do_err, do_err) <= 1e-12f &&
+                                                                  std::isfinite(dot(dd_err, dd_err)) && dot(dd_err, dd_err) <= 1e-12f)) {
+                                                                std::fprintf(stderr, "W22-1 thin-lens ray mismatch st=%d i=%u\n", st, i);
+                                                                return 1;
+                                                            }
+                                                        }
+                                                    }
+                                                    // 1b. is_led_owned_pixel d=2 pure_timber_dof safety: accepts mid=30 neighbor, rejects mid=29, ball, glass, depth cliff, non-Timber
+                                                    {
+                                                        constexpr int ow = 5, oh = 5;
+                                                        std::vector<acg_svgf::GBufferPixel> ogb(ow * oh);
+                                                        for (auto& g : ogb) {
+                                                            g = {};
+                                                            g.mesh_id = 2; // Timber
+                                                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f;
+                                                            g.depth = 2.0f;
+                                                            g.ar = 0.3f; g.ag = 0.2f; g.ab = 0.1f;
+                                                            g.demodulate = 1u;
+                                                        }
+                                                        ogb[2 * ow + 1].mesh_id = 30; // 1-px EdgeLamp dilation neighbor
+                                                        const std::uint8_t leg_own = acg_led_direct::is_led_owned_pixel(2, 2, ow, oh, ogb.data(), nullptr, false, false);
+                                                        const std::uint8_t dof_own = acg_led_direct::is_led_owned_pixel(2, 2, ow, oh, ogb.data(), nullptr, false, true);
+                                                        if (leg_own != 0u || dof_own != 1u) {
+                                                            std::fprintf(stderr, "W22-1 pure_timber_dof d=2 ownership failed: leg=%u dof=%u\n", leg_own, dof_own);
+                                                            return 1;
+                                                        }
+                                                        // GPT P1 regression: mid=30 neighbor with depth cliff or perpendicular normal MUST still be rejected!
+                                                        ogb[2 * ow + 1].depth = 4.0f;
+                                                        if (acg_led_direct::is_led_owned_pixel(2, 2, ow, oh, ogb.data(), nullptr, false, true) != 0u) {
+                                                            std::fputs("W22-1 pure_timber_dof failed to reject mid=30 depth cliff\n", stderr);
+                                                            return 1;
+                                                        }
+                                                        ogb[2 * ow + 1].depth = 2.0f;
+                                                        ogb[2 * ow + 1].nx = 1.f; ogb[2 * ow + 1].ny = 0.f;
+                                                        if (acg_led_direct::is_led_owned_pixel(2, 2, ow, oh, ogb.data(), nullptr, false, true) != 0u) {
+                                                            std::fputs("W22-1 pure_timber_dof failed to reject mid=30 normal cliff\n", stderr);
+                                                            return 1;
+                                                        }
+                                                        ogb[2 * ow + 1].nx = 0.f; ogb[2 * ow + 1].ny = 1.f;
+                                                        // Must still reject direct mid=29, ball mid=100, glass halo, depth cliff, and non-Timber center
+                                                        ogb[2 * ow + 3].mesh_id = 29;
+                                                        if (acg_led_direct::is_led_owned_pixel(2, 2, ow, oh, ogb.data(), nullptr, false, true) != 0u) {
+                                                            std::fputs("W22-1 pure_timber_dof failed to reject mid=29 neighbor\n", stderr);
+                                                            return 1;
+                                                        }
+                                                        ogb[2 * ow + 3].mesh_id = 100;
+                                                        if (acg_led_direct::is_led_owned_pixel(2, 2, ow, oh, ogb.data(), nullptr, false, true) != 0u) {
+                                                            std::fputs("W22-1 pure_timber_dof failed to reject ball neighbor\n", stderr);
+                                                            return 1;
+                                                        }
+                                                        ogb[2 * ow + 3].mesh_id = 30;
+                                                        ogb[2 * ow + 3].is_glass = 1u;
+                                                        if (acg_led_direct::is_led_owned_pixel(2, 2, ow, oh, ogb.data(), nullptr, false, true) != 0u) {
+                                                            std::fputs("W22-1 pure_timber_dof failed to reject glass neighbor\n", stderr);
+                                                            return 1;
+                                                        }
+                                                        // Restore Timber neighbor at (3,2) and inject a depth cliff
+                                                        ogb[2 * ow + 3].mesh_id = 2;
+                                                        ogb[2 * ow + 3].is_glass = 0u;
+                                                        ogb[2 * ow + 3].depth = 4.0f;
+                                                        if (acg_led_direct::is_led_owned_pixel(2, 2, ow, oh, ogb.data(), nullptr, false, true) != 0u) {
+                                                            std::fputs("W22-1 pure_timber_dof failed to reject depth cliff on Timber neighbor\n", stderr);
+                                                            return 1;
+                                                        }
+                                                        ogb[2 * ow + 3].depth = 2.0f;
+                                                        ogb[2 * ow + 2].mesh_id = 0; // Felt center must NOT ignore mid=30
+                                                        if (acg_led_direct::is_led_owned_pixel(2, 2, ow, oh, ogb.data(), nullptr, false, true) != 0u) {
+                                                            std::fputs("W22-1 pure_timber_dof wrongly applied to non-Timber center\n", stderr);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                    // 1c. Live scene bake_static_led_pixel with dof_bake_spp=8 sets kStaticVisPureTimber on interior Timber
+                                                    //     and clears it separately on EdgeLamp, Floor, and Grille
+                                                    if (phys_edge_lights_enabled) {
+                                                        constexpr int bw = 320, bh = 180;
+                                                        const float bpitch = camera_pixel_width(bw, bh);
+                                                        const Balls empty_b{};
+                                                        int px_timber = -1, py_timber = -1, px_led = -1, py_led = -1;
+                                                        int px_floor = -1, py_floor = -1, px_grille = -1, py_grille = -1;
+                                                        for (int y = 4; y < bh - 4 && (px_timber < 0 || px_led < 0 || px_floor < 0 || px_grille < 0); ++y) {
+                                                            for (int x = 4; x < bw - 4; ++x) {
+                                                                const Ray r = camera_guide(camera_plane(x + 0.5f, y + 0.5f, bw, bh, bpitch), 2);
+                                                                Hit h{};
+                                                                if (!intersect_primary_static(r, 2, eps, far_t, h)) continue;
+                                                                if (px_timber < 0 && h.mat == Timber && h.normal.y > 0.95f) {
+                                                                    bool all_t = true;
+                                                                    for (int dy = -2; dy <= 2 && all_t; ++dy) {
+                                                                        for (int dx = -2; dx <= 2 && all_t; ++dx) {
+                                                                            Hit nh{};
+                                                                            const Ray nr = camera_guide(camera_plane(x + dx + 0.5f, y + dy + 0.5f, bw, bh, bpitch), 2);
+                                                                            if (!intersect_primary_static(nr, 2, eps, far_t, nh) || nh.mat != Timber || nh.normal.y < 0.95f) all_t = false;
+                                                                        }
+                                                                    }
+                                                                    if (all_t) { px_timber = x; py_timber = y; }
+                                                                } else if (px_led < 0 && h.mat == EdgeLamp) {
+                                                                    px_led = x; py_led = y;
+                                                                } else if (px_floor < 0 && h.mat == Floor) {
+                                                                    px_floor = x; py_floor = y;
+                                                                } else if (px_grille < 0 && h.mat == Grille) {
+                                                                    px_grille = x; py_grille = y;
+                                                                }
+                                                            }
+                                                        }
+                                                        if (px_timber < 0 || px_led < 0 || px_floor < 0) {
+                                                            std::fprintf(stderr, "W22-1 failed to locate test pixels: t=%d l=%d f=%d g=%d\n",
+                                                                         px_timber, px_led, px_floor, px_grille);
+                                                            return 1;
+                                                        }
+                                                        std::vector<acg_led_direct::StaticLedRadiance16> srad(bw * bh);
+                                                        std::vector<std::uint8_t> svis(bw * bh, 0u);
+                                                        std::vector<acg_led_direct::StaticMatCache> smat(bw * bh);
+                                                        acg_led_direct::bake_static_led_pixel(px_timber, py_timber, bw, bh, bpitch, 2, empty_b, srad.data(), svis.data(), smat.data(), true, 8);
+                                                        acg_led_direct::bake_static_led_pixel(px_led, py_led, bw, bh, bpitch, 2, empty_b, srad.data(), svis.data(), smat.data(), true, 8);
+                                                        acg_led_direct::bake_static_led_pixel(px_floor, py_floor, bw, bh, bpitch, 2, empty_b, srad.data(), svis.data(), smat.data(), true, 8);
+                                                        const size_t it = static_cast<size_t>(py_timber) * bw + px_timber;
+                                                        const size_t il = static_cast<size_t>(py_led) * bw + px_led;
+                                                        const size_t ifl = static_cast<size_t>(py_floor) * bw + px_floor;
+                                                        if ((svis[it] & acg_led_direct::kStaticVisPureTimber) == 0u ||
+                                                            (svis[il] & acg_led_direct::kStaticVisPureTimber) != 0u ||
+                                                            (svis[ifl] & acg_led_direct::kStaticVisPureTimber) != 0u) {
+                                                            std::fprintf(stderr, "W22-1 kStaticVisPureTimber certification failed: t=0x%02x l=0x%02x f=0x%02x\n",
+                                                                         svis[it], svis[il], svis[ifl]);
+                                                            return 1;
+                                                        }
+                                                        if (px_grille >= 0) {
+                                                            acg_led_direct::bake_static_led_pixel(px_grille, py_grille, bw, bh, bpitch, 2, empty_b, srad.data(), svis.data(), smat.data(), true, 8);
+                                                            const size_t igr = static_cast<size_t>(py_grille) * bw + px_grille;
+                                                            if ((svis[igr] & acg_led_direct::kStaticVisPureTimber) != 0u) {
+                                                                std::fprintf(stderr, "W22-1 Grille pixel falsely marked PureTimber: 0x%02x\n", svis[igr]);
+                                                                return 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                // W22-2: Neyman amort_align=1 warp-tile bijection & even/odd row separation
+                                                {
+                                                    const int dims[][2] = {{1280, 720}, {960, 540}, {37, 23}, {17, 19}};
+                                                    for (const auto& d : dims) {
+                                                        const int nw = d[0], nh = d[1];
+                                                        const acg_launch::TileGrid ag = acg_launch::acg_tile_grid_amort(nw, nh);
+                                                        const int tnx = acg_neyman::amort_warp_tile_stride_x(nw);
+                                                        const int tny = acg_neyman::amort_warp_tile_stride_y(nh);
+                                                        const std::size_t tcnt = acg_neyman::amort_warp_tile_count(nw, nh);
+                                                        if (tnx != ag.gx * 4 || tny != ag.gy || tcnt != static_cast<std::size_t>(tnx) * static_cast<std::size_t>(tny)) {
+                                                            std::fprintf(stderr, "W22-2 amort tile dims mismatch %dx%d\n", nw, nh);
+                                                            return 1;
+                                                        }
+                                                        std::vector<int> seen(static_cast<size_t>(nw) * nh, 0);
+                                                        for (int by = 0; by < ag.gy; ++by) {
+                                                            for (int bx = 0; bx < ag.gx; ++bx) {
+                                                                for (int warp = 0; warp < 4; ++warp) {
+                                                                    int expected_tid = -1;
+                                                                    for (int lane = 0; lane < 32; ++lane) {
+                                                                        int x = 0, y = 0;
+                                                                        acg_launch::acg_tile_pixel_amort(bx, by, (warp << 5) | lane, x, y);
+                                                                        const int tid = acg_neyman::warp_tile_id(x, y, tnx, 1u);
+                                                                        const int direct_tid = by * tnx + (x >> 2);
+                                                                        if (tid != direct_tid || tid < 0 || static_cast<std::size_t>(tid) >= tcnt) {
+                                                                            std::fprintf(stderr, "W22-2 warp_tile_id_amort mismatch at (%d,%d)\n", x, y);
+                                                                            return 1;
+                                                                        }
+                                                                        if (expected_tid < 0) expected_tid = tid;
+                                                                        else if (tid != expected_tid) {
+                                                                            std::fprintf(stderr, "W22-2 warp non-homogeneous at bx=%d by=%d warp=%d\n", bx, by, warp);
+                                                                            return 1;
+                                                                        }
+                                                                        if (x < nw && y < nh) ++seen[static_cast<size_t>(y) * nw + x];
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        for (int v : seen) {
+                                                            if (v != 1) {
+                                                                std::fprintf(stderr, "W22-2 amort bijection broken for %dx%d (seen=%d)\n", nw, nh, v);
+                                                                return 1;
+                                                            }
+                                                        }
+                                                    }
+                                                    // CPU planner parity: alternating even (high variance) vs odd (calm) rows stay isolated under amort_align=1
+                                                    constexpr int pw = 32, ph = 32, pn = pw * ph;
+                                                    std::vector<acg_svgf::GBufferPixel> ngb(pn);
+                                                    std::vector<acg_svgf::HistoryPixel> nhp(pn);
+                                                    std::vector<std::uint8_t> nss(pn, 1u), nown(pn, 1u), ndis(pn, 0u);
+                                                    for (int y = 0; y < ph; ++y) {
+                                                        const bool noisy_row = ((y & 1) == 0);
+                                                        for (int x = 0; x < pw; ++x) {
+                                                            const size_t i = static_cast<size_t>(y) * pw + x;
+                                                            ngb[i] = {}; ngb[i].mesh_id = 0; ngb[i].ny = 1.f; ngb[i].demodulate = 1u;
+                                                            ngb[i].ar = 0.25f; ngb[i].ag = 0.50f; ngb[i].ab = 0.25f;
+                                                            const float v = noisy_row ? 0.40f : 1e-6f;
+                                                            nhp[i] = {0.5f, 0.5f, 0.5f, 0.5f, 0.25f + v, 16.f};
+                                                        }
+                                                    }
+                                                    std::vector<std::uint8_t> tile_spp(acg_neyman::amort_warp_tile_count(pw, ph), 0u);
+                                                    std::vector<std::uint8_t> px_hot(pn, 0u);
+                                                    acg_neyman::NeymanCtrl ctrl{};
+                                                    ctrl.dual_scale = 20.f;
+                                                    acg_neyman::NeymanParams np{};
+                                                    np.gbuf = ngb.data(); np.prev_hist = nhp.data();
+                                                    np.static_safe = nss.data(); np.led_owned = nown.data(); np.disocclude = ndis.data();
+                                                    np.tile_pass1_spp = tile_spp.data(); np.px_hot_spp = px_hot.data();
+                                                    np.ctrl = &ctrl;
+                                                    np.w = pw; np.h = ph; np.base_spp = 2; np.max_tile_spp = 2; np.max_hot_spp = 6;
+                                                    np.has_prev = 1u; np.amort_align = 1u;
+                                                    const auto view = acg_neyman::plan_neyman_cpu(np, false);
+                                                    const int exp_tnx = acg_neyman::amort_warp_tile_stride_x(pw);
+                                                    const int exp_tny = acg_neyman::amort_warp_tile_stride_y(ph);
+                                                    if (view.amort_align != 1u || view.tile_nx != exp_tnx || view.tile_ny != exp_tny) {
+                                                        std::fprintf(stderr, "W22-2 plan_neyman_cpu stride mismatch: got (%d,%d) want (%d,%d)\n",
+                                                                     view.tile_nx, view.tile_ny, exp_tnx, exp_tny);
+                                                        return 1;
+                                                    }
+                                                    const int tid_even = acg_neyman::warp_tile_id(0, 0, view.tile_nx, 1u);
+                                                    const int tid_odd  = acg_neyman::warp_tile_id(0, 1, view.tile_nx, 1u);
+                                                    if (tid_even < 0 || static_cast<size_t>(tid_even) >= tile_spp.size() ||
+                                                        tid_odd < 0 || static_cast<size_t>(tid_odd) >= tile_spp.size() ||
+                                                        tid_even == tid_odd || !(tile_spp[tid_even] > tile_spp[tid_odd])) {
+                                                        std::fprintf(stderr, "W22-2 plan_neyman_cpu amort separation failed: tid=%d/%d spp=%u/%u\n",
+                                                                     tid_even, tid_odd,
+                                                                     (tid_even >= 0 && static_cast<size_t>(tid_even) < tile_spp.size()) ? tile_spp[tid_even] : 255u,
+                                                                     (tid_odd >= 0 && static_cast<size_t>(tid_odd) < tile_spp.size()) ? tile_spp[tid_odd] : 255u);
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W22-3: SVGF Pass-3 short_hist_guard=1 variance-only Felt + ball-silhouette & ring_tag isolation + CPU/EMU parity
+                                                {
+                                                    constexpr int sw22 = 16, sh22 = 16, sn22 = sw22 * sh22;
+                                                    std::vector<acg_svgf::HistoryPixel> nh(sn22, {0.4f, 0.4f, 0.4f, 0.4f, 0.16f, 1.f});
+                                                    std::vector<acg_svgf::AtrousGeom> gm(sn22, {0.f, 1.f, 0.f, 2.5f});
+                                                    std::vector<std::int16_t> mid(sn22, 0);
+                                                    std::vector<std::uint8_t> flg(sn22, 4u); // short_hist bit set
+                                                    std::vector<std::uint8_t> rtag(sn22, 0u);
+                                                    std::vector<float> gz(sn22, 0.01f);
+                                                    std::vector<acg_svgf::AtrousColor> col0(sn22), col1(sn22);
+                                                    std::vector<float> var0(sn22, -1.f), var1(sn22, -1.f); // sentinel detects skipped writes
+                                                    for (int k = 0; k < sn22; ++k) {
+                                                        col0[k] = {0.4f, 0.4f, 0.4f, 0.4f};
+                                                    }
+                                                    const size_t b_i = 5u * sw22 + 5u;
+                                                    const size_t sil_i = 5u * sw22 + 6u;     // 4-cardinal ball-adjacent Felt with spike
+                                                    const size_t feat_i = 5u * sw22 + 7u;    // sharp caustic/edge on Felt
+                                                    const size_t rspike_i = 5u * sw22 + 10u; // ring_tag 0x20u spike with NO adjacent ball
+                                                    const size_t rfeat_i = 5u * sw22 + 11u;  // Felt next to rspike_i (no adjacent ball)
+                                                    const size_t tim_i = 12u * sw22 + 12u;   // non-Felt Timber
+                                                    mid[b_i] = 100;
+                                                    nh[sil_i] = {20.f, 20.f, 20.f, 20.f, 400.f, 1.f};
+                                                    col0[sil_i] = {20.f, 20.f, 20.f, 20.f};
+                                                    nh[feat_i] = {2.0f, 2.0f, 2.0f, 2.0f, 4.0f, 1.f};
+                                                    col0[feat_i] = {2.0f, 2.0f, 2.0f, 2.0f};
+                                                    rtag[rspike_i] = 0x20u;
+                                                    nh[rspike_i] = {20.f, 20.f, 20.f, 20.f, 400.f, 1.f};
+                                                    col0[rspike_i] = {20.f, 20.f, 20.f, 20.f};
+                                                    nh[rfeat_i] = {2.0f, 2.0f, 2.0f, 2.0f, 4.0f, 1.f};
+                                                    col0[rfeat_i] = {2.0f, 2.0f, 2.0f, 2.0f};
+                                                    for (int dy = -1; dy <= 1; ++dy) {
+                                                        for (int dx = -1; dx <= 1; ++dx) {
+                                                            mid[(12 + dy) * sw22 + (12 + dx)] = 2;
+                                                        }
+                                                    }
+                                                    nh[tim_i] = {1.5f, 1.5f, 1.5f, 1.5f, 2.25f, 1.f};
+                                                    col0[tim_i] = {1.5f, 1.5f, 1.5f, 1.5f};
+                                                    col1 = col0;
+                                                    for (int y = 0; y < sh22; ++y) {
+                                                        for (int x = 0; x < sw22; ++x) {
+                                                            acg_svgf_cuda::gpu_svgf_short_hist_pixel<false>(
+                                                                x, y, sw22, sh22, nh.data(), gm.data(), mid.data(), flg.data(), gz.data(),
+                                                                col0.data(), var0.data(), rtag.data(), 0u);
+                                                            acg_svgf_cuda::gpu_svgf_short_hist_pixel<false>(
+                                                                x, y, sw22, sh22, nh.data(), gm.data(), mid.data(), flg.data(), gz.data(),
+                                                                col1.data(), var1.data(), rtag.data(), 1u);
+                                                        }
+                                                    }
+                                                    // Exact surviving 8-sample variance (seven 0.4 + one 2.0, scaled by 4/history_len=4):
+                                                    // mean=0.6, E[x^2]=0.64, var=0.28, scaled=1.12f — verifies BOTH non-zero write & exclusion!
+                                                    if (!(std::fabs(col0[feat_i].r - 2.0f) > 0.1f) ||
+                                                        col1[feat_i].r != 2.0f ||
+                                                        !(std::isfinite(var1[feat_i]) && std::fabs(var1[feat_i] - 1.12f) <= 1e-4f) ||
+                                                        !(std::isfinite(var1[rfeat_i]) && std::fabs(var1[rfeat_i] - 1.12f) <= 1e-4f && var1[rfeat_i] < 0.25f * var0[rfeat_i]) ||
+                                                        !(std::isfinite(col1[tim_i].r) && std::fabs(col1[tim_i].r - col0[tim_i].r) <= 1e-6f) ||
+                                                        !(std::isfinite(var1[tim_i]) && std::fabs(var1[tim_i] - var0[tim_i]) <= 1e-6f)) {
+                                                        std::fprintf(stderr, "W22-3 short_hist_guard failed: col0=%.3f col1=%.3f var1=%.4f rvar0=%.2f rvar1=%.4f tim=%.4f/%.4f\n",
+                                                                     col0[feat_i].r, col1[feat_i].r, var1[feat_i], var0[rfeat_i], var1[rfeat_i], col0[tim_i].r, col1[tim_i].r);
+                                                        return 1;
+                                                    }
+                                                    // Full CPU FilterState vs EmuSvgfState parity with short_hist_guard=1 (rejecting NaN)
+                                                    std::vector<acg_svgf::GBufferPixel> sgb(sn22);
+                                                    std::vector<float> slin(sn22 * 3, 0.f);
+                                                    for (int k = 0; k < sn22; ++k) {
+                                                        sgb[k] = {}; sgb[k].mesh_id = mid[k]; sgb[k].ny = 1.f; sgb[k].depth = 2.5f;
+                                                        sgb[k].ar = 0.25f; sgb[k].ag = 0.50f; sgb[k].ab = 0.25f; sgb[k].demodulate = (mid[k] < 100) ? 1u : 0u;
+                                                        slin[3 * k + 0] = col0[k].r * 0.25f;
+                                                        slin[3 * k + 1] = col0[k].g * 0.50f;
+                                                        slin[3 * k + 2] = col0[k].b * 0.25f;
+                                                    }
+                                                    slin[3 * feat_i + 0] = 0.50f; slin[3 * feat_i + 1] = 1.00f; slin[3 * feat_i + 2] = 0.50f;
+                                                    float zdx[16]{}, zdy[16]{};
+                                                    acg_svgf::Options co22{};
+                                                    co22.use_fp16 = false; co22.separable = true; co22.step_base = 2;
+                                                    co22.short_hist_guard = 1u;
+                                                    acg_svgf::FilterState cpu_f22;
+                                                    cpu_f22.reset(sw22, sh22);
+                                                    std::vector<float> cpu_o = slin, gpu_o = slin;
+                                                    cpu_f22.process(cpu_o.data(), sgb.data(), zdx, zdy, 2, 1, 3, co22);
+                                                    acg_svgf_cuda::EmuSvgfState gpu_f22;
+                                                    gpu_f22.reset(sw22, sh22, false);
+                                                    acg_svgf_cuda::GpuSvgfExtOptions go22{};
+                                                    go22.short_hist_guard = 1u;
+                                                    gpu_f22.process(gpu_o.data(), sgb.data(), zdx, zdy, 2, 1, 3, false, 2, nullptr, 0.f, nullptr, go22);
+                                                    float max_sh_diff = 0.f;
+                                                    for (size_t k = 0; k < cpu_o.size(); ++k) {
+                                                        if (!std::isfinite(cpu_o[k]) || !std::isfinite(gpu_o[k])) {
+                                                            std::fprintf(stderr, "W22-3 non-finite CPU/EMU output at %zu\n", k);
+                                                            return 1;
+                                                        }
+                                                        max_sh_diff = std::max(max_sh_diff, std::fabs(cpu_o[k] - gpu_o[k]));
+                                                    }
+                                                    if (!(max_sh_diff < 5e-4f)) {
+                                                        std::fprintf(stderr, "W22-3 short_hist_guard CPU/EMU parity failed: max_diff=%.6f\n", max_sh_diff);
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W22-4: KPCN2 kKpcn2GuardRimBidir diagonal 8-neighbor bypass, non-rim filtering invariance,
+                                                //        and explicit Step=1,2,4 bidirectional 4-cardinal exclusion on both compact & full geom paths
+                                                {
+                                                    constexpr int kw = 24, kh = 24, kn = kw * kh;
+                                                    acg_kpcn::KpcnV2Weights v2w{};
+                                                    acg_kpcn::init_kpcn2_trained_default_weights(v2w);
+                                                    std::vector<acg_svgf::AtrousColor> src_b(kn), pong_b(kn);
+                                                    std::vector<acg_svgf::GBufferPixel> kgb(kn);
+                                                    std::vector<acg_svgf::AtrousGeom> kgm(kn);
+                                                    std::vector<std::int16_t> kmid(kn, 0);
+                                                    std::vector<std::uint8_t> kflg(kn, 1u), kss(kn, 1u);
+                                                    std::vector<acg_svgf::HistoryPixel> knh(kn);
+                                                    std::vector<acg_svgf::DirectHist> kdh(kn);
+                                                    for (int k = 0; k < kn; ++k) {
+                                                        src_b[k] = {0.4f, 0.4f, 0.4f, 0.4f};
+                                                        kgb[k] = {}; kgb[k].mesh_id = 0; kgb[k].ny = 1.f; kgb[k].depth = 2.5f;
+                                                        kgb[k].ar = 0.5f; kgb[k].ag = 0.5f; kgb[k].ab = 0.5f; kgb[k].demodulate = 1u;
+                                                        kgm[k] = {0.f, 1.f, 0.f, 2.5f};
+                                                        knh[k] = {0.4f, 0.4f, 0.4f, 0.4f, 0.66f, 16.f};
+                                                        kdh[k] = {0.1f, 0.1f, 0.1f, 10.f};
+                                                    }
+                                                    const size_t ball_i = 5u * kw + 5u;
+                                                    const size_t card_i = 5u * kw + 6u;   // 4-cardinal ball-adjacent Felt with isoluminant red spill
+                                                    const size_t diag_i = 6u * kw + 6u;   // diagonal 8-neighbor Felt
+                                                    const size_t far_i  = 19u * kw + 19u; // isolated non-rim Felt impulse (>7 px receptive field from ball)
+                                                    kgb[ball_i].mesh_id = 100; kmid[ball_i] = 100;
+                                                    src_b[card_i] = {2.4f, 0.08f, 0.08f, 0.40f};
+                                                    src_b[diag_i] = {4.0f, 1.0f, 0.5f, 1.5f};
+                                                    src_b[far_i]  = {4.0f, 1.0f, 0.5f, 1.5f};
+                                                    auto run_guard = [&](std::uint8_t gm, bool compact, std::vector<float>& out_lin) {
+                                                        std::vector<acg_svgf::AtrousColor> sc = src_b;
+                                                        std::vector<float> sv(kn, 0.5f), dv(kn, 0.f);
+                                                        std::vector<acg_svgf::HistoryPixel> nh = knh;
+                                                        out_lin.assign(kn * 3, 0.f);
+                                                        acg_svgf_cuda::CudaSvgfParams sp{};
+                                                        sp.w = kw; sp.h = kh;
+                                                        sp.src_col = sc.data(); sp.dst_col = pong_b.data();
+                                                        sp.src_var = sv.data(); sp.dst_var = dv.data();
+                                                        sp.gbuf = kgb.data();
+                                                        sp.geom = compact ? kgm.data() : nullptr;
+                                                        sp.mesh_id = compact ? kmid.data() : nullptr;
+                                                        sp.flags = compact ? kflg.data() : nullptr;
+                                                        sp.static_safe = kss.data();
+                                                        sp.next_hist = nh.data(); sp.direct_hist = kdh.data();
+                                                        sp.linear_rgb = out_lin.data();
+                                                        sp.direct_mid_mask = acg_svgf_cuda::kGpuDirectSplitMaskFull;
+                                                        sp.direct_timber_top_only = 0u;
+                                                        acg_kpcn::apply_kpcn2_cpu(sp, v2w, false, true, false, nullptr, gm, 0u);
+                                                    };
+                                                    std::vector<float> lin_g11, lin_g27_c, lin_g27_g;
+                                                    const std::uint8_t g11 = acg_kpcn::kKpcn2GuardGeom | acg_kpcn::kKpcn2GuardCrossScene | acg_kpcn::kKpcn2GuardSymSig;
+                                                    const std::uint8_t g27 = g11 | acg_kpcn::kKpcn2GuardRimBidir;
+                                                    run_guard(g11, true, lin_g11);
+                                                    run_guard(g27, true, lin_g27_c);
+                                                    run_guard(g27, false, lin_g27_g);
+                                                    const float want_diag_r = 4.0f * 0.5f + 0.1f;
+                                                    float max_cg27 = 0.f;
+                                                    for (size_t k = 0; k < lin_g27_c.size(); ++k) {
+                                                        if (!std::isfinite(lin_g27_c[k]) || !std::isfinite(lin_g27_g[k])) {
+                                                            std::fprintf(stderr, "W22-4 non-finite KPCN2 output at %zu\n", k);
+                                                            return 1;
+                                                        }
+                                                        max_cg27 = std::max(max_cg27, std::fabs(lin_g27_c[k] - lin_g27_g[k]));
+                                                    }
+                                                    // 4a. diag_i strictly bypassed under g27, filtered under g11; far_i still filtered identically under g27 vs g11!
+                                                    if (!(lin_g11[3 * diag_i] < want_diag_r - 0.1f) ||
+                                                        !(std::fabs(lin_g27_c[3 * diag_i] - want_diag_r) <= 1e-5f) ||
+                                                        !(lin_g27_c[3 * far_i] < want_diag_r - 0.1f) ||
+                                                        !(std::fabs(lin_g27_c[3 * far_i] - lin_g11[3 * far_i]) <= 1e-6f) ||
+                                                        !(max_cg27 <= 1e-6f)) {
+                                                        std::fprintf(stderr, "W22-4 KPCN2 diag/far/parity failed: diag=%.4f/%.4f far=%.4f/%.4f cg=%.3e\n",
+                                                                     lin_g11[3 * diag_i], lin_g27_c[3 * diag_i], lin_g11[3 * far_i], lin_g27_c[3 * far_i], max_cg27);
+                                                        return 1;
+                                                    }
+                                                    // 4b. Explicitly verify bidirectional 4-cardinal exclusion at EACH scale Step={1,2,4} on both compact & full geom!
+                                                    std::vector<acg_kpcn::Kpcn2Logits> zero_logits(kn);
+                                                    for (auto& lg : zero_logits) std::memset(lg.v, 0, sizeof(lg.v));
+                                                    auto check_step_bidir = [&](auto step_tag) -> bool {
+                                                        constexpr int Step = decltype(step_tag)::value;
+                                                        const int ox = 6 + Step, oy = 5; // left neighbor at dx=-1 is card_i=(6,5)
+                                                        const size_t oi = static_cast<size_t>(oy) * kw + static_cast<size_t>(ox);
+                                                        for (bool compact : {true, false}) {
+                                                            std::vector<acg_svgf::AtrousColor> sc = src_b, d11(kn), d27(kn);
+                                                            sc[diag_i] = {0.4f, 0.4f, 0.4f, 0.4f};
+                                                            sc[far_i]  = {0.4f, 0.4f, 0.4f, 0.4f};
+                                                            std::vector<float> sv(kn, 0.5f), dv11(kn, 0.f), dv27(kn, 0.f);
+                                                            acg_svgf_cuda::CudaSvgfParams sp{};
+                                                            sp.w = kw; sp.h = kh;
+                                                            sp.src_col = sc.data(); sp.src_var = sv.data();
+                                                            sp.gbuf = kgb.data();
+                                                            sp.geom = compact ? kgm.data() : nullptr;
+                                                            sp.mesh_id = compact ? kmid.data() : nullptr;
+                                                            sp.flags = compact ? kflg.data() : nullptr;
+                                                            acg_kpcn::Kpcn2Params p11 = acg_kpcn::make_kpcn2_params(sp, zero_logits.data(), nullptr, g11, 0u);
+                                                            p11.dst_col = d11.data(); p11.dst_var = dv11.data();
+                                                            acg_kpcn::Kpcn2Params p27 = acg_kpcn::make_kpcn2_params(sp, zero_logits.data(), nullptr, g27, 0u);
+                                                            p27.dst_col = d27.data(); p27.dst_var = dv27.data();
+                                                            acg_kpcn::kpcn2_apply_pixel<false, Step, false, false>(ox, oy, p11);
+                                                            acg_kpcn::kpcn2_apply_pixel<false, Step, false, false>(ox, oy, p27);
+                                                            // Under uniform logits & isoluminant card_i=2.4, g11 pulls red bleed (>0.55),
+                                                            // whereas g27 structurally excludes card_i so d27[oi].r == 0.40 exact!
+                                                            if (!(std::isfinite(d11[oi].r) && d11[oi].r > 0.55f) ||
+                                                                !(std::isfinite(d27[oi].r) && std::fabs(d27[oi].r - 0.40f) <= 1e-6f)) {
+                                                                std::fprintf(stderr, "W22-4 Step=%d compact=%d bidir exclusion failed: g11=%.4f g27=%.4f\n",
+                                                                             Step, compact ? 1 : 0, d11[oi].r, d27[oi].r);
+                                                                return false;
+                                                            }
+                                                        }
+                                                        return true;
+                                                    };
+                                                    if (!check_step_bidir(std::integral_constant<int, 1>{}) ||
+                                                        !check_step_bidir(std::integral_constant<int, 2>{}) ||
+                                                        !check_step_bidir(std::integral_constant<int, 4>{})) {
+                                                        return 1;
+                                                    }
+                                                }
+                                                std::printf("Wave-22 Apex Bias-Wall & Hopper Infra (W22-1..W22-4, pbr=%d) passed.\n",
+                                                            pbr_final_enabled ? 1 : 0);
                                             }
                                         }
                                     }

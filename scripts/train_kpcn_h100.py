@@ -1262,17 +1262,28 @@ def build_torch_components():
             guard_geom = (guard_flags & 1) != 0
             guard_cross = (guard_flags & 2) != 0
             guard_sym = (guard_flags & 8) != 0
+            guard_rim_bidir = (guard_flags & 16) != 0
 
             active = (is_glass == 0) & (mesh_id >= 0) & (mesh_id < 29)  # [B, 1, H, W]
-            if guard_geom:
-                # 4-cardinal stationary-ball rim bypass on Felt (mesh_id == 0 next to mesh_id >= 100)
+            nb4_ball = None
+            if guard_geom or guard_rim_bidir:
+                # 4-cardinal (and 8-neighbor under guard_rim_bidir) stationary-ball rim bypass on Felt
                 mid_p1 = F.pad(mesh_id, (1, 1, 1, 1), mode="constant", value=-999)
-                nb_ball = (
+                nb4_ball = (
                     (mid_p1[:, :, 1:-1, :-2] >= 100)
                     | (mid_p1[:, :, 1:-1, 2:] >= 100)
                     | (mid_p1[:, :, :-2, 1:-1] >= 100)
                     | (mid_p1[:, :, 2:, 1:-1] >= 100)
                 )
+                nb_ball = nb4_ball
+                if guard_rim_bidir:
+                    nb_ball = (
+                        nb_ball
+                        | (mid_p1[:, :, :-2, :-2] >= 100)
+                        | (mid_p1[:, :, :-2, 2:] >= 100)
+                        | (mid_p1[:, :, 2:, :-2] >= 100)
+                        | (mid_p1[:, :, 2:, 2:] >= 100)
+                    )
                 active = active & (~((mesh_id == 0) & nb_ball))
             beta_n = V2_BETA_N_SCALE * F.softplus(qlogits[:, 30:31])
             beta_z = V2_BETA_Z_SCALE * F.softplus(qlogits[:, 31:32])
@@ -1315,6 +1326,7 @@ def build_torch_components():
                 dep_pad = F.pad(dep, (step, step, step, step), mode="constant", value=0.0)
                 mid_pad = F.pad(mesh_id, (step, step, step, step), mode="constant", value=-999)
                 gls_pad = F.pad(is_glass, (step, step, step, step), mode="constant", value=1)
+                nb4_pad = F.pad(nb4_ball, (step, step, step, step), mode="constant", value=False) if (guard_rim_bidir and nb4_ball is not None) else None
 
                 center_q = a_s[:, 4:5]
                 logits_k = []
@@ -1337,6 +1349,8 @@ def build_torch_components():
                             nb_mid = mid_pad[:, :, y0:y1, x0:x1]
                             nb_gls = gls_pad[:, :, y0:y1, x0:x1]
                             valid_k = (nb_gls == 0) & (nb_mid == mesh_id)
+                            if nb4_pad is not None:
+                                valid_k = valid_k & (~((mesh_id == 0) & nb4_pad[:, :, y0:y1, x0:x1]))
                             nb_lum = lum_pad[:, :, y0:y1, x0:x1]
                             nb_nrm = nrm_pad[:, :, y0:y1, x0:x1]
                             nb_dep = dep_pad[:, :, y0:y1, x0:x1]
@@ -2202,7 +2216,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--w-mse", type=float, default=1.0, help="Weight for display-space MSE loss (v2)")
     p.add_argument("--w-rmse", type=float, default=0.0, help="Weight for display-space RMSE loss (v2)")
     p.add_argument("--w-bias", type=float, default=0.0, help="Weight for 16x16 tile-mean energy bias loss (v2)")
-    p.add_argument("--guard-flags", type=int, default=0, help="KPCN2 guard bitmask during training (1=geom, 2=cross, 8=sym)")
+    p.add_argument("--guard-flags", type=int, default=0, help="KPCN2 guard bitmask during training (1=geom, 2=cross, 8=sym, 16=rim-bidir)")
     p.add_argument("--val-seqs", type=int, default=1, help="Number of trailing sequences reserved for validation")
     p.add_argument("--val-every", type=int, default=1, help="Evaluate full-res validation every N epochs")
     p.add_argument("--crops-per-epoch", type=int, default=1, help="Random crop passes over train_clips per epoch")

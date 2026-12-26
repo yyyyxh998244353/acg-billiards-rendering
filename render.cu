@@ -1585,6 +1585,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
 using acg_felt::Grid;
 static_assert(ball_detail_radius < acg_felt::contact_pad, "The local sampler needs the full path outside the felt cache.");
 
+// Zero-ABI device constant for Wave-22 Neyman warp-tile amortization alignment.
+static __device__ __constant__ int d_neyman_amort_align = 0;
+
 __device__ inline float cuda_linear_to_display_unit(float linear) {
     if (!(linear > 0.0f) || !isfinite(linear)) return 0.0f;
     const float t = linear > 1.0f ? 1.0f - 1.0f / (1.0f + linear) : linear / (1.0f + linear);
@@ -2264,7 +2267,9 @@ __device__ __forceinline__ void process_split_fast_pixel(
             if (hot_n > 0) {
                 if (hot_n > px_spp) px_spp = hot_n;
             } else if (fp.neyman_tile_nx > 0) {
-                const int tid_n = acg_neyman::warp_tile_id(x, y, fp.neyman_tile_nx);
+                const std::uint8_t amort_align_n =
+                    (fp.rt_amortize_mode >= 3 && d_neyman_amort_align != 0) ? 1u : 0u;
+                const int tid_n = acg_neyman::warp_tile_id(x, y, fp.neyman_tile_nx, amort_align_n);
                 const int tile_n = static_cast<int>(fp.neyman_tile_pass1_spp[tid_n]);
                 if (tile_n > 0) {
                     const int dis_floor = ((dis_flg & acg_svgf::kDisGeoUncover) ? d_unc : 0);
@@ -3300,7 +3305,7 @@ void build_svgf_static_gbuffer(acg_svgf::GBufferPixel* gbuf, int w, int h, float
                                int spec_demod = 0) {
     using namespace acg_scene_detail;
     const Balls dummy_balls{};
-#if defined(_OPENMP) && !defined(__CUDACC__)
+#if defined(_OPENMP)
     #pragma omp parallel for schedule(static)
 #endif
     for (int y = 0; y < h; ++y) {
@@ -3882,7 +3887,7 @@ void build_svgf_static_base_safe(std::uint8_t* base_safe, const acg_svgf::GBuffe
     using namespace acg_scene_detail;
     const bool check_clipped = (penumbra != nullptr && pen_cell_px > 0 && pen_gx > 0 && pen_gy > 0 && penumbra_clip);
     const float aperture_pad = camera_aperture / camera_cos + 0.002f;
-#if defined(_OPENMP) && !defined(__CUDACC__)
+#if defined(_OPENMP)
     #pragma omp parallel for schedule(static)
 #endif
     for (int y = 0; y < h; ++y) {
@@ -5401,10 +5406,13 @@ int main(int argc, char** argv) try {
     [[maybe_unused]] float neyman_kpcn_var = 0.f;
 #ifdef __CUDACC__
     int kpcn_guard = static_cast<int>(
-        acg_kpcn::kKpcn2GuardGeom | acg_kpcn::kKpcn2GuardCrossScene | acg_kpcn::kKpcn2GuardSymSig);
+        acg_kpcn::kKpcn2GuardGeom | acg_kpcn::kKpcn2GuardCrossScene |
+        acg_kpcn::kKpcn2GuardSymSig | acg_kpcn::kKpcn2GuardRimBidir);
 #else
-    [[maybe_unused]] int kpcn_guard = 11;
+    [[maybe_unused]] int kpcn_guard = 27;
 #endif
+    int svgf_short_hist_guard = 0;
+    int neyman_amort_align = 0;
     if(const char* wf=std::getenv("ACG_SVGF_WAKE_FF")) {
         svgf_wake_ff=integer(wf,0,1,"SVGF Felt wake firefly & variance clamp");
         if(svgf_wake_ff && !svgf_mode)
@@ -5428,7 +5436,13 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_NEYMAN_KPCN_VAR must be in [0.0, 1.0]");
     }
     if(const char* s=std::getenv("ACG_KPCN_GUARD")) {
-        kpcn_guard=integer(s,0,15,"KPCN2 guard bitmask (1=geom/rim, 2=cross-scene/noDS, 4=write-var, 8=sym-sig)");
+        kpcn_guard=integer(s,0,31,"KPCN2 guard bitmask (1=geom/rim, 2=cross-scene/noDS, 4=write-var, 8=sym-sig, 16=rim-bidir)");
+    }
+    if(const char* s=std::getenv("ACG_SVGF_SHORT_HIST_GUARD")) {
+        svgf_short_hist_guard=integer(s,0,1,"SVGF Pass-3 variance-only short_hist on Felt with 4-cardinal ball-silhouette isolation");
+    }
+    if(const char* s=std::getenv("ACG_NEYMAN_AMORT_ALIGN")) {
+        neyman_amort_align=integer(s,0,1,"align Neyman warp-tiles with amortized Pass-1 grid");
     }
     if(const char* rta=std::getenv("ACG_RT_ADAPTIVE")) {
         rt_adaptive=integer(rta,0,3,"real-time G-buffer adaptive mode");
@@ -5628,6 +5642,7 @@ int main(int argc, char** argv) try {
     }
     int led_seam_relax = 0;
     int led_bake_mis = 1;
+    int led_dof_bake = 0;
     if (const char* lsr = std::getenv("ACG_LED_SEAM_RELAX")) {
         led_seam_relax = integer(lsr, 0, 1, "LED-Direct static seam relaxation");
         if (led_seam_relax) {
@@ -5640,6 +5655,11 @@ int main(int argc, char** argv) try {
     }
     if (const char* lbm = std::getenv("ACG_LED_BAKE_MIS")) {
         led_bake_mis = integer(lbm, 0, 1, "LED-Direct 2x2 AA + 32x4 + GGX MIS static bake");
+    }
+    if (const char* ldb = std::getenv("ACG_LED_DOF_BAKE")) {
+        led_dof_bake = integer(ldb, 0, 32, "LED-Direct 4D thin-lens DoF static bake samples (0=legacy 2x2 pinhole, 2..32=DoF)");
+        if (led_dof_bake == 1)
+            throw std::runtime_error("ACG_LED_DOF_BAKE must be 0 (legacy 2x2 pinhole) or 2..32");
     }
     int neyman_enabled = 0;
     float neyman_budget = -1.f;
@@ -5713,7 +5733,9 @@ int main(int argc, char** argv) try {
     (void)led_direct_mode;
     (void)led_seam_relax;
     (void)led_bake_mis;
+    (void)led_dof_bake;
     (void)neyman_enabled;
+    (void)neyman_amort_align;
     (void)neyman_budget;
     (void)walr_enabled;
     (void)walr_led;
@@ -6304,8 +6326,12 @@ int main(int argc, char** argv) try {
         cuda_led_direct.init(w, h, stage, footprint);
         cuda_led_direct.ensure_static_baked_async(
             led_direct_mode == 1 ? acg_led_direct::Mode::AnalyticRatio : acg_led_direct::Mode::RestirDI,
-            0, led_bake_mis != 0);
+            0, led_bake_mis != 0, led_dof_bake);
         CUDA_CHECK(cudaStreamSynchronize(0));
+    }
+    {
+        const int h_neyman_amort_align = (neyman_amort_align != 0 && rt_amortize >= 3) ? 1 : 0;
+        CUDA_CHECK(cudaMemcpyToSymbol(d_neyman_amort_align, &h_neyman_amort_align, sizeof(h_neyman_amort_align)));
     }
     const bool neyman_active = (neyman_enabled != 0) && (cuda_svgf != 0) && (cuda_sample_split != 0) && !pca_active && (spp <= 4);
     acg_neyman::CudaNeymanState cuda_neyman_state;
@@ -7269,6 +7295,7 @@ int main(int argc, char** argv) try {
             }
             CUDA_CHECK(cudaEventRecord(ev_led_end, 0));
         }
+        const int eff_rt_amortize = (cuda_svgf && rt_amortize && (has_prev_dis || cuda_svgf_state.has_prev())) ? rt_amortize : 0;
         acg_neyman::NeymanPlanView neyman_view{};
         if (neyman_active) {
             CUDA_CHECK(cudaEventRecord(ev_neyman_begin, 0));
@@ -7289,6 +7316,7 @@ int main(int argc, char** argv) try {
             np.target_budget_ratio = (neyman_budget > 0.f) ? neyman_budget : (spp >= 3 ? 0.90f : 0.85f);
             np.has_prev = cuda_svgf_state.has_prev() ? 1u : 0u;
             np.fix_spp3_cliff = 1u;
+            np.amort_align = (neyman_amort_align != 0 && eff_rt_amortize >= 3) ? 1u : 0u;
             if (neyman_kpcn_var > 0.f && kpcn_enabled == 2 && cuda_svgf_state.has_prev()) {
                 np.kpcn_var = cuda_svgf_state.prev_var_pong();
                 np.kpcn_var_weight = neyman_kpcn_var;
@@ -7320,7 +7348,7 @@ int main(int argc, char** argv) try {
             (cuda_svgf && rt_amortize && svgf_static_cap) ? device_static_safe.get() : nullptr,
             (cuda_svgf && rt_amortize) ? cuda_svgf_state.prev_history() : nullptr,
             device_amort_qmc_cnt.get(),
-            (cuda_svgf && rt_amortize && has_prev_dis) ? rt_amortize : (cuda_svgf && rt_amortize && cuda_svgf_state.has_prev() ? rt_amortize : 0),
+            eff_rt_amortize,
             cuda_amort_target4, cuda_frame_parity, cuda_amort_hist_min,
             (poses == 1 && device_primary_ball_tiles) ? device_primary_ball_tiles.get() : nullptr,
             (poses == 1 && device_primary_ball_tiles) ? primary_ball_gx : 0,
@@ -7483,6 +7511,7 @@ int main(int argc, char** argv) try {
         gpu_ext.ball_rim_ff_guard = static_cast<std::uint8_t>(svgf_ball_rim_guard ? 1u : 0u);
         gpu_ext.op_ball_ff = static_cast<std::uint8_t>(svgf_op_ff ? 1u : 0u);
         gpu_ext.ball_qreproj = static_cast<std::uint8_t>(svgf_ball_qreproj ? 1u : 0u);
+        gpu_ext.short_hist_guard = static_cast<std::uint8_t>(svgf_short_hist_guard ? 1u : 0u);
         if (have_ball_mat_class) {
             std::memcpy(gpu_ext.ball_mat_class, svgf_ball_mat_class, sizeof(gpu_ext.ball_mat_class));
         }
@@ -9107,6 +9136,7 @@ int main(int argc, char** argv) try {
             sv_opts.ball_rim_ff_guard = static_cast<std::uint8_t>(svgf_ball_rim_guard ? 1u : 0u);
             sv_opts.op_ball_ff = static_cast<std::uint8_t>(svgf_op_ff ? 1u : 0u);
             sv_opts.ball_qreproj = static_cast<std::uint8_t>(svgf_ball_qreproj ? 1u : 0u);
+            sv_opts.short_hist_guard = static_cast<std::uint8_t>(svgf_short_hist_guard ? 1u : 0u);
             if (have_ball_mat_class) {
                 std::memcpy(sv_opts.ball_mat_class, svgf_ball_mat_class, sizeof(sv_opts.ball_mat_class));
             }

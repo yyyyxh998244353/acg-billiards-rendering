@@ -681,6 +681,7 @@ struct Options {
     float ball_prev_q[16][4] = {};       // previous-frame (w, x, y, z) quaternion per ball slot
     float ball_curr_q[16][4] = {};       // current-frame (w, x, y, z) quaternion per ball slot
     std::uint8_t ball_mat_class[16] = {}; // 0=matte diel, 1=glossy diel, 2=med conductor, 3=smooth conductor
+    std::uint8_t short_hist_guard = 0u;   // 1=variance-only Pass-3 short_hist on Felt (mid==0) with 4-cardinal ball-silhouette isolation
 };
 
 // Decide whether to amortize (skip path tracing and reuse previous converged SVGF history) at (x, y).
@@ -1851,6 +1852,7 @@ private:
         const std::uint8_t ball_rim_ff_guard = opts.ball_rim_ff_guard;
         const std::uint8_t op_ball_ff = opts.op_ball_ff;
         const std::uint8_t ball_qreproj = opts.ball_qreproj;
+        const std::uint8_t short_hist_guard = opts.short_hist_guard;
         float ball_rel_q[16][4]{};
         std::uint16_t ball_rel_q_valid_mask = 0u;
         for (int b = 0; b < 16; ++b) {
@@ -5284,7 +5286,8 @@ private:
                                 const std::int16_t mid = mids_all[i];
                                 if (mid == 29 || mid == 30) continue;
                                 const bool is_flat = (mid >= 0 && mid < 32 && (((flat_mask >> mid) & 1u) != 0u));
-                                if (is_flat && (flg & 8u)) {
+                                const bool guard_felt = (short_hist_guard != 0u) && (mid == 0);
+                                if (is_flat && (flg & 8u) && !guard_felt) {
                                     // Uniform 3x3 on certified flat plane: all 9 weights == 1.0f.
 #ifdef ACG_SVGF_NEON
                                     const HistoryPixel* const r0 = acc_all + i - w;
@@ -5318,6 +5321,14 @@ private:
                                     continue;
 #endif
                                 }
+                                auto is_ball_sil_4 = [&](int px, int py, size_t pi) -> bool {
+                                    if (ring_active && !ring_tag_.empty() && (ring_tag_[pi] & 0x20u) != 0u) return true;
+                                    const size_t sw = static_cast<size_t>(w);
+                                    return (px > 0 && mids_all[pi - 1u] >= 100) ||
+                                           (px + 1 < w && mids_all[pi + 1u] >= 100) ||
+                                           (py > 0 && mids_all[pi - sw] >= 100) ||
+                                           (py + 1 < h && mids_all[pi + sw] >= 100);
+                                };
                                 const AtrousGeom& g = geom_[i];
                                 float wsum = 0.f, m1 = 0.f, m2 = 0.f;
                                 float sr = 0.f, sg = 0.f, sb = 0.f;
@@ -5331,6 +5342,7 @@ private:
                                     for (int nx = x0; nx <= x1; ++nx) {
                                         const size_t ni = n_row + nx;
                                         if (mids_all[ni] != mid) continue;
+                                        if (guard_felt && !(nx == x && ny == y) && is_ball_sil_4(nx, ny, ni)) continue;
                                         float w_ij = 1.f;
                                         if (!is_flat) {
                                             const AtrousGeom& ng = geom_[ni];
@@ -5340,7 +5352,9 @@ private:
                                         }
                                         const HistoryPixel& nh = acc_all[ni];
                                         const float nl = luma(nh.r, nh.g, nh.b);
-                                        sr += w_ij * nh.r; sg += w_ij * nh.g; sb += w_ij * nh.b;
+                                        if (!guard_felt) {
+                                            sr += w_ij * nh.r; sg += w_ij * nh.g; sb += w_ij * nh.b;
+                                        }
                                         m1 += w_ij * nl; m2 += w_ij * nl * nl;
                                         wsum += w_ij;
                                     }
@@ -5350,8 +5364,10 @@ private:
                                     const float mean1 = m1 * inv;
                                     const float var = std::max(0.f, m2 * inv - mean1 * mean1);
                                     ping_var_[i] = var * (4.f / std::max(1.f, cur.history_len));
-                                    const float rr = sr * inv, rg = sg * inv, rb = sb * inv;
-                                    pack_col_scalar(&ping_col_base[i], rr, rg, rb, luma(rr, rg, rb));
+                                    if (!guard_felt) {
+                                        const float rr = sr * inv, rg = sg * inv, rb = sb * inv;
+                                        pack_col_scalar(&ping_col_base[i], rr, rg, rb, luma(rr, rg, rb));
+                                    }
                                 }
                             }
                         }
