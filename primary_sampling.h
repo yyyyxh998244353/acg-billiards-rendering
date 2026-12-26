@@ -301,4 +301,62 @@ ACG_HD inline float primary_sobol(FirstSample first,PrimaryDimension dimension) 
     }
     return float(word>>8)*0x1p-24f;
 }
+
+// Burley 2020 fast hash-based Owen scrambling (6 integer ops, 0 extra state/registers):
+// preserves Sobol's dyadic (0,m,2)-net stratification without Cranley-Patterson carry artifacts.
+ACG_HD inline uint32_t reverse_bits_u32(uint32_t x) {
+#if defined(__CUDA_ARCH__)
+    return __brev(x);
+#else
+    x = ((x & 0x55555555u) << 1) | ((x & 0xAAAAAAAAu) >> 1);
+    x = ((x & 0x33333333u) << 2) | ((x & 0xCCCCCCCCu) >> 2);
+    x = ((x & 0x0F0F0F0Fu) << 4) | ((x & 0xF0F0F0F0u) >> 4);
+    x = ((x & 0x00FF00FFu) << 8) | ((x & 0xFF00FF00u) >> 8);
+    return (x << 16) | (x >> 16);
+#endif
+}
+
+ACG_HD inline uint32_t owen_scramble_u32(uint32_t x, uint32_t seed) {
+    x = reverse_bits_u32(x);
+    x ^= x * 0x3d20adeau;
+    x += seed;
+    x *= (seed >> 16) | 1u;
+    x ^= x * 0x05526c56u;
+    x ^= x * 0x53a22864u;
+    return reverse_bits_u32(x);
+}
+
+// On-the-fly Owen-scrambled 1D Sobol sample in [0, 1) for any sample index & dimension (0..13),
+// seeded by pixel/frame hash without widening FirstSample.
+ACG_HD inline float primary_sobol_owen(uint32_t sample, int dim, uint32_t seed) {
+    const int n_dims = int(PrimaryDimensions);
+    const int d = (dim >= 0 && dim < n_dims) ? dim : (((dim % n_dims) + n_dims) % n_dims);
+#if defined(__CUDA_ARCH__)
+    const uint32_t* directions = primary_device.values[d];
+    const uint8_t* prefix16 = primary_prefix16_device.values[d];
+#else
+    const uint32_t* directions = primary_host.values[d];
+    const uint8_t* prefix16 = primary_prefix16_host.values[d];
+#endif
+    uint32_t sobol = 0u;
+    if (sample < 16u) {
+        sobol = uint32_t(prefix16[sample]) << 24;
+    } else {
+        uint32_t idx = sample ^ (sample >> 1);
+        while (idx) {
+#if defined(__CUDA_ARCH__)
+            const int bit = __ffs(static_cast<int>(idx)) - 1;
+#elif defined(_MSC_VER)
+            unsigned long bit;
+            _BitScanForward(&bit, idx);
+#else
+            const int bit = __builtin_ctz(idx);
+#endif
+            sobol ^= directions[bit];
+            idx &= idx - 1u;
+        }
+    }
+    const uint32_t scrambled = owen_scramble_u32(sobol, seed ^ (0x9e3779b9u * (uint32_t(dim) + 1u)));
+    return float(scrambled >> 8) * 0x1p-24f;
+}
 #endif

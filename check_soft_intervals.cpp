@@ -8,6 +8,9 @@
 #include "pca_tile.h"
 #include "svgf_cuda.cuh"
 #include "caustic_cuda.cuh"
+#include "led_direct_cuda.cuh"
+#include "walr_cuda.cuh"
+#include "kpcn_sm90.cuh"
 #include "topic1_extras.h"
 #include <array>
 #include <cstdio>
@@ -24996,6 +24999,282 @@ int main() {
                                             }
                                             std::printf("Wave-18 quality-first budget, 3x3 firefly clamp & scale-invariant DirectHist bilateral (W18-1..W18-3, pbr=%d) passed.\n",
                                                         pbr_final_enabled ? 1 : 0);
+                                            // ---- Wave-19 Unit & Parity Suite (W19-1..W19-6) ----
+                                            {
+                                                // W19-1: LED-Direct S1 & ReSTIR DI A2 invariants
+                                                {
+                                                    Vec la{}, lb_end{};
+                                                    acg_led_direct::led_axis_endpoints(0, la, lb_end);
+                                                    const Vec p0{0.f, 0.f, 0.f};
+                                                    const Vec mid_ray = (p0 + (la + lb_end) * 0.5f) * 0.5f;
+                                                    if (!acg_led_direct::sphere_cone_overlaps_led(p0, 0, mid_ray, 0.05f)) {
+                                                        std::fprintf(stderr, "W19-1 sphere_cone_overlaps_led missed blocking sphere\n");
+                                                        return 1;
+                                                    }
+                                                    if (acg_led_direct::sphere_cone_overlaps_led(p0, 0, Vec{0.f, 0.05f, -lb_end.z}, 0.03f)) {
+                                                        std::fprintf(stderr, "W19-1 sphere_cone_overlaps_led false positive behind receiver\n");
+                                                        return 1;
+                                                    }
+                                                    constexpr int lw = 24, lh = 16;
+                                                    const float lfp = acg_scene_detail::camera_pixel_width(lw, lh);
+                                                    std::vector<acg_svgf::GBufferPixel> lgb(lw * lh);
+                                                    for (int y = 0; y < lh; ++y) {
+                                                        for (int x = 0; x < lw; ++x) {
+                                                            auto& g = lgb[static_cast<size_t>(y) * lw + x];
+                                                            g = {};
+                                                            g.mesh_id = 0; // Felt
+                                                            g.nx = 0.f; g.ny = 1.f; g.nz = 0.f;
+                                                            g.depth = acg_scene_detail::camera_height;
+                                                            g.ar = 0.1f; g.ag = 0.5f; g.ab = 0.2f;
+                                                            g.demodulate = 1u;
+                                                        }
+                                                    }
+                                                    // Stamp one glass pixel and one ball pixel to verify led_owned == 0 bypass.
+                                                    lgb[0].mesh_id = 106; lgb[0].is_glass = 1u;
+                                                    lgb[1].mesh_id = 100; lgb[1].is_glass = 0u;
+                                                    acg_scene_detail::Balls lb{};
+                                                    place_balls(lb, 0.f, nullptr);
+                                                    acg_led_direct::LedDirectState lds;
+                                                    lds.init(lw, lh, 2, lfp);
+                                                    lds.run_analytic_async(&lb, lgb.data(), nullptr, nullptr, nullptr, 0u, 0x63d83595u);
+                                                    if (lds.device_led_owned()[0] != 0u || lds.device_led_owned()[1] != 0u) {
+                                                        std::fprintf(stderr, "W19-1 led_owned failed to exclude glass/ball pixels\n");
+                                                        return 1;
+                                                    }
+                                                    const size_t cidx = static_cast<size_t>(lh / 2) * lw + (lw / 2);
+                                                    const std::uint8_t want_owned = acg_scene_detail::phys_edge_lights_enabled ? 1u : 0u;
+                                                    if (lds.device_led_owned()[cidx] != want_owned) {
+                                                        std::fprintf(stderr, "W19-1 clean interior Felt pixel led_owned=%u (expected %u)\n",
+                                                                     unsigned(lds.device_led_owned()[cidx]), unsigned(want_owned));
+                                                        return 1;
+                                                    }
+                                                    for (size_t k = 0; k < static_cast<size_t>(lw * lh * 3); ++k) {
+                                                        const float v = lds.device_led_direct()[k];
+                                                        if (!std::isfinite(v) || v < 0.f) {
+                                                            std::fprintf(stderr, "W19-1 S1 non-finite/negative led_direct at %zu: %f\n", k, v);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                    lds.run_restir_async(&lb, lgb.data(), nullptr, nullptr, nullptr, 0u, 0x63d83595u);
+                                                    for (size_t k = 0; k < static_cast<size_t>(lw * lh * 3); ++k) {
+                                                        const float v = lds.device_led_direct()[k];
+                                                        if (!std::isfinite(v) || v < 0.f) {
+                                                            std::fprintf(stderr, "W19-1 A2 non-finite/negative led_direct at %zu: %f\n", k, v);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                                // W19-2: Owen-Sobol, PathControl::skip_d0_edge_led, SecondaryCausticView, glass_split=5
+                                                {
+                                                    static_assert(sizeof(acg_scene_detail::PathControl) == 8, "PathControl must stay 8 bytes");
+                                                    for (unsigned s = 0; s < 32; ++s) {
+                                                        for (int d = 0; d < 12; ++d) {
+                                                            const float u = primary_sobol_owen(s, d, 0x9e3779b9u);
+                                                            if (!std::isfinite(u) || u < 0.f || u >= 1.f) {
+                                                                std::fprintf(stderr, "W19-2 primary_sobol_owen out of [0,1): s=%u d=%d u=%f\n", s, d, u);
+                                                                return 1;
+                                                            }
+                                                        }
+                                                    }
+                                                    std::vector<float> cmap(1024u * 512u * 3u, 0.f);
+                                                    for (size_t k = 0; k < cmap.size(); k += 3) {
+                                                        cmap[k + 0] = 0.25f; cmap[k + 1] = 0.50f; cmap[k + 2] = 0.75f;
+                                                    }
+                                                    const Vec c_in = acg_scene_detail::sample_felt_caustic_map_irrad(cmap.data(), Vec{0.f, 0.f, 0.f});
+                                                    const Vec c_out = acg_scene_detail::sample_felt_caustic_map_irrad(cmap.data(), Vec{5.f, 0.f, 5.f});
+                                                    if (std::fabs(c_in.x - 0.25f) > 1e-4f || std::fabs(c_in.y - 0.50f) > 1e-4f ||
+                                                        std::fabs(c_in.z - 0.75f) > 1e-4f ||
+                                                        c_out.x != 0.f || c_out.y != 0.f || c_out.z != 0.f) {
+                                                        std::fprintf(stderr, "W19-2 sample_felt_caustic_map_irrad mismatch\n");
+                                                        return 1;
+                                                    }
+                                                    acg_scene_detail::Balls bs{};
+                                                    place_balls(bs, 0.f, nullptr);
+                                                    PathControl pc0{};
+                                                    PathControl pc_skip{};
+                                                    pc_skip.skip_d0_edge_led = 1u;
+                                                    const Ray r_felt{Vec{0.f, 0.5f, acg_scene_detail::table_nose_z - 0.05f}, Vec{0.f, -1.f, 0.f}};
+                                                    Rng rng_a{0xabcde123u}, rng_b{0xabcde123u};
+                                                    Vec d0{}, d1{};
+                                                    const FirstSample fs0{0u, 0x1111u, false};
+                                                    (void)trace_felt_pass<FeltPass::Full, 2, false>(
+                                                        r_felt, bs, 2, 0.f, rng_a, false, -1.f, {}, 0.002f, fs0, {}, {}, pc0, &d0, true, false);
+                                                    (void)trace_felt_pass<FeltPass::Full, 2, false>(
+                                                        r_felt, bs, 2, 0.f, rng_b, false, -1.f, {}, 0.002f, fs0, {}, {}, pc_skip, &d1, true, false);
+                                                    if constexpr (acg_scene_detail::phys_edge_lights_enabled) {
+                                                        if (!(d0.x + d0.y + d0.z > d1.x + d1.y + d1.z + 1e-4f)) {
+                                                            std::fprintf(stderr, "W19-2 skip_d0_edge_led did not suppress edge LED direct on Felt\n");
+                                                            return 1;
+                                                        }
+                                                    }
+#ifndef ACG_NO_REFRACTION
+                                                    PathControl pc_g5{};
+                                                    pc_g5.glass_split = 5;
+                                                    const int gslot = acg_scene_detail::glass_slot_at(0);
+                                                    const Vec gc = bs.c[gslot];
+                                                    const Ray r_g{Vec{gc.x + 0.005f, gc.y + 0.3f, gc.z}, Vec{0.f, -1.f, 0.f}};
+                                                    Rng rng_g{0x77771111u};
+                                                    const Vec vg5 = trace_felt_pass<FeltPass::Full, 2, true>(
+                                                        r_g, bs, 2, 0.f, rng_g, false, -1.f, {}, 0.002f, fs0, {}, {}, pc_g5, nullptr, true, false);
+                                                    if (!std::isfinite(vg5.x) || !std::isfinite(vg5.y) || !std::isfinite(vg5.z) ||
+                                                        vg5.x < 0.f || vg5.y < 0.f || vg5.z < 0.f) {
+                                                        std::fprintf(stderr, "W19-2 glass_split=5 produced invalid radiance\n");
+                                                        return 1;
+                                                    }
+#endif
+                                                }
+                                                // W19-3: PCA++ Empirical-Bayes lambda, anchor decay, Kalman innovation
+                                                {
+                                                    const float l1 = acg_pca::effective_eb_lambda_rel(0.015f, 0.002f, 1.f);
+                                                    const float l4 = acg_pca::effective_eb_lambda_rel(0.015f, 0.002f, 4.5f);
+                                                    const float l8 = acg_pca::effective_eb_lambda_rel(0.015f, 0.002f, 8.f);
+                                                    if (std::fabs(l1 - 0.015f) > 1e-6f || !(l4 < l1 && l4 > l8) || std::fabs(l8 - 0.002f) > 1e-6f) {
+                                                        std::fprintf(stderr, "W19-3 smooth EB lambda failed: %.6f %.6f %.6f\n", l1, l4, l8);
+                                                        return 1;
+                                                    }
+                                                    if (acg_pca::decayed_anchor_spp(4, 0u) != 4 ||
+                                                        acg_pca::decayed_anchor_spp(4, 1u) != 2 ||
+                                                        acg_pca::decayed_anchor_spp(4, 2u) != 1) {
+                                                        std::fprintf(stderr, "W19-3 decayed_anchor_spp mismatch\n");
+                                                        return 1;
+                                                    }
+                                                    float qd_zero[12]{}, qr_one[12];
+                                                    for (int k = 0; k < 12; ++k) qr_one[k] = 100.f;
+                                                    const acg_pca::KalmanDecision kd_ok = acg_pca::evaluate_kalman_innovation(
+                                                        true, 5.f, 0.001f, 0.25f, 0.01f, 100.f, 0.01f, 100.f, qd_zero, qr_one);
+                                                    if (kd_ok.reset || kd_ok.new_len != 6.f) {
+                                                        std::fprintf(stderr, "W19-3 Kalman false reset on stationary tile\n");
+                                                        return 1;
+                                                    }
+                                                    float qd_jump[12]{};
+                                                    qd_jump[0] = 60.f;
+                                                    const acg_pca::KalmanDecision kd_jmp = acg_pca::evaluate_kalman_innovation(
+                                                        true, 5.f, 0.001f, 0.25f, 0.01f, 100.f, 60.f, 100.f, qd_jump, qr_one);
+                                                    if (!kd_jmp.reset) {
+                                                        std::fprintf(stderr, "W19-3 Kalman missed shadow step jump\n");
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W19-4: WALR-Lite d=4 DC-unbiasedness, Huber firefly suppression & ball-ridge demod safety
+                                                {
+                                                    constexpr int ww = 16, wh = 16, wn = ww * wh;
+                                                    std::vector<acg_svgf::AtrousColor> src(wn), dst(wn);
+                                                    std::vector<float> svar(wn, 0.01f), dvar(wn, 0.f), gz(wn, 0.f);
+                                                    std::vector<acg_svgf::AtrousGeom> gm(wn);
+                                                    std::vector<std::int16_t> mid(wn, 0);
+                                                    std::vector<std::uint8_t> flg(wn, 1u);
+                                                    for (int i = 0; i < wn; ++i) {
+                                                        src[i] = {0.8f, 0.8f, 0.8f, 0.8f};
+                                                        gm[i] = {0.f, 1.f, 0.f, acg_scene_detail::camera_height};
+                                                    }
+                                                    // Inject a 20x firefly spike at (8,8)
+                                                    const int spike = 8 * ww + 8;
+                                                    src[spike] = {16.f, 16.f, 16.f, 16.f};
+                                                    acg_walr::WalrLiteParams wp{};
+                                                    wp.src_col = src.data(); wp.dst_col = dst.data();
+                                                    wp.src_var = svar.data(); wp.dst_var = dvar.data();
+                                                    wp.geom = gm.data(); wp.mesh_id = mid.data();
+                                                    wp.flags = flg.data(); wp.grad_z = gz.data();
+                                                    wp.w = ww; wp.h = wh; wp.step = 1; wp.stage = 2;
+                                                    wp.include_led_feature = 1u;
+                                                    acg_walr::run_walr_lite_emu<false, true, false>(wp);
+                                                    if (std::fabs(dst[2 * ww + 2].r - 0.8f) > 1e-4f) {
+                                                        std::fprintf(stderr, "W19-4 WALR-Lite DC bias on flat field: %.6f\n", dst[2 * ww + 2].r);
+                                                        return 1;
+                                                    }
+                                                    if (!(dst[spike].r < 3.0f)) {
+                                                        std::fprintf(stderr, "W19-4 WALR-Lite Huber failed to suppress 20x firefly: %.4f\n", dst[spike].r);
+                                                        return 1;
+                                                    }
+                                                    // Verify eval_ball_ridge_micro_filter respects gb.demodulate != 0 (no double-demod)
+                                                    std::vector<acg_svgf::HistoryPixel> nh(wn);
+                                                    std::vector<acg_svgf::GBufferPixel> bgb(wn);
+                                                    for (int i = 0; i < wn; ++i) {
+                                                        mid[i] = 100; flg[i] = 1u;
+                                                        nh[i].r = 2.0f; nh[i].g = 2.0f; nh[i].b = 2.0f; nh[i].history_len = 4.f;
+                                                        bgb[i] = {};
+                                                        bgb[i].mesh_id = 100; bgb[i].demodulate = 1u;
+                                                        bgb[i].ar = 0.25f; bgb[i].ag = 0.25f; bgb[i].ab = 0.25f;
+                                                        bgb[i].ny = 1.f;
+                                                    }
+                                                    float bms[16]; for (int b = 0; b < 16; ++b) bms[b] = 1.f;
+                                                    float bor = 0.f, bog = 0.f, bob = 0.f;
+                                                    acg_walr::eval_ball_ridge_micro_filter(
+                                                        8, 8, ww, wh, spike, 100, nh.data(), gm.data(), mid.data(), flg.data(),
+                                                        bgb.data(), bms, bor, bog, bob, 2, false, 3.0f);
+                                                    if (std::fabs(bor - 2.0f) > 1e-3f) {
+                                                        std::fprintf(stderr, "W19-4 ball-ridge double-demodulated demodulate=1 pixel: %.6f (expected 2.0)\n", bor);
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W19-5: ball_reproj == 7 & ball_inee budget parity
+                                                {
+                                                    acg_svgf::GBufferPixel gb_ball{};
+                                                    gb_ball.mesh_id = 100; gb_ball.is_glass = 0u; gb_ball.ny = 1.f;
+                                                    PathControl base_pc{}; base_pc.indirect_nee = 1;
+                                                    int out_spp = 1; bool out_sob = false; PathControl out_pc0{}, out_pc1{};
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(
+                                                        gb_ball, false, false, 2, 2, 16, 4, false, false, base_pc,
+                                                        out_spp, out_sob, out_pc0, 0u, 0, 0, 0, 0u, nullptr, 0u, false);
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(
+                                                        gb_ball, false, false, 2, 2, 16, 4, false, false, base_pc,
+                                                        out_spp, out_sob, out_pc1, 0u, 0, 0, 0, 0u, nullptr, 0u, true);
+                                                    if (out_pc0.indirect_nee != 0 || out_pc1.indirect_nee != 1) {
+                                                        std::fprintf(stderr, "W19-5 ball_inee toggle failed: off=%d on=%d\n",
+                                                                     int(out_pc0.indirect_nee), int(out_pc1.indirect_nee));
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W19-6: KPCN sm_90 MMA emulator parity, bypass exactness & out_irrad32 writeback
+                                                {
+                                                    constexpr int kw = 20, kh = 12, kn = kw * kh;
+                                                    acg_kpcn::KpcnWeights kwts{};
+                                                    acg_kpcn::init_default_weights(kwts);
+                                                    std::vector<acg_svgf::AtrousColor> kirr(kn), kout_wb(kn), kref_next(kn), kemu_next(kn);
+                                                    std::vector<acg_svgf::GBufferPixel> kgb(kn);
+                                                    std::vector<float> kvar(kn, 0.05f);
+                                                    for (int y = 0; y < kh; ++y) {
+                                                        for (int x = 0; x < kw; ++x) {
+                                                            const size_t idx = static_cast<size_t>(y) * kw + x;
+                                                            kirr[idx] = {0.4f + 0.01f * x, 0.5f + 0.01f * y, 0.3f, 0.45f};
+                                                            kout_wb[idx] = kirr[idx];
+                                                            kgb[idx] = {};
+                                                            kgb[idx].mesh_id = (x < 2 && y < 2) ? 106 : 0;
+                                                            kgb[idx].is_glass = (x < 2 && y < 2) ? 1u : 0u;
+                                                            kgb[idx].ny = 1.f; kgb[idx].depth = 2.5f;
+                                                            kgb[idx].ar = 0.2f; kgb[idx].ag = 0.6f; kgb[idx].ab = 0.3f;
+                                                            kgb[idx].demodulate = 1u;
+                                                        }
+                                                    }
+                                                    // Sentinel value on bypassed glass pixel (0,0)
+                                                    kirr[0] = {7.77f, 8.88f, 9.99f, 8.5f};
+                                                    kout_wb[0] = {1.23f, 4.56f, 7.89f, 4.0f};
+                                                    acg_kpcn::KpcnFrameInputs kin{};
+                                                    kin.irrad32 = kirr.data();
+                                                    kin.out_irrad32 = kout_wb.data();
+                                                    kin.gbuf = kgb.data();
+                                                    kin.var_luma = kvar.data();
+                                                    acg_kpcn::kpcn_eval_cpu_ref(kw, kh, kin, kwts, false, nullptr, nullptr, kref_next.data(), nullptr, true);
+                                                    kin.out_irrad32 = nullptr;
+                                                    acg_kpcn::kpcn_eval_tile_mma_emu(kw, kh, kin, kwts, false, nullptr, nullptr, kemu_next.data(), nullptr);
+                                                    float max_diff = 0.f;
+                                                    for (int i = 0; i < kn; ++i) {
+                                                        max_diff = std::max(max_diff, std::fabs(kref_next[i].r - kemu_next[i].r));
+                                                        max_diff = std::max(max_diff, std::fabs(kref_next[i].g - kemu_next[i].g));
+                                                        max_diff = std::max(max_diff, std::fabs(kref_next[i].b - kemu_next[i].b));
+                                                    }
+                                                    if (!(max_diff <= 1e-4f)) {
+                                                        std::fprintf(stderr, "W19-6 KPCN MMA emu vs CPU ref drift: %.6f\n", max_diff);
+                                                        return 1;
+                                                    }
+                                                    if (kout_wb[0].r != 1.23f || kout_wb[0].g != 4.56f || kout_wb[0].b != 7.89f) {
+                                                        std::fprintf(stderr, "W19-6 KPCN out_irrad32 overwrote bypassed glass pixel!\n");
+                                                        return 1;
+                                                    }
+                                                }
+                                                std::printf("Wave-19 LED-Direct, Secondary Caustics, PCA++, WALR-Lite, Ball-Ridge & KPCN (W19-1..W19-6, pbr=%d) passed.\n",
+                                                            pbr_final_enabled ? 1 : 0);
+                                            }
                                         }
                                     }
                                 }

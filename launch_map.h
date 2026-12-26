@@ -138,6 +138,9 @@ struct alignas(16) CudaFrameParams {
     const std::uint32_t* pca_fallback_pixels = nullptr; // Online PCA: compacted (py<<16)|px of rejected tiles
     const unsigned int* pca_fallback_count = nullptr;   // Online PCA: device-side count of active fallback pixels
     unsigned int* pca_fallback_cursor = nullptr;        // Online PCA: warp work-stealing cursor for fallback pass
+    const std::uint8_t* pca_tile_converged = nullptr;   // PCA++ per-tile convergence tier (0/1/2) for anchor SPP decay
+    const std::int16_t* pca_grid_tile_id = nullptr;     // PCA++ grid_nx*grid_ny O(1) (tx,ty)->tid lookup
+    const std::uint8_t* led_owned = nullptr;            // Wave-19 decoupled LED-direct ownership mask (1=owned)
     std::size_t count = 0;
 
     // Frame dimensions & dispatch metadata
@@ -197,7 +200,12 @@ struct alignas(16) CudaFrameParams {
     std::uint32_t glass_capacity = 0;
     int pca_anchor_spp = 0;
     std::uint32_t pca_fallback_cap = 0;
+    int pca_tile_px = 0;
+    int pca_grid_nx = 0;
+    int pca_grid_ny = 0;
     std::uint8_t pca_anchor_edge_all = 0;
+    std::uint8_t ball_inee = 0;
+    std::uint8_t led_direct_mode = 0;
 
     // Scene sub-structures
     acg_scene_detail::PenumbraGridView penumbra{};

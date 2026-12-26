@@ -170,10 +170,24 @@ PT_COMMON_ENV = {
     'ACG_RR_MODE': '6',
     'ACG_CAUSTICS': '1',
     'ACG_CAUSTIC_PHOTONS': '524288',
+    'ACG_CAUSTIC_SECONDARY': '2',
+    'ACG_LED_DIRECT_MODE': '1',
     # Frozen cross-platform reference traversal default (H100 + M5 Pro CPU).
     # Pass --pt-bvh sah (default in scripts/run_live_pt.sh h100) for ACG_BVH=auto ACG_BVH_SAH=1.
     'ACG_BVH': 'scan',
 }
+
+# Keys in PT_COMMON_ENV / PT_PRESETS that require a CUDA binary and must be stripped
+# automatically when live_server.py drives a CPU-compiled render_live binary.
+PT_CUDA_ONLY_ENV_KEYS = frozenset({
+    'ACG_CAUSTICS',
+    'ACG_CAUSTIC_PHOTONS',
+    'ACG_CAUSTIC_SECONDARY',
+    'ACG_LED_DIRECT_MODE',
+    'ACG_WALR',
+    'ACG_BALL_RIDGE',
+    'ACG_KPCN',
+})
 
 PT_PRESETS = {
     'fast': {
@@ -202,7 +216,7 @@ PT_PRESETS = {
             'ACG_RT_BALL_SPP': '16',
             'ACG_RT_STATIC_BALL_SPP': '8',
             'ACG_RT_WAKE_SPP': '6',
-            'ACG_RT_AMORTIZE': '1',
+            'ACG_RT_AMORTIZE': '0',
             'ACG_CAUSTIC_PHOTONS': '1048576',
         },
     },
@@ -799,6 +813,10 @@ class PathTraceWorker:
         if self._denoise:
             env.update(PT_COMMON_ENV)
             env.update(PT_PRESETS[self._preset]['env'])
+            backend = str(self._build_info.get('backend') or '').strip().lower()
+            if self._build_info and backend != 'cuda':
+                for cuda_key in PT_CUDA_ONLY_ENV_KEYS:
+                    env.pop(cuda_key, None)
         else:
             env.update(PT_RAW_MC_ENV)
         if self._bvh == 'sah':

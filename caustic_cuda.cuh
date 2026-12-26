@@ -29,13 +29,18 @@ namespace acg_caustic {
 static constexpr int kMapW = 1024;
 static constexpr int kMapH = 512;
 static constexpr int kMapPixels = kMapW * kMapH;
-static constexpr int kMaxEntries = 24; // up to 4 glass balls x 5 lights
+static constexpr int kMaxEntries = 64; // up to (4 glass + 5 conductor) balls x 5 lights
+
+ACG_HD constexpr bool is_conductor_finish_num(int num) {
+    return num == 2 || num == 3 || num == 10 || num == 11 || num == 15;
+}
 
 struct CausticEntry {
     int glass_slot = -1;
-    int light_id = 0; // 0 = overhead area lamp, 1..4 = physical edge cylinder 0..3
+    int light_id = 0;   // 0 = overhead area lamp, 1..4 = physical edge cylinder 0..3
     float prob = 0.f;
     float cdf = 0.f;
+    int entry_kind = 0; // 0 = refractive glass sphere, 1 = reflective metallic conductor sphere
 };
 
 struct alignas(16) CausticParams {
@@ -46,17 +51,21 @@ struct alignas(16) CausticParams {
     int num_photons = 262144;
     std::uint32_t seed = 0x51a7c31du;
     float inv_texel_area = 0.f;
+    int secondary_mode = 0;
+    float ball_time = 0.f;
     CausticEntry entries[kMaxEntries]{};
 };
 
-// Build exact flux-weighted discrete CDF over (glass_ball, emitter) pairs on host.
+// Build exact flux-weighted discrete CDF over (glass/conductor ball, emitter) pairs on host.
 inline CausticParams build_caustic_params(
     float* d_map_rgb,
     float* d_tmp_rgb,
     const acg_scene_detail::Balls* d_balls,
     const acg_scene_detail::Balls& h_balls,
     int num_photons,
-    std::uint32_t seed) {
+    std::uint32_t seed,
+    int secondary_mode = 0,
+    float ball_time = 0.f) {
     using namespace acg_scene_detail;
     CausticParams p{};
     p.map_rgb = d_map_rgb;
@@ -64,6 +73,8 @@ inline CausticParams build_caustic_params(
     p.balls = d_balls;
     p.num_photons = (num_photons > 0) ? num_photons : 262144;
     p.seed = seed;
+    p.secondary_mode = secondary_mode;
+    p.ball_time = ball_time;
     const float span_x = 2.f * table_nose_x;
     const float span_z = 2.f * table_nose_z;
     const float tex_area = (span_x / static_cast<float>(kMapW)) * (span_z / static_cast<float>(kMapH));
@@ -75,14 +86,12 @@ inline CausticParams build_caustic_params(
     const Vec lamp_rad = emission();
     const float lamp_lum = 0.2126f * lamp_rad.x + 0.7152f * lamp_rad.y + 0.0722f * lamp_rad.z;
 
-    for (int k = 0; k < kGlassSlotCount; ++k) {
-        const int gslot = glass_slot_at(k);
-        const Vec gc = h_balls.c[gslot];
-        const float gr = ball_surface_radius(gslot, 2);
-        // Only emit caustics for glass spheres resting on/above the playing surface.
+    auto add_sphere_entries = [&](int slot, int kind, float flux_mult) {
+        const Vec gc = h_balls.c[slot];
+        const float gr = ball_surface_radius(slot, 2);
+        // Only emit caustics for spheres resting on/above the playing surface.
         if (!(gc.y > 0.f && fabsf(gc.x) <= table_nose_x + gr && fabsf(gc.z) <= table_nose_z + gr))
-            continue;
-
+            return;
         // Light 0: overhead rectangular area lamp
         {
             const Vec d = gc - lamp_c;
@@ -91,9 +100,9 @@ inline CausticParams build_caustic_params(
             if (dy > gr && d2 > gr * gr && lamp_lum > 0.f) {
                 const float cos_l = dy / sqrtf(d2);
                 const float omega_s = pi * gr * gr / d2;
-                const float w = lamp_lum * light_area * cos_l * omega_s;
+                const float w = flux_mult * lamp_lum * light_area * cos_l * omega_s;
                 if (w > 1e-8f && cnt < kMaxEntries) {
-                    p.entries[cnt] = {gslot, 0, w, 0.f};
+                    p.entries[cnt] = {slot, 0, w, 0.f, kind};
                     weights[cnt] = w;
                     ++cnt;
                 }
@@ -110,22 +119,32 @@ inline CausticParams build_caustic_params(
                     const Vec ec = along_z
                         ? Vec{(e == 0) ? rail_x : -rail_x, edge_light_y, 0.f}
                         : Vec{0.f, edge_light_y, (e == 2) ? rail_z : -rail_z};
-                    // Only emit downward-trending caustics onto felt when edge lamp center is above sphere bottom.
                     const Vec d = gc - ec;
                     const float d2 = dot(d, d);
                     if (d2 > (gr + edge_lamp_r) * (gr + edge_lamp_r)) {
                         const float cyl_area = 2.f * pi * edge_lamp_r * (2.f * hl);
                         const float omega_s = pi * gr * gr / d2;
-                        // Roughly half the cylinder faces the sphere; weight conservatively by 0.35.
-                        const float w = elum * (0.35f * cyl_area) * omega_s;
+                        const float w = flux_mult * elum * (0.35f * cyl_area) * omega_s;
                         if (w > 1e-8f && cnt < kMaxEntries) {
-                            p.entries[cnt] = {gslot, 1 + e, w, 0.f};
+                            p.entries[cnt] = {slot, 1 + e, w, 0.f, kind};
                             weights[cnt] = w;
                             ++cnt;
                         }
                     }
                 }
             }
+        }
+    };
+
+    for (int k = 0; k < kGlassSlotCount; ++k) {
+        add_sphere_entries(glass_slot_at(k), 0, 1.f);
+    }
+    if (secondary_mode >= 2) {
+        for (int s = 0; s < 16; ++s) {
+            if (is_glass_ball(s)) continue;
+            const int num = h_balls.from_snapshot ? s : number_for(s);
+            if (!is_conductor_finish_num(num)) continue;
+            add_sphere_entries(s, 1, 0.45f);
         }
     }
 
@@ -257,50 +276,82 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
     const float flux_scale = (cos_l * omega) / (p_area * ent.prob * static_cast<float>(p.num_photons));
     Vec flux = L_e * flux_scale;
 
-    const float ior = (override_ior > 0.f) ? override_ior : glass_ior(gslot);
     const Vec p_in = ray0.o + ray0.d * t_enter;
     const Vec n_in = unit(p_in - gc);
-    const GlassInterface gi_in = glass_interface(ray0.d, n_in, true, ior);
-    const float t_prob_in = 1.f - gi_in.reflectance;
-    if (!(t_prob_in > 1e-5f)) return dep;
-
-    flux = flux * t_prob_in;
-    Vec dir = glass_transmission_direction(ray0.d, n_in, gi_in);
-    Vec org = p_in - n_in * (2.f * eps);
-
-    // Trace up to 4 internal segments (direct exit + up to 3 internal reflections) until exit.
     bool exited = false;
     Vec exit_org{}, exit_dir{};
-    for (int seg = 0; seg < 4; ++seg) {
-        // Analytical chord exit from sphere gslot: origin is just inside sphere.
-        const Vec oc = org - gc;
-        const float b = dot(oc, dir);
-        const float c = dot(oc, oc) - gr * gr;
-        const float disc = b * b - c;
-        if (!(disc >= 0.f)) return dep;
-        const float t_ex = -b + sqrtf(disc);
-        if (!(t_ex > eps)) return dep;
-        if (!ignore_absorption) flux = flux * glass_attenuation(gslot, t_ex);
-        const Vec p_ex = org + dir * t_ex;
-        const Vec n_out = unit(p_ex - gc);
-        const Vec n_geom = -n_out; // inward-facing normal for exiting ray
-        const GlassInterface gi_ex = glass_interface(dir, n_geom, false, ior);
-        const float t_prob_ex = 1.f - gi_ex.reflectance;
-        if (t_prob_ex > 1e-4f && (seg == 3 || rng.next() < t_prob_ex)) {
-            // Deterministic on final segment (scale by t_prob_ex), unbiased RR on seg 0..2.
-            if (seg == 3) flux = flux * t_prob_ex;
-            exit_dir = glass_transmission_direction(dir, n_geom, gi_ex);
-            exit_org = p_ex + n_out * (2.f * eps);
-            exited = true;
-            break;
+    if (ent.entry_kind == 1) {
+        // Reflective metallic conductor caustic photon (GGX microfacet + Veach adjoint correction).
+        Hit bh{};
+        bh.mat = Ball;
+        bh.id = gslot;
+        bh.normal = n_in;
+        const Material m = material_ball(bh, balls, p.ball_time, 2, 0.01f);
+        const Vec wi_light = -ray0.d;
+        const float c_in_g = dot(n_in, wi_light);
+        if (!(c_in_g > 1e-5f)) return dep;
+        const Vec n_s = surface_relief_enabled ? relief_normal(n_in, wi_light, m.gradient, true) : n_in;
+        const BrdfView view_in = prepare_brdf_view(m, n_s, wi_light);
+        if (!(view_in.cosine > 1e-5f)) return dep;
+        exit_dir = sample_direction(n_s, wi_light, m.rough, 1.f, rng, FirstSample{});
+        const float c_out = dot(n_s, exit_dir);
+        const float c_out_g = dot(n_in, exit_dir);
+        if (!(c_out > 1e-5f && c_out_g > 1e-5f && exit_dir.y < -1e-4f)) return dep;
+#ifndef ACG_NO_FAST_HOTPATH
+        const BrdfEval ev = brdf_eval<true>(m, n_s, wi_light, exit_dir, c_out, view_in);
+        const Vec f_brdf = ev.f;
+        const float pdf_out = ev.pdf;
+#else
+        float pdf_out = 0.f;
+        const Vec f_brdf = brdf(m, n_s, wi_light, exit_dir, c_out, view_in, pdf_out);
+#endif
+        if (!(pdf_out > 1e-6f)) return dep;
+        const float adj = clamp((view_in.cosine * c_out_g) / hi(1e-4f, c_in_g * c_out), 0.f, 4.f);
+        flux = flux * f_brdf * ((c_out / pdf_out) * adj);
+        exit_org = p_in + n_in * (2.f * eps);
+        exited = true;
+    } else {
+        const float ior = (override_ior > 0.f) ? override_ior : glass_ior(gslot);
+        const GlassInterface gi_in = glass_interface(ray0.d, n_in, true, ior);
+        const float t_prob_in = 1.f - gi_in.reflectance;
+        if (!(t_prob_in > 1e-5f)) return dep;
+
+        flux = flux * t_prob_in;
+        Vec dir = glass_transmission_direction(ray0.d, n_in, gi_in);
+        Vec org = p_in - n_in * (2.f * eps);
+
+        // Trace up to 4 internal segments (direct exit + up to 3 internal reflections) until exit.
+        for (int seg = 0; seg < 4; ++seg) {
+            // Analytical chord exit from sphere gslot: origin is just inside sphere.
+            const Vec oc = org - gc;
+            const float b = dot(oc, dir);
+            const float c = dot(oc, oc) - gr * gr;
+            const float disc = b * b - c;
+            if (!(disc >= 0.f)) return dep;
+            const float t_ex = -b + sqrtf(disc);
+            if (!(t_ex > eps)) return dep;
+            if (!ignore_absorption) flux = flux * glass_attenuation(gslot, t_ex);
+            const Vec p_ex = org + dir * t_ex;
+            const Vec n_out = unit(p_ex - gc);
+            const Vec n_geom = -n_out; // inward-facing normal for exiting ray
+            const GlassInterface gi_ex = glass_interface(dir, n_geom, false, ior);
+            const float t_prob_ex = 1.f - gi_ex.reflectance;
+            if (t_prob_ex > 1e-4f && (seg == 3 || rng.next() < t_prob_ex)) {
+                // Deterministic on final segment (scale by t_prob_ex), unbiased RR on seg 0..2.
+                if (seg == 3) flux = flux * t_prob_ex;
+                exit_dir = glass_transmission_direction(dir, n_geom, gi_ex);
+                exit_org = p_ex + n_out * (2.f * eps);
+                exited = true;
+                break;
+            }
+            // Internal reflection
+            if (seg == 3) return dep;
+            if (!(t_prob_ex > 1e-4f)) {
+                // Total internal reflection (reflectance == 1): keep full flux
+            }
+            dir = unit(dir + n_geom * (2.f * gi_ex.incident_cosine));
+            org = p_ex + n_geom * (2.f * eps);
         }
-        // Internal reflection
-        if (seg == 3) return dep;
-        if (!(t_prob_ex > 1e-4f)) {
-            // Total internal reflection (reflectance == 1): keep full flux
-        }
-        dir = unit(dir + n_geom * (2.f * gi_ex.incident_cosine));
-        org = p_ex + n_geom * (2.f * eps);
     }
     if (!exited || !(exit_dir.y < -1e-4f) || !(exit_org.y > 0.f)) return dep;
 
@@ -536,14 +587,20 @@ struct CudaCausticState {
 
     ~CudaCausticState() { release(); }
 
+    bool last_has_entries = false;
+
     void trace_and_filter_async(
         const acg_scene_detail::Balls* d_balls,
         const acg_scene_detail::Balls& h_balls,
         int num_photons,
         std::uint32_t seed,
-        cudaStream_t stream = 0) {
+        cudaStream_t stream = 0,
+        int secondary_mode = 0,
+        float ball_time = 0.f) {
         ensure();
-        const CausticParams cp = build_caustic_params(d_map, d_tmp, d_balls, h_balls, num_photons, seed);
+        const CausticParams cp = build_caustic_params(
+            d_map, d_tmp, d_balls, h_balls, num_photons, seed, secondary_mode, ball_time);
+        last_has_entries = (cp.num_entries > 0);
         const cudaError_t me = cudaMemsetAsync(d_map, 0, static_cast<size_t>(kMapPixels) * 3u * sizeof(float), stream);
         if (me != cudaSuccess) throw std::runtime_error(std::string("caustic cudaMemsetAsync: ") + cudaGetErrorString(me));
         if (cp.num_entries <= 0) return;
@@ -553,6 +610,27 @@ struct CudaCausticState {
         // Single 5-tap separable binomial pass (~sigma 1.0 texel ~ 2.5 mm crisp caustic focus).
         caustic_blur_h_kernel<<<m_blocks, 128u, 0, stream>>>(d_map, d_tmp);
         caustic_blur_v_kernel<<<m_blocks, 128u, 0, stream>>>(d_tmp, d_map);
+    }
+
+    static void sync_secondary_view_async(
+        const float* d_map_ptr,
+        int secondary_mode,
+        int owen_sobol,
+        cudaStream_t stream = 0) {
+        (void)stream;
+        const acg_scene_detail::SecondaryCausticView dev_view{
+            (secondary_mode >= 1) ? d_map_ptr : nullptr,
+            secondary_mode,
+            owen_sobol
+        };
+        // Never leak a CUDA device pointer into host_sec_caustic.map_rgb.
+        acg_scene_detail::host_sec_caustic = {nullptr, 0, owen_sobol};
+        const cudaError_t ce = cudaMemcpyToSymbol(
+            acg_scene_detail::device_sec_caustic, &dev_view, sizeof(dev_view), 0,
+            cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            throw std::runtime_error(std::string("caustic cudaMemcpyToSymbol: ") + cudaGetErrorString(ce));
+        }
     }
 
     void shade_felt_async(
