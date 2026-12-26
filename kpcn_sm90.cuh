@@ -108,11 +108,13 @@ inline constexpr float kV2BetaZScale    = 2.0f;
 //   - Bit 2 (kKpcn2WriteFinalVar):   propagate post-KPCN2 variance into p.dst_var even when FuseRemod == true.
 //   - Bit 3 (kKpcn2GuardSymSig):     symmetric luminance edge-stop sqrt(max(cvar, nvar)) (only for retrained weights).
 //   - Bit 4 (kKpcn2GuardRimBidir):   8-neighbor ball-rim bypass on Felt & bidirectional 4-cardinal neighbor exclusion.
+//   - Bit 5 (kKpcn2GuardChroma):     chroma-aware bilateral edge-stop: 0.5*|nlum-clum| + 0.5*max_c|nc-cc|.
 inline constexpr std::uint8_t kKpcn2GuardGeom       = 1u << 0;
 inline constexpr std::uint8_t kKpcn2GuardCrossScene = 1u << 1;
 inline constexpr std::uint8_t kKpcn2WriteFinalVar   = 1u << 2;
 inline constexpr std::uint8_t kKpcn2GuardSymSig     = 1u << 3;
 inline constexpr std::uint8_t kKpcn2GuardRimBidir   = 1u << 4;
+inline constexpr std::uint8_t kKpcn2GuardChroma     = 1u << 5;
 
 // ---- Pure ACG_HD scalar, signed IEEE-754 FP16, and SMEM swizzle helpers ----
 
@@ -2484,7 +2486,7 @@ ACG_HD ACG_ALWAYS_INLINE void store_kpcn2_remod(
             out_r *= gb.ar; out_g *= gb.ag; out_b *= gb.ab;
         }
     }
-    const bool add_ball_spec = (p.ball_reproj >= 8) && (p.ball_temporal != 0) &&
+    const bool add_ball_spec = (p.ball_reproj == 8) && (p.ball_temporal != 0) &&
         (p.direct_hist != nullptr) && (gb.mesh_id >= 100) && (gb.is_glass == 0u) && (gb.demodulate != 0u);
     if (p.direct_hist != nullptr &&
         (add_ball_spec ||
@@ -2527,6 +2529,7 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
     const std::uint8_t gflags = p.guard_flags;
     const bool guard_geom = (gflags & kKpcn2GuardGeom) != 0u;
     const bool guard_sym_sig = (gflags & kKpcn2GuardSymSig) != 0u;
+    const bool guard_chroma = (gflags & kKpcn2GuardChroma) != 0u;
     const bool write_final_var = (gflags & kKpcn2WriteFinalVar) != 0u;
 
     std::int16_t mid = -1;
@@ -2773,8 +2776,12 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
                         q_k = nb_q_cap;
                     }
                 }
+                const float d_lum = fabsf(nlum - clum);
+                const float d_col = guard_chroma
+                    ? (0.5f * d_lum + 0.5f * kpcn_max(fabsf(nr - cr), kpcn_max(fabsf(ng - cg), fabsf(nb - cb))))
+                    : d_lum;
                 const float lk = q_k
-                                 - fabsf(nlum - clum) * inv_sig_ij
+                                 - d_col * inv_sig_ij
                                  - beta_n * (1.0f - ndot)
                                  - z_diff * inv_sig_z;
 

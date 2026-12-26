@@ -89,6 +89,14 @@ V2_LOGIT_INV_SCALE = 16.0
 V2_BETA_N_SCALE = 32.0
 V2_BETA_Z_SCALE = 2.0
 
+# KPCN2 apply guard bitmask constants matching kpcn_sm90.cuh
+KPCN2_GUARD_GEOM = 1 << 0
+KPCN2_GUARD_CROSS_SCENE = 1 << 1
+KPCN2_WRITE_FINAL_VAR = 1 << 2
+KPCN2_GUARD_SYM_SIG = 1 << 3
+KPCN2_GUARD_RIM_BIDIR = 1 << 4
+KPCN2_GUARD_CHROMA = 1 << 5
+
 # Native render.cu ACG_KPCN_DUMP_DIR binary dump magic ('KDMP')
 KDMP_MAGIC = 0x4B444D50
 
@@ -1259,10 +1267,11 @@ def build_torch_components():
             raw_logits = self.forward_logits(features).float()
             qlogits = self.quantize_logits_ste(raw_logits)
 
-            guard_geom = (guard_flags & 1) != 0
-            guard_cross = (guard_flags & 2) != 0
-            guard_sym = (guard_flags & 8) != 0
-            guard_rim_bidir = (guard_flags & 16) != 0
+            guard_geom = (guard_flags & KPCN2_GUARD_GEOM) != 0
+            guard_cross = (guard_flags & KPCN2_GUARD_CROSS_SCENE) != 0
+            guard_sym = (guard_flags & KPCN2_GUARD_SYM_SIG) != 0
+            guard_rim_bidir = (guard_flags & KPCN2_GUARD_RIM_BIDIR) != 0
+            guard_chroma = (guard_flags & KPCN2_GUARD_CHROMA) != 0
 
             active = (is_glass == 0) & (mesh_id >= 0) & (mesh_id < 29)  # [B, 1, H, W]
             nb4_ball = None
@@ -1365,8 +1374,13 @@ def build_torch_components():
                             q_k = a_s[:, k : k + 1]
                             if step >= 2 and no_ds_mask is not None:
                                 q_k = torch.where(no_ds_mask, torch.minimum(q_k, center_q + 0.5), q_k)
+                            d_lum = (nb_lum - cur_lum).abs()
+                            if guard_chroma:
+                                d_col = 0.5 * d_lum + 0.5 * (nb_ir - cur_irrad).abs().amax(dim=1, keepdim=True)
+                            else:
+                                d_col = d_lum
                             pen = (
-                                (nb_lum - cur_lum).abs() * eff_inv_l
+                                d_col * eff_inv_l
                                 + beta_n * (1.0 - ndot)
                                 + (nb_dep - dep).abs() * inv_sig_z
                             )
@@ -1756,6 +1770,14 @@ def train_kpcn(args: argparse.Namespace) -> int:
         KpcnV2Net,
     ) = build_torch_components()
     is_v2 = (args.arch == "v2")
+    if getattr(args, "w_l1", None) is None:
+        args.w_l1 = 1.0
+    if getattr(args, "w_grad", None) is None:
+        args.w_grad = 0.0 if is_v2 else 0.15
+    for w_name in ("w_l1", "w_mse", "w_rmse", "w_bias", "w_ssim", "w_grad", "w_temp"):
+        w_val = getattr(args, w_name)
+        if not math.isfinite(w_val) or w_val < 0.0:
+            raise ValueError(f"--{w_name.replace('_', '-')} must be finite and >= 0 (got {w_val})")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -1979,6 +2001,7 @@ def train_kpcn(args: argparse.Namespace) -> int:
 
             total_loss = total_loss + step_loss
             l1_sum += float(loss_l1_disp.item())
+            lin_sum += float(loss_l1_lin.item())
             mse_sum += float(loss_mse_disp.item())
             ssim_sum += float(loss_ssim.item())
 
@@ -1988,7 +2011,7 @@ def train_kpcn(args: argparse.Namespace) -> int:
             prev_mid = mid
 
         n_t = float(len(batch_by_t))
-        return total_loss / n_t, l1_sum / n_t, mse_sum / n_t, ssim_sum / n_t, temp_sum / max(1.0, n_t - 1.0)
+        return total_loss / n_t, l1_sum / n_t, mse_sum / n_t, ssim_sum / n_t, temp_sum / max(1.0, n_t - 1.0), None
 
     def eval_clip_loss_v2(batch_by_t):
         """End-to-end 3-scale KPCN2 temporal unrolling with step=1 next_hist feedback."""
@@ -2051,8 +2074,9 @@ def train_kpcn(args: argparse.Namespace) -> int:
             loss_mse_disp = ((pred_disp - gt_disp).square() * m).sum() / denom
             loss_ssim = ssim_loss_masked(pred_disp, gt_disp, active)
 
-            # Display-space L1 + w_mse*MSE + w_rmse*RMSE + w_ssim*(1-SSIM) + w_bias*tile_bias + w_temp*temp_L1
-            step_loss = loss_l1_disp + args.w_mse * loss_mse_disp + args.w_ssim * loss_ssim
+            # Display-space w_l1*L1 + w_mse*MSE + w_rmse*RMSE + w_ssim*(1-SSIM) + w_bias*tile_bias
+            # + w_grad*grad_L1 + w_temp*temp_L1 (lowering w_l1 reduces L1 median pull relative to MSE/bias).
+            step_loss = args.w_l1 * loss_l1_disp + args.w_mse * loss_mse_disp + args.w_ssim * loss_ssim
             if args.w_rmse > 0.0:
                 step_loss = step_loss + args.w_rmse * torch.sqrt(loss_mse_disp + 1.0e-8)
             if args.w_bias > 0.0:
@@ -2063,6 +2087,9 @@ def train_kpcn(args: argparse.Namespace) -> int:
                 tile_bias = (tile_diff / (tile_cnt + 1.0e-4)).abs() * valid_tile
                 loss_bias = tile_bias.sum() / (valid_tile.sum() * 3.0 + 1.0e-6)
                 step_loss = step_loss + args.w_bias * loss_bias
+            if args.w_grad > 0.0:
+                loss_grad = gradient_loss_same_mesh(pred_disp, gt_disp, mid, active)
+                step_loss = step_loss + args.w_grad * loss_grad
 
             if prev_pred_disp is not None:
                 tmask = (active & prev_valid).float()
@@ -2086,7 +2113,7 @@ def train_kpcn(args: argparse.Namespace) -> int:
             prev_mid = mid
 
         n_t = float(len(batch_by_t))
-        return total_loss / n_t, l1_sum / n_t, mse_sum / n_t, ssim_sum / n_t, temp_sum / max(1.0, n_t - 1.0)
+        return total_loss / n_t, l1_sum / n_t, mse_sum / n_t, ssim_sum / n_t, temp_sum / max(1.0, n_t - 1.0), None
 
     eval_clip_loss = eval_clip_loss_v2 if is_v2 else eval_clip_loss_v1
 
@@ -2106,7 +2133,7 @@ def train_kpcn(args: argparse.Namespace) -> int:
                 batch = sample_batch_clip(train_seqs, specs, args.patch_size, augment=True)
 
                 optimizer.zero_grad(set_to_none=True)
-                loss, _, _, _, _ = eval_clip_loss(batch)
+                loss, _, _, _, _, _ = eval_clip_loss(batch)
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
@@ -2128,16 +2155,20 @@ def train_kpcn(args: argparse.Namespace) -> int:
             # Validation across all held-out val_seqs
             model.eval()
             with torch.no_grad():
-                v_tot, v_l1, v_mse, v_ssim, v_tmp = 0.0, 0.0, 0.0, 0.0, 0.0
+                v_tot, v_l1, v_mse, v_ssim, v_tmp, v_lin = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
                 per_seq_psnr: List[float] = []
                 for vsi in range(len(val_seqs)):
                     val_batch = sample_batch_clip(val_seqs, [(vsi, 0)], crop_sz=0, augment=False)
-                    vl, vl1, vmse, vss, vtm = eval_clip_loss(val_batch)
+                    vl, vl1, vmse, vss, vtm, vln = eval_clip_loss(val_batch)
                     v_tot += float(vl.item()); v_l1 += vl1; v_mse += vmse; v_ssim += vss; v_tmp += vtm
+                    if vln is not None:
+                        v_lin += vln
                     per_seq_psnr.append(-10.0 * math.log10(max(vmse, 1e-10)))
                     del val_batch
                 nv = float(max(1, len(val_seqs)))
-                val_v, val_l1, val_mse, val_ssim, val_temp = v_tot / nv, v_l1 / nv, v_mse / nv, v_ssim / nv, v_tmp / nv
+                val_v, val_l1, val_mse, val_ssim, val_temp, val_lin = (
+                    v_tot / nv, v_l1 / nv, v_mse / nv, v_ssim / nv, v_tmp / nv, v_lin / nv
+                )
             if device.type == "mps":
                 torch.mps.empty_cache()
             if val_v < best_val:
@@ -2148,10 +2179,11 @@ def train_kpcn(args: argparse.Namespace) -> int:
                 lr_now = optimizer.param_groups[0]["lr"]
                 val_psnr = -10.0 * math.log10(max(val_mse, 1e-10))
                 seq_str = ",".join(f"{p:.2f}" for p in per_seq_psnr)
+                lin_str = f", lin={val_lin:.5f}" if (not is_v2) else ""
                 print(
                     f"[kpcn:{args.arch}] epoch {epoch:3d}/{args.epochs} | lr={lr_now:.2e} "
                     f"| train={ep_loss / max(1, n_steps):.5f} "
-                    f"| val={val_v:.5f} (l1={val_l1:.5f}, mse={val_mse:.5f}, psnr={val_psnr:.2f}dB [{seq_str}], "
+                    f"| val={val_v:.5f} (l1={val_l1:.5f}{lin_str}, mse={val_mse:.5f}, psnr={val_psnr:.2f}dB [{seq_str}], "
                     f"1-ssim={val_ssim:.5f}, temp={val_temp:.5f}) "
                     f"| best={best_val:.5f}",
                     flush=True,
@@ -2213,14 +2245,15 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW weight decay")
     p.add_argument("--init-jitter", type=float, default=0.02, help="Symmetry-breaking init jitter")
     p.add_argument("--w-ssim", type=float, default=0.20, help="Weight for (1 - SSIM) loss")
+    p.add_argument("--w-l1", type=float, default=1.0, help="Weight for display-space L1 loss (v2; lower reduces L1 median influence relative to MSE)")
     p.add_argument("--w-mse", type=float, default=1.0, help="Weight for display-space MSE loss (v2)")
     p.add_argument("--w-rmse", type=float, default=0.0, help="Weight for display-space RMSE loss (v2)")
     p.add_argument("--w-bias", type=float, default=0.0, help="Weight for 16x16 tile-mean energy bias loss (v2)")
-    p.add_argument("--guard-flags", type=int, default=0, help="KPCN2 guard bitmask during training (1=geom, 2=cross, 8=sym, 16=rim-bidir)")
+    p.add_argument("--guard-flags", type=int, default=0, help="KPCN2 guard bitmask during training (1=geom, 2=cross, 8=sym, 16=rim-bidir, 32=chroma)")
     p.add_argument("--val-seqs", type=int, default=1, help="Number of trailing sequences reserved for validation")
     p.add_argument("--val-every", type=int, default=1, help="Evaluate full-res validation every N epochs")
     p.add_argument("--crops-per-epoch", type=int, default=1, help="Random crop passes over train_clips per epoch")
-    p.add_argument("--w-grad", type=float, default=0.15, help="Weight for same-mesh spatial gradient loss (v1)")
+    p.add_argument("--w-grad", type=float, default=None, help="Weight for same-mesh spatial gradient loss (default: 0.15 for v1, 0.0 for v2)")
     p.add_argument("--w-temp", type=float, default=0.25, help="Weight for temporal consistency loss")
     p.add_argument("--amp", action="store_true", help="Enable CUDA AMP (BF16/FP16) on H100")
     p.add_argument("--export-fp32", action="store_true", help="Export FP32 weights instead of FP16")

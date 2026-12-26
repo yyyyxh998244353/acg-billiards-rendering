@@ -815,10 +815,11 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertNotEqual(PT_COMMON_ENV['ACG_SVGF'], '0')
         self.assertEqual(PT_RAW_MC_ENV['ACG_SVGF'], '0')
 
-        # Wave-18 / Wave-19 / Wave-20 / Wave-21 / Wave-22 real-time quality defaults & monotonic preset ladder.
+        # Wave-18 / Wave-19 / Wave-20 / Wave-21 / Wave-22 / Wave-23 real-time quality defaults & monotonic preset ladder.
         self.assertEqual(PT_COMMON_ENV['ACG_RT_ADAPTIVE'], '3')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_DIRECT_SPLIT'], '7')
-        self.assertEqual(PT_COMMON_ENV['ACG_SVGF_STATIC_PENUMBRA'], '4')
+        self.assertEqual(PT_COMMON_ENV['ACG_SVGF_STATIC_PENUMBRA'], '5')
+        self.assertEqual(PT_COMMON_ENV['ACG_SVGF_BALL_REPROJ'], '9')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_KERNEL'], '5')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_LEVELS'], '3')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_BALL_RIM_GUARD'], '1')
@@ -829,6 +830,7 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertEqual(PT_COMMON_ENV['ACG_EDGE_BOUNCE_PN'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_OWEN_SOBOL'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_BALL_INEE'], '1')
+        self.assertEqual(PT_COMMON_ENV['ACG_BALL_RR_START'], '3')
         self.assertEqual(PT_COMMON_ENV['ACG_LED_DIRECT_MODE'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_LED_BAKE_MIS'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_LED_DOF_BAKE'], '32')
@@ -836,7 +838,7 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertEqual(PT_COMMON_ENV['ACG_NEYMAN_AMORT_ALIGN'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_NEYMAN_KPCN_VAR'], '0.25')
         self.assertEqual(PT_COMMON_ENV['ACG_KPCN'], '2')
-        self.assertEqual(PT_COMMON_ENV['ACG_KPCN_GUARD'], '27')
+        self.assertEqual(PT_COMMON_ENV['ACG_KPCN_GUARD'], '59')
         self.assertEqual(PT_COMMON_ENV['ACG_CAUSTIC_SECONDARY'], '3')
         self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_BALL_SPP'], '16')
         self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_STATIC_BALL_SPP'], '8')
@@ -873,6 +875,9 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
                 self.assertNotIn('ACG_LED_DOF_BAKE', cpu_env)
                 self.assertNotIn('ACG_NEYMAN_AMORT_ALIGN', cpu_env)
                 self.assertEqual(cpu_env['ACG_SVGF_SHORT_HIST_GUARD'], '1')
+                self.assertEqual(cpu_env['ACG_SVGF_STATIC_PENUMBRA'], '5')
+                self.assertEqual(cpu_env['ACG_SVGF_BALL_REPROJ'], '9')
+                self.assertEqual(cpu_env['ACG_BALL_RR_START'], '3')
             # Effective ACG_RT_STATIC_BALL_SPP & ACG_RT_BALL_SPP across all 3 presets (isolated env).
             for preset_name, exp_ball, exp_static in (('fast', '6', '4'), ('balanced', '16', '8'), ('hq', '16', '8')):
                 pw_pre = live_server.PathTraceWorker(
@@ -894,8 +899,11 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertEqual(cuda_env['ACG_NEYMAN_AMORT_ALIGN'], '1')
         self.assertEqual(cuda_env['ACG_NEYMAN_KPCN_VAR'], '0.25')
         self.assertEqual(cuda_env['ACG_SVGF_SHORT_HIST_GUARD'], '1')
+        self.assertEqual(cuda_env['ACG_SVGF_STATIC_PENUMBRA'], '5')
+        self.assertEqual(cuda_env['ACG_SVGF_BALL_REPROJ'], '9')
+        self.assertEqual(cuda_env['ACG_BALL_RR_START'], '3')
         self.assertEqual(cuda_env['ACG_KPCN'], '2')
-        self.assertEqual(cuda_env['ACG_KPCN_GUARD'], '27')
+        self.assertEqual(cuda_env['ACG_KPCN_GUARD'], '59')
         self.assertEqual(cuda_env['ACG_RT_BALL_SPP'], '16')
         self.assertEqual(cuda_env['ACG_RT_STATIC_BALL_SPP'], '8')
         self.assertEqual(cuda_env['ACG_BALL_INEE'], '1')
