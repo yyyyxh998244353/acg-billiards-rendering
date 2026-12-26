@@ -710,7 +710,7 @@ ACG_HD inline void store_walr_pixel(
                     out_b = db * gb.ab;
                 }
             }
-            const bool add_ball_spec = (p.ball_reproj >= 8) && (p.ball_temporal != 0) &&
+            const bool add_ball_spec = (p.ball_reproj == 8) && (p.ball_temporal != 0) &&
                 (p.direct_hist != nullptr) && (mid >= 100) && ((flg & 2u) == 0u) && (gb.demodulate != 0u);
             if (add_ball_spec ||
                 acg_svgf_cuda::gpu_is_direct_px(
@@ -846,7 +846,7 @@ ACG_HD inline void walr_lite_pixel(int x, int y, const WalrLiteParams& p) noexce
                         out_g *= gb.ag;
                         out_b *= gb.ab;
                     }
-                    const bool add_ball_spec = (p.ball_reproj >= 8) && (p.ball_temporal != 0) &&
+                    const bool add_ball_spec = (p.ball_reproj == 8) && (p.ball_temporal != 0) &&
                         (p.direct_hist != nullptr) && (cmid >= 100) && ((flg & 2u) == 0u) && (gb.demodulate != 0u);
                     if (add_ball_spec ||
                         gpu_is_direct_px(cmid, gb.ny, p.direct_hist, p.direct_mid_mask,

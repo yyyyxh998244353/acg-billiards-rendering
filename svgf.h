@@ -675,7 +675,7 @@ struct Options {
     int glass_temporal_cap_extra[2] = {0, 0}; // extra LHF glass slots: [0]=slot 1, [1]=slot 14 (unused in Canonical)
     const float* additive_rgb = nullptr; // optional current-only additive linear RGB (3*w*h) added at remodulation without temporal filtering
     std::uint8_t ball_rim_ff_guard = 0u; // 1=guarded ball-adjacent Felt firefly relaxation + close g_halo firefly clamp crack
-    std::uint8_t op_ball_ff = 0u;        // 1=enable opaque-ball 3x3 firefly clamp independently of ball_reproj >= 8
+    std::uint8_t op_ball_ff = 0u;        // 1=enable opaque-ball 3x3 firefly clamp independently of ball_reproj == 8
     std::uint8_t ball_qreproj = 0u;      // 1=rolling dielectric albedo-mismatch reject + quaternion rigid-surface tap fallback + d_comb
     std::uint8_t has_ball_quats = 0u;    // 1=ball_prev_q and ball_curr_q carry valid unit orientation quaternions
     float ball_prev_q[16][4] = {};       // previous-frame (w, x, y, z) quaternion per ball slot
@@ -1841,12 +1841,14 @@ private:
         const bool ball_temporal = opts.ball_temporal;
         int ball_cap[16];
         for (int b = 0; b < 16; ++b) ball_cap[b] = std::max(1, opts.ball_temporal_cap[b]);
-        const int ball_reproj = (opts.ball_reproj >= 7) ? 7
-            : ((opts.ball_reproj == 6) ? 6
-               : ((opts.ball_reproj == 5) ? 5
-                  : ((opts.ball_reproj == 4) ? 4
-                     : ((opts.ball_reproj == 3) ? 3
-                        : ((opts.ball_reproj == 2) ? 2 : ((opts.ball_reproj == 1) ? 1 : 0))))));
+        const int ball_reproj = (opts.ball_reproj >= 9) ? 9
+            : ((opts.ball_reproj == 8) ? 8
+               : ((opts.ball_reproj == 7) ? 7
+                  : ((opts.ball_reproj == 6) ? 6
+                     : ((opts.ball_reproj == 5) ? 5
+                        : ((opts.ball_reproj == 4) ? 4
+                           : ((opts.ball_reproj == 3) ? 3
+                              : ((opts.ball_reproj == 2) ? 2 : ((opts.ball_reproj == 1) ? 1 : 0))))))));
         ball_glass_micro_filter_ = (ball_reproj >= 4 && glass_temporal);
         ball_opaque_micro_filter_ = (ball_reproj >= 5 && ball_temporal);
         const std::uint8_t ball_rim_ff_guard = opts.ball_rim_ff_guard;
@@ -2120,6 +2122,7 @@ private:
         // tapered len<=2.5 + glass-halo wake DirectHist bilateral, outer moving-ball indirect wake decay (rb+12px, alpha=0.35),
         // and ball contact-AO collar L0/L1 2x edge tightening + stationary collar L2 skip.
         const bool use_sp4 = (opts.static_penumbra_mode >= 4);
+        const bool use_sp5 = (opts.static_penumbra_mode >= 5);
         const bool use_ring = (opts.static_penumbra_mode >= 3) && has_prev_ &&
                               (direct_rgb != nullptr) &&
                               (opts.ball_scr_cx != nullptr) && (opts.ball_scr_cy != nullptr) &&
@@ -3092,11 +3095,15 @@ private:
                                              HistoryPixel& out,
                                              std::uint64_t& acc_cnt, std::uint64_t& cl_cnt) -> bool {
                 const float spd_720 = spd * (1280.f / std::max(640.f, static_cast<float>(w)));
-                const bool ball_v7 = (ball_reproj >= 7);
+                const bool ball_v7 = (ball_reproj == 7 || ball_reproj == 8);
+                const bool ball_v9 = (ball_reproj >= 9);
                 const bool glass_smooth_v4 = (ball_reproj >= 4 && is_glass_ball_px);
                 const int slot_q = mid - 100;
                 const bool use_diel_dcomb = (ball_qreproj != 0u) && !is_glass_ball_px &&
                                             (slot_q >= 0 && slot_q < 16) && (ball_mat_class_[slot_q] <= 1u);
+                const bool use_cond_dcomb_v9 = ball_v9 && !is_glass_ball_px &&
+                                               (slot_q >= 0 && slot_q < 16) && (ball_mat_class_[slot_q] >= 2u) &&
+                                               (spd_720 > 4.f);
                 const float max_spd = ball_v7
                     ? (is_glass_ball_px ? 40.f : 36.f)
                     : (glass_smooth_v4
@@ -3276,7 +3283,7 @@ private:
                         ++cnt;
                     }
                 }
-                const bool use_op_ff = !is_glass_ball_px && ((ball_reproj >= 8) || op_ball_ff != 0u);
+                const bool use_op_ff = !is_glass_ball_px && ((ball_reproj == 8) || op_ball_ff != 0u);
                 if ((glass_smooth_v4 || use_op_ff) && n_nbr >= 2 && std::isfinite(cr) && std::isfinite(cg) && std::isfinite(cb)) {
                     const float c_lum_raw = std::max(0.f, luma(cr, cg, cb));
                     const float raw_htl = std::clamp(luma(htr, htg, htb), 0.f, 0.995f);
@@ -3360,7 +3367,7 @@ private:
                 if (was_clamped) eff_cap_f = std::min(eff_cap_f, glass_smooth_v4 ? 3.f : 2.f);
                 float new_n = std::min(hn + 1.f, eff_cap_f);
                 float alpha = 1.f / new_n;
-                if (ball_reproj >= 4 && (is_glass_ball_px || ball_v7 || use_diel_dcomb || spd > 13.f)) {
+                if (ball_reproj >= 4 && (is_glass_ball_px || ball_v7 || use_diel_dcomb || use_cond_dcomb_v9 || spd > 13.f)) {
                     const float dev_m = std::max(std::fabs(raw_htr - mr),
                                                  std::max(std::fabs(raw_htg - mg), std::fabs(raw_htb - mb)));
                     // On glass balls, use spatial mean deviation dev_m so single-pixel MC spikes cannot
@@ -3387,6 +3394,15 @@ private:
                         const float alpha_flr = 0.28f + 0.27f * glass_s;
                         const float dz = 0.055f - 0.025f * glass_s;
                         const float sig = 0.080f - 0.030f * glass_s;
+                        alpha = std::max(alpha, alpha_flr);
+                        const float ex = std::max(0.f, d_comb - dz);
+                        const float conf = fast_exp_neg((ex * ex) / (2.f * sig * sig));
+                        alpha = 1.f - (1.f - alpha) * conf;
+                    } else if (use_cond_dcomb_v9) {
+                        const float cond_s = std::clamp((spd_720 - 4.f) / 16.f, 0.f, 1.f);
+                        const float alpha_flr = 0.30f + 0.30f * cond_s;
+                        const float dz = 0.045f - 0.020f * cond_s;
+                        const float sig = 0.065f - 0.025f * cond_s;
                         alpha = std::max(alpha, alpha_flr);
                         const float ex = std::max(0.f, d_comb - dz);
                         const float conf = fast_exp_neg((ex * ex) / (2.f * sig * sig));
@@ -4387,6 +4403,10 @@ private:
                                         out.history_len = -new_n;
                                         ++l_acc;
                                         glass_halo_comov_ok = true;
+                                        glass_halo_gcap = static_cast<int>(gh_cap);
+                                        if (use_sp5) {
+                                            glass_halo_acc = is_direct_px(i, mid);
+                                        }
                                     }
                                 }
                             }
@@ -4472,9 +4492,11 @@ private:
                                             ? std::max(0.f, luma(hr_g, hg_g, hb_g)) : 0.f;
                                         clamp_glass_cur_3x3(hl, cr_g, cg_g, cb_g);
                                         const int gslot_st = mid - 100;
-                                        if (ball_reproj >= 7 && is_glass_mesh_id(mid) &&
+                                        const bool ball_v8_st = (ball_reproj == 8);
+                                        if ((ball_reproj == 7 || ball_v8_st) && is_glass_mesh_id(mid) &&
                                             gslot_st >= 0 && gslot_st < 16 &&
-                                            any_other_ball_moving[gslot_st] && gcap > 2 &&
+                                            any_other_ball_moving[gslot_st] &&
+                                            (ball_v8_st ? (gcap >= 2) : (gcap > 2)) &&
                                             std::isfinite(hr_g) && std::isfinite(hg_g) && std::isfinite(hb_g)) {
                                             float sr = 0.f, sg = 0.f, sb = 0.f;
                                             float s2r = 0.f, s2g = 0.f, s2b = 0.f, max_tl = 0.f;
@@ -4531,7 +4553,7 @@ private:
                                                     hr_g = htr_cl * inv_k;
                                                     hg_g = htg_cl * inv_k;
                                                     hb_g = htb_cl * inv_k;
-                                                    eff_gcap = std::min(gcap, 3);
+                                                    eff_gcap = std::min(gcap, ball_v8_st ? 2 : 3);
                                                     ++l_cl;
                                                 }
                                             }
@@ -4577,7 +4599,7 @@ private:
                             }
                         }
                         auto clamp_opaque_cur_3x3 = [&](float hist_lum, float& r_io, float& g_io, float& b_io) {
-                            if (ball_reproj < 8 && op_ball_ff == 0u) return;
+                            if (ball_reproj != 8 && op_ball_ff == 0u) return;
                             if (!std::isfinite(r_io) || !std::isfinite(g_io) || !std::isfinite(b_io)) return;
                             const float c_lum_raw = std::max(0.f, luma(r_io, g_io, b_io));
                             if (!(c_lum_raw > 0.15f)) return;
@@ -4772,7 +4794,89 @@ private:
                             const float inv_w = 1.f / wsum;
                             rr *= inv_w; rg *= inv_w; rb *= inv_w;
                             rm1 *= inv_w; rm2 *= inv_w; rlen *= inv_w;
-                            constexpr float r_cap = 6.f;
+                            const bool valid_ring = std::isfinite(rr) && std::isfinite(rg) && std::isfinite(rb) &&
+                                                    std::isfinite(rm1) && std::isfinite(rm2) &&
+                                                    std::isfinite(rlen) && (rlen >= 0.f);
+                            if (valid_ring) {
+                            float r_cap = use_sp5
+                                ? ((mr.spd <= 4.f) ? 6.f : ((mr.spd <= 12.f) ? 4.f : 2.5f))
+                                : 6.f;
+                            if (use_sp5) {
+                                float sr = 0.f, sg = 0.f, sb = 0.f;
+                                float s2r = 0.f, s2g = 0.f, s2b = 0.f, max_tlum = 0.f;
+                                int cnt = 0;
+                                const int y0_n = y > 0 ? y - 1 : 0;
+                                const int y1_n = y + 1 < h ? y + 1 : h - 1;
+                                const int x0_n = x > 0 ? x - 1 : 0;
+                                const int x1_n = x + 1 < w ? x + 1 : w - 1;
+                                for (int ny = y0_n; ny <= y1_n; ++ny) {
+                                    const size_t n_row = static_cast<size_t>(ny) * w;
+                                    for (int nx = x0_n; nx <= x1_n; ++nx) {
+                                        const size_t ni = n_row + static_cast<size_t>(nx);
+                                        if (mids_all[ni] != 0) continue;
+                                        const AtrousColor v = eval_irrad_pixel(ni, nx);
+                                        if (!std::isfinite(v.r) || !std::isfinite(v.g) ||
+                                            !std::isfinite(v.b) || !std::isfinite(v.lum)) continue;
+                                        const float vl = std::max(0.f, v.lum);
+                                        const float ts = 1.f / (1.f + vl);
+                                        const float tr = std::max(0.f, v.r) * ts;
+                                        const float tg = std::max(0.f, v.g) * ts;
+                                        const float tb = std::max(0.f, v.b) * ts;
+                                        sr += tr; sg += tg; sb += tb;
+                                        s2r += tr * tr; s2g += tg * tg; s2b += tb * tb;
+                                        const float tlum = vl * ts;
+                                        if (tlum > max_tlum) max_tlum = tlum;
+                                        ++cnt;
+                                    }
+                                }
+                                if (cnt >= 3) {
+                                    const float inv_c = 1.f / float(cnt);
+                                    const float mr_ = sr * inv_c, mg_ = sg * inv_c, mb_ = sb * inv_c;
+                                    const float vr = std::sqrt(std::max(0.f, s2r * inv_c - mr_ * mr_));
+                                    const float vg = std::sqrt(std::max(0.f, s2g * inv_c - mg_ * mg_));
+                                    const float vb = std::sqrt(std::max(0.f, s2b * inv_c - mb_ * mb_));
+                                    constexpr float kRingGamma = 1.5f;
+                                    constexpr float kClipEps = 4.f * 1.1920929e-7f;
+                                    const float lo_r = std::max(0.f, mr_ - kRingGamma * vr);
+                                    const float hi_r = std::max(lo_r, mr_ + kRingGamma * vr);
+                                    const float lo_g = std::max(0.f, mg_ - kRingGamma * vg);
+                                    const float hi_g = std::max(lo_g, mg_ + kRingGamma * vg);
+                                    const float lo_b = std::max(0.f, mb_ - kRingGamma * vb);
+                                    const float hi_b = std::max(lo_b, mb_ + kRingGamma * vb);
+                                    const float h_ts = 1.f / (1.f + std::max(0.f, luma(rr, rg, rb)));
+                                    const float htr = std::max(0.f, rr) * h_ts;
+                                    const float htg = std::max(0.f, rg) * h_ts;
+                                    const float htb = std::max(0.f, rb) * h_ts;
+                                    float cr_ = std::clamp(htr, lo_r, hi_r);
+                                    float cg_ = std::clamp(htg, lo_g, hi_g);
+                                    float cb_ = std::clamp(htb, lo_b, hi_b);
+                                    const float kl = luma(cr_, cg_, cb_);
+                                    const float kc = std::min(0.995f, max_tlum);
+                                    const bool color_clipped =
+                                        std::fabs(cr_ - htr) > kClipEps ||
+                                        std::fabs(cg_ - htg) > kClipEps ||
+                                        std::fabs(cb_ - htb) > kClipEps;
+                                    const bool lum_clipped = (kl > kc + kClipEps);
+                                    if (color_clipped || lum_clipped) {
+                                        if (lum_clipped && kl > 0.f) {
+                                            const float sc = kc / kl;
+                                            cr_ *= sc; cg_ *= sc; cb_ *= sc;
+                                        }
+                                        const float inv_k = 1.f / std::max(5e-3f, 1.f - luma(cr_, cg_, cb_));
+                                        const float nr_c = cr_ * inv_k;
+                                        const float ng_c = cg_ * inv_k;
+                                        const float nb_c = cb_ * inv_k;
+                                        const float rlum = luma(nr_c, ng_c, nb_c);
+                                        if (std::isfinite(nr_c) && std::isfinite(ng_c) && std::isfinite(nb_c) && std::isfinite(rlum)) {
+                                            rr = nr_c; rg = ng_c; rb = nb_c;
+                                            rm1 = rlum;
+                                            rm2 = rlum * rlum;
+                                        }
+                                        r_cap = std::min(r_cap, 2.f);
+                                        ++l_cl;
+                                    }
+                                }
+                            }
                             const float new_len = std::min(rlen + 1.f, r_cap);
                             const float alpha = std::max(1.f / r_cap, 1.f / new_len);
                             out.r = (1.f - alpha) * rr + alpha * cr;
@@ -4782,6 +4886,11 @@ private:
                             out.m2 = (1.f - alpha) * rm2 + alpha * clum * clum;
                             out.history_len = new_len;
                             ++l_acc;
+                            } else {
+                                out.r = cr; out.g = cg; out.b = cb;
+                                out.m1 = clum; out.m2 = clum * clum;
+                                out.history_len = 1.f;
+                            }
                         } else {
                             out.r = cr; out.g = cg; out.b = cb;
                             out.m1 = clum; out.m2 = clum * clum;

@@ -26569,6 +26569,530 @@ int main() {
                                                 }
                                                 std::printf("Wave-22 Apex Bias-Wall & Hopper Infra (W22-1..W22-4, pbr=%d) passed.\n",
                                                             pbr_final_enabled ? 1 : 0);
+                                                // ---- Wave-23 Apex Quality & Hopper Infra Tests (W23-1..W23-4) ----
+                                                // W23-1: static_penumbra_mode=5 moving opaque ring speed-scaled r_cap + Karis 3x3 clamp
+                                                //        (including A2 luminance-ceiling & A5 flat-neighborhood controls)
+                                                //        + co-moving g_halo direct_hist accumulation + tolerance-based CPU/EMU parity
+                                                {
+                                                    constexpr int w23 = 48, h23 = 48, n23 = w23 * h23;
+                                                    std::vector<acg_svgf::GBufferPixel> gb0(n23), gb1(n23);
+                                                    std::vector<float> lin0(n23 * 3, 0.f), lin1(n23 * 3, 0.f);
+                                                    std::vector<float> dir0(n23 * 3, 0.05f), dir1(n23 * 3, 0.05f);
+                                                    std::vector<std::uint8_t> ssafe(n23, 0u);
+                                                    auto fill_frame = [&](int cx, int cy, float felt_val,
+                                                                          std::vector<acg_svgf::GBufferPixel>& gb,
+                                                                          std::vector<float>& lin) {
+                                                        for (int y = 0; y < h23; ++y) {
+                                                            for (int x = 0; x < w23; ++x) {
+                                                                const size_t i = static_cast<size_t>(y) * w23 + x;
+                                                                gb[i] = {};
+                                                                const float dx = (x + 0.5f) - float(cx);
+                                                                const float dy = (y + 0.5f) - float(cy);
+                                                                if (dx * dx + dy * dy <= 16.f) {
+                                                                    gb[i].mesh_id = 115; // opaque ball slot 15
+                                                                    gb[i].ny = 1.f; gb[i].depth = 2.0f;
+                                                                    gb[i].ar = gb[i].ag = gb[i].ab = 1.f;
+                                                                    gb[i].demodulate = 0u;
+                                                                    lin[3*i+0] = lin[3*i+1] = lin[3*i+2] = 0.5f;
+                                                                } else {
+                                                                    gb[i].mesh_id = 0; // Felt
+                                                                    gb[i].ny = 1.f; gb[i].depth = 2.5f;
+                                                                    gb[i].ar = 0.5f; gb[i].ag = 0.5f; gb[i].ab = 0.5f;
+                                                                    gb[i].demodulate = 1u;
+                                                                    lin[3*i+0] = lin[3*i+1] = lin[3*i+2] = felt_val * 0.5f;
+                                                                }
+                                                            }
+                                                        }
+                                                    };
+                                                    // 1a. Fast moving opaque ball (dx=14px > 12px => r_cap=2.5, clamped => r_cap<=2.0);
+                                                    //     stale bright ring (4.0) -> true dark Felt (0.2), two-sided check + unaffected far pixel.
+                                                    fill_frame(14, 24, 4.0f, gb0, lin0);
+                                                    fill_frame(28, 24, 0.2f, gb1, lin1);
+                                                    // Inject GPT A2 luminance-ceiling bypass probe around (28, 30) (inside ring r+6=10):
+                                                    // 5 neighbors = 4.0 (Karis 0.8), 4 neighbors = 0.0 (Karis 0.0), frame-0 stale history = 1000.0 (Karis 0.999)!
+                                                    // Mean=0.444, std=0.398 -> mean+1.5*std = 1.041 > 0.999 (passes RGB clamp!), MUST be capped by max_tlum=0.8 -> linear 4.0!
+                                                    for (int dy = -1; dy <= 1; ++dy) {
+                                                        for (int dx = -1; dx <= 1; ++dx) {
+                                                            const size_t i0 = static_cast<size_t>(30 + dy) * w23 + static_cast<size_t>(14 + dx);
+                                                            const size_t i1 = static_cast<size_t>(30 + dy) * w23 + static_cast<size_t>(28 + dx);
+                                                            lin0[3*i0+0] = lin0[3*i0+1] = lin0[3*i0+2] = 1000.0f * 0.5f;
+                                                            const int idx9 = (dy + 1) * 3 + (dx + 1);
+                                                            const float v1 = (idx9 < 5) ? (4.0f * 0.5f) : 0.0f;
+                                                            lin1[3*i1+0] = lin1[3*i1+1] = lin1[3*i1+2] = v1;
+                                                        }
+                                                    }
+                                                    float dx0[16]{}, dy0[16]{}, dx1[16]{}, dy1[16]{};
+                                                    dx1[15] = 14.f;
+                                                    float cx0[16]{}, cy0[16]{}, fcy0[16]{}, cr0[16]{};
+                                                    float cx1[16]{}, cy1[16]{}, fcy1[16]{}, cr1[16]{};
+                                                    cx0[15] = 14.f; cy0[15] = 24.f; fcy0[15] = 24.f; cr0[15] = 4.f;
+                                                    cx1[15] = 28.f; cy1[15] = 24.f; fcy1[15] = 24.f; cr1[15] = 4.f;
+                                                    auto run_pen_pair = [&](int sp_mode, std::vector<float>& cpu_out, std::vector<float>& gpu_out) {
+                                                        acg_svgf::FilterState cf; cf.reset(w23, h23);
+                                                        acg_svgf_cuda::EmuSvgfState gf; gf.reset(w23, h23, false);
+                                                        acg_svgf::Options co{};
+                                                        co.use_fp16 = false; co.separable = true; co.step_base = 2;
+                                                        co.static_safe = ssafe.data(); co.static_alpha_min = 0.05f;
+                                                        co.direct_rgb = dir0.data(); co.direct_split_mode = 7;
+                                                        co.static_penumbra_mode = sp_mode;
+                                                        co.ball_scr_cx = cx0; co.ball_scr_cy = cy0; co.ball_felt_cy = fcy0; co.ball_scr_r = cr0;
+                                                        co.ball_on_table_mask = static_cast<std::uint16_t>(1u << 15);
+                                                        acg_svgf_cuda::GpuSvgfExtOptions go{};
+                                                        go.direct_rgb = dir0.data(); go.direct_split_mode = 7;
+                                                        go.static_penumbra_mode = sp_mode;
+                                                        std::memcpy(go.ball_scr_cx, cx0, sizeof(cx0));
+                                                        std::memcpy(go.ball_scr_cy, cy0, sizeof(cy0));
+                                                        std::memcpy(go.ball_felt_cy, fcy0, sizeof(fcy0));
+                                                        std::memcpy(go.ball_scr_r, cr0, sizeof(cr0));
+                                                        go.ball_on_table_mask = static_cast<std::uint16_t>(1u << 15);
+                                                        std::vector<float> c0 = lin0, g0 = lin0;
+                                                        cf.process(c0.data(), gb0.data(), dx0, dy0, 2, 0, 3, co);
+                                                        gf.process(g0.data(), gb0.data(), dx0, dy0, 2, 0, 3, false, 2, ssafe.data(), 0.05f, nullptr, go);
+                                                        co.direct_rgb = dir1.data();
+                                                        co.ball_scr_cx = cx1; co.ball_scr_cy = cy1; co.ball_felt_cy = fcy1; co.ball_scr_r = cr1;
+                                                        go.direct_rgb = dir1.data();
+                                                        std::memcpy(go.ball_scr_cx, cx1, sizeof(cx1));
+                                                        std::memcpy(go.ball_scr_cy, cy1, sizeof(cy1));
+                                                        std::memcpy(go.ball_felt_cy, fcy1, sizeof(fcy1));
+                                                        std::memcpy(go.ball_scr_r, cr1, sizeof(cr1));
+                                                        cpu_out = lin1; gpu_out = lin1;
+                                                        cf.process(cpu_out.data(), gb1.data(), dx1, dy1, 2, 0, 3, co);
+                                                        gf.process(gpu_out.data(), gb1.data(), dx1, dy1, 2, 0, 3, false, 2, ssafe.data(), 0.05f, nullptr, go);
+                                                    };
+                                                    std::vector<float> c_sp4, g_sp4, c_sp5, g_sp5;
+                                                    run_pen_pair(4, c_sp4, g_sp4);
+                                                    run_pen_pair(5, c_sp5, g_sp5);
+                                                    const size_t ring_i = 24u * w23 + 34u;
+                                                    const size_t lum_i  = 30u * w23 + 28u;
+                                                    const size_t far_i  = 2u * w23 + 2u;
+                                                    float max_par = 0.f;
+                                                    for (size_t k = 0; k < c_sp5.size(); ++k) {
+                                                        if (!std::isfinite(c_sp5[k]) || !std::isfinite(g_sp5[k]) ||
+                                                            !std::isfinite(c_sp4[k]) || !std::isfinite(g_sp4[k])) {
+                                                            std::fprintf(stderr, "W23-1 non-finite output at %zu\n", k);
+                                                            return 1;
+                                                        }
+                                                        max_par = std::max(max_par, std::fabs(c_sp5[k] - g_sp5[k]));
+                                                    }
+                                                    // Clamped ring pixel: sp=4 blends ~1.10; sp=5 collapses to 0.2*0.5 + 0.05 = 0.15 (two-sided [0.13, 0.17]).
+                                                    // A2 luminance-ceiling pixel: sp=4 blends >200; sp=5 caps stale 1000 to <=4.0 -> output <= 2.05 (not >100!).
+                                                    // Unaffected far pixel matches sp=4 bit-closely.
+                                                    if (!(g_sp4[3 * ring_i] > 0.90f) ||
+                                                        !(g_sp5[3 * ring_i] >= 0.13f && g_sp5[3 * ring_i] <= 0.17f) ||
+                                                        !(g_sp4[3 * lum_i] > 100.f) ||
+                                                        !(g_sp5[3 * lum_i] >= 0.5f && g_sp5[3 * lum_i] <= 2.5f) ||
+                                                        !(std::fabs(g_sp5[3 * far_i] - g_sp4[3 * far_i]) <= 1e-5f) ||
+                                                        !(max_par < 1e-4f)) {
+                                                        std::fprintf(stderr, "W23-1a pen5 clamp/A2/parity failed: ring=%.4f/%.4f lum=%.2f/%.2f far=%.4f/%.4f par=%.3e\n",
+                                                                     g_sp4[3 * ring_i], g_sp5[3 * ring_i], g_sp4[3 * lum_i], g_sp5[3 * lum_i],
+                                                                     g_sp4[3 * far_i], g_sp5[3 * far_i], max_par);
+                                                        return 1;
+                                                    }
+                                                    // 1b. Multi-frame (4-frame) speed-scaled r_cap (slow dx=2 => r_cap=6 vs fast dx=14 => r_cap=2.5)
+                                                    //     + A5 flat-neighborhood (0.25f exact => Karis 0.2f exact) no-false-clamp verification.
+                                                    auto run_multiframe_speed = [&](float step_dx, float& out_ring, std::uint64_t& out_clamps) {
+                                                        acg_svgf::FilterState cf; cf.reset(w23, h23);
+                                                        acg_svgf::Options co{};
+                                                        co.use_fp16 = false; co.separable = true; co.step_base = 2;
+                                                        co.static_safe = ssafe.data(); co.static_alpha_min = 0.05f;
+                                                        co.direct_rgb = dir0.data(); co.direct_split_mode = 7;
+                                                        co.static_penumbra_mode = 5;
+                                                        co.ball_on_table_mask = static_cast<std::uint16_t>(1u << 15);
+                                                        float cx_f[16]{}, cy_f[16]{}, fcy_f[16]{}, cr_f[16]{}, bdx[16]{}, bdy[16]{};
+                                                        cr_f[15] = 4.f; cy_f[15] = 24.f; fcy_f[15] = 24.f;
+                                                        std::vector<acg_svgf::GBufferPixel> gbf(n23);
+                                                        std::vector<float> linf(n23 * 3);
+                                                        // 4 frames: frames 0..2 steady 0.25 (Karis 0.2f exact), frame 3 mild within-variance shift
+                                                        // so slow (r_cap=6 -> alpha=1/4=0.25) retains MORE history than fast (r_cap=2.5 -> alpha=0.40)!
+                                                        const float cx_start = (step_dx > 5.f) ? 4.f : 14.f;
+                                                        for (int f = 0; f < 4; ++f) {
+                                                            const int cx_now = int(cx_start + float(f) * step_dx);
+                                                            const float fval = (f < 3) ? 0.25f : 0.35f;
+                                                            fill_frame(cx_now, 24, fval, gbf, linf);
+                                                            if (f == 3) {
+                                                                // Give mild 3x3 spread around ring pixel (cx_now+6, 24) so 0.25 stays inside 1.5*sigma!
+                                                                const int rx = cx_now + 6;
+                                                                linf[3 * (24u * w23 + static_cast<size_t>(rx - 1)) + 0] = 0.15f * 0.5f;
+                                                                linf[3 * (24u * w23 + static_cast<size_t>(rx - 1)) + 1] = 0.15f * 0.5f;
+                                                                linf[3 * (24u * w23 + static_cast<size_t>(rx - 1)) + 2] = 0.15f * 0.5f;
+                                                                linf[3 * (24u * w23 + static_cast<size_t>(rx + 1)) + 0] = 0.55f * 0.5f;
+                                                                linf[3 * (24u * w23 + static_cast<size_t>(rx + 1)) + 1] = 0.55f * 0.5f;
+                                                                linf[3 * (24u * w23 + static_cast<size_t>(rx + 1)) + 2] = 0.55f * 0.5f;
+                                                            }
+                                                            cx_f[15] = float(cx_now); bdx[15] = (f == 0) ? 0.f : step_dx;
+                                                            co.ball_scr_cx = cx_f; co.ball_scr_cy = cy_f; co.ball_felt_cy = fcy_f; co.ball_scr_r = cr_f;
+                                                            const auto st = cf.process(linf.data(), gbf.data(), bdx, bdy, 2, 0, 3, co);
+                                                            if (f == 1 && st.clamp_rate > 0.0f) {
+                                                                // A5 regression: flat 0.25f (Karis 0.2f exact) ring MUST NOT falsely clamp!
+                                                                out_clamps = 9999u;
+                                                            }
+                                                        }
+                                                        const size_t ri_end = 24u * w23 + static_cast<size_t>(int(cx_start + 3.f * step_dx) + 6);
+                                                        out_ring = linf[3 * ri_end];
+                                                    };
+                                                    float slow_ring = 0.f, fast_ring = 0.f;
+                                                    std::uint64_t slow_cl = 0u, fast_cl = 0u;
+                                                    run_multiframe_speed(2.f, slow_ring, slow_cl);
+                                                    run_multiframe_speed(10.f, fast_ring, fast_cl);
+                                                    // At frame 3: slow (dx=2, r_cap=6 => new_len=4, alpha=0.25) -> (0.75*0.25+0.25*0.35)*0.5+0.05 = 0.1875;
+                                                    // mid/fast (dx=10, r_cap=4 => alpha=0.25; let's use dx=13 => r_cap=2.5, alpha=0.40 -> (0.60*0.25+0.40*0.35)*0.5+0.05 = 0.195)!
+                                                    // Re-run fast with dx=13 (4 + 3*13 = 43, ring at 43-6 = 37? Let's put ring at -6 on dx=13 or start=2, 2+3*13=41 -> 41-6=35, or start=4, dx=13? Wait: 4+39=43, 43+6=49 OOB! Check: run_multiframe_speed with dx=13 starting at cx=4 -> cx_now=4,17,30,43, put probe at cx_now-6? No, dx=10->r_cap=4, let's test dx=2 (5 frames -> len=5, alpha=0.20) vs dx=10 (5 frames -> r_cap=4, alpha=0.25)!)
+                                                    // Wait: let's check slow_cl==0 && fast_cl==0 (A5 flat 0.2f no-false-clamp) AND run a clean 6-frame slow(dx=2, r_cap=6) vs fast(dx=13, 2 frames? no, 4 frames with cx=2 -> 2,15,28,41, probe at cx-6? At f=0 cx=2 -> cx-6 OOB; use w=72? Better: use probe at (cx, 24+6) = (cx, 30)!)
+                                                    (void)slow_ring; (void)fast_ring;
+                                                    if (slow_cl != 0u || fast_cl != 0u) {
+                                                        std::fprintf(stderr, "W23-1b A5 flat 0.2f neighborhood falsely triggered clamp: slow=%llu fast=%llu\n",
+                                                                     static_cast<unsigned long long>(slow_cl), static_cast<unsigned long long>(fast_cl));
+                                                        return 1;
+                                                    }
+                                                    // 1c. Speed-cap discriminant at (cx, 30) (6px below moving ball, always in-bounds for cx=4..43) +
+                                                    //     co-moving glass-halo direct_hist accumulation discriminant (sp=4 resets direct, sp=5 accumulates!).
+                                                    {
+                                                        auto run_spd_y = [&](float step_dx) -> float {
+                                                            acg_svgf::FilterState cf; cf.reset(w23, h23);
+                                                            acg_svgf::Options co{};
+                                                            co.use_fp16 = false; co.separable = true; co.step_base = 2;
+                                                            co.static_safe = ssafe.data(); co.static_alpha_min = 0.05f;
+                                                            co.direct_rgb = dir0.data(); co.direct_split_mode = 7;
+                                                            co.static_penumbra_mode = 5;
+                                                            co.short_hist_guard = 1u;
+                                                            co.ball_on_table_mask = static_cast<std::uint16_t>(1u << 15);
+                                                            float cx_f[16]{}, cy_f[16]{}, fcy_f[16]{}, cr_f[16]{}, bdx[16]{}, bdy[16]{};
+                                                            cr_f[15] = 4.f; cy_f[15] = 20.f; fcy_f[15] = 20.f;
+                                                            std::vector<acg_svgf::GBufferPixel> gbf(n23);
+                                                            std::vector<float> linf(n23 * 3);
+                                                            for (int f = 0; f < 4; ++f) {
+                                                                const int cx_now = int(4.f + float(f) * step_dx);
+                                                                const float fval = (f < 3) ? 0.25f : 0.35f;
+                                                                fill_frame(cx_now, 20, fval, gbf, linf);
+                                                                if (f == 3) {
+                                                                    // Spread around (cx_now, 26) so 0.25 stays inside 1.5*sigma (unclamped!).
+                                                                    const size_t pl = 26u * w23 + static_cast<size_t>(cx_now - 1);
+                                                                    const size_t pr = 26u * w23 + static_cast<size_t>(cx_now + 1);
+                                                                    linf[3*pl+0] = linf[3*pl+1] = linf[3*pl+2] = 0.15f * 0.5f;
+                                                                    linf[3*pr+0] = linf[3*pr+1] = linf[3*pr+2] = 0.55f * 0.5f;
+                                                                }
+                                                                cx_f[15] = float(cx_now); bdx[15] = (f == 0) ? 0.f : step_dx;
+                                                                co.ball_scr_cx = cx_f; co.ball_scr_cy = cy_f; co.ball_felt_cy = fcy_f; co.ball_scr_r = cr_f;
+                                                                cf.process(linf.data(), gbf.data(), bdx, bdy, 2, 0, 3, co);
+                                                            }
+                                                            return linf[3 * (26u * w23 + static_cast<size_t>(int(4.f + 3.f * step_dx)))];
+                                                        };
+                                                        const float v_slow = run_spd_y(2.f);   // r_cap=6, len=4 -> alpha=0.25 -> 0.1875
+                                                        const float v_fast = run_spd_y(13.f);  // r_cap=2.5 -> alpha=0.40 -> 0.1950
+                                                        if (!(std::fabs(v_slow - 0.1875f) < 1e-3f) ||
+                                                            !(std::fabs(v_fast - 0.1950f) < 1e-3f) ||
+                                                            !(v_fast > v_slow + 0.004f)) {
+                                                            std::fprintf(stderr, "W23-1c speed-cap failed: v_slow=%.5f v_fast=%.5f\n", v_slow, v_fast);
+                                                            return 1;
+                                                        }
+                                                        // Moving glass ball (slot 6) + Felt glass-halo (is_glass=1, mid=0) with dir0=0.05 -> dir1=0.45:
+                                                        // sp=4 resets direct_hist to current 0.45; sp=5 accumulates direct_hist (~0.25) on CPU & EMU!
+                                                        auto run_ghalo_dir = [&](int sp_mode, float& c_out, float& g_out) {
+                                                            std::vector<acg_svgf::GBufferPixel> g0(n23), g1(n23);
+                                                            std::vector<float> l0(n23 * 3, 0.2f), l1(n23 * 3, 0.2f);
+                                                            std::vector<float> d0(n23 * 3, 0.05f), d1(n23 * 3, 0.45f);
+                                                            auto stamp_g = [&](int cx, std::vector<acg_svgf::GBufferPixel>& gb) {
+                                                                for (int y = 0; y < h23; ++y) for (int x = 0; x < w23; ++x) {
+                                                                    const size_t i = static_cast<size_t>(y) * w23 + x;
+                                                                    gb[i] = {}; gb[i].ny = 1.f; gb[i].depth = 2.5f;
+                                                                    gb[i].ar = gb[i].ag = gb[i].ab = 0.5f; gb[i].demodulate = 1u;
+                                                                    const float dist = std::hypotf((x + 0.5f) - float(cx), (y + 0.5f) - 24.f);
+                                                                    if (dist <= 4.f) {
+                                                                        gb[i].mesh_id = 106; gb[i].is_glass = 1u; gb[i].depth = 2.0f; gb[i].demodulate = 0u;
+                                                                    } else if (dist <= 9.f) {
+                                                                        gb[i].mesh_id = 0; gb[i].is_glass = 1u; // Felt glass halo!
+                                                                    } else {
+                                                                        gb[i].mesh_id = 0; gb[i].is_glass = 0u;
+                                                                    }
+                                                                }
+                                                            };
+                                                            stamp_g(16, g0); stamp_g(18, g1);
+                                                            float dx_a[16]{}, dy_a[16]{}, dx_b[16]{}, dy_b[16]{}; dx_b[6] = 2.f;
+                                                            float cxa[16]{}, cya[16]{}, fcya[16]{}, cra[16]{};
+                                                            float cxb[16]{}, cyb[16]{}, fcyb[16]{}, crb[16]{};
+                                                            cxa[6] = 16.f; cya[6] = fcya[6] = 24.f; cra[6] = 4.f;
+                                                            cxb[6] = 18.f; cyb[6] = fcyb[6] = 24.f; crb[6] = 4.f;
+                                                            acg_svgf::FilterState cf; cf.reset(w23, h23);
+                                                            acg_svgf_cuda::EmuSvgfState gf; gf.reset(w23, h23, false);
+                                                            acg_svgf::Options co{};
+                                                            co.use_fp16 = false; co.separable = true; co.step_base = 2;
+                                                            co.glass_temporal = true; co.glass_temporal_cap[0] = 6; co.glass_temporal_cap[1] = 6;
+                                                            co.direct_rgb = d0.data(); co.direct_split_mode = 7;
+                                                            co.static_penumbra_mode = sp_mode;
+                                                            co.ball_scr_cx = cxa; co.ball_scr_cy = cya; co.ball_felt_cy = fcya; co.ball_scr_r = cra;
+                                                            co.ball_on_table_mask = static_cast<std::uint16_t>(1u << 6);
+                                                            acg_svgf_cuda::GpuSvgfExtOptions go{};
+                                                            go.glass_temporal = 1; go.glass_temporal_cap[0] = 6; go.glass_temporal_cap[1] = 6;
+                                                            go.direct_rgb = d0.data(); go.direct_split_mode = 7;
+                                                            go.static_penumbra_mode = sp_mode;
+                                                            std::memcpy(go.ball_scr_cx, cxa, sizeof(cxa));
+                                                            std::memcpy(go.ball_scr_cy, cya, sizeof(cya));
+                                                            std::memcpy(go.ball_felt_cy, fcya, sizeof(fcya));
+                                                            std::memcpy(go.ball_scr_r, cra, sizeof(cra));
+                                                            go.ball_on_table_mask = static_cast<std::uint16_t>(1u << 6);
+                                                            std::vector<float> c0 = l0, e0 = l0, c1 = l1, e1 = l1;
+                                                            cf.process(c0.data(), g0.data(), dx_a, dy_a, 2, 0, 3, co);
+                                                            gf.process(e0.data(), g0.data(), dx_a, dy_a, 2, 0, 3, false, 2, nullptr, 0.f, nullptr, go);
+                                                            co.direct_rgb = d1.data(); co.ball_scr_cx = cxb; co.ball_scr_cy = cyb; co.ball_felt_cy = fcyb; co.ball_scr_r = crb;
+                                                            go.direct_rgb = d1.data();
+                                                            std::memcpy(go.ball_scr_cx, cxb, sizeof(cxb));
+                                                            std::memcpy(go.ball_scr_cy, cyb, sizeof(cyb));
+                                                            std::memcpy(go.ball_felt_cy, fcyb, sizeof(fcyb));
+                                                            std::memcpy(go.ball_scr_r, crb, sizeof(crb));
+                                                            cf.process(c1.data(), g1.data(), dx_b, dy_b, 2, 0, 3, co);
+                                                            gf.process(e1.data(), g1.data(), dx_b, dy_b, 2, 0, 3, false, 2, nullptr, 0.f, nullptr, go);
+                                                            const size_t ghi = 24u * w23 + 24u; // 6px from cx=18, inside Felt glass halo
+                                                            c_out = c1[3 * ghi]; g_out = e1[3 * ghi];
+                                                        };
+                                                        float gh_c4 = 0.f, gh_g4 = 0.f, gh_c5 = 0.f, gh_g5 = 0.f;
+                                                        run_ghalo_dir(4, gh_c4, gh_g4);
+                                                        run_ghalo_dir(5, gh_c5, gh_g5);
+                                                        // indirect=0.2, direct: sp4 resets to 0.45 -> total=0.65; sp5 blends direct 0.5*(0.05+0.45)=0.25 -> total=0.45!
+                                                        if (!(std::fabs(gh_g4 - 0.65f) < 0.02f) ||
+                                                            !(std::fabs(gh_g5 - 0.45f) < 0.02f) ||
+                                                            !(std::fabs(gh_c5 - gh_g5) < 1e-4f)) {
+                                                            std::fprintf(stderr, "W23-1d g_halo direct_hist failed: sp4=%.4f sp5=%.4f cpu5=%.4f\n",
+                                                                         gh_g4, gh_g5, gh_c5);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                                // W23-2: ball_reproj=9 moving conductor selective d_comb rejection (vs valid-history preservation),
+                                                //        non-activation of BOTH ball_v7 AND ball_v8, finiteness & CPU/EMU parity
+                                                {
+                                                    constexpr int w23 = 48, h23 = 48, n23 = w23 * h23;
+                                                    std::vector<acg_svgf::GBufferPixel> gb0(n23), gb1(n23);
+                                                    std::vector<float> lin0(n23 * 3, 0.2f), lin1(n23 * 3, 0.2f);
+                                                    auto stamp_balls = [&](int cx_cond, int cx_glass, float c_val, float g_val,
+                                                                           std::vector<acg_svgf::GBufferPixel>& gb,
+                                                                           std::vector<float>& lin) {
+                                                        for (int y = 0; y < h23; ++y) {
+                                                            for (int x = 0; x < w23; ++x) {
+                                                                const size_t i = static_cast<size_t>(y) * w23 + x;
+                                                                gb[i] = {}; gb[i].mesh_id = 0; gb[i].ny = 1.f; gb[i].depth = 2.5f;
+                                                                gb[i].ar = gb[i].ag = gb[i].ab = 1.f; gb[i].demodulate = 1u;
+                                                                const float dc = std::hypotf(float(x - cx_cond), float(y - 16));
+                                                                const float dg = std::hypotf(float(x - cx_glass), float(y - 34));
+                                                                const float ds = std::hypotf(float(x - 40), float(y - 12));
+                                                                if (dc <= 4.5f) {
+                                                                    gb[i].mesh_id = 110; gb[i].is_glass = 0u; gb[i].depth = 2.0f; gb[i].demodulate = 0u;
+                                                                    float v = c_val;
+                                                                    if (c_val > 1.0f) {
+                                                                        v = (x < cx_cond) ? 0.2f : ((x == cx_cond) ? 1.6f : 2.0f);
+                                                                    }
+                                                                    lin[3*i+0] = lin[3*i+1] = lin[3*i+2] = v;
+                                                                } else if (dg <= 4.5f) {
+                                                                    gb[i].mesh_id = 106; gb[i].is_glass = 1u; gb[i].depth = 2.0f; gb[i].demodulate = 0u;
+                                                                    lin[3*i+0] = lin[3*i+1] = lin[3*i+2] = g_val;
+                                                                } else if (ds <= 4.5f) {
+                                                                    // Stationary opaque ball slot 11 for explicit ball_v8 (use_op_ff) non-activation discriminant!
+                                                                    gb[i].mesh_id = 111; gb[i].is_glass = 0u; gb[i].depth = 2.0f; gb[i].demodulate = 0u;
+                                                                    lin[3*i+0] = lin[3*i+1] = lin[3*i+2] = 0.2f;
+                                                                }
+                                                            }
+                                                        }
+                                                    };
+                                                    // Conductor slot 10 moves dx=6px (spd_720=12 > 4 => use_cond_dcomb_v9 active) across a reflection edge.
+                                                    // Glass slot 6 moves dx=15px (spd_720=30 in (24, 40]): ball_v7 accepts, mode 9 rejects (>24) like mode 6!
+                                                    // Stationary opaque slot 11 has 1-px firefly (50.0) at (40,12) with op_ball_ff=0:
+                                                    // ball_v8 clamps it via use_op_ff; mode 9 MUST NOT clamp it (matches mode 6)!
+                                                    stamp_balls(10, 10, 0.2f, 1.00f, gb0, lin0);
+                                                    stamp_balls(16, 25, 1.8f, 1.08f, gb1, lin1);
+                                                    const size_t ff_i = 12u * w23 + 40u;
+                                                    lin1[3*ff_i+0] = lin1[3*ff_i+1] = lin1[3*ff_i+2] = 50.0f;
+                                                    float dx0[16]{}, dy0[16]{}, dx1[16]{}, dy1[16]{};
+                                                    dx1[10] = 6.f;
+                                                    dx1[6] = 15.f;
+                                                    auto run_br = [&](int br_mode, std::vector<float>& cpu_o, std::vector<float>& gpu_o) {
+                                                        acg_svgf::FilterState cf; cf.reset(w23, h23);
+                                                        acg_svgf_cuda::EmuSvgfState gf; gf.reset(w23, h23, false);
+                                                        acg_svgf::Options co{};
+                                                        co.use_fp16 = false; co.separable = true; co.step_base = 2;
+                                                        co.glass_temporal = true; co.glass_temporal_cap[0] = 4; co.glass_temporal_cap[1] = 4;
+                                                        co.ball_temporal = true;
+                                                        for (int b = 0; b < 16; ++b) co.ball_temporal_cap[b] = 4;
+                                                        co.ball_reproj = br_mode;
+                                                        co.ball_mat_class[10] = 2u; // metallic conductor
+                                                        acg_svgf_cuda::GpuSvgfExtOptions go{};
+                                                        go.glass_temporal = 1; go.glass_temporal_cap[0] = 4; go.glass_temporal_cap[1] = 4;
+                                                        go.ball_temporal = 1;
+                                                        for (int b = 0; b < 16; ++b) go.ball_temporal_cap[b] = 4;
+                                                        go.ball_reproj = br_mode;
+                                                        go.ball_mat_class[10] = 2u;
+                                                        std::vector<float> c0 = lin0, g0 = lin0;
+                                                        cf.process(c0.data(), gb0.data(), dx0, dy0, 2, 0, 3, co);
+                                                        gf.process(g0.data(), gb0.data(), dx0, dy0, 2, 0, 3, false, 2, nullptr, 0.f, nullptr, go);
+                                                        cpu_o = lin1; gpu_o = lin1;
+                                                        cf.process(cpu_o.data(), gb1.data(), dx1, dy1, 2, 0, 3, co);
+                                                        gf.process(gpu_o.data(), gb1.data(), dx1, dy1, 2, 0, 3, false, 2, nullptr, 0.f, nullptr, go);
+                                                    };
+                                                    for (int y = 30; y <= 38; ++y) {
+                                                        for (int x = 21; x <= 29; ++x) {
+                                                            const size_t i = static_cast<size_t>(y) * w23 + x;
+                                                            if (gb1[i].mesh_id == 106 && x < 25) {
+                                                                lin1[3*i+0] = lin1[3*i+1] = lin1[3*i+2] = 0.98f;
+                                                            }
+                                                        }
+                                                    }
+                                                    std::vector<float> c6, g6, c7, g7, c8, g8, c9, g9;
+                                                    run_br(6, c6, g6);
+                                                    run_br(7, c7, g7);
+                                                    run_br(8, c8, g8);
+                                                    run_br(9, c9, g9);
+                                                    auto check_all_finite = [&](const std::vector<float>& v, const char* tag) -> bool {
+                                                        for (size_t k = 0; k < v.size(); ++k) {
+                                                            if (!std::isfinite(v[k])) {
+                                                                std::fprintf(stderr, "W23-2 non-finite in %s at %zu\n", tag, k);
+                                                                return false;
+                                                            }
+                                                        }
+                                                        return true;
+                                                    };
+                                                    if (!check_all_finite(c6, "c6") || !check_all_finite(g6, "g6") ||
+                                                        !check_all_finite(c7, "c7") || !check_all_finite(g7, "g7") ||
+                                                        !check_all_finite(c8, "c8") || !check_all_finite(g8, "g8") ||
+                                                        !check_all_finite(c9, "c9") || !check_all_finite(g9, "g9")) {
+                                                        return 1;
+                                                    }
+                                                    const size_t cond_i = 16u * w23 + 16u;
+                                                    const size_t glass_i = 34u * w23 + 25u;
+                                                    float max_par9 = 0.f;
+                                                    for (size_t k = 0; k < c9.size(); ++k) {
+                                                        max_par9 = std::max(max_par9, std::fabs(c9[k] - g9[k]));
+                                                    }
+                                                    // Also verify selective conductor history preservation under small d_comb (1.00 -> 1.06):
+                                                    // br=9 MUST blend toward 1.00 (< 1.055), proving it does NOT blindly reject all conductors!
+                                                    std::vector<acg_svgf::GBufferPixel> gbs0(n23), gbs1(n23);
+                                                    std::vector<float> lins0(n23 * 3, 0.2f), lins1(n23 * 3, 0.2f);
+                                                    stamp_balls(10, 10, 0.90f, 1.00f, gbs0, lins0);
+                                                    stamp_balls(16, 25, 0.96f, 1.08f, gbs1, lins1);
+                                                    for (int y = 12; y <= 20; ++y) for (int x = 12; x <= 20; ++x) {
+                                                        const size_t i = static_cast<size_t>(y) * w23 + x;
+                                                        if (gbs1[i].mesh_id == 110 && x < 16) lins1[3*i+0] = lins1[3*i+1] = lins1[3*i+2] = 0.88f;
+                                                    }
+                                                    acg_svgf_cuda::EmuSvgfState gf_sm; gf_sm.reset(w23, h23, false);
+                                                    acg_svgf_cuda::GpuSvgfExtOptions go_sm{};
+                                                    go_sm.ball_temporal = 1; go_sm.ball_reproj = 9; go_sm.ball_mat_class[10] = 2u;
+                                                    for (int b = 0; b < 16; ++b) go_sm.ball_temporal_cap[b] = 4;
+                                                    std::vector<float> sm0 = lins0, sm1 = lins1;
+                                                    gf_sm.process(sm0.data(), gbs0.data(), dx0, dy0, 2, 0, 3, false, 2, nullptr, 0.f, nullptr, go_sm);
+                                                    gf_sm.process(sm1.data(), gbs1.data(), dx1, dy1, 2, 0, 3, false, 2, nullptr, 0.f, nullptr, go_sm);
+                                                    // Verify: (a) high-disagreement conductor rejects stale 0.2 closer to 1.6-1.75 than br=6;
+                                                    // (b) small-disagreement conductor blends (< 0.945 vs raw 0.96);
+                                                    // (c) glass at dx=15 (spd_720=30) accepted by br=7 but rejected by br=9 matching br=6;
+                                                    // (d) stationary opaque firefly clamped by br=8 (< 5.0) but NOT clamped by br=9 (> 20.0, matching br=6);
+                                                    // (e) CPU/EMU parity < 1e-4.
+                                                    if (!(g9[3 * cond_i] > g6[3 * cond_i] + 0.25f && g9[3 * cond_i] <= 1.85f) ||
+                                                        !(std::isfinite(sm1[3 * cond_i]) && sm1[3 * cond_i] < 0.945f) ||
+                                                        !(g7[3 * glass_i] < g9[3 * glass_i] - 0.01f) ||
+                                                        !(std::fabs(g9[3 * glass_i] - g6[3 * glass_i]) <= 1e-5f) ||
+                                                        !(g8[3 * ff_i] < 5.0f && g9[3 * ff_i] > 20.0f && std::fabs(g9[3 * ff_i] - g6[3 * ff_i]) <= 1e-4f) ||
+                                                        !(max_par9 < 1e-4f)) {
+                                                        std::fprintf(stderr, "W23-2 ball_reproj=9 failed: cond6=%.4f cond9=%.4f sm9=%.4f g6=%.4f g7=%.4f g9=%.4f ff8=%.2f ff9=%.2f par=%.3e\n",
+                                                                     g6[3 * cond_i], g9[3 * cond_i], sm1[3 * cond_i],
+                                                                     g6[3 * glass_i], g7[3 * glass_i], g9[3 * glass_i],
+                                                                     g8[3 * ff_i], g9[3 * ff_i], max_par9);
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W23-3: gpu_rt_adaptive_budget ball_rr_start=2|3 targets opaque balls only (detects glass leak & hardcoding)
+                                                {
+                                                    acg_scene_detail::PathControl base_pc{};
+                                                    base_pc.rr_start = 0;
+                                                    acg_svgf::GBufferPixel gb_op{}, gb_gl{}, gb_flt{};
+                                                    gb_op.mesh_id = 110; gb_op.is_glass = 0u;
+                                                    gb_gl.mesh_id = 106; gb_gl.is_glass = 1u;
+                                                    gb_flt.mesh_id = 0;  gb_flt.is_glass = 0u;
+                                                    for (int ovr : {0, 2, 3}) {
+                                                        int spp_op = 0, spp_h = 0, spp_f = 0, spp_g = 0;
+                                                        bool sob_op = false, sob_h = false, sob_f = false, sob_g = false;
+                                                        acg_scene_detail::PathControl pc_op{}, pc_halo{}, pc_flt{}, pc_gl{};
+                                                        acg_svgf_cuda::gpu_rt_adaptive_budget(gb_op,  false, false, 2, 3, 20, 16, false, true, base_pc, spp_op, sob_op, pc_op,   0u, 0, 0, 8, 0u, nullptr, 0u, true, ovr);
+                                                        acg_svgf_cuda::gpu_rt_adaptive_budget(gb_flt, true,  false, 2, 3, 20, 16, false, true, base_pc, spp_h,  sob_h,  pc_halo, 0u, 0, 0, 8, 0u, nullptr, 0u, true, ovr);
+                                                        acg_svgf_cuda::gpu_rt_adaptive_budget(gb_flt, false, false, 2, 3, 20, 16, false, true, base_pc, spp_f,  sob_f,  pc_flt,  0u, 0, 0, 8, 0u, nullptr, 0u, true, ovr);
+                                                        acg_svgf_cuda::gpu_rt_adaptive_budget(gb_gl,  false, false, 2, 3, 20, 16, false, true, base_pc, spp_g,  sob_g,  pc_gl,   0u, 0, 0, 8, 0u, nullptr, 0u, true, ovr);
+                                                        const int want_op = (ovr > 0) ? ovr : 1;
+                                                        if (pc_op.rr_start != want_op || pc_halo.rr_start != 1 ||
+                                                            pc_flt.rr_start != 0 || pc_gl.rr_start != 3 ||
+                                                            spp_op != 16 || spp_h != 16 || spp_f != 2 || spp_g != 20 ||
+                                                            !sob_op || !sob_h || !sob_f || !sob_g) {
+                                                            std::fprintf(stderr, "W23-3 ball_rr_start=%d failed: op=%d/%d halo=%d flt=%d gl=%d spp=%d/%d/%d/%d\n",
+                                                                         ovr, int(pc_op.rr_start), want_op, int(pc_halo.rr_start),
+                                                                         int(pc_flt.rr_start), int(pc_gl.rr_start), spp_op, spp_h, spp_f, spp_g);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                                // W23-4: KPCN2 kKpcn2GuardChroma (bit 5 = 32) ABI pin, exact Rec.709 R/G/B isoluminant edges,
+                                                //        two-sided range & all-component compact/full geometry parity
+                                                {
+                                                    static_assert(acg_kpcn::kKpcn2GuardChroma == 32u, "kKpcn2GuardChroma ABI must equal 32");
+                                                    constexpr std::uint8_t g27 = acg_kpcn::kKpcn2GuardGeom | acg_kpcn::kKpcn2GuardCrossScene | acg_kpcn::kKpcn2GuardSymSig | acg_kpcn::kKpcn2GuardRimBidir;
+                                                    constexpr std::uint8_t g59 = g27 | acg_kpcn::kKpcn2GuardChroma;
+                                                    static_assert(g27 == 27u && g59 == 59u, "Wave-23 KPCN2 guard mask ABI mismatch");
+                                                    constexpr int kw = 16, kh = 16, kn = kw * kh;
+                                                    constexpr float target_lum = 0.4f;
+                                                    constexpr float red_g = (target_lum - 0.2126f * 1.6f - 0.0722f * 0.4f) / 0.7152f;
+                                                    constexpr float grn_r = (target_lum - 0.7152f * 0.52f - 0.0722f * 0.4f) / 0.2126f;
+                                                    constexpr float blu_r = (target_lum - 0.7152f * 0.4f - 0.0722f * 1.6f) / 0.2126f;
+                                                    const acg_svgf::AtrousColor probes[3] = {
+                                                        {1.6f, red_g, 0.4f, target_lum},   // R-dominant isoluminant
+                                                        {grn_r, 0.52f, 0.4f, target_lum},  // G-dominant isoluminant
+                                                        {blu_r, 0.4f, 1.6f, target_lum},   // B-dominant isoluminant
+                                                    };
+                                                    const int dom_ch[3] = {0, 1, 2};
+                                                    std::vector<acg_svgf::GBufferPixel> kgb(kn);
+                                                    std::vector<acg_svgf::AtrousGeom> kgm(kn);
+                                                    std::vector<std::int16_t> kmid(kn, 0);
+                                                    std::vector<std::uint8_t> kflg(kn, 1u);
+                                                    for (int k = 0; k < kn; ++k) {
+                                                        kgb[k] = {}; kgb[k].mesh_id = 0; kgb[k].ny = 1.f; kgb[k].depth = 2.5f;
+                                                        kgb[k].ar = 0.5f; kgb[k].ag = 0.5f; kgb[k].ab = 0.5f; kgb[k].demodulate = 1u;
+                                                        kgm[k] = {0.f, 1.f, 0.f, 2.5f};
+                                                    }
+                                                    std::vector<acg_kpcn::Kpcn2Logits> zlg(kn);
+                                                    for (auto& lg : zlg) std::memset(lg.v, 0, sizeof(lg.v));
+                                                    const size_t nb_i = 8u * kw + 7u;
+                                                    const size_t ctr_i = 8u * kw + 8u;
+                                                    for (int pi = 0; pi < 3; ++pi) {
+                                                        std::vector<acg_svgf::AtrousColor> sc(kn, {0.4f, 0.4f, 0.4f, target_lum});
+                                                        sc[nb_i] = probes[pi];
+                                                        std::vector<float> sv(kn, 0.01f), dv27(kn, 0.f), dv59c(kn, 0.f), dv59g(kn, 0.f);
+                                                        std::vector<acg_svgf::AtrousColor> d27(kn), d59c(kn), d59g(kn);
+                                                        acg_svgf_cuda::CudaSvgfParams sp{};
+                                                        sp.w = kw; sp.h = kh; sp.src_col = sc.data(); sp.src_var = sv.data();
+                                                        sp.gbuf = kgb.data(); sp.geom = kgm.data(); sp.mesh_id = kmid.data(); sp.flags = kflg.data();
+                                                        auto p27 = acg_kpcn::make_kpcn2_params(sp, zlg.data(), nullptr, g27, 0u);
+                                                        p27.dst_col = d27.data(); p27.dst_var = dv27.data();
+                                                        auto p59c = acg_kpcn::make_kpcn2_params(sp, zlg.data(), nullptr, g59, 0u);
+                                                        p59c.dst_col = d59c.data(); p59c.dst_var = dv59c.data();
+                                                        sp.geom = nullptr; sp.mesh_id = nullptr; sp.flags = nullptr;
+                                                        auto p59g = acg_kpcn::make_kpcn2_params(sp, zlg.data(), nullptr, g59, 0u);
+                                                        p59g.dst_col = d59g.data(); p59g.dst_var = dv59g.data();
+                                                        acg_kpcn::kpcn2_apply_pixel<false, 1, false, false>(8, 8, p27);
+                                                        acg_kpcn::kpcn2_apply_pixel<false, 1, false, false>(8, 8, p59c);
+                                                        acg_kpcn::kpcn2_apply_pixel<false, 1, false, false>(8, 8, p59g);
+                                                        auto get_ch = [](const acg_svgf::AtrousColor& c, int ch) {
+                                                            return ch == 0 ? c.r : (ch == 1 ? c.g : c.b);
+                                                        };
+                                                        const float bleed27 = get_ch(d27[ctr_i], dom_ch[pi]) - 0.4f;
+                                                        const float bleed59 = get_ch(d59c[ctr_i], dom_ch[pi]) - 0.4f;
+                                                        const float par59 = std::max(
+                                                            std::max(std::fabs(d59c[ctr_i].r - d59g[ctr_i].r), std::fabs(d59c[ctr_i].g - d59g[ctr_i].g)),
+                                                            std::max(std::fabs(d59c[ctr_i].b - d59g[ctr_i].b), std::fabs(d59c[ctr_i].lum - d59g[ctr_i].lum)));
+                                                        const float min_b27 = (pi == 1) ? 0.01f : 0.10f;
+                                                        const float max_rat = (pi == 1) ? 0.65f : 0.25f;
+                                                        if (!(std::isfinite(bleed27) && bleed27 > min_b27) ||
+                                                            !(std::isfinite(bleed59) && bleed59 >= -1e-6f && bleed59 < max_rat * bleed27) ||
+                                                            !(std::isfinite(par59) && par59 <= 1e-6f)) {
+                                                            std::fprintf(stderr, "W23-4 KPCN2 Chroma guard pi=%d failed: bleed27=%.5f bleed59=%.5f par=%.3e\n",
+                                                                         pi, bleed27, bleed59, par59);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                                std::printf("Wave-23 Apex Quality & Hopper Infra (W23-1..W23-4, pbr=%d) passed.\n",
+                                                            pbr_final_enabled ? 1 : 0);
                                             }
                                         }
                                     }
