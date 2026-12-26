@@ -211,6 +211,7 @@ struct alignas(16) CudaFrameParams {
     int neyman_tile_nx = 0;
     std::uint8_t direct_timber_bevel = 0;
     std::uint8_t split_ball_spec = 0;
+    std::uint8_t direct_pockets_and_vert = 0;
 
     // Scene sub-structures
     acg_scene_detail::PenumbraGridView penumbra{};
