@@ -2,6 +2,8 @@
 
 This directory contains the final per-tile local-light PCA training, strict online reconstruction, and 46-frame video evaluation code + results (companion to the updated root `scene.h`).
 
+> **Implementation-level technical report**（实现级技术报告，含完整公式、数据格式、参数消融、检查点与排错表）：[`.agents/docs/pca-final-implementation-report.md`](../.agents/docs/pca-final-implementation-report.md)
+
 ## Scene Changes in `scene.h`
 - Four short edge line lights (`0.24 m` centered on the four rail midpoints, `ACG_EDGE_LIGHT_GAIN=1.50f` at compile time), full-BRDF primary NEE + diffuse secondary NEE.
 - Weak overhead main area light (`ACG_MAIN_LIGHT_GAIN=0.21f` at compile time).
@@ -22,6 +24,8 @@ On Windows (MSVC x64 Developer Command Prompt):
 cl /nologo /O2 /std:c++17 /EHsc /utf-8 /TP /I . /DACG_EDGE_LIGHT_GAIN=1.50f /DACG_MAIN_LIGHT_GAIN=0.21f /DACG_GLASS_CORE_SLOT=1 /DACG_GLASS_CORE_GAIN=0.22f render.cu /Fe:render_live.exe
 cl /nologo /O2 /std:c++17 /EHsc /utf-8 /TP /I . /DACG_EDGE_LIGHT_GAIN=1.50f pca_online\pca_tiles_local_aa.cpp /Fe:pca_online\pca_tiles_local_aa.exe
 ```
+
+> 上面的 `render_live` 是**发光球场景**（带 1 号球中心点光源）的渲染器。主场景 46 帧源帧由 commit `4c49504` 的 `scene.h`（v16，无发光核心与玻璃折射路径边光漫反射 NEE）编译；若用当前 `scene.h` 重渲主场景，请加 `/DACG_GLASS_CORE_GAIN=0.0f`。24×24 最终方案采样器（`pca_tiles_local_24.cpp`）的编译命令见第 6 节。
 
 ### 2. Train the 308 per-tile PCA bases (`k = 20`)
 ```bash

@@ -76,6 +76,7 @@ def main():
 
     if not args.exe.exists():
         raise SystemExit(f"missing sampler binary: {args.exe} (compile pca_online/pca_tiles_local_24.cpp first)")
+    exe = args.exe.resolve()
 
     bases_dir = args.out.resolve()
     bases_dir.mkdir(parents=True, exist_ok=True)
@@ -84,7 +85,7 @@ def main():
     tiles_set = set(tiles)
 
     t0 = time.perf_counter()
-    sample_all_tiles(args.exe, args.mode, raw_dir, args.workers)
+    sample_all_tiles(exe, args.mode, raw_dir, args.workers)
     t_samp = time.perf_counter() - t0
     shutil.copyfile(TILES_TXT, bases_dir / "tiles.txt")
 
