@@ -66,7 +66,7 @@ struct Options {
     int enabled = 0;         // 0=off (0-byte v1.1.1 parity), 1=strict online sparse PCA
     int tile_px = 0;         // 0=auto-scale by resolution (20@360p, 40@720p, 60@1080p)
     int k = 12;              // Basis rank (default 12; supports 1..24)
-    int trim = 0;            // Robust Trim-k outlier drops (0=off, 3=Trim-3)
+    int trim = 0;            // Robust Trim-k outlier drops (0=off unbiased default; <0=force off; 1..8=explicit)
     int guard = 1;           // 1=deterministic geometric glass-caustic / hard-wake tile guard
     int anchor_spp = 0;      // 0=auto (base_spp if SVGF=0; max(base_spp, 4) if SVGF=2)
     int force_mode = 0;      // 0=normal gate, 1=force reject all (P0 overhead), 2=force accept all
@@ -75,6 +75,12 @@ struct Options {
     float total_threshold = 0.f;  // <=0 => use threshold; >0 => relaxed total (direct+indirect) gate when dual_rhs
     float lambda_rel = 0.015f;    // Scale-normalized relative ridge lambda_eff = lambda_rel * trace(B^T B) / K
     std::string cache_dir = ".acg_pca_cache"; // "none" disables disk caching
+    // Wave-19 Empirical-Bayes Restricted PCA++ (all default off -> 0-byte backward parity):
+    int pca_plus = 0;               // 0=legacy PCA, >=1=Empirical-Bayes PCA++ (TempAnc + smooth EB ridge + guarded Trim-3)
+    bool indirect_only = false;     // true: reconstruct linear_hdr (indirect+overhead) only; leave direct_hdr untouched
+    bool unpeel_outer_felt = false; // true: allow pure outer-ring Felt tiles (still excluding LED rails / non-Felt border)
+    float innov_thresh = 0.25f;     // Relative L2 Kalman innovation reset threshold (<=0 disables innovation reset)
+    float eb_lam_min = 0.002f;      // Asymptotic smooth Empirical-Bayes ridge at L>=8 (decays smoothly from lambda_rel)
 };
 
 struct TileCoord {
@@ -100,6 +106,7 @@ struct SolveScratch {
 };
 
 ACG_PCA_HD inline float fmax_hd(float a, float b) { return (a > b) ? a : b; }
+ACG_PCA_HD inline float fmin_hd(float a, float b) { return (a < b) ? a : b; }
 ACG_PCA_HD inline int imax_hd(int a, int b) { return (a > b) ? a : b; }
 ACG_PCA_HD inline bool is_finite_hd(float v) {
 #ifdef __CUDA_ARCH__
@@ -108,6 +115,193 @@ ACG_PCA_HD inline bool is_finite_hd(float v) {
     return std::isfinite(v);
 #endif
 }
+
+// Resolve effective Trim-k count: default 0 (unbiased; Trim-k drops positive right-tail MC anchors
+// causing slight downward energy bias unless explicitly opted in via ACG_PCA_TRIM=1..8).
+ACG_PCA_HD inline int resolve_eff_trim(int trim, int pca_plus, int K) {
+    (void)pca_plus;
+    const int req = (trim > 0) ? trim : 0;
+    return (req > 0 && req <= 8 && (kNumAnchors - req) > K + 4) ? req : 0;
+}
+
+// Smooth Empirical-Bayes adaptive relative ridge lambda(L): linearly decays from base_lam_rel
+// at L<=1 down to eb_lam_min at L>=8 with zero discrete step flicker at history boundaries.
+ACG_PCA_HD inline float effective_eb_lambda_rel(float base_lam_rel, float eb_lam_min, float anc_hist_len) {
+    const float L = fmax_hd(1.f, anc_hist_len);
+    const float t = fmin_hd(1.f, fmax_hd(0.f, (L - 1.f) * (1.f / 7.f)));
+    const float lam_lo = (eb_lam_min > 0.f && eb_lam_min < base_lam_rel) ? eb_lam_min : base_lam_rel;
+    return base_lam_rel * (1.f - t) + lam_lo * t;
+}
+
+// Temporal Kalman anchor EMA blend factor: 1/L for L in [1..16], floored at 1/16 (0.0625).
+ACG_PCA_HD inline float temp_anc_alpha(float new_len) {
+    const float clamped = fmin_hd(fmax_hd(1.f, new_len), 16.f);
+    return fmax_hd(0.0625f, 1.f / clamped);
+}
+
+// Converged anchor-SPP decay tiers exposed to Pass 1:
+//   0u: len < 4  -> keep full anchor_spp
+//   1u: len in [4, 8) -> decay anchor_spp (e.g. 4 -> 2)
+//   2u: len >= 8 -> decay anchor_spp further (e.g. 4 -> 1)
+ACG_PCA_HD inline std::uint8_t classify_tile_convergence(float anc_hist_len) {
+    if (anc_hist_len >= 8.f) return 2u;
+    if (anc_hist_len >= 4.f) return 1u;
+    return 0u;
+}
+
+ACG_PCA_HD inline int decayed_anchor_spp(int base_anchor_spp, std::uint8_t converged_tier) {
+    if (base_anchor_spp <= 1 || converged_tier == 0u) return base_anchor_spp;
+    if (converged_tier >= 2u) return imax_hd(1, base_anchor_spp >> 2);
+    return imax_hd(1, base_anchor_spp >> 1);
+}
+
+ACG_PCA_HD inline int lookup_tile_id(
+    const std::int16_t* grid_tile_id, int grid_nx, int grid_ny, int tile_px, int px, int py) {
+    if (!grid_tile_id || tile_px <= 0) return -1;
+    const int tx = px / tile_px;
+    const int ty = py / tile_px;
+    if (tx < 0 || tx >= grid_nx || ty < 0 || ty >= grid_ny) return -1;
+    return static_cast<int>(grid_tile_id[ty * grid_nx + tx]);
+}
+
+struct KalmanDecision {
+    bool reset = false;
+    float new_len = 1.f;
+    float new_var = 0.f;
+    float alpha_anc = 1.f;
+};
+
+// Shared CPU/GPU Kalman innovation check for TempAnc (single source -> 0-ULP parity).
+// Takes per-quadrant per-channel squared sums `quad_diff_ch[12]` / `quad_ref_ch[12]` (indexed
+// [q * 3 + ch], directly from __shared__ on GPU -> guaranteed 0B .local stack frame).
+ACG_PCA_HD inline KalmanDecision evaluate_kalman_innovation(
+    bool use_dual, float prev_len, float prev_var, float innov_thresh,
+    float diff2_pri, float ref2_pri, float diff2_sec, float ref2_sec,
+    const float* quad_diff_ch, const float* quad_ref_ch) {
+    KalmanDecision out{};
+    if (!(prev_len > 0.f) || !is_finite_hd(prev_len)) {
+        out.reset = true;
+        return out;
+    }
+    const float min_b2 = 1e-4f * static_cast<float>(kNumAnchors);
+    const float diff2_ind = use_dual ? diff2_sec : diff2_pri;
+    const float ref2_ind = use_dual ? ref2_sec : ref2_pri;
+    const bool stats_ok = is_finite_hd(diff2_pri) && is_finite_hd(ref2_pri) &&
+                          (!use_dual || (is_finite_hd(diff2_sec) && is_finite_hd(ref2_sec)));
+    if (!stats_ok) {
+        out.reset = true;
+        return out;
+    }
+    // Exact scalar Kalman innovation scaling sqrt(1 + 1/L) avoids false resets at L=1.
+    const float inv_kscale = 1.f / sqrtf(1.f + 1.f / fmin_hd(fmax_hd(1.f, prev_len), 16.f));
+    const float norm_ind = sqrtf(diff2_ind / fmax_hd(ref2_ind, min_b2)) * inv_kscale;
+    if (!is_finite_hd(norm_ind)) {
+        out.reset = true;
+        return out;
+    }
+    bool trig = false;
+    if (innov_thresh > 0.f) {
+        if (use_dual) {
+            const float norm_dir = sqrtf(diff2_pri / fmax_hd(ref2_pri, min_b2)) * inv_kscale;
+            if (!is_finite_hd(norm_dir) || norm_dir > innov_thresh) trig = true;
+        }
+        if (!trig) {
+            float sum_qd = 0.f, sum_qr = 0.f, max_q_rel = 0.f;
+            for (int q = 0; q < 4; ++q) {
+                const float qd = quad_diff_ch[q * 3 + 0] + quad_diff_ch[q * 3 + 1] + quad_diff_ch[q * 3 + 2];
+                const float qr = quad_ref_ch[q * 3 + 0] + quad_ref_ch[q * 3 + 1] + quad_ref_ch[q * 3 + 2];
+                if (!is_finite_hd(qd) || !is_finite_hd(qr)) {
+                    trig = true;
+                    break;
+                }
+                const float q_cnt = (q >= 2) ? 16.f : 12.f;
+                const float min_qb2 = 1e-4f * q_cnt * q_cnt;
+                const float q_rel = sqrtf(qd / fmax_hd(qr, min_qb2)) * inv_kscale;
+                if (!is_finite_hd(q_rel)) {
+                    trig = true;
+                    break;
+                }
+                if (q_rel > max_q_rel) max_q_rel = q_rel;
+                sum_qd += qd;
+                sum_qr += qr;
+            }
+            if (!trig) {
+                constexpr float kMinAllQB2 = 1e-4f * (2.f * 144.f + 2.f * 256.f); // 0.08f
+                const float norm_q_rms = sqrtf(sum_qd / fmax_hd(sum_qr, kMinAllQB2)) * inv_kscale;
+                const float var_gate = (prev_len >= 3.f && prev_var > 0.f && is_finite_hd(prev_var))
+                    ? (3.f * sqrtf(prev_var)) : 0.f;
+                const float ind_l2_gate = fmax_hd(2.5f * innov_thresh, var_gate);
+                if (!is_finite_hd(norm_q_rms) ||
+                    norm_q_rms > innov_thresh ||
+                    max_q_rel > 1.4f * innov_thresh ||
+                    norm_ind > ind_l2_gate) {
+                    trig = true;
+                }
+            }
+        }
+    }
+    if (trig) {
+        out.reset = true;
+        return out;
+    }
+    const float nl = fmin_hd(prev_len + 1.f, 256.f);
+    const float cur_v = norm_ind * norm_ind;
+    const float alpha_v = fmax_hd(0.125f, 1.f / fmin_hd(nl, 8.f));
+    const float nv = (prev_len <= 1.f || !is_finite_hd(prev_var))
+        ? cur_v : ((1.f - alpha_v) * prev_var + alpha_v * cur_v);
+    out.reset = false;
+    out.new_len = nl;
+    out.new_var = is_finite_hd(nv) ? nv : 0.f;
+    out.alpha_anc = temp_anc_alpha(nl);
+    return out;
+}
+
+// Host-side temporal anchor runtime buffers for PCA++ (exact mirror of CudaPcaState TempAnc).
+struct OnlinePcaRuntime {
+    int num_tiles = 0;
+    std::vector<float> anc_hist_dir;          // [num_tiles * 3 * kNumAnchors], layout [tid][ch][m]
+    std::vector<float> anc_hist_ind;          // [num_tiles * 3 * kNumAnchors], layout [tid][ch][m]
+    std::vector<float> anc_hist_len;          // [num_tiles]
+    std::vector<float> anc_hist_var;          // [num_tiles]
+    std::vector<std::uint8_t> tile_converged; // [num_tiles] 0: len<4, 1: 4<=len<8, 2: len>=8
+
+    void allocate(int nt) {
+        if (nt <= 0) {
+            clear();
+            return;
+        }
+        const std::size_t anc_sz = static_cast<std::size_t>(nt) * 3u * static_cast<std::size_t>(kNumAnchors);
+        if (num_tiles == nt &&
+            anc_hist_dir.size() == anc_sz &&
+            anc_hist_ind.size() == anc_sz &&
+            anc_hist_len.size() == static_cast<std::size_t>(nt) &&
+            anc_hist_var.size() == static_cast<std::size_t>(nt) &&
+            tile_converged.size() == static_cast<std::size_t>(nt)) {
+            return;
+        }
+        num_tiles = nt;
+        anc_hist_dir.assign(anc_sz, 0.f);
+        anc_hist_ind.assign(anc_sz, 0.f);
+        anc_hist_len.assign(static_cast<std::size_t>(nt), 0.f);
+        anc_hist_var.assign(static_cast<std::size_t>(nt), 0.f);
+        tile_converged.assign(static_cast<std::size_t>(nt), 0u);
+    }
+
+    void reset_history() {
+        std::fill(anc_hist_len.begin(), anc_hist_len.end(), 0.f);
+        std::fill(anc_hist_var.begin(), anc_hist_var.end(), 0.f);
+        std::fill(tile_converged.begin(), tile_converged.end(), 0u);
+    }
+
+    void clear() {
+        num_tiles = 0;
+        anc_hist_dir.clear();
+        anc_hist_ind.clear();
+        anc_hist_len.clear();
+        anc_hist_var.clear();
+        tile_converged.clear();
+    }
+};
 
 inline float effective_threshold(const Options& opt, int svgf_mode) {
     if (opt.threshold >= 0.f) return opt.threshold;
@@ -280,11 +474,21 @@ ACG_PCA_HD inline bool solve_tile_online(
     const float* V_anchor, const float* P_anchor, const float* h_diag,
     const float* anchor_primary, const float* anchor_secondary,
     float* coeffs_primary, float* coeffs_secondary, float& out_rel_err,
-    SolveScratch* scratch = nullptr, float total_threshold = 0.f) {
+    SolveScratch* scratch = nullptr, float total_threshold = 0.f,
+    bool guarded_trim = false, float custom_lam_rel = -1.f) {
     const bool dual = (anchor_secondary != nullptr && coeffs_secondary != nullptr);
+    const bool need_hat = (gate_mode == static_cast<int>(GateMode::Press));
     const int eff_trim = (trim > 0 && trim <= 8 && (kNumAnchors - trim) > K + 4 && scratch != nullptr) ? trim : 0;
+    const bool use_guarded = guarded_trim && (eff_trim > 0);
+    const float eff_lam = (custom_lam_rel > 0.f) ? custom_lam_rel : lam_rel;
+    const bool use_custom_lam = (custom_lam_rel > 0.f) && (fabsf(eff_lam - lam_rel) > 1e-7f);
+    if (use_custom_lam && scratch == nullptr) {
+        out_rel_err = 1e9f;
+        return false;
+    }
 
-    // Step 1: fast O(K * M) fit on all 56 anchors using precomputed P_anchor.
+    // Step 1: Fit on all M=56 anchors (fast O(K*M) P_anchor when eff_lam==lam_rel,
+    // or exact Cholesky at smooth Empirical-Bayes eff_lam when use_custom_lam).
     float e2_total[kNumAnchors];
     for (int m = 0; m < kNumAnchors; ++m) e2_total[m] = 0.f;
 
@@ -297,18 +501,54 @@ ACG_PCA_HD inline bool solve_tile_online(
         const float* hc = h_diag + (ch * kNumAnchors);
         float c1[kMaxK], c2[kMaxK];
 
-        for (int k = 0; k < K; ++k) {
-            float s1 = 0.f, s2 = 0.f;
-            const float* prow = Pc + k * kNumAnchors;
-            for (int m = 0; m < kNumAnchors; ++m) {
-                const float pw = prow[m];
-                s1 += pw * anchor_primary[3 * m + ch];
-                if (dual) s2 += pw * anchor_secondary[3 * m + ch];
+        if (!use_custom_lam) {
+            for (int k = 0; k < K; ++k) {
+                float s1 = 0.f, s2 = 0.f;
+                const float* prow = Pc + k * kNumAnchors;
+                for (int m = 0; m < kNumAnchors; ++m) {
+                    const float pw = prow[m];
+                    s1 += pw * anchor_primary[3 * m + ch];
+                    if (dual) s2 += pw * anchor_secondary[3 * m + ch];
+                }
+                c1[k] = s1;
+                if (dual) c2[k] = s2;
+                coeffs_primary[ch * K + k] = s1;
+                if (dual) coeffs_secondary[ch * K + k] = s2;
             }
-            c1[k] = s1;
-            if (dual) c2[k] = s2;
-            coeffs_primary[ch * K + k] = s1;
-            if (dual) coeffs_secondary[ch * K + k] = s2;
+        } else {
+            float rhs_cols[2 * kMaxK];
+            float c_cols[2 * kMaxK];
+            for (int k = 0; k < K; ++k) {
+                rhs_cols[k] = 0.f;
+                if (dual) rhs_cols[K + k] = 0.f;
+            }
+            for (int m = 0; m < kNumAnchors; ++m) {
+                const float b1 = anchor_primary[3 * m + ch];
+                const float b2 = dual ? anchor_secondary[3 * m + ch] : 0.f;
+                const float* brow = Bc + m * K;
+                for (int k = 0; k < K; ++k) {
+                    const float bv = brow[k];
+                    scratch->B_in[m * K + k] = bv;
+                    rhs_cols[k] += bv * b1;
+                    if (dual) rhs_cols[K + k] += bv * b2;
+                }
+            }
+            const bool need_hat_step1 = need_hat && (eff_trim == 0 || (use_guarded && dual));
+            if (!cholesky_solve_multi_and_hat(
+                    K, kNumAnchors, scratch->B_in, eff_lam, dual ? 2 : 1, rhs_cols, c_cols,
+                    need_hat_step1 ? scratch->h_in : nullptr, scratch->G, scratch->L)) {
+                out_rel_err = 1e9f;
+                return false;
+            }
+            for (int k = 0; k < K; ++k) {
+                c1[k] = c_cols[k];
+                coeffs_primary[ch * K + k] = c_cols[k];
+                if (dual) {
+                    c2[k] = c_cols[K + k];
+                    coeffs_secondary[ch * K + k] = c_cols[K + k];
+                }
+            }
+            hc = scratch->h_in;
         }
 
         for (int m = 0; m < kNumAnchors; ++m) {
@@ -319,27 +559,41 @@ ACG_PCA_HD inline bool solve_tile_online(
                 if (dual) p2 += brow[k] * c2[k];
             }
             const float b1 = anchor_primary[3 * m + ch];
-            const float b_tot = dual ? (b1 + anchor_secondary[3 * m + ch]) : b1;
+            const float b2 = dual ? anchor_secondary[3 * m + ch] : 0.f;
+            const float b_tot = dual ? (b1 + b2) : b1;
             const float r_tot = b_tot - (dual ? (p1 + p2) : p1);
-            e2_total[m] += r_tot * r_tot;
+            if (use_guarded && dual) {
+                const float r_ind = b2 - p2;
+                e2_total[m] += r_ind * r_ind;
+            } else {
+                e2_total[m] += r_tot * r_tot;
+            }
 
-            const float denom_h = (gate_mode == static_cast<int>(GateMode::Press))
-                ? fmax_hd(1.f - hc[m], 0.15f)
-                : 1.f;
-            const float rt_g = r_tot / denom_h;
-            r2_tot += rt_g * rt_g;
-            b2_tot += b_tot * b_tot;
-            if (dual) {
-                const float rd_g = (b1 - p1) / denom_h;
-                r2_dir += rd_g * rd_g;
-                b2_dir += b1 * b1;
+            if (eff_trim == 0 || (use_guarded && dual)) {
+                const float denom_h = need_hat ? fmax_hd(1.f - hc[m], 0.15f) : 1.f;
+                if (eff_trim == 0) {
+                    const float rt_g = r_tot / denom_h;
+                    r2_tot += rt_g * rt_g;
+                    b2_tot += b_tot * b_tot;
+                }
+                if (dual) {
+                    const float rd_g = (b1 - p1) / denom_h;
+                    r2_dir += rd_g * rd_g;
+                    b2_dir += b1 * b1;
+                }
             }
         }
     }
 
-    // Step 2 (optional Robust Trim-k): drop top `eff_trim` anchors by total RGB residual
-    // using ONE shared inlier mask across both direct & indirect (preserves energy conservation).
+    // Step 2 (optional Robust Trim-k):
+    // - Legacy (!use_guarded): drop top `eff_trim` anchors by total RGB residual and refit both channels.
+    // - Guarded Trim-k (PCA++): drop top `eff_trim` indirect outliers ONLY from the indirect/total
+    //   residual & indirect fit while preserving untrimmed direct coefficients & untrimmed rel_dir!
     if (eff_trim > 0) {
+        if (use_guarded && dual && (!is_finite_hd(r2_dir) || !is_finite_hd(b2_dir))) {
+            out_rel_err = 1e9f;
+            return false;
+        }
         for (int m = 0; m < kNumAnchors; ++m) {
             if (!is_finite_hd(e2_total[m])) {
                 out_rel_err = 1e9f;
@@ -374,18 +628,22 @@ ACG_PCA_HD inline bool solve_tile_online(
             return false;
         }
 
-        r2_tot = b2_tot = r2_dir = b2_dir = 0.f;
+        r2_tot = b2_tot = 0.f;
+        if (!use_guarded) {
+            r2_dir = b2_dir = 0.f;
+        }
         float* const B_in = scratch->B_in;
         float* const h_in = scratch->h_in;
         float rhs_cols[2 * kMaxK];
         float c_cols[2 * kMaxK];
-        const int n_rhs = dual ? 2 : 1;
+        const bool refit_ind_only = (use_guarded && dual);
+        const int n_rhs = (!refit_ind_only && dual) ? 2 : 1;
 
         for (int ch = 0; ch < 3; ++ch) {
             const float* Bc = V_anchor + (ch * kNumAnchors * K);
             for (int k = 0; k < K; ++k) {
                 rhs_cols[k] = 0.f;
-                if (dual) rhs_cols[K + k] = 0.f;
+                if (n_rhs == 2) rhs_cols[K + k] = 0.f;
             }
             for (int ii = 0; ii < n_in; ++ii) {
                 const int m = keep[ii];
@@ -395,27 +653,36 @@ ACG_PCA_HD inline bool solve_tile_online(
                 for (int k = 0; k < K; ++k) {
                     const float bv = brow[k];
                     B_in[ii * K + k] = bv;
-                    rhs_cols[k] += bv * b1;
-                    if (dual) rhs_cols[K + k] += bv * b2;
+                    if (refit_ind_only) {
+                        rhs_cols[k] += bv * b2;
+                    } else {
+                        rhs_cols[k] += bv * b1;
+                        if (dual) rhs_cols[K + k] += bv * b2;
+                    }
                 }
             }
-            const bool need_hat = (gate_mode == static_cast<int>(GateMode::Press));
-            if (!cholesky_solve_multi_and_hat(K, n_in, B_in, lam_rel, n_rhs, rhs_cols, c_cols,
+            if (!cholesky_solve_multi_and_hat(K, n_in, B_in, eff_lam, n_rhs, rhs_cols, c_cols,
                                               need_hat ? h_in : nullptr, scratch->G, scratch->L)) {
                 out_rel_err = 1e9f;
                 return false;
             }
-            for (int k = 0; k < K; ++k) {
-                coeffs_primary[ch * K + k] = c_cols[k];
-                if (dual) coeffs_secondary[ch * K + k] = c_cols[K + k];
+            if (refit_ind_only) {
+                for (int k = 0; k < K; ++k) coeffs_secondary[ch * K + k] = c_cols[k];
+            } else {
+                for (int k = 0; k < K; ++k) {
+                    coeffs_primary[ch * K + k] = c_cols[k];
+                    if (dual) coeffs_secondary[ch * K + k] = c_cols[K + k];
+                }
             }
+            const float* const c1_ch = coeffs_primary + ch * K;
+            const float* const c2_ch = dual ? (coeffs_secondary + ch * K) : nullptr;
             for (int ii = 0; ii < n_in; ++ii) {
                 const int m = keep[ii];
                 const float* brow = B_in + ii * K;
                 float p1 = 0.f, p2 = 0.f;
                 for (int k = 0; k < K; ++k) {
-                    p1 += brow[k] * c_cols[k];
-                    if (dual) p2 += brow[k] * c_cols[K + k];
+                    p1 += brow[k] * c1_ch[k];
+                    if (dual) p2 += brow[k] * c2_ch[k];
                 }
                 const float b1 = anchor_primary[3 * m + ch];
                 const float b_tot = dual ? (b1 + anchor_secondary[3 * m + ch]) : b1;
@@ -424,7 +691,7 @@ ACG_PCA_HD inline bool solve_tile_online(
                 const float rt_g = r_tot / denom_h;
                 r2_tot += rt_g * rt_g;
                 b2_tot += b_tot * b_tot;
-                if (dual) {
+                if (dual && !use_guarded) {
                     const float rd_g = (b1 - p1) / denom_h;
                     r2_dir += rd_g * rd_g;
                     b2_dir += b1 * b1;
@@ -769,6 +1036,7 @@ inline void compute_top_k_right_singular_vectors(
 inline bool precompute_anchor_operator(
     int P, int K, float lam_rel, const int anchor_idx[kNumAnchors],
     const float* V_full_ch, float* V_anchor_ch, float* P_anchor_ch, float* h_diag_ch) {
+    (void)P;
     // Extract B (M x K) in FP64 and copy FP32 V_anchor_ch.
     double B[kNumAnchors * kMaxK];
     for (int m = 0; m < kNumAnchors; ++m) {
@@ -909,7 +1177,8 @@ struct PcaTileBasis {
         return csum;
     }
 
-    static std::uint64_t compute_scene_hash(int w, int h, int tile_px, int K, float lam_rel) {
+    static std::uint64_t compute_scene_hash(
+        int w, int h, int tile_px, int K, float lam_rel, bool unpeel_outer_felt = false) {
         using namespace acg_scene_detail;
         std::uint64_t hh = 14695981039346656037ull;
         detail::fnv1a_pod(hh, kCacheSchemaVersion);
@@ -932,6 +1201,11 @@ struct PcaTileBasis {
             surface_relief_enabled ? 1.f : 0.f,
         };
         hh = detail::fnv1a_update(hh, scene_floats, sizeof(scene_floats));
+        if (unpeel_outer_felt) {
+            // Isolate unpeeled basis cache while keeping default unpeel=false 100% hash-compatible.
+            const std::uint32_t unpeel_tag = 0x554E504Cu;
+            detail::fnv1a_pod(hh, unpeel_tag);
+        }
         return hh;
     }
 
@@ -1043,7 +1317,8 @@ struct PcaTileBasis {
         const int resolved_t = resolve_tile_px(width, height, opt.tile_px);
         const int clamped_k = std::clamp(opt.k, 1, kMaxK);
         const float rel_lam = std::max(1e-5f, opt.lambda_rel);
-        const std::uint64_t sh = compute_scene_hash(width, height, resolved_t, clamped_k, rel_lam);
+        const std::uint64_t sh = compute_scene_hash(
+            width, height, resolved_t, clamped_k, rel_lam, opt.unpeel_outer_felt);
 
         w = width; h = height; tile_px = resolved_t; P = tile_px * tile_px; K = clamped_k;
         grid_nx = w / tile_px; grid_ny = h / tile_px; lam_rel = rel_lam; scene_hash = sh;
@@ -1084,17 +1359,82 @@ struct PcaTileBasis {
         }
 
         tiles.clear();
-        for (int ty = 1; ty + 1 < grid_ny; ++ty) {
-            for (int tx = 1; tx + 1 < grid_nx; ++tx) {
-                if (!pure[static_cast<std::size_t>(ty) * grid_nx + tx]) continue;
-                // Exclude outer ring adjacent to rails or pockets (exact generalization of Haifeng's border skip).
-                if (!pure[static_cast<std::size_t>(ty - 1) * grid_nx + tx] ||
-                    !pure[static_cast<std::size_t>(ty + 1) * grid_nx + tx] ||
-                    !pure[static_cast<std::size_t>(ty) * grid_nx + (tx - 1)] ||
-                    !pure[static_cast<std::size_t>(ty) * grid_nx + (tx + 1)]) {
-                    continue;
+        if (!opt.unpeel_outer_felt) {
+            for (int ty = 1; ty + 1 < grid_ny; ++ty) {
+                for (int tx = 1; tx + 1 < grid_nx; ++tx) {
+                    if (!pure[static_cast<std::size_t>(ty) * grid_nx + tx]) continue;
+                    // Exclude outer ring adjacent to rails or pockets (exact generalization of Haifeng's border skip).
+                    if (!pure[static_cast<std::size_t>(ty - 1) * grid_nx + tx] ||
+                        !pure[static_cast<std::size_t>(ty + 1) * grid_nx + tx] ||
+                        !pure[static_cast<std::size_t>(ty) * grid_nx + (tx - 1)] ||
+                        !pure[static_cast<std::size_t>(ty) * grid_nx + (tx + 1)]) {
+                        continue;
+                    }
+                    tiles.push_back({tx, ty, tx * tile_px, ty * tile_px});
                 }
-                tiles.push_back({tx, ty, tx * tile_px, ty * tile_px});
+            }
+        } else {
+            // Relaxed outer-ring Felt inclusion (ACG_PCA_UNPEEL=1): include every pure-Felt tile
+            // that keeps a >=2 px static-Felt border halo (no non-Felt/cushion/pocket kiss) AND
+            // stays outside the steep LED-rail grazing zone.
+            auto is_felt_px = [&](int px, int py) -> bool {
+                if (px < 0 || px >= w || py < 0 || py >= h) return false;
+                const Ray r = camera_guide(
+                    camera_plane(static_cast<float>(px) + 0.5f,
+                                 static_cast<float>(py) + 0.5f, w, h, pitch), 2);
+                Hit ht{};
+                return intersect_primary_static(r, 2, eps, 1e30f, ht) && ht.mat == Felt;
+            };
+            constexpr int kHaloPx = 2;
+            for (int ty = 0; ty < grid_ny; ++ty) {
+                for (int tx = 0; tx < grid_nx; ++tx) {
+                    if (!pure[static_cast<std::size_t>(ty) * grid_nx + tx]) continue;
+                    const bool interior_peeled =
+                        (ty >= 1 && ty + 1 < grid_ny && tx >= 1 && tx + 1 < grid_nx) &&
+                        pure[static_cast<std::size_t>(ty - 1) * grid_nx + tx] &&
+                        pure[static_cast<std::size_t>(ty + 1) * grid_nx + tx] &&
+                        pure[static_cast<std::size_t>(ty) * grid_nx + (tx - 1)] &&
+                        pure[static_cast<std::size_t>(ty) * grid_nx + (tx + 1)];
+                    const int x0 = tx * tile_px;
+                    const int y0 = ty * tile_px;
+                    if (!interior_peeled) {
+                        bool halo_ok = (x0 >= kHaloPx && y0 >= kHaloPx &&
+                                        x0 + tile_px + kHaloPx <= w && y0 + tile_px + kHaloPx <= h);
+                        for (int d = 1; d <= kHaloPx && halo_ok; ++d) {
+                            for (int xx = -kHaloPx; xx < tile_px + kHaloPx && halo_ok; ++xx) {
+                                if (!is_felt_px(x0 + xx, y0 - d) || !is_felt_px(x0 + xx, y0 + tile_px - 1 + d))
+                                    halo_ok = false;
+                            }
+                            for (int yy = 0; yy < tile_px && halo_ok; ++yy) {
+                                if (!is_felt_px(x0 - d, y0 + yy) || !is_felt_px(x0 + tile_px - 1 + d, y0 + yy))
+                                    halo_ok = false;
+                            }
+                        }
+                        if (!halo_ok) continue;
+                        if constexpr (edge_light_gain > 0.f) {
+                            // Exclude outer-ring tiles kissing any of the 4 rail-mounted LED bars.
+                            float min_x = 1e30f, max_x = -1e30f, min_z = 1e30f, max_z = -1e30f;
+                            for (int cy = 0; cy < 2; ++cy) {
+                                for (int cx = 0; cx < 2; ++cx) {
+                                    const float sx = static_cast<float>(x0 + (cx ? (tile_px - 1) : 0)) + 0.5f;
+                                    const float sy = static_cast<float>(y0 + (cy ? (tile_px - 1) : 0)) + 0.5f;
+                                    const Vec p = camera_receiver(camera_guide(camera_plane(sx, sy, w, h, pitch), 2));
+                                    min_x = std::min(min_x, p.x); max_x = std::max(max_x, p.x);
+                                    min_z = std::min(min_z, p.z); max_z = std::max(max_z, p.z);
+                                }
+                            }
+                            constexpr float kLedKissMargin = 0.05f;
+                            const bool kiss_x_rail =
+                                (max_x > table_nose_x - kLedKissMargin || min_x < -(table_nose_x - kLedKissMargin)) &&
+                                (max_z >= -(edge_line_half_z + kLedKissMargin) && min_z <= (edge_line_half_z + kLedKissMargin));
+                            const bool kiss_z_rail =
+                                (max_z > table_nose_z - kLedKissMargin || min_z < -(table_nose_z - kLedKissMargin)) &&
+                                (max_x >= -(edge_line_half_x + kLedKissMargin) && min_x <= (edge_line_half_x + kLedKissMargin));
+                            if (kiss_x_rail || kiss_z_rail) continue;
+                        }
+                    }
+                    tiles.push_back({tx, ty, x0, y0});
+                }
             }
         }
         if (tiles.empty()) {
@@ -1229,11 +1569,17 @@ struct PcaTileBasis {
         const std::uint8_t* disocclude_buf,
         std::vector<std::uint8_t>& tile_state,
         std::vector<std::uint8_t>& pixel_role,
-        int& out_cand_tiles) const {
+        int& out_cand_tiles,
+        OnlinePcaRuntime* runtime = nullptr,
+        bool reset_history = false) const {
         const int nt = num_tiles();
         tile_state.assign(static_cast<std::size_t>(nt), kTileExact);
         pixel_role.assign(static_cast<std::size_t>(w) * h, kRoleNormal);
         out_cand_tiles = 0;
+        if (runtime != nullptr) {
+            runtime->allocate(nt);
+            if (reset_history) runtime->reset_history();
+        }
 
         ExBox ex_boxes[32];
         const int n_ex = detail::build_ball_exclusion_boxes(w, h, curr_balls, prev_balls, guard_mode, ex_boxes);
@@ -1265,7 +1611,14 @@ struct PcaTileBasis {
                     }
                 }
             }
-            if (blocked) continue;
+            if (blocked) {
+                if (runtime != nullptr) {
+                    runtime->anc_hist_len[tid] = 0.f;
+                    runtime->anc_hist_var[tid] = 0.f;
+                    runtime->tile_converged[tid] = 0u;
+                }
+                continue;
+            }
 
             tile_state[tid] = kTileCandidate;
             ++out_cand_tiles;
@@ -1283,7 +1636,7 @@ struct PcaTileBasis {
     }
 
     // CPU Pass 2: OpenMP parallel online tile solve + reconstruction for accepted tiles.
-    // Writes reconstructed linear radiance into `linear_hdr` (and `direct_hdr` when dual_rhs)
+    // Writes reconstructed linear radiance into `linear_hdr` (and `direct_hdr` when dual_rhs && !indirect_only)
     // and updates `tile_state[tid]` to kTileAccepted or kTileFallback.
     void solve_and_reconstruct_cpu(
         const Options& opt,
@@ -1293,12 +1646,24 @@ struct PcaTileBasis {
         std::vector<std::uint8_t>& tile_state,
         int& out_accepted,
         int& out_fallback,
-        float total_threshold = 0.f) const {
+        float total_threshold = 0.f,
+        OnlinePcaRuntime* runtime = nullptr,
+        const std::uint8_t* static_safe = nullptr,
+        const std::uint8_t* disocclude = nullptr,
+        bool reset_history = false) const {
         const int nt = num_tiles();
-        const bool dual = (direct_hdr != nullptr);
+        const bool dual = (direct_hdr != nullptr) && !opt.indirect_only;
+        const bool pca_plus_on = (opt.pca_plus >= 1);
+        const bool use_temp_anc = pca_plus_on && (runtime != nullptr);
+        if (use_temp_anc) {
+            runtime->allocate(nt);
+            if (reset_history) runtime->reset_history();
+        }
         const int gate_i = static_cast<int>(opt.gate);
         const float th = effective_threshold(opt, svgf_mode);
         const float tot_th = (total_threshold > 0.f) ? total_threshold : opt.total_threshold;
+        const int eff_trim = resolve_eff_trim(opt.trim, opt.pca_plus, K);
+        const bool guarded_trim = pca_plus_on && (eff_trim > 0);
 
         int acc_cnt = 0;
         int fb_cnt = 0;
@@ -1306,27 +1671,162 @@ struct PcaTileBasis {
         #pragma omp parallel for schedule(dynamic, 4) reduction(+:acc_cnt, fb_cnt)
 #endif
         for (int tid = 0; tid < nt; ++tid) {
-            if (tile_state[tid] != kTileCandidate) continue;
+            if (tile_state[tid] != kTileCandidate) {
+                if (use_temp_anc) {
+                    runtime->anc_hist_len[tid] = 0.f;
+                    runtime->anc_hist_var[tid] = 0.f;
+                    runtime->tile_converged[tid] = 0u;
+                }
+                continue;
+            }
             const TileCoord tc = tiles[tid];
 
             float anc_pri[kNumAnchors * 3];
             float anc_sec[kNumAnchors * 3];
+            bool any_unsafe = false;
             for (int m = 0; m < kNumAnchors; ++m) {
                 const int loc = anchor_local_idx[m];
                 const int px = tc.x0 + (loc % tile_px);
                 const int py = tc.y0 + (loc / tile_px);
                 const std::size_t idx = static_cast<std::size_t>(py) * w + px;
                 if (dual) {
-                    anc_pri[3 * m + 0] = direct_hdr[3 * idx + 0];
-                    anc_pri[3 * m + 1] = direct_hdr[3 * idx + 1];
-                    anc_pri[3 * m + 2] = direct_hdr[3 * idx + 2];
-                    anc_sec[3 * m + 0] = linear_hdr[3 * idx + 0];
-                    anc_sec[3 * m + 1] = linear_hdr[3 * idx + 1];
-                    anc_sec[3 * m + 2] = linear_hdr[3 * idx + 2];
+                    const float d0 = direct_hdr[3 * idx + 0];
+                    const float d1 = direct_hdr[3 * idx + 1];
+                    const float d2 = direct_hdr[3 * idx + 2];
+                    const float i0 = linear_hdr[3 * idx + 0];
+                    const float i1 = linear_hdr[3 * idx + 1];
+                    const float i2 = linear_hdr[3 * idx + 2];
+                    anc_pri[3 * m + 0] = d0;
+                    anc_pri[3 * m + 1] = d1;
+                    anc_pri[3 * m + 2] = d2;
+                    anc_sec[3 * m + 0] = i0;
+                    anc_sec[3 * m + 1] = i1;
+                    anc_sec[3 * m + 2] = i2;
+                    if (pca_plus_on && (!is_finite_hd(d0) || !is_finite_hd(d1) || !is_finite_hd(d2) ||
+                                        !is_finite_hd(i0) || !is_finite_hd(i1) || !is_finite_hd(i2))) {
+                        any_unsafe = true;
+                    }
                 } else {
-                    anc_pri[3 * m + 0] = linear_hdr[3 * idx + 0];
-                    anc_pri[3 * m + 1] = linear_hdr[3 * idx + 1];
-                    anc_pri[3 * m + 2] = linear_hdr[3 * idx + 2];
+                    const float v0 = linear_hdr[3 * idx + 0];
+                    const float v1 = linear_hdr[3 * idx + 1];
+                    const float v2 = linear_hdr[3 * idx + 2];
+                    anc_pri[3 * m + 0] = v0;
+                    anc_pri[3 * m + 1] = v1;
+                    anc_pri[3 * m + 2] = v2;
+                    if (pca_plus_on && (!is_finite_hd(v0) || !is_finite_hd(v1) || !is_finite_hd(v2))) {
+                        any_unsafe = true;
+                    }
+                }
+                if (use_temp_anc && !any_unsafe) {
+                    if ((static_safe != nullptr && static_safe[idx] == 0u) ||
+                        (disocclude != nullptr && disocclude[idx] != 0u)) {
+                        any_unsafe = true;
+                    }
+                }
+            }
+
+            float lam_eff = lam_rel;
+            float new_len = 0.f;
+            if (use_temp_anc) {
+                const std::size_t tile_hist_off = static_cast<std::size_t>(tid) * 3u * static_cast<std::size_t>(kNumAnchors);
+                float* const hist_pri = dual
+                    ? (runtime->anc_hist_dir.data() + tile_hist_off)
+                    : (runtime->anc_hist_ind.data() + tile_hist_off);
+                float* const hist_sec = dual
+                    ? (runtime->anc_hist_ind.data() + tile_hist_off)
+                    : nullptr;
+                float* const hist_ind = runtime->anc_hist_ind.data() + tile_hist_off;
+                const float prev_len = reset_history ? 0.f : runtime->anc_hist_len[tid];
+
+                if (any_unsafe) {
+                    runtime->anc_hist_len[tid] = 0.f;
+                    runtime->anc_hist_var[tid] = 0.f;
+                    runtime->tile_converged[tid] = 0u;
+                    new_len = 0.f;
+                    lam_eff = lam_rel;
+                } else if (!(prev_len > 0.f) || !is_finite_hd(prev_len)) {
+                    for (int ch = 0; ch < 3; ++ch) {
+                        for (int m = 0; m < kNumAnchors; ++m) {
+                            hist_pri[ch * kNumAnchors + m] = anc_pri[3 * m + ch];
+                            if (dual) hist_sec[ch * kNumAnchors + m] = anc_sec[3 * m + ch];
+                        }
+                    }
+                    runtime->anc_hist_len[tid] = 1.f;
+                    runtime->anc_hist_var[tid] = 0.f;
+                    runtime->tile_converged[tid] = 0u;
+                    new_len = 1.f;
+                    lam_eff = lam_rel;
+                } else {
+                    float diff2_pri = 0.f, ref2_pri = 0.f;
+                    float diff2_sec = 0.f, ref2_sec = 0.f;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        for (int m = 0; m < kNumAnchors; ++m) {
+                            const int slot = ch * kNumAnchors + m;
+                            const float hp = hist_pri[slot];
+                            const float dp = anc_pri[3 * m + ch] - hp;
+                            diff2_pri += dp * dp;
+                            ref2_pri += hp * hp;
+                            if (dual) {
+                                const float hs = hist_sec[slot];
+                                const float ds = anc_sec[3 * m + ch] - hs;
+                                diff2_sec += ds * ds;
+                                ref2_sec += hs * hs;
+                            }
+                        }
+                    }
+                    float qd_ch[12]{}, qr_ch[12]{};
+                    const float* const cur_ind_interleaved = dual ? anc_sec : anc_pri;
+                    for (int q = 0; q < 4; ++q) {
+                        const int gx0 = (q & 1) ? 4 : 0;
+                        const int gy0 = (q & 2) ? 3 : 0;
+                        const int gy1 = (q & 2) ? kAnchorGridY : 3;
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const float* const h_ind_ch = hist_ind + ch * kNumAnchors;
+                            float d_acc = 0.f, r_acc = 0.f;
+                            for (int gy = gy0; gy < gy1; ++gy) {
+                                for (int gx = gx0; gx < gx0 + 4; ++gx) {
+                                    const int m = gy * kAnchorGridX + gx;
+                                    const float hv = h_ind_ch[m];
+                                    d_acc += (cur_ind_interleaved[3 * m + ch] - hv);
+                                    r_acc += hv;
+                                }
+                            }
+                            qd_ch[q * 3 + ch] = d_acc * d_acc;
+                            qr_ch[q * 3 + ch] = r_acc * r_acc;
+                        }
+                    }
+                    const KalmanDecision kd = evaluate_kalman_innovation(
+                        dual, prev_len, runtime->anc_hist_var[tid], opt.innov_thresh,
+                        diff2_pri, ref2_pri, diff2_sec, ref2_sec, qd_ch, qr_ch);
+                    new_len = kd.new_len;
+                    runtime->anc_hist_len[tid] = kd.new_len;
+                    runtime->anc_hist_var[tid] = kd.new_var;
+                    if (kd.reset) {
+                        runtime->tile_converged[tid] = 0u;
+                        for (int ch = 0; ch < 3; ++ch) {
+                            for (int m = 0; m < kNumAnchors; ++m) {
+                                hist_pri[ch * kNumAnchors + m] = anc_pri[3 * m + ch];
+                                if (dual) hist_sec[ch * kNumAnchors + m] = anc_sec[3 * m + ch];
+                            }
+                        }
+                    } else {
+                        const float a = kd.alpha_anc;
+                        const float oma = 1.f - a;
+                        for (int ch = 0; ch < 3; ++ch) {
+                            for (int m = 0; m < kNumAnchors; ++m) {
+                                const int slot = ch * kNumAnchors + m;
+                                const float vp = oma * hist_pri[slot] + a * anc_pri[3 * m + ch];
+                                hist_pri[slot] = vp;
+                                anc_pri[3 * m + ch] = vp;
+                                if (dual) {
+                                    const float vs = oma * hist_sec[slot] + a * anc_sec[3 * m + ch];
+                                    hist_sec[slot] = vs;
+                                    anc_sec[3 * m + ch] = vs;
+                                }
+                            }
+                        }
+                    }
+                    lam_eff = effective_eb_lambda_rel(lam_rel, opt.eb_lam_min, kd.new_len);
                 }
             }
 
@@ -1338,13 +1838,20 @@ struct PcaTileBasis {
             SolveScratch scratch;
 
             bool accept = solve_tile_online(
-                K, lam_rel, opt.trim, gate_i, th,
+                K, lam_rel, eff_trim, gate_i, th,
                 va, pa, hd,
                 anc_pri, dual ? anc_sec : nullptr,
                 c_pri, dual ? c_sec : nullptr,
-                rel_err, &scratch, tot_th);
+                rel_err, &scratch, tot_th,
+                guarded_trim, pca_plus_on ? lam_eff : -1.f);
             if (opt.force_mode == 1) accept = false;
             else if (opt.force_mode == 2 && std::isfinite(rel_err) && rel_err < 1e8f) accept = true;
+
+            if (use_temp_anc) {
+                runtime->tile_converged[tid] = (!any_unsafe && accept)
+                    ? classify_tile_convergence(new_len)
+                    : static_cast<std::uint8_t>(0u);
+            }
 
             if (!accept) {
                 tile_state[tid] = kTileFallback;

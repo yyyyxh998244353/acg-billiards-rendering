@@ -815,12 +815,14 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertNotEqual(PT_COMMON_ENV['ACG_SVGF'], '0')
         self.assertEqual(PT_RAW_MC_ENV['ACG_SVGF'], '0')
 
-        # Wave-18 real-time quality defaults & monotonic preset ladder.
+        # Wave-18 / Wave-19 real-time quality defaults & monotonic preset ladder.
         self.assertEqual(PT_COMMON_ENV['ACG_RT_ADAPTIVE'], '3')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_DIRECT_SPLIT'], '5')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_STATIC_PENUMBRA'], '4')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_KERNEL'], '5')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_LEVELS'], '3')
+        self.assertEqual(PT_COMMON_ENV['ACG_LED_DIRECT_MODE'], '1')
+        self.assertEqual(PT_COMMON_ENV['ACG_CAUSTIC_SECONDARY'], '2')
         self.assertEqual(set(PT_PRESETS['balanced']['env']) & set(PT_COMMON_ENV), set())
         self.assertLess(PT_PRESETS['fast']['spp'], PT_PRESETS['balanced']['spp'])
         self.assertLess(PT_PRESETS['balanced']['spp'], PT_PRESETS['hq']['spp'])
@@ -840,6 +842,23 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
             int(PT_PRESETS['balanced']['env']['ACG_RT_AMORTIZE']),
             int(PT_PRESETS['hq']['env']['ACG_RT_AMORTIZE']),
         )
+        # Non-CUDA binaries must have CUDA-only preset keys stripped (case-insensitive & unknown backend).
+        for non_cuda_info in ({'backend': 'cpu'}, {'backend': 'CPU'}, {'backend': 'unknown'}, {'scene': 'lhf'}):
+            cpu_worker = live_server.PathTraceWorker(
+                lambda: None, pt_bin='/bin/true', preset='balanced', denoise=True,
+                build_info=non_cuda_info,
+            )
+            cpu_env = cpu_worker._build_env()
+            for cuda_key in live_server.PT_CUDA_ONLY_ENV_KEYS:
+                self.assertNotIn(cuda_key, cpu_env)
+        cuda_worker = live_server.PathTraceWorker(
+            lambda: None, pt_bin='/bin/true', preset='balanced', denoise=True,
+            build_info={'backend': 'cuda'},
+        )
+        cuda_env = cuda_worker._build_env()
+        self.assertEqual(cuda_env['ACG_LED_DIRECT_MODE'], '1')
+        self.assertEqual(cuda_env['ACG_CAUSTIC_SECONDARY'], '2')
+        self.assertEqual(cuda_env['ACG_CAUSTICS'], '1')
 
     def test_run_live_pt_launcher_pca_option_and_validation(self):
         launcher = Path(__file__).resolve().parent / 'scripts' / 'run_live_pt.sh'

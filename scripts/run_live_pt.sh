@@ -464,6 +464,7 @@ else
 fi
 
 if [[ "$TARGET" == "h100" ]]; then
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
   NODE_HOST="$(hostname -s 2>/dev/null || uname -n)"
   LOCAL_TUNNEL_PORT="8766"
   if [[ "$PORT" != "8765" ]]; then
