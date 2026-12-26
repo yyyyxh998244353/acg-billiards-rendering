@@ -695,7 +695,8 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
                                   float* direct_out=nullptr,
                                   bool direct_all_static=false,
                                   bool direct_include_floor=false,
-                                  bool direct_timber_bevel=false) {
+                                  bool direct_timber_bevel=false,
+                                  bool direct_pockets_and_vert=false) {
     // No dependency on launch order, stage, spp budget or time. Matching pixels
     // share the same prefix of random samples in all comparison renders.
     using namespace acg_scene_detail;
@@ -825,20 +826,20 @@ RENDER_HD inline RGB8 render_pixel(int x,int y,int w,int h,float footprint,int r
                 v=trace_felt_pass<FeltPass::Full,FixedStage,AllowPrimaryGlass>(
                     ray,interp_b,stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
                     sampling.path_control,direct_out?&vd:nullptr,direct_all_static,direct_include_floor,
-                    direct_timber_bevel,false);
+                    direct_timber_bevel,false,direct_pockets_and_vert);
             } else {
                 const unsigned pose =
                     (static_cast<std::uint64_t>(mix_bits(seed ^ 0xba7c19u)) * poses) >> 32;
                 v=trace_felt_pass<FeltPass::Full,FixedStage,AllowPrimaryGlass>(
                     ray,balls[pose],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
                     sampling.path_control,direct_out?&vd:nullptr,direct_all_static,direct_include_floor,
-                    direct_timber_bevel,false);
+                    direct_timber_bevel,false,direct_pockets_and_vert);
             }
         } else {
             v=trace_felt_pass<FeltPass::Full,FixedStage,AllowPrimaryGlass>(
                 ray,balls[0],stage,0.f,rng,use_analytic,cached,{},footprint,light,penumbra_hint,t_ref,
                 sampling.path_control,direct_out?&vd:nullptr,direct_all_static,direct_include_floor,
-                direct_timber_bevel,false);
+                direct_timber_bevel,false,direct_pockets_and_vert);
         }
         r += v.x; g += v.y; b += v.z;
         if (direct_out) { dr += vd.x; dg += vd.y; db += vd.z; }
@@ -960,6 +961,7 @@ struct RenderRowCtx {
     bool direct_all_static = false;
     bool direct_include_floor = false;
     bool direct_timber_bevel = false;
+    bool direct_pockets_and_vert = false;
 };
 
 template<int FixedStage,bool SvGFOut,bool RtAdapt,bool SplitDirect=false>
@@ -970,6 +972,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     const bool direct_all_static=SplitDirect ? ctx.direct_all_static : false;
     const bool direct_include_floor=SplitDirect ? ctx.direct_include_floor : false;
     const bool direct_timber_bevel=SplitDirect ? ctx.direct_timber_bevel : false;
+    const bool direct_pockets_and_vert=SplitDirect ? ctx.direct_pockets_and_vert : false;
     const float footprint=ctx.footprint;
     const Balls& b0=*ctx.b0;
     const Sampling& sampling=*ctx.sampling;
@@ -1002,11 +1005,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
     constexpr std::int16_t svgf_mesh_floor = static_cast<std::int16_t>(1 + static_cast<int>(Floor));
     constexpr std::int16_t svgf_mesh_cushion = static_cast<std::int16_t>(1 + static_cast<int>(CushionCloth));
     auto is_direct_split_gb = [&](const acg_svgf::GBufferPixel& gb) -> bool {
-        if (!direct_all_static) return gb.mesh_id == svgf_mesh_felt;
-        const float timber_ny = direct_timber_bevel ? 0.5f : 0.99f;
-        return gb.mesh_id == svgf_mesh_felt || gb.mesh_id == svgf_mesh_cushion ||
-               (gb.mesh_id == svgf_mesh_timber && gb.ny > timber_ny) ||
-               (direct_include_floor && gb.mesh_id == svgf_mesh_floor);
+        return acg_scene_detail::is_direct_split_static_mesh_id(
+            gb.mesh_id, gb.ny, direct_all_static, direct_include_floor,
+            direct_timber_bevel, direct_pockets_and_vert);
     };
     (void)is_direct_split_gb;
     const bool has_pen=(sampling.penumbra.cells!=nullptr && sampling.penumbra.cell_px>0);
@@ -1121,7 +1122,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         Vec vd{};
                         const Vec v=trace_felt_pass<FeltPass::Full,2>(
                             brays[k],b0,2,0.f,b1_rng[k],use_analytic,cv,{},footprint,b1_light[k],ph,
-                            empty_temporal,path_control,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel);
+                            empty_temporal,path_control,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel,false,direct_pockets_and_vert);
                         emit_pixel(px,v.x,v.y,v.z,vd.x,vd.y,vd.z);
                     }
                 }
@@ -1162,10 +1163,10 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         Vec vd0{}, vd1{};
                         const Vec v0=trace_felt_pass<FeltPass::Full,2>(
                             brays[2*p],b0,2,0.f,b2_rng[2*p],use_analytic,cv,{},footprint,b2_light[2*p],ph,
-                            empty_temporal,path_control,SplitDirect ? &vd0 : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel);
+                            empty_temporal,path_control,SplitDirect ? &vd0 : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel,false,direct_pockets_and_vert);
                         const Vec v1=trace_felt_pass<FeltPass::Full,2>(
                             brays[2*p+1],b0,2,0.f,b2_rng[2*p+1],use_analytic,cv,{},footprint,b2_light[2*p+1],ph,
-                            empty_temporal,path_control,SplitDirect ? &vd1 : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel);
+                            empty_temporal,path_control,SplitDirect ? &vd1 : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel,false,direct_pockets_and_vert);
                         float r=0.f, g=0.f, b=0.f;
                         r+=v0.x; g+=v0.y; b+=v0.z;
                         r+=v1.x; g+=v1.y; b+=v1.z;
@@ -1352,7 +1353,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                             Vec vd{};
                             const Vec v=trace_felt_pass<FeltPass::Full,2>(
                                 rays[k],b0,2,0.f,rngs[k],use_analytic,cached,{},footprint,lights[k],ph,
-                                empty_temporal,px_pc,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel);
+                                empty_temporal,px_pc,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel,false,direct_pockets_and_vert);
                             r+=v.x; g+=v.y; b+=v.z;
                             if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
                         }
@@ -1366,7 +1367,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     Vec vd{};
                     const Vec v=trace_felt_pass<FeltPass::Full,2>(
                         ray,b0,2,0.f,rng,use_analytic,cached,{},footprint,light,ph,
-                        empty_temporal,px_pc,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel);
+                        empty_temporal,px_pc,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel,false,direct_pockets_and_vert);
                     r+=v.x; g+=v.y; b+=v.z;
                     if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
                 }
@@ -1381,7 +1382,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                     Vec vd{};
                     const Vec v=trace_felt_pass<FeltPass::Full,2>(
                         r1,b0,2,0.f,b1_rng[k],use_analytic,cv,{},footprint,b1_light[k],ph,
-                        empty_temporal,path_control,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel);
+                        empty_temporal,path_control,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel,false,direct_pockets_and_vert);
                     emit_pixel(px,v.x,v.y,v.z,vd.x,vd.y,vd.z);
                 }
             }
@@ -1392,11 +1393,11 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 Vec vd0{}, vd1{};
                 const Vec v0=trace_felt_pass<FeltPass::Full,2>(
                     r0,b0,2,0.f,b2_rng[0],use_analytic,cv,{},footprint,b2_light[0],ph,
-                    empty_temporal,path_control,SplitDirect ? &vd0 : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel);
+                    empty_temporal,path_control,SplitDirect ? &vd0 : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel,false,direct_pockets_and_vert);
                 const Ray r1=camera(px,y,w,h,2,footprint,b2_rng[1],b2_light[1]);
                 const Vec v1=trace_felt_pass<FeltPass::Full,2>(
                     r1,b0,2,0.f,b2_rng[1],use_analytic,cv,{},footprint,b2_light[1],ph,
-                    empty_temporal,path_control,SplitDirect ? &vd1 : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel);
+                    empty_temporal,path_control,SplitDirect ? &vd1 : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel,false,direct_pockets_and_vert);
                 float r=0.f, g=0.f, b=0.f;
                 r+=v0.x; g+=v0.y; b+=v0.z;
                 r+=v1.x; g+=v1.y; b+=v1.z;
@@ -1522,7 +1523,7 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 Vec vd{};
                 const Vec v=trace_felt_pass<FeltPass::Full,FixedStage>(
                     ray,b0,stage,0.f,rng,use_analytic,cached,{},footprint,light,ph,
-                    empty_temporal,px_pc,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel);
+                    empty_temporal,px_pc,SplitDirect ? &vd : nullptr,direct_all_static,direct_include_floor,direct_timber_bevel,false,direct_pockets_and_vert);
                 r+=v.x; g+=v.y; b+=v.z;
                 if constexpr(SplitDirect) { dr+=vd.x; dg+=vd.y; db+=vd.z; }
             }
@@ -1643,7 +1644,8 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     const std::uint8_t* neyman_px_hot_spp = nullptr,
     int neyman_tile_nx = 0,
     bool direct_timber_bevel = false,
-    bool split_ball_spec = false) {
+    bool split_ball_spec = false,
+    bool direct_pockets_and_vert = false) {
     acg_launch::CudaFrameParams fp{};
     fp.pixels = pixels;
     fp.pilot_stats = pilot_stats;
@@ -1731,6 +1733,7 @@ inline acg_launch::CudaFrameParams make_cuda_frame_params(
     fp.neyman_tile_nx = neyman_tile_nx;
     fp.direct_timber_bevel = direct_timber_bevel ? 1u : 0u;
     fp.split_ball_spec = split_ball_spec ? 1u : 0u;
+    fp.direct_pockets_and_vert = direct_pockets_and_vert ? 1u : 0u;
     fp.pca_tile_px = pca_tile_px;
     fp.pca_grid_nx = pca_grid_nx;
     fp.pca_grid_ny = pca_grid_ny;
@@ -2055,11 +2058,13 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
         const bool direct_all_static = (fp.direct_all_static != 0u);
         const bool direct_include_floor = (fp.direct_include_floor != 0u);
         const bool direct_timber_bevel = (fp.direct_timber_bevel != 0u);
+        const bool direct_pockets_and_vert = (fp.direct_pockets_and_vert != 0u);
         float* direct_out = nullptr;
         if (fp.direct_hdr && fp.gbuf) {
             const acg_svgf::GBufferPixel& gb = fp.gbuf[i];
             if (acg_scene_detail::is_direct_split_static_mesh_id(
-                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor, direct_timber_bevel)) {
+                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor,
+                    direct_timber_bevel, direct_pockets_and_vert)) {
                 direct_out = fp.direct_hdr + 3 * i;
             }
         }
@@ -2075,7 +2080,8 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
             direct_out,
             direct_all_static,
             direct_include_floor,
-            direct_timber_bevel);
+            direct_timber_bevel,
+            direct_pockets_and_vert);
         if (!fp.linear_hdr) pixels[i] = px;
     } else {
         // Each 8x4 warp stays strictly inside one acg_felt::pitch cell.
@@ -2156,7 +2162,7 @@ __device__ inline void device_trace_split_pixel(
     int x, int y, size_t i, int px_spp, bool sobol, acg_scene_detail::PathControl px_pc,
     std::uint16_t stbn_frame, float* direct_out, bool direct_all_static,
     bool direct_include_floor = false, bool direct_timber_bevel = false,
-    bool split_ball_spec = false) {
+    bool split_ball_spec = false, bool direct_pockets_and_vert = false) {
     using namespace acg_scene_detail;
     if (!fp.linear_hdr || px_spp <= 0) return;
     float r = 0.f, g = 0.f, b = 0.f;
@@ -2189,7 +2195,7 @@ __device__ inline void device_trace_split_pixel(
         const Vec v = trace_felt_pass<FeltPass::Full, kSplitStage, false>(
             ray, *device_balls, kSplitStage, 0.f, rng, use_analytic, cached, {}, fp.footprint, light,
             penumbra_hint, empty_temporal, px_pc, direct_out ? &vd : nullptr, direct_all_static,
-            direct_include_floor, direct_timber_bevel, split_ball_spec);
+            direct_include_floor, direct_timber_bevel, split_ball_spec, direct_pockets_and_vert);
         r += v.x; g += v.y; b += v.z;
         if (direct_out) { dr += vd.x; dg += vd.y; db += vd.z; }
     }
@@ -2286,6 +2292,7 @@ __device__ __forceinline__ void process_split_fast_pixel(
     const bool direct_all_static = (fp.direct_all_static != 0u);
     const bool direct_include_floor = (fp.direct_include_floor != 0u);
     const bool direct_timber_bevel = (fp.direct_timber_bevel != 0u);
+    const bool direct_pockets_and_vert = (fp.direct_pockets_and_vert != 0u);
     const bool split_ball_spec = (fp.split_ball_spec != 0u);
     float* direct_out = nullptr;
     bool px_split_ball_spec = false;
@@ -2295,7 +2302,8 @@ __device__ __forceinline__ void process_split_fast_pixel(
         is_glass = !pca_is_anchor && ((gb.is_glass != 0u) || acg_scene_detail::is_glass_mesh_id(gb.mesh_id));
         if (fp.direct_hdr) {
             if (acg_scene_detail::is_direct_split_static_mesh_id(
-                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor, direct_timber_bevel)) {
+                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor,
+                    direct_timber_bevel, direct_pockets_and_vert)) {
                 direct_out = fp.direct_hdr + 3 * i;
             } else if (split_ball_spec && gb.mesh_id >= 100 && gb.is_glass == 0u && gb.demodulate != 0u) {
                 direct_out = fp.direct_hdr + 3 * i;
@@ -2399,7 +2407,7 @@ __device__ __forceinline__ void process_split_fast_pixel(
     device_trace_split_pixel<SharedPose>(
         fp, device_balls, x, y, i, px_spp, px_sobol, px_pc,
         px_stbn_frame, direct_out, direct_all_static, direct_include_floor,
-        direct_timber_bevel, px_split_ball_spec);
+        direct_timber_bevel, px_split_ball_spec, direct_pockets_and_vert);
 }
 
 template<bool SharedPose, bool PcaActive = false>
@@ -2495,6 +2503,7 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
     const bool direct_all_static = (fp.direct_all_static != 0u);
     const bool direct_include_floor = (fp.direct_include_floor != 0u);
     const bool direct_timber_bevel = (fp.direct_timber_bevel != 0u);
+    const bool direct_pockets_and_vert = (fp.direct_pockets_and_vert != 0u);
     const bool split_ball_spec = (fp.split_ball_spec != 0u);
     // so __match_any_sync atomic reduction stays intact, cursor cannot wrap 32-bit, and 114-SM tail
     // imbalance disappears. All 32 lanes unconditionally reconverge at loop footer (ITS deadlock-free).
@@ -2560,7 +2569,8 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
         if (fp.direct_hdr && fp.gbuf) {
             const acg_svgf::GBufferPixel& gb = fp.gbuf[i];
             if (acg_scene_detail::is_direct_split_static_mesh_id(
-                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor, direct_timber_bevel)) {
+                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor,
+                    direct_timber_bevel, direct_pockets_and_vert)) {
                 direct_out = fp.direct_hdr + 3 * i;
             } else if (!IsGlassPass && split_ball_spec && gb.mesh_id >= 100 && gb.is_glass == 0u && gb.demodulate != 0u) {
                 direct_out = fp.direct_hdr + 3 * i;
@@ -2583,7 +2593,7 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
             ray, *device_balls, kSplitStage, 0.f, rng, use_analytic,
             fp.shadow_cache ? fp.shadow_cache[i] : -1.f, {}, fp.footprint, light,
             penumbra_hint, empty_temporal, px_pc, direct_out ? &vd : nullptr, direct_all_static,
-            direct_include_floor, direct_timber_bevel, px_split_ball_spec);
+            direct_include_floor, direct_timber_bevel, px_split_ball_spec, direct_pockets_and_vert);
         const float inv = 1.f / static_cast<float>(px_spp_total);
         float add_lx = (direct_out ? (v.x - vd.x) : v.x) * inv;
         float add_ly = (direct_out ? (v.y - vd.y) : v.y) * inv;
@@ -2669,6 +2679,7 @@ __global__ void finalize_hot_samples_cv(const ACG_GRID_CONSTANT acg_launch::Cuda
     const bool direct_all_static = (fp.direct_all_static != 0u);
     const bool direct_include_floor = (fp.direct_include_floor != 0u);
     const bool direct_timber_bevel = (fp.direct_timber_bevel != 0u);
+    const bool direct_pockets_and_vert = (fp.direct_pockets_and_vert != 0u);
     const bool split_ball_spec = (fp.split_ball_spec != 0u);
     const int indirect_cv = fp.path_control.indirect_cv;
     const int analytic_area_cv = fp.path_control.analytic_area_cv;
@@ -2682,7 +2693,8 @@ __global__ void finalize_hot_samples_cv(const ACG_GRID_CONSTANT acg_launch::Cuda
         if (fp.direct_hdr && fp.gbuf) {
             const acg_svgf::GBufferPixel& gb = fp.gbuf[i];
             if (acg_scene_detail::is_direct_split_static_mesh_id(
-                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor, direct_timber_bevel) ||
+                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor,
+                    direct_timber_bevel, direct_pockets_and_vert) ||
                 (!IsGlassPass && split_ball_spec && gb.mesh_id >= 100 && gb.is_glass == 0u && gb.demodulate != 0u)) {
                 direct_out = fp.direct_hdr + 3 * i;
             }
@@ -2745,6 +2757,7 @@ void render_pca_fallback_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
     const bool direct_all_static = (fp.direct_all_static != 0u);
     const bool direct_include_floor = (fp.direct_include_floor != 0u);
     const bool direct_timber_bevel = (fp.direct_timber_bevel != 0u);
+    const bool direct_pockets_and_vert = (fp.direct_pockets_and_vert != 0u);
 
     // Note: gpu_pca_solve_and_reconstruct_kernel already pre-filtered rt_amortize_should_skip
     // pixels (writing -1.f sentinel directly), so every compacted entry here is an active pixel.
@@ -2800,12 +2813,14 @@ void render_pca_fallback_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         if (fp.direct_hdr && fp.gbuf) {
             const acg_svgf::GBufferPixel& gb = fp.gbuf[i];
             if (acg_scene_detail::is_direct_split_static_mesh_id(
-                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor, direct_timber_bevel))
+                    gb.mesh_id, gb.ny, direct_all_static, direct_include_floor,
+                    direct_timber_bevel, direct_pockets_and_vert))
                 direct_out = fp.direct_hdr + 3 * i;
         }
         device_trace_split_pixel<SharedPose>(
             fp, device_balls, x, y, i, px_spp, px_sobol, px_pc,
-            px_stbn_frame, direct_out, direct_all_static, direct_include_floor, direct_timber_bevel, false);
+            px_stbn_frame, direct_out, direct_all_static, direct_include_floor,
+            direct_timber_bevel, false, direct_pockets_and_vert);
         }
         }
     }
@@ -2824,7 +2839,8 @@ void merge_led_direct_kernel(
     float* __restrict__ direct_hdr,
     bool direct_all_static,
     bool direct_include_floor,
-    bool direct_timber_bevel = false) {
+    bool direct_timber_bevel = false,
+    bool direct_pockets_and_vert = false) {
     int x = 0, y = 0;
     acg_launch::acg_tile_pixel(
         static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
@@ -2842,7 +2858,8 @@ void merge_led_direct_kernel(
     if (direct_hdr && gbuf) {
         const acg_svgf::GBufferPixel& gb = gbuf[i];
         add_to_direct = acg_scene_detail::is_direct_split_static_mesh_id(
-            gb.mesh_id, gb.ny, direct_all_static, direct_include_floor, direct_timber_bevel);
+            gb.mesh_id, gb.ny, direct_all_static, direct_include_floor,
+            direct_timber_bevel, direct_pockets_and_vert);
     }
     float* dst = add_to_direct ? (direct_hdr + 3 * i) : (linear_hdr + 3 * i);
     dst[0] += lr;
@@ -2954,7 +2971,7 @@ __global__ void eval_glass_core_direct_kernel(
     int w, int h, float footprint, int stage,
     const Balls* balls, const acg_svgf::GBufferPixel* gbuf,
     bool direct_all_static, float* out_rgb, bool direct_include_floor = false,
-    bool direct_timber_bevel = false) {
+    bool direct_timber_bevel = false, bool direct_pockets_and_vert = false) {
     __shared__ BallBVH block_tree;
     alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
     __shared__ const Balls* block_pose;
@@ -2983,7 +3000,7 @@ __global__ void eval_glass_core_direct_kernel(
     const acg_svgf::GBufferPixel gp = gbuf[i];
     const Vec v = acg_scene_detail::eval_glass_core_direct_static_pixel(
         x, y, w, h, footprint, stage, *block_pose, gp.mesh_id, gp.ny, gp.depth,
-        direct_all_static, direct_include_floor, direct_timber_bevel);
+        direct_all_static, direct_include_floor, direct_timber_bevel, direct_pockets_and_vert);
     out_rgb[3 * i + 0] = v.x;
     out_rgb[3 * i + 1] = v.y;
     out_rgb[3 * i + 2] = v.z;
@@ -5368,7 +5385,7 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("ACG_SVGF_ADAPTIVE_LEVELS requires ACG_SVGF=1|2");
     }
     if(const char* ds=std::getenv("ACG_SVGF_DIRECT_SPLIT")) {
-        svgf_direct_split=integer(ds,0,6,"SVGF direct/indirect split");
+        svgf_direct_split=integer(ds,0,7,"SVGF direct/indirect split");
         if(svgf_direct_split && !svgf_mode)
             throw std::runtime_error("ACG_SVGF_DIRECT_SPLIT requires ACG_SVGF=1|2");
     }
@@ -5377,10 +5394,41 @@ int main(int argc, char** argv) try {
         if(svgf_spec_demod && !svgf_mode)
             throw std::runtime_error("ACG_SVGF_SPEC_DEMOD requires ACG_SVGF=1|2");
     }
+    int svgf_ball_rim_guard = 0;
+    int svgf_op_ff = 0;
+    int svgf_ball_qreproj = 0;
+    int ball_micro_tight = 0;
+    [[maybe_unused]] float neyman_kpcn_var = 0.f;
+#ifdef __CUDACC__
+    int kpcn_guard = static_cast<int>(
+        acg_kpcn::kKpcn2GuardGeom | acg_kpcn::kKpcn2GuardCrossScene | acg_kpcn::kKpcn2GuardSymSig);
+#else
+    [[maybe_unused]] int kpcn_guard = 11;
+#endif
     if(const char* wf=std::getenv("ACG_SVGF_WAKE_FF")) {
         svgf_wake_ff=integer(wf,0,1,"SVGF Felt wake firefly & variance clamp");
         if(svgf_wake_ff && !svgf_mode)
             throw std::runtime_error("ACG_SVGF_WAKE_FF requires ACG_SVGF=1|2");
+    }
+    if(const char* s=std::getenv("ACG_SVGF_BALL_RIM_GUARD")) {
+        svgf_ball_rim_guard=integer(s,0,1,"SVGF ball-adjacent Felt rim firefly guard & g_halo clamp");
+    }
+    if(const char* s=std::getenv("ACG_SVGF_OP_FF")) {
+        svgf_op_ff=integer(s,0,1,"SVGF decoupled opaque-ball 3x3 firefly clamp");
+    }
+    if(const char* s=std::getenv("ACG_SVGF_BALL_QREPROJ")) {
+        svgf_ball_qreproj=integer(s,0,1,"SVGF rolling dielectric albedo-mismatch & quaternion reprojection");
+    }
+    if(const char* s=std::getenv("ACG_BALL_MICRO_TIGHT")) {
+        ball_micro_tight=integer(s,0,1,"tighten medium-rough conductor micro-filter scale");
+    }
+    if(const char* s=std::getenv("ACG_NEYMAN_KPCN_VAR")) {
+        neyman_kpcn_var=nonnegative_float(s,"Neyman post-KPCN2 variance feedback weight");
+        if(neyman_kpcn_var > 1.0f)
+            throw std::runtime_error("ACG_NEYMAN_KPCN_VAR must be in [0.0, 1.0]");
+    }
+    if(const char* s=std::getenv("ACG_KPCN_GUARD")) {
+        kpcn_guard=integer(s,0,15,"KPCN2 guard bitmask (1=geom/rim, 2=cross-scene/noDS, 4=write-var, 8=sym-sig)");
     }
     if(const char* rta=std::getenv("ACG_RT_ADAPTIVE")) {
         rt_adaptive=integer(rta,0,3,"real-time G-buffer adaptive mode");
@@ -5476,7 +5524,7 @@ int main(int argc, char** argv) try {
 #else
         if(!svgf_mode)
             throw std::runtime_error("ACG_CUDA_SVGF requires ACG_SVGF=1|2");
-        if(rt_ball_adapt > 4 || svgf_ball_reproj > 8 || svgf_adaptive_levels > 6 || svgf_direct_split > 6 || svgf_static_penumbra > 4)
+        if(rt_ball_adapt > 4 || svgf_ball_reproj > 8 || svgf_adaptive_levels > 6 || svgf_direct_split > 7 || svgf_static_penumbra > 4)
             throw std::runtime_error("ACG_CUDA_SVGF does not support requested out-of-range SVGF feature levels");
         if(rt_disocclude && svgf_mode!=2)
             throw std::runtime_error("ACG_RT_DISOCCLUDE on CUDA requires ACG_SVGF=2 and ACG_CUDA_SVGF=1");
@@ -5546,7 +5594,7 @@ int main(int argc, char** argv) try {
         caustic_photons = integer(cp, 1024, 4194304, "caustic photon count");
     }
     if (const char* cs = std::getenv("ACG_CAUSTIC_SECONDARY")) {
-        caustic_secondary = integer(cs, 0, 2, "secondary Felt caustic lookup & metallic reflective caustics");
+        caustic_secondary = integer(cs, 0, 3, "secondary Felt caustic lookup, metallic & outer-Fresnel caustics");
         if (caustic_secondary && !caustics_enabled)
             throw std::runtime_error("ACG_CAUSTIC_SECONDARY requires ACG_CAUSTICS=1");
     }
@@ -5555,6 +5603,10 @@ int main(int argc, char** argv) try {
     }
     if (const char* bi = std::getenv("ACG_BALL_INEE")) {
         ball_inee = integer(bi, 0, 1, "keep indirect_nee on glass/ball hot passes");
+    }
+    if (const char* ebpn = std::getenv("ACG_EDGE_BOUNCE_PN")) {
+        sampling.path_control.edge_bounce_pn = static_cast<std::uint8_t>(
+            integer(ebpn, 0, 1, "all-bounce normal-weighted physical LED NEE") & 1);
     }
     int led_direct_mode = 0;
     if (const char* ldm = std::getenv("ACG_LED_DIRECT_MODE")) {
@@ -6712,7 +6764,7 @@ int main(int argc, char** argv) try {
     [[maybe_unused]] std::uint8_t svgf_ball_mat_class[16]{};
     float svgf_ball_micro_scale[16]{};
     bool have_ball_mat_class=false;
-    if(svgf_mode && ((rt_ball_adapt>=4 && svgf_have_prev) || (svgf_ball_temporal && svgf_ball_reproj>=5))) {
+    if(svgf_mode && ((rt_ball_adapt>=4 && svgf_have_prev) || (svgf_ball_temporal && (svgf_ball_reproj>=5 || svgf_ball_qreproj!=0)))) {
         const float bfp=acg_scene_detail::lo(.30f,footprint/acg_scene_detail::radius);
         constexpr Vec kProbeNormals[6]={
             {1.f,0.f,0.f},{-1.f,0.f,0.f},{0.f,1.f,0.f},{0.f,-1.f,0.f},{0.f,0.f,1.f},{0.f,0.f,-1.f}
@@ -6738,7 +6790,8 @@ int main(int argc, char** argv) try {
             // Smooth conductors (<=0.20): class 3, micro 0.25; rough conductors: class 2, micro 0.80;
             // glossy dielectrics (<0.40): class 1, micro 1.0; matte dielectrics (>=0.40): class 0, micro 1.0.
             svgf_ball_mat_class[b]=static_cast<std::uint8_t>(is_cond ? (mean_rough<0.20f?3u:2u) : (mean_rough>=0.40f?0u:1u));
-            svgf_ball_micro_scale[b]=is_cond?(mean_rough<0.20f?0.25f:0.80f):1.f;
+            const float med_cond_scale = ball_micro_tight ? 0.40f : 0.80f;
+            svgf_ball_micro_scale[b]=is_cond?(mean_rough<0.20f?0.25f:med_cond_scale):1.f;
         }
         have_ball_mat_class=true;
     }
@@ -6750,8 +6803,8 @@ int main(int argc, char** argv) try {
         (rt_adaptive != 0 && (spp > 1 || rt_glass_spp > 0 || rt_ball_spp > 0)) ||
         (rt_disocclude > 0);
     double gbuffer_ms = 0.0;
-    size_t dis_uncover_cnt = 0, dis_wake_cnt = 0;
-    acg_svgf::DisoccludeBudget dis_budget{};
+    [[maybe_unused]] size_t dis_uncover_cnt = 0, dis_wake_cnt = 0;
+    [[maybe_unused]] acg_svgf::DisoccludeBudget dis_budget{};
     float dis_gpu_ms = 0.f;
     acg_svgf_cuda::DirtyRectPlan gbuf_dirty{};
     acg_svgf_cuda::GpuStampGbufParams gpu_stamp_params{};
@@ -7235,6 +7288,11 @@ int main(int argc, char** argv) try {
             np.max_hot_spp = (spp >= 3) ? 8 : 6;
             np.target_budget_ratio = (neyman_budget > 0.f) ? neyman_budget : (spp >= 3 ? 0.90f : 0.85f);
             np.has_prev = cuda_svgf_state.has_prev() ? 1u : 0u;
+            np.fix_spp3_cliff = 1u;
+            if (neyman_kpcn_var > 0.f && kpcn_enabled == 2 && cuda_svgf_state.has_prev()) {
+                np.kpcn_var = cuda_svgf_state.prev_var_pong();
+                np.kpcn_var_weight = neyman_kpcn_var;
+            }
             neyman_view = cuda_neyman_state.plan_async(np, 0);
             CUDA_CHECK(cudaEventRecord(ev_neyman_end, 0));
         }
@@ -7299,7 +7357,8 @@ int main(int argc, char** argv) try {
             neyman_active ? neyman_view.px_hot_spp : nullptr,
             neyman_active ? neyman_view.tile_nx : 0,
             (cuda_svgf && svgf_direct_split >= 6),
-            use_ball_spec_split);
+            use_ball_spec_split,
+            (cuda_svgf && svgf_direct_split >= 7));
         if (cuda_sample_split) {
             CUDA_CHECK(cudaMemsetAsync(device_split_counters.get(), 0, sizeof(SplitQueueCounters), 0));
             constexpr unsigned hot_block_threads = static_cast<unsigned>(ACG_CUDA_HOT_BLOCK_THREADS);
@@ -7366,7 +7425,8 @@ int main(int argc, char** argv) try {
                 (cuda_svgf && svgf_direct_split) ? device_direct_hdr.get() : nullptr,
                 (cuda_svgf && svgf_direct_split >= 3),
                 (cuda_svgf && svgf_direct_split >= 5),
-                (cuda_svgf && svgf_direct_split >= 6));
+                (cuda_svgf && svgf_direct_split >= 6),
+                (cuda_svgf && svgf_direct_split >= 7));
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaEventRecord(ev_led_merge_end, 0));
         }
@@ -7412,12 +7472,26 @@ int main(int argc, char** argv) try {
         gpu_ext.direct_rgb = svgf_direct_split ? device_direct_hdr.get() : nullptr;
         gpu_ext.direct_split_mode = svgf_direct_split;
         gpu_ext.disocclude_has_wake = (rt_disocclude >= 2);
-        gpu_ext.direct_split_mask = (svgf_direct_split >= 5)
-            ? acg_svgf_cuda::kGpuDirectSplitMaskWithFloor
-            : acg_svgf_cuda::kGpuDirectSplitMaskDefault;
-        gpu_ext.direct_split_timber_top_only = static_cast<std::uint8_t>((svgf_direct_split >= 6) ? 2u : 1u);
+        gpu_ext.direct_split_mask = (svgf_direct_split >= 7)
+            ? acg_svgf_cuda::kGpuDirectSplitMaskFull
+            : ((svgf_direct_split >= 5)
+                ? acg_svgf_cuda::kGpuDirectSplitMaskWithFloor
+                : acg_svgf_cuda::kGpuDirectSplitMaskDefault);
+        gpu_ext.direct_split_timber_top_only = static_cast<std::uint8_t>(
+            (svgf_direct_split >= 7) ? 0u : ((svgf_direct_split >= 6) ? 2u : 1u));
         gpu_ext.wake_ff_tight = static_cast<std::uint8_t>(svgf_wake_ff ? 1u : 0u);
-        if (svgf_static_penumbra >= 3 || svgf_ball_reproj >= 8) {
+        gpu_ext.ball_rim_ff_guard = static_cast<std::uint8_t>(svgf_ball_rim_guard ? 1u : 0u);
+        gpu_ext.op_ball_ff = static_cast<std::uint8_t>(svgf_op_ff ? 1u : 0u);
+        gpu_ext.ball_qreproj = static_cast<std::uint8_t>(svgf_ball_qreproj ? 1u : 0u);
+        if (have_ball_mat_class) {
+            std::memcpy(gpu_ext.ball_mat_class, svgf_ball_mat_class, sizeof(gpu_ext.ball_mat_class));
+        }
+        if (svgf_have_prev && prepared[0].has_quats && svgf_prev_balls.has_quats) {
+            std::memcpy(gpu_ext.ball_prev_q, svgf_prev_balls.q, sizeof(gpu_ext.ball_prev_q));
+            std::memcpy(gpu_ext.ball_curr_q, prepared[0].q, sizeof(gpu_ext.ball_curr_q));
+            gpu_ext.has_ball_quats = 1u;
+        }
+        if (svgf_static_penumbra >= 3 || svgf_ball_reproj >= 8 || svgf_ball_qreproj != 0) {
             const float inv_fp = 1.f / footprint;
             const float half_w = 0.5f * static_cast<float>(w);
             const float half_h = 0.5f * static_cast<float>(h);
@@ -7450,7 +7524,7 @@ int main(int argc, char** argv) try {
                     w, h, footprint, stage,
                     device_balls.get(), device_gbuf.get(),
                     svgf_direct_split >= 3, device_core_direct.get(),
-                    svgf_direct_split >= 5, svgf_direct_split >= 6);
+                    svgf_direct_split >= 5, svgf_direct_split >= 6, svgf_direct_split >= 7);
                 CUDA_CHECK(cudaGetLastError());
                 gpu_ext.additive_rgb = device_core_direct.get();
             }
@@ -7569,7 +7643,13 @@ int main(int argc, char** argv) try {
                 if (kpcn_enabled == 2) {
                     const bool fuse_remod = (ball_ridge == 0) && !(want_kpcn_dump && !kpcn_dump_pre);
                     CUDA_CHECK(cudaEventRecord(ev_kpcn_begin, st));
-                    cuda_kpcn_state.process_v2(sp, is_fp16, fuse_remod, st);
+                    const std::uint8_t is_s1_canon = acg_scene_detail::phys_edge_lights_enabled ? 0u : 1u;
+                    const std::uint8_t eff_kpcn_guard = static_cast<std::uint8_t>(
+                        kpcn_guard | ((neyman_kpcn_var > 0.f && neyman_active) ? acg_kpcn::kKpcn2WriteFinalVar : 0u));
+                    cuda_kpcn_state.process_v2(sp, is_fp16, fuse_remod, st,
+                        eff_kpcn_guard, is_s1_canon);
+                    cuda_svgf_state.mark_prev_var_pong_valid(
+                        !fuse_remod || ((eff_kpcn_guard & acg_kpcn::kKpcn2WriteFinalVar) != 0u));
                     CUDA_CHECK(cudaEventRecord(ev_kpcn_end, st));
                     did_remod = fuse_remod;
                     return true;
@@ -8307,6 +8387,7 @@ int main(int argc, char** argv) try {
                 rctx.direct_all_static = (svgf_direct_split >= 3);
                 rctx.direct_include_floor = (svgf_direct_split >= 5);
                 rctx.direct_timber_bevel = (svgf_direct_split >= 6);
+                rctx.direct_pockets_and_vert = (svgf_direct_split >= 7);
 #ifdef _OPENMP
                 const bool measure_lpt = use_lpt_work && (!lpt_have_prev_cost || frame <= 2 || (frame & 7u) == 0u);
                 // 2D LPT strip order launches heavy glass/ball strips first on Super cores; dynamic,1 eliminates tail stragglers.
@@ -8354,6 +8435,7 @@ int main(int argc, char** argv) try {
             rctx.direct_all_static = (svgf_direct_split >= 3);
             rctx.direct_include_floor = (svgf_direct_split >= 5);
             rctx.direct_timber_bevel = (svgf_direct_split >= 6);
+            rctx.direct_pockets_and_vert = (svgf_direct_split >= 7);
         }
 #ifdef _OPENMP
         // 2D LPT strip order + dynamic,1 balances heavy ball/glass rows without chunking stragglers.
@@ -8409,18 +8491,16 @@ int main(int argc, char** argv) try {
                 const bool direct_all_static = (svgf_direct_split >= 3);
                 const bool direct_include_floor = (svgf_direct_split >= 5);
                 const bool direct_timber_bevel = (svgf_direct_split >= 6);
-                const float timber_ny_min = direct_timber_bevel ? 0.5f : 0.99f;
-                constexpr std::int16_t kMeshTimber = static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Timber));
-                constexpr std::int16_t kMeshCushion = static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::CushionCloth));
-                constexpr std::int16_t kMeshFloor = static_cast<std::int16_t>(1 + static_cast<int>(acg_scene_detail::Floor));
+                const bool direct_pockets_and_vert = (svgf_direct_split >= 7);
                 for (int x = x0; x < x1; ++x) {
                     float* dir_out = nullptr;
                     if (dir_row) {
                         const acg_svgf::GBufferPixel& cgb = svgf_gbuf[offset + static_cast<size_t>(x)];
-                        const bool split_px = direct_all_static
-                            ? (cgb.mesh_id == 0 || cgb.mesh_id == kMeshCushion || (cgb.mesh_id == kMeshTimber && cgb.ny > timber_ny_min) || (direct_include_floor && cgb.mesh_id == kMeshFloor))
-                            : (cgb.mesh_id == 0);
-                        if (split_px) dir_out = dir_row + 3 * static_cast<size_t>(x);
+                        if (acg_scene_detail::is_direct_split_static_mesh_id(
+                                cgb.mesh_id, cgb.ny, direct_all_static, direct_include_floor,
+                                direct_timber_bevel, direct_pockets_and_vert)) {
+                            dir_out = dir_row + 3 * static_cast<size_t>(x);
+                        }
                     }
                     (void)render_pixel<single,specialized_stage>(x,y,w,h,footprint,stage,spp,prepared,poses,seed,
                                                                   shadows?shadows[x]:-1.f,sampling,
@@ -8433,7 +8513,8 @@ int main(int argc, char** argv) try {
                                                                   dir_out,
                                                                   direct_all_static,
                                                                   direct_include_floor,
-                                                                  direct_timber_bevel);
+                                                                  direct_timber_bevel,
+                                                                  direct_pockets_and_vert);
                 }
             } else {
                 for (int x = x0; x < x1; ++x)
@@ -8659,19 +8740,21 @@ int main(int argc, char** argv) try {
             samp_acc += static_cast<std::uint64_t>(px_spp);
             const bool direct_include_floor = (svgf_direct_split >= 5);
             const bool direct_timber_bevel = (svgf_direct_split >= 6);
-            const float timber_ny_min = direct_timber_bevel ? 0.5f : 0.99f;
+            const bool direct_pockets_and_vert = (svgf_direct_split >= 7);
             float* dir_out = nullptr;
             if (has_direct_split) {
                 const acg_svgf::GBufferPixel& gb = svgf_gbuf[idx];
-                const bool split_px = direct_all_static
-                    ? (gb.mesh_id == 0 || gb.mesh_id == kMeshCushion || (gb.mesh_id == kMeshTimber && gb.ny > timber_ny_min) || (direct_include_floor && gb.mesh_id == kMeshFloor))
-                    : (gb.mesh_id == 0 || (direct_include_floor && gb.mesh_id == kMeshFloor));
-                if (split_px) dir_out = svgf_direct.data() + 3 * idx;
+                if (acg_scene_detail::is_direct_split_static_mesh_id(
+                        gb.mesh_id, gb.ny, direct_all_static, direct_include_floor,
+                        direct_timber_bevel, direct_pockets_and_vert)) {
+                    dir_out = svgf_direct.data() + 3 * idx;
+                }
             }
             (void)render_pixel<true, 2>(
                 x, y, w, h, footprint, stage, px_spp, prepared, 1u, seed, -1.f, px_sampling,
                 nullptr, nullptr, nullptr, nullptr, nullptr,
-                svgf_linear.data() + 3 * idx, dir_out, direct_all_static, direct_include_floor, direct_timber_bevel);
+                svgf_linear.data() + 3 * idx, dir_out, direct_all_static, direct_include_floor,
+                direct_timber_bevel, direct_pockets_and_vert);
         };
 
         // Pass 1: Trace non-candidate pixels + candidate tile anchors (skipping pending interiors).
@@ -9002,7 +9085,9 @@ int main(int argc, char** argv) try {
                 (1u << 0) |
                 (1u << (1 + static_cast<int>(acg_scene_detail::Timber))) |
                 (1u << (1 + static_cast<int>(acg_scene_detail::CushionCloth))) |
-                ((svgf_direct_split >= 5) ? (1u << (1 + static_cast<int>(acg_scene_detail::Floor))) : 0u);
+                ((svgf_direct_split >= 5) ? (1u << (1 + static_cast<int>(acg_scene_detail::Floor))) : 0u) |
+                ((svgf_direct_split >= 7) ? ((1u << (1 + static_cast<int>(acg_scene_detail::Leather))) |
+                                             (1u << (1 + static_cast<int>(acg_scene_detail::Ebony)))) : 0u);
             acg_svgf::Options sv_opts{
                 svgf_fp16!=0, svgf_separable!=0, svgf_step_base,
                 svgf_static_cap?svgf_static_safe.data():nullptr, svgf_static_alpha_min,
@@ -9017,8 +9102,19 @@ int main(int argc, char** argv) try {
                 svgf_direct_split,
                 rt_disocclude>=2,
                 kDirectSplitMask,
-                static_cast<std::uint8_t>((svgf_direct_split >= 6) ? 2u : 1u)
+                static_cast<std::uint8_t>((svgf_direct_split >= 7) ? 0u : ((svgf_direct_split >= 6) ? 2u : 1u))
             };
+            sv_opts.ball_rim_ff_guard = static_cast<std::uint8_t>(svgf_ball_rim_guard ? 1u : 0u);
+            sv_opts.op_ball_ff = static_cast<std::uint8_t>(svgf_op_ff ? 1u : 0u);
+            sv_opts.ball_qreproj = static_cast<std::uint8_t>(svgf_ball_qreproj ? 1u : 0u);
+            if (have_ball_mat_class) {
+                std::memcpy(sv_opts.ball_mat_class, svgf_ball_mat_class, sizeof(sv_opts.ball_mat_class));
+            }
+            if (svgf_have_prev && prepared[0].has_quats && svgf_prev_balls.has_quats) {
+                std::memcpy(sv_opts.ball_prev_q, svgf_prev_balls.q, sizeof(sv_opts.ball_prev_q));
+                std::memcpy(sv_opts.ball_curr_q, prepared[0].q, sizeof(sv_opts.ball_curr_q));
+                sv_opts.has_ball_quats = 1u;
+            }
             if(svgf_glass_temporal) {
                 sv_opts.glass_temporal_cap_extra[0]=svgf_glass_cap_extra[0];
                 sv_opts.glass_temporal_cap_extra[1]=svgf_glass_cap_extra[1];
@@ -9030,7 +9126,7 @@ int main(int argc, char** argv) try {
                 }
             }
             float svgf_scr_cx[16]{}, svgf_scr_cy[16]{}, svgf_felt_cy[16]{}, svgf_scr_r[16]{};
-            if(svgf_static_penumbra>=3) {
+            if(svgf_static_penumbra>=3 || svgf_ball_qreproj!=0) {
                 const float inv_fp=1.f/footprint;
                 const float half_w=0.5f*float(w);
                 const float half_h=0.5f*float(h);
@@ -9070,7 +9166,8 @@ int main(int argc, char** argv) try {
                         for (int x = 0; x < w; ++x) {
                             const size_t i = row_off + static_cast<size_t>(x);
                             const Vec v = acg_scene_detail::eval_glass_core_direct_static_pixel(
-                                x, y, w, h, footprint, stage, cur_b, gb_ptr[i].mesh_id, gb_ptr[i].ny, gb_ptr[i].depth, das, svgf_direct_split >= 5, svgf_direct_split >= 6);
+                                x, y, w, h, footprint, stage, cur_b, gb_ptr[i].mesh_id, gb_ptr[i].ny, gb_ptr[i].depth,
+                                das, svgf_direct_split >= 5, svgf_direct_split >= 6, svgf_direct_split >= 7);
                             cd_ptr[3 * i + 0] = v.x;
                             cd_ptr[3 * i + 1] = v.y;
                             cd_ptr[3 * i + 2] = v.z;

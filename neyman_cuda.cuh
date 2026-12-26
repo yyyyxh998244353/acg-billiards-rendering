@@ -5,8 +5,10 @@
 // Sample Reallocation GPU Controller (sm_90 H100, <= 64 regs/thread, 0/0 spill, 0 bias).
 //
 // Core components:
-//   1. Pure ACG_HD display-space perceptual Jacobian:
-//        display_luma_slope(L) = clamp(|d(sRGB(Reinhard(L))) / dL|, 0.08, 3.0)
+//   1. Pure ACG_HD Reinhard-clamped perceptual Jacobian (CPU/GPU bit-identical, 0 SFU ops):
+//        display_luma_slope(L) = clamp(12.92 / (1 + L)^2, 0.08, 3.0)
+//      Preserves equal priority between curved LED-lit CushionCloth (L ~ 0.6..1.0) and
+//      spatially-denoiseable dark Floor while compressing high-luma glare (L > 1.08),
 //      and per-pixel display-space standard error estimator pixel_display_sigma(...)
 //      with wake-floor safety (never trusts stale prev_var on uncover/wake/edge-penumbra),
 //      un-owned LED bevel floor (>= 0.012f from frame 1), and strict exclusion of
@@ -130,31 +132,17 @@ ACG_HD constexpr bool is_neyman_static_eligible(const acg_svgf::GBufferPixel& gb
 
 // ---- Display-Space Perceptual Jacobian & Neyman Error Estimator ----
 
-// Exact analytical derivative |d(sRGB(Reinhard(L))) / dL| clamped to [0.08f, 3.0f]:
-//   t(L) = L / (1 + L),  dt/dL = 1 / (1 + L)^2,
-//   ds/dt = 12.92                                (t <= 0.0031308)
-//         = (1.055 / 2.4) * t^(1/2.4 - 1)        (t >  0.0031308).
-// Captures why dark Floor (L ~ 0.05, slope ~ 2.35) has ~14x higher linear sensitivity
-// than bright LED-lit rail (L ~ 1.0, slope ~ 0.165).
+// Reinhard-clamped perceptual Jacobian (CPU/GPU bit-identical, 0 SFU ops):
+//   w(L) = clamp(12.92 / (1 + L)^2, kSlopeMin, kSlopeMax).
+// Preserves full sensitivity on curved LED-lit CushionCloth (L ~ 0.6..1.0, hard to spatially
+// denoise) relative to flat dark Floor (easily denoised by 3-scale KPCN2), while smoothly
+// compressing high-luma specular/LED glare (L > 1.08 -> down to kSlopeMin = 0.08).
 ACG_HD inline float display_luma_slope(float L) noexcept {
     if (L != L) return 1.0f; // NaN guard (neutral finite slope inside [kSlopeMin, kSlopeMax])
     if (L <= 0.0f) return kSlopeMax;
     if (L >= 1.0e4f) return kSlopeMin;
     const float inv1pL = 1.0f / (1.0f + L);
-    const float t = (L > 1.0f) ? (1.0f - inv1pL) : (L * inv1pL);
-    const float dt_dL = inv1pL * inv1pL;
-    float ds_dt = 12.92f;
-    if (t > 0.0031308f) {
-        constexpr float kSrgbDerivCoeff = 1.055f / 2.4f;
-        constexpr float kSrgbDerivExp = (1.0f / 2.4f) - 1.0f; // -7/12
-#ifdef __CUDA_ARCH__
-        // t is strictly in (0.0031308, 1.0]: 2 SFU ops (~2 ULP), avoids powf register bloat.
-        ds_dt = kSrgbDerivCoeff * __exp2f(kSrgbDerivExp * __log2f(t));
-#else
-        ds_dt = kSrgbDerivCoeff * powf(t, kSrgbDerivExp);
-#endif
-    }
-    return neyman_clamp(ds_dt * dt_dL, kSlopeMin, kSlopeMax);
+    return neyman_clamp(12.92f * inv1pL * inv1pL, kSlopeMin, kSlopeMax);
 }
 
 struct PixelSigmaEval {
@@ -264,6 +252,8 @@ ACG_HD inline std::uint8_t quantize_hot_spp(
 // Quantize uniform zero-divergence 8x4 warp-tile Pass1 budget in {1, 2} (balanced)
 // or {1, 2, 3} (hq), dropping to 1 iff all non-hot static pixels in the warp tile are
 // converged low-error (n_max < 1.35f && all_static_safe_and_led_owned).
+// When fix_spp3_cliff != 0 and eff_base >= 3, provides a smooth 2-spp intermediate tier
+// (n_mean < 1.85f && n_max < 2.25f) instead of jumping straight from 1 -> 3 spp.
 ACG_HD inline std::uint8_t quantize_tile_pass1_spp(
     float n_max,
     float n_mean,
@@ -271,12 +261,21 @@ ACG_HD inline std::uint8_t quantize_tile_pass1_spp(
     bool all_safe_owned,
     int base_spp,
     int max_tile_spp,
-    int tile_dis_min) noexcept {
+    int tile_dis_min,
+    std::uint8_t fix_spp3_cliff = 1u) noexcept {
     const int eff_max = neyman_clamp_i((max_tile_spp > 0) ? max_tile_spp : base_spp, 1, 4);
     const int eff_base = neyman_clamp_i(base_spp, 1, eff_max);
     int tile_spp = eff_base;
     if (non_hot_count > 0u) {
-        if (n_max < kTileLowMaxThresh && all_safe_owned) {
+        if (fix_spp3_cliff != 0u && eff_base >= 3) {
+            if (n_max < kTileLowMaxThresh && all_safe_owned) {
+                tile_spp = 1;
+            } else if (n_mean < 1.85f && n_max < 2.25f) {
+                tile_spp = 2;
+            } else {
+                tile_spp = eff_base;
+            }
+        } else if (n_max < kTileLowMaxThresh && all_safe_owned) {
             tile_spp = 1;
         } else if (n_max >= kTileLowMaxThresh) {
             if (eff_base >= 2) {
@@ -343,6 +342,7 @@ struct alignas(16) NeymanParams {
     const acg_svgf::HistoryPixel* prev_hist = nullptr;
     const acg_svgf::DirectHist* prev_direct_hist = nullptr; // optional: direct-split linear radiance contribution
     const float* prev_var = nullptr;                        // optional: external variance floor/override
+    const float* kpcn_var = nullptr;                        // optional: provenance-safe post-KPCN2 demodulated variance
     const std::uint8_t* disocclude = nullptr;
     const std::uint8_t* led_owned = nullptr;                // optional: Wave-19 LED ownership mask (nullptr => all owned)
     const std::uint8_t* static_safe = nullptr;
@@ -364,8 +364,10 @@ struct alignas(16) NeymanParams {
     int dis_wake_spp = 0;
     float target_budget_ratio = kDefaultTargetBudgetRatio;  // target static samples / (base_spp * static_px)
     float dual_scale_override = 0.f;                        // > 0 overrides ctrl->dual_scale
+    float kpcn_var_weight = 0.f;                            // blend weight in [0, 1] for provenance-safe kpcn_var
     std::uint8_t has_prev = 0u;
-    std::uint8_t pad[3] = {0u, 0u, 0u};
+    std::uint8_t fix_spp3_cliff = 1u;                       // 1 => smooth 2-spp intermediate tier when eff_base >= 3
+    std::uint8_t pad0[2] = {0u, 0u};
 };
 
 static_assert(std::is_trivially_copyable_v<NeymanParams> &&
@@ -497,6 +499,14 @@ ACG_HD inline PixelPlanSample eval_pixel_plan(
         const float ev = p.prev_var[idx];
         if (neyman_isfinite(ev) && ev > prev_var) {
             prev_var = ev;
+        }
+    }
+    if (p.has_prev != 0u && p.kpcn_var != nullptr &&
+        neyman_isfinite(p.kpcn_var_weight) && p.kpcn_var_weight > 0.f) {
+        const float kv = p.kpcn_var[idx];
+        if (neyman_isfinite(kv) && kv >= 0.f) {
+            const float kw = neyman_clamp(p.kpcn_var_weight, 0.f, 1.f);
+            prev_var = (1.0f - kw) * prev_var + kw * neyman_min(kv, 100.0f);
         }
     }
 
@@ -649,7 +659,7 @@ void cuda_neyman_plan_kernel(const ACG_GRID_CONSTANT NeymanParams p) {
             : 0.f;
         const std::uint8_t tile_spp = quantize_tile_pass1_spp(
             n_max, n_mean, warp_non_hot_cnt, all_safe_owned,
-            p.base_spp, eff_max_tile, static_cast<int>(warp_dis_min));
+            p.base_spp, eff_max_tile, static_cast<int>(warp_dis_min), p.fix_spp3_cliff);
 
         const int wt_x = (bx << 1) | (warp & 1);
         const int wt_y = (by << 1) | (warp >> 1);
@@ -966,7 +976,7 @@ inline NeymanPlanView plan_neyman_cpu(const NeymanParams& in_params, bool update
             const float n_mean = (non_hot_cnt > 0u) ? (n_sum / static_cast<float>(non_hot_cnt)) : 0.f;
             const std::uint8_t tile_spp = quantize_tile_pass1_spp(
                 n_max, n_mean, non_hot_cnt, all_safe_owned,
-                p.base_spp, eff_max_tile, static_cast<int>(tile_dis_min));
+                p.base_spp, eff_max_tile, static_cast<int>(tile_dis_min), p.fix_spp3_cliff);
             p.tile_pass1_spp[wt_y * tile_nx + wt_x] = tile_spp;
 
             if (p.ctrl != nullptr && eligible_cnt > 0u) {

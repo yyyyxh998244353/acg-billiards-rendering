@@ -22,7 +22,7 @@ Options:
   --preset fast|balanced|hq Quality preset (default: balanced)
   --res WxH                 Output resolution (default: 960x540 on mac, 1280x720 on h100)
   --bvh scan|sah            Ball intersection traversal (default: scan on mac, sah on h100)
-  --pca on|off              Online local-light PCA sparse felt acceleration (default: off; Wave-20 Neyman+KPCN2 active by default on h100)
+  --pca on|off              Online local-light PCA sparse felt acceleration (default: off; Wave-21 Neyman+KPCN2+ active by default on h100)
   --denoise on|off          Initial denoiser state (default: on = SVGF; off = raw MC noise)
   --host ADDR               HTTP bind address (default: 127.0.0.1)
   --port N                  HTTP port (default: 8765)

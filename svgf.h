@@ -674,6 +674,13 @@ struct Options {
     float ball_micro_scale[16] = {};   // optional per-slot sigma scale for ball_reproj>=5 opaque 3x3 micro-filter (0 => default 1.0; <0 => disable slot)
     int glass_temporal_cap_extra[2] = {0, 0}; // extra LHF glass slots: [0]=slot 1, [1]=slot 14 (unused in Canonical)
     const float* additive_rgb = nullptr; // optional current-only additive linear RGB (3*w*h) added at remodulation without temporal filtering
+    std::uint8_t ball_rim_ff_guard = 0u; // 1=guarded ball-adjacent Felt firefly relaxation + close g_halo firefly clamp crack
+    std::uint8_t op_ball_ff = 0u;        // 1=enable opaque-ball 3x3 firefly clamp independently of ball_reproj >= 8
+    std::uint8_t ball_qreproj = 0u;      // 1=rolling dielectric albedo-mismatch reject + quaternion rigid-surface tap fallback + d_comb
+    std::uint8_t has_ball_quats = 0u;    // 1=ball_prev_q and ball_curr_q carry valid unit orientation quaternions
+    float ball_prev_q[16][4] = {};       // previous-frame (w, x, y, z) quaternion per ball slot
+    float ball_curr_q[16][4] = {};       // current-frame (w, x, y, z) quaternion per ball slot
+    std::uint8_t ball_mat_class[16] = {}; // 0=matte diel, 1=glossy diel, 2=med conductor, 3=smooth conductor
 };
 
 // Decide whether to amortize (skip path tracing and reuse previous converged SVGF history) at (x, y).
@@ -1189,6 +1196,57 @@ inline float pow128(float x) {
     return x;
 }
 
+constexpr float kSvgfCameraSin = 0.207911691f;
+constexpr float kSvgfCameraCos = 0.978147601f;
+constexpr float kSvgfBallRadius = 0.028575f;
+
+inline std::uint32_t pack_alb_u32(float ar, float ag, float ab, bool valid) noexcept {
+    auto q8 = [](float v) noexcept -> std::uint32_t {
+        const float c = std::isfinite(v) ? std::clamp(v, 0.f, 1.f) : 0.f;
+        return static_cast<std::uint32_t>(c * 255.f + 0.5f);
+    };
+    return q8(ar) | (q8(ag) << 8) | (q8(ab) << 16) | (valid ? 0x01000000u : 0u);
+}
+
+inline bool unpack_alb_u32(std::uint32_t v, float& ar, float& ag, float& ab) noexcept {
+    if ((v & 0x01000000u) == 0u) return false;
+    ar = static_cast<float>(v & 0xFFu) * (1.f / 255.f);
+    ag = static_cast<float>((v >> 8) & 0xFFu) * (1.f / 255.f);
+    ab = static_cast<float>((v >> 16) & 0xFFu) * (1.f / 255.f);
+    return true;
+}
+
+inline bool quat_rel_prev_from_curr(const float prev_q[4], const float curr_q[4], float out_q[4]) noexcept {
+    const float pw = prev_q[0], px = prev_q[1], py = prev_q[2], pz = prev_q[3];
+    const float cw = curr_q[0], cx = curr_q[1], cy = curr_q[2], cz = curr_q[3];
+    const float pn2 = pw * pw + px * px + py * py + pz * pz;
+    const float cn2 = cw * cw + cx * cx + cy * cy + cz * cz;
+    if (!std::isfinite(pn2) || !std::isfinite(cn2) || !(pn2 > 1e-12f) || !(cn2 > 1e-12f)) return false;
+    const float rw =  pw * cw + px * cx + py * cy + pz * cz;
+    const float rx = -pw * cx + px * cw - py * cz + pz * cy;
+    const float ry = -pw * cy + px * cz + py * cw - pz * cx;
+    const float rz = -pw * cz - px * cy + py * cx + pz * cw;
+    const float rn2 = rw * rw + rx * rx + ry * ry + rz * rz;
+    if (!std::isfinite(rn2) || !(rn2 > 1e-12f)) return false;
+    const float inv = 1.f / std::sqrt(rn2);
+    out_q[0] = rw * inv;
+    out_q[1] = rx * inv;
+    out_q[2] = ry * inv;
+    out_q[3] = rz * inv;
+    return true;
+}
+
+inline void quat_rot_vec(const float q[4], float vx, float vy, float vz,
+                         float& ox, float& oy, float& oz) noexcept {
+    const float qw = q[0], qx = q[1], qy = q[2], qz = q[3];
+    const float tx = 2.f * (qy * vz - qz * vy);
+    const float ty = 2.f * (qz * vx - qx * vz);
+    const float tz = 2.f * (qx * vy - qy * vx);
+    ox = vx + qw * tx + (qy * tz - qz * ty);
+    oy = vy + qw * ty + (qz * tx - qx * tz);
+    oz = vz + qw * tz + (qx * ty - qy * tx);
+}
+
 inline int ctz32(std::uint32_t mask) {
 #if defined(_MSC_VER) && !defined(__CUDACC__)
     unsigned long idx = 0;
@@ -1555,7 +1613,12 @@ public:
         prev_ball_temporal_ = false;
         ball_glass_micro_filter_ = false;
         ball_opaque_micro_filter_ = false;
-        for (int b = 0; b < 16; ++b) ball_micro_scale_[b] = 1.f;
+        for (int b = 0; b < 16; ++b) {
+            ball_micro_scale_[b] = 1.f;
+            ball_mat_class_[b] = 0u;
+        }
+        alb_.clear();
+        prev_alb_.clear();
         prev_adaptive_levels_ = 0;
         prev_adaptive_lvl1_mask_ = 0u;
         prev_adaptive_lvl0_mask_ = 0u;
@@ -1785,6 +1848,20 @@ private:
                         : ((opts.ball_reproj == 2) ? 2 : ((opts.ball_reproj == 1) ? 1 : 0))))));
         ball_glass_micro_filter_ = (ball_reproj >= 4 && glass_temporal);
         ball_opaque_micro_filter_ = (ball_reproj >= 5 && ball_temporal);
+        const std::uint8_t ball_rim_ff_guard = opts.ball_rim_ff_guard;
+        const std::uint8_t op_ball_ff = opts.op_ball_ff;
+        const std::uint8_t ball_qreproj = opts.ball_qreproj;
+        float ball_rel_q[16][4]{};
+        std::uint16_t ball_rel_q_valid_mask = 0u;
+        for (int b = 0; b < 16; ++b) {
+            ball_mat_class_[b] = opts.ball_mat_class[b];
+            if (opts.has_ball_quats != 0u &&
+                quat_rel_prev_from_curr(opts.ball_prev_q[b], opts.ball_curr_q[b], ball_rel_q[b])) {
+                ball_rel_q_valid_mask = static_cast<std::uint16_t>(ball_rel_q_valid_mask | (1u << b));
+            } else {
+                ball_rel_q[b][0] = 1.f;
+            }
+        }
         if (ball_opaque_micro_filter_) {
             for (int b = 0; b < 16; ++b) {
                 const float ms = opts.ball_micro_scale[b];
@@ -1945,6 +2022,16 @@ private:
         } else {
             albedo16_valid_ = false;
         }
+        if (ball_qreproj != 0u) {
+            if (alb_.size() != n || prev_alb_.size() != n) {
+                alb_.assign(n, 0u);
+                prev_alb_.assign(n, 0u);
+                full_refresh = true;
+                if (full_refresh_countdown_ < 2) full_refresh_countdown_ = 2;
+            }
+        }
+        std::uint32_t* const alb_all = (ball_qreproj != 0u && alb_.size() == n) ? alb_.data() : nullptr;
+        const std::uint32_t* const prev_alb_all = (ball_qreproj != 0u && prev_alb_.size() == n) ? prev_alb_.data() : nullptr;
 
         // Shared state across all passes inside a single OpenMP parallel region.
         std::uint32_t g_has_ref = 0u;
@@ -2336,6 +2423,10 @@ private:
                             const GBufferPixel& g = gbuf[i];
                             geom_[i] = {g.nx, g.ny, g.nz, g.depth};
                             mesh_id_[i] = g.mesh_id;
+                            if (alb_all) {
+                                const bool va = (g.mesh_id >= 0) && std::isfinite(g.ar) && std::isfinite(g.ag) && std::isfinite(g.ab);
+                                alb_all[i] = pack_alb_u32(g.ar, g.ag, g.ab, va);
+                            }
                             flags_[i] &= static_cast<std::uint8_t>(~0x40u);
                             in_flags_[i] &= static_cast<std::uint8_t>(~0x40u);
                         }
@@ -2637,6 +2728,16 @@ private:
                         mesh_id_[i + 1] = g1.mesh_id;
                         mesh_id_[i + 2] = g2.mesh_id;
                         mesh_id_[i + 3] = g3.mesh_id;
+                        if (alb_all) {
+                            auto pack_g = [](const GBufferPixel& gp) noexcept -> std::uint32_t {
+                                const bool va = (gp.mesh_id >= 0) && std::isfinite(gp.ar) && std::isfinite(gp.ag) && std::isfinite(gp.ab);
+                                return pack_alb_u32(gp.ar, gp.ag, gp.ab, va);
+                            };
+                            alb_all[i + 0] = pack_g(g0);
+                            alb_all[i + 1] = pack_g(g1);
+                            alb_all[i + 2] = pack_g(g2);
+                            alb_all[i + 3] = pack_g(g3);
+                        }
                         const auto mk_flg = [&](const GBufferPixel& gp) -> std::uint8_t {
                             const float n2 = gp.nx * gp.nx + gp.ny * gp.ny + gp.nz * gp.nz;
                             const bool sok = std::isfinite(gp.depth) && std::isfinite(n2) && (n2 >= 0.90f);
@@ -2727,6 +2828,10 @@ private:
                         }
                         geom_[i] = {g.nx, g.ny, g.nz, g.depth};
                         mesh_id_[i] = g.mesh_id;
+                        if (alb_all) {
+                            const bool va = (g.mesh_id >= 0) && std::isfinite(g.ar) && std::isfinite(g.ag) && std::isfinite(g.ab);
+                            alb_all[i] = pack_alb_u32(g.ar, g.ag, g.ab, va);
+                        }
                         const float n2 = g.nx * g.nx + g.ny * g.ny + g.nz * g.nz;
                         const bool sok = std::isfinite(g.depth) && std::isfinite(n2) && (n2 >= 0.90f);
                         if (g.mesh_id >= 100) {
@@ -2940,6 +3045,9 @@ private:
                 if (!(pk_ir > 0.35f) || !std::isfinite(clum_io) || !(clum_io > 0.f)) return;
                 float t1 = 0.f, t2 = 0.f;
                 int nn = 0;
+                const size_t ci = static_cast<size_t>(y) * w + static_cast<size_t>(x);
+                bool near_ball = (ball_rim_ff_guard != 0u) && ring_active &&
+                                 ((ring_tag_[ci] & 0x20u) != 0u);
                 const int y0_n = y > 0 ? y - 1 : 0;
                 const int y1_n = y + 1 < h ? y + 1 : h - 1;
                 const int x0_n = x > 0 ? x - 1 : 0;
@@ -2949,7 +3057,11 @@ private:
                     for (int nx = x0_n; nx <= x1_n; ++nx) {
                         if (nx == x && ny == y) continue;
                         const size_t ni = n_row + static_cast<size_t>(nx);
-                        if (mids_all[ni] != mid) continue;
+                        const std::int16_t nmid = mids_all[ni];
+                        if (nmid != mid) {
+                            if (ball_rim_ff_guard != 0u && nmid >= 100) near_ball = true;
+                            continue;
+                        }
                         const AtrousColor v = eval_irrad_pixel(ni, nx);
                         if (!std::isfinite(v.lum)) continue;
                         const float vl = std::max(0.f, v.lum);
@@ -2963,7 +3075,8 @@ private:
                 const float hist_lum = (has_hist && std::isfinite(h_pr) && std::isfinite(h_pg) && std::isfinite(h_pb))
                     ? std::max(0.f, luma(h_pr, h_pg, h_pb)) : 0.f;
                 const float support_lum = std::max(spatial_ref, hist_lum);
-                const float ff_cap = std::max(3.5f * support_lum + 0.15f, 0.35f);
+                float ff_cap = std::max(3.5f * support_lum + 0.15f, 0.35f);
+                if (near_ball) ff_cap = std::max(ff_cap, 28.0f);
                 if (clum_io > ff_cap) {
                     const float sc = ff_cap / clum_io;
                     cr_io *= sc; cg_io *= sc; cb_io *= sc;
@@ -2979,6 +3092,9 @@ private:
                 const float spd_720 = spd * (1280.f / std::max(640.f, static_cast<float>(w)));
                 const bool ball_v7 = (ball_reproj >= 7);
                 const bool glass_smooth_v4 = (ball_reproj >= 4 && is_glass_ball_px);
+                const int slot_q = mid - 100;
+                const bool use_diel_dcomb = (ball_qreproj != 0u) && !is_glass_ball_px &&
+                                            (slot_q >= 0 && slot_q < 16) && (ball_mat_class_[slot_q] <= 1u);
                 const float max_spd = ball_v7
                     ? (is_glass_ball_px ? 40.f : 36.f)
                     : (glass_smooth_v4
@@ -2989,13 +3105,86 @@ private:
                 const float glass_s = glass_smooth_v4
                     ? std::clamp((spd_720 - 2.f) / (ball_v7 ? 24.f : 14.f), 0.f, 1.f)
                     : 0.f;
-                const float opaque_s = (ball_v7 && !is_glass_ball_px)
+                const float opaque_s = ((ball_v7 || use_diel_dcomb) && !is_glass_ball_px)
                     ? std::clamp((spd_720 - 6.f) / 18.f, 0.f, 1.f)
                     : 0.f;
                 const AtrousGeom& cur_g = geoms_all[i];
                 const float z_tol = std::max(0.025f, 3.0f * gz);
-                const float px = float(x) - dx;
-                const float py = float(y) - dy;
+                float px = float(x) - dx;
+                float py = float(y) - dy;
+                float ref_nx = cur_g.nx, ref_ny = cur_g.ny, ref_nz = cur_g.nz;
+                float ref_depth = cur_g.depth;
+                float eff_z_tol = z_tol;
+                float cur_ar = 0.f, cur_ag = 0.f, cur_ab = 0.f;
+                const bool use_alb_guard = use_diel_dcomb &&
+                                           (alb_all != nullptr) && (prev_alb_all != nullptr) &&
+                                           unpack_alb_u32(alb_all[i], cur_ar, cur_ag, cur_ab);
+                if (use_alb_guard) {
+                    bool alb_mismatch = false;
+                    if (px >= -0.5f && px <= float(w) - 0.5f && py >= -0.5f && py <= float(h) - 0.5f) {
+                        const int ix = static_cast<int>(std::lround(px));
+                        const int iy = static_cast<int>(std::lround(py));
+                        if (ix >= 0 && ix < w && iy >= 0 && iy < h) {
+                            const size_t ii = static_cast<size_t>(iy) * w + static_cast<size_t>(ix);
+                            if (prev_mids[ii] == mid) {
+                                float par = 0.f, pag = 0.f, pab = 0.f;
+                                if (unpack_alb_u32(prev_alb_all[ii], par, pag, pab)) {
+                                    const float adiff = std::max(std::fabs(cur_ar - par),
+                                                                 std::max(std::fabs(cur_ag - pag), std::fabs(cur_ab - pab)));
+                                    if (adiff > 0.08f) alb_mismatch = true;
+                                } else {
+                                    alb_mismatch = true;
+                                }
+                            }
+                        }
+                    }
+                    if (alb_mismatch) {
+                        bool quat_ok = false;
+                        const float bsr = (opts.ball_scr_r != nullptr) ? opts.ball_scr_r[slot_q] : 0.f;
+                        if ((((ball_rel_q_valid_mask >> slot_q) & 1u) != 0u) &&
+                            std::isfinite(bsr) && bsr > 1.0f &&
+                            std::isfinite(cur_g.nx) && std::isfinite(cur_g.ny) && std::isfinite(cur_g.nz)) {
+                            float pnx = 0.f, pny = 0.f, pnz = 0.f;
+                            quat_rot_vec(ball_rel_q[slot_q], cur_g.nx, cur_g.ny, cur_g.nz, pnx, pny, pnz);
+                            const float cam_dot = pny * kSvgfCameraCos + pnz * kSvgfCameraSin;
+                            if (std::isfinite(cam_dot) && cam_dot > 0.15f) {
+                                const float d_scr_x = (pnx - cur_g.nx) * bsr;
+                                const float d_scr_y =
+                                    ((pnz * kSvgfCameraCos - pny * kSvgfCameraSin) -
+                                     (cur_g.nz * kSvgfCameraCos - cur_g.ny * kSvgfCameraSin)) * bsr;
+                                const float px_q = px + d_scr_x;
+                                const float py_q = py + d_scr_y;
+                                if (std::isfinite(px_q) && std::isfinite(py_q) &&
+                                    px_q >= -0.5f && px_q <= float(w) - 0.5f &&
+                                    py_q >= -0.5f && py_q <= float(h) - 0.5f) {
+                                    const int iqx = static_cast<int>(std::lround(px_q));
+                                    const int iqy = static_cast<int>(std::lround(py_q));
+                                    if (iqx >= 0 && iqx < w && iqy >= 0 && iqy < h) {
+                                        const size_t iqi = static_cast<size_t>(iqy) * w + static_cast<size_t>(iqx);
+                                        if (prev_mids[iqi] == mid) {
+                                            float qar = 0.f, qag = 0.f, qab = 0.f;
+                                            if (unpack_alb_u32(prev_alb_all[iqi], qar, qag, qab)) {
+                                                const float qdiff = std::max(std::fabs(cur_ar - qar),
+                                                                             std::max(std::fabs(cur_ag - qag), std::fabs(cur_ab - qab)));
+                                                if (qdiff <= 0.08f) {
+                                                    px = px_q;
+                                                    py = py_q;
+                                                    ref_nx = pnx;
+                                                    ref_ny = pny;
+                                                    ref_nz = pnz;
+                                                    ref_depth = cur_g.depth + (kSvgfBallRadius / kSvgfCameraCos) * (cur_g.ny - pny);
+                                                    eff_z_tol = std::max(z_tol, 0.06f);
+                                                    quat_ok = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!quat_ok) return false;
+                    }
+                }
                 const int x0 = int(std::floor(px));
                 const int y0 = int(std::floor(py));
                 const float fx = px - float(x0);
@@ -3013,13 +3202,21 @@ private:
                     // Check prev_mids[si] == mid (>= 100) FIRST so in_place_hist guarantees snapshot in next_hist_.
                     if (prev_mids[si] != mid) continue;
                     const AtrousGeom& pgeom = prev_geoms[si];
-                    if (!(std::fabs(pgeom.depth - cur_g.depth) <= z_tol)) continue;
-                    const float ndot = cur_g.nx * pgeom.nx + cur_g.ny * pgeom.ny + cur_g.nz * pgeom.nz;
+                    if (!(std::fabs(pgeom.depth - ref_depth) <= eff_z_tol)) continue;
+                    const float ndot = ref_nx * pgeom.nx + ref_ny * pgeom.ny + ref_nz * pgeom.nz;
                     if (!(ndot >= 0.88f)) continue;
+                    if (use_alb_guard) {
+                        float tar = 0.f, tag = 0.f, tab = 0.f;
+                        if (!unpack_alb_u32(prev_alb_all[si], tar, tag, tab)) continue;
+                        const float tdiff = std::max(std::fabs(cur_ar - tar),
+                                                     std::max(std::fabs(cur_ag - tag), std::fabs(cur_ab - tab)));
+                        if (tdiff > 0.08f) continue;
+                    }
                     const HistoryPixel& hp = read_prev_hist(si);
                     if (!(hp.history_len < 0.f)) continue;
                     if (!std::isfinite(hp.r) || !std::isfinite(hp.g) || !std::isfinite(hp.b) || !std::isfinite(hp.history_len)) continue;
-                    const float tr_scale = 1.f / (1.f + std::max(0.f, luma(hp.r, hp.g, hp.b)));
+                    const float hp_lum = std::max(0.f, luma(hp.r, hp.g, hp.b));
+                    const float tr_scale = 1.f / (1.f + hp_lum);
                     const float wk = ws[k];
                     htr += wk * (hp.r * tr_scale);
                     htg += wk * (hp.g * tr_scale);
@@ -3077,13 +3274,14 @@ private:
                         ++cnt;
                     }
                 }
-                if (glass_smooth_v4 && n_nbr >= 2 && std::isfinite(cr) && std::isfinite(cg) && std::isfinite(cb)) {
+                const bool use_op_ff = !is_glass_ball_px && ((ball_reproj >= 8) || op_ball_ff != 0u);
+                if ((glass_smooth_v4 || use_op_ff) && n_nbr >= 2 && std::isfinite(cr) && std::isfinite(cg) && std::isfinite(cb)) {
                     const float c_lum_raw = std::max(0.f, luma(cr, cg, cb));
                     const float raw_htl = std::clamp(luma(htr, htg, htb), 0.f, 0.995f);
                     const float raw_hlum = raw_htl / std::max(5e-3f, 1.f - raw_htl);
                     const float spatial_ref = (n_nbr >= 4) ? top2_lum : top1_lum;
                     const float support_lum = std::max(spatial_ref, raw_hlum);
-                    const float ff_cap = (ball_reproj >= 6)
+                    const float ff_cap = (ball_reproj >= 6 || use_op_ff)
                         ? (6.0f * support_lum + 0.15f)
                         : (2.0f * support_lum + 0.04f);
                     if (c_lum_raw > ff_cap && c_lum_raw > 0.f) {
@@ -3160,7 +3358,7 @@ private:
                 if (was_clamped) eff_cap_f = std::min(eff_cap_f, glass_smooth_v4 ? 3.f : 2.f);
                 float new_n = std::min(hn + 1.f, eff_cap_f);
                 float alpha = 1.f / new_n;
-                if (ball_reproj >= 4 && (is_glass_ball_px || ball_v7 || spd > 13.f)) {
+                if (ball_reproj >= 4 && (is_glass_ball_px || ball_v7 || use_diel_dcomb || spd > 13.f)) {
                     const float dev_m = std::max(std::fabs(raw_htr - mr),
                                                  std::max(std::fabs(raw_htg - mg), std::fabs(raw_htb - mb)));
                     // On glass balls, use spatial mean deviation dev_m so single-pixel MC spikes cannot
@@ -3191,7 +3389,7 @@ private:
                         const float ex = std::max(0.f, d_comb - dz);
                         const float conf = fast_exp_neg((ex * ex) / (2.f * sig * sig));
                         alpha = 1.f - (1.f - alpha) * conf;
-                    } else if (ball_v7) {
+                    } else if (ball_v7 || use_diel_dcomb) {
                         const float alpha_flr = 0.25f + 0.35f * opaque_s;
                         const float dz = 0.045f - 0.020f * opaque_s;
                         const float sig = 0.065f - 0.025f * opaque_s;
@@ -4019,6 +4217,47 @@ private:
 
                     if (!is_bypass && !skip_amort && direct_split_mode >= 5 && mid == 0 && is_direct_px(i, mid)) {
                         clamp_split_indirect_3x3(x, y, mid, valid_hist, pr, pg, pb, cr, cg, cb, clum);
+                    } else if (ball_rim_ff_guard != 0u && is_glass && mid == 0 && !skip_amort) {
+                        if (std::isfinite(clum) && clum > 1.5f) {
+                            float t1 = 0.f, t2 = 0.f;
+                            int nn = 0;
+                            const int y0_n = y > 0 ? y - 1 : 0;
+                            const int y1_n = y + 1 < h ? y + 1 : h - 1;
+                            const int x0_n = x > 0 ? x - 1 : 0;
+                            const int x1_n = x + 1 < w ? x + 1 : w - 1;
+                            for (int ny = y0_n; ny <= y1_n; ++ny) {
+                                const size_t n_row = static_cast<size_t>(ny) * w;
+                                for (int nx = x0_n; nx <= x1_n; ++nx) {
+                                    if (nx == x && ny == y) continue;
+                                    const size_t ni = n_row + static_cast<size_t>(nx);
+                                    if (mids_all[ni] != 0) continue;
+                                    const AtrousColor v = eval_irrad_pixel(ni, nx);
+                                    if (!std::isfinite(v.lum)) continue;
+                                    const float vl = std::max(0.f, v.lum);
+                                    if (vl >= t1) { t2 = t1; t1 = vl; }
+                                    else if (vl > t2) { t2 = vl; }
+                                    ++nn;
+                                }
+                            }
+                            if (nn >= 2) {
+                                const float spatial_ref = (nn >= 4) ? t2 : t1;
+                                float hist_lum = 0.f;
+                                const bool g_uncov = (disocclude != nullptr && (disocclude[i] & kDisGeoUncover) != 0u);
+                                if (has_prev_ && !g_uncov && prev_mids[i] == 0) {
+                                    const HistoryPixel& hp = read_prev_hist(i);
+                                    if (hp.history_len < 0.f && std::isfinite(hp.r) && std::isfinite(hp.g) && std::isfinite(hp.b)) {
+                                        hist_lum = std::max(0.f, luma(hp.r, hp.g, hp.b));
+                                    }
+                                }
+                                const float sup = std::max(spatial_ref, hist_lum);
+                                const float ff_cap = std::max(6.0f * sup + 0.25f, 1.5f);
+                                if (clum > ff_cap) {
+                                    const float sc = ff_cap / clum;
+                                    cr *= sc; cg *= sc; cb *= sc;
+                                    clum = ff_cap;
+                                }
+                            }
+                        }
                     }
 
                     HistoryPixel out{};
@@ -4335,6 +4574,40 @@ private:
                                 ball_ok = reproject_moving_ball(x, y, i, mid, gz, cr, cg, cb, dx, dy, spd, false, out, l_acc, l_cl);
                             }
                         }
+                        auto clamp_opaque_cur_3x3 = [&](float hist_lum, float& r_io, float& g_io, float& b_io) {
+                            if (ball_reproj < 8 && op_ball_ff == 0u) return;
+                            if (!std::isfinite(r_io) || !std::isfinite(g_io) || !std::isfinite(b_io)) return;
+                            const float c_lum_raw = std::max(0.f, luma(r_io, g_io, b_io));
+                            if (!(c_lum_raw > 0.15f)) return;
+                            float t1 = 0.f, t2 = 0.f;
+                            int nn = 0;
+                            const int y0_n = y > 0 ? y - 1 : 0;
+                            const int y1_n = y + 1 < h ? y + 1 : h - 1;
+                            const int x0_n = x > 0 ? x - 1 : 0;
+                            const int x1_n = x + 1 < w ? x + 1 : w - 1;
+                            for (int ny = y0_n; ny <= y1_n; ++ny) {
+                                const size_t n_row = static_cast<size_t>(ny) * w;
+                                for (int nx = x0_n; nx <= x1_n; ++nx) {
+                                    if (nx == x && ny == y) continue;
+                                    const size_t ni = n_row + static_cast<size_t>(nx);
+                                    if (mids_all[ni] != mid) continue;
+                                    const AtrousColor v = eval_irrad_pixel(ni, nx);
+                                    if (!std::isfinite(v.lum)) continue;
+                                    const float vl = std::max(0.f, v.lum);
+                                    if (vl >= t1) { t2 = t1; t1 = vl; }
+                                    else if (vl > t2) { t2 = vl; }
+                                    ++nn;
+                                }
+                            }
+                            if (nn < 2) return;
+                            const float spatial_ref = (nn >= 4) ? t2 : t1;
+                            const float support_lum = std::max(spatial_ref, hist_lum);
+                            const float ff_cap = 6.0f * support_lum + 0.15f;
+                            if (c_lum_raw > ff_cap && c_lum_raw > 0.f) {
+                                const float sc = ff_cap / c_lum_raw;
+                                r_io *= sc; g_io *= sc; b_io *= sc;
+                            }
+                        };
                         if (try_ball_stationary && has_prev_ && bcap > 1 && prev_mids[i] == mid) {
                             const HistoryPixel& hp = read_prev_hist(i);
                             // Negative history_len tags ball-bypass history so non-ball SVGF never reads it
@@ -4420,12 +4693,16 @@ private:
                                             }
                                         }
                                         if (hist_ok) {
+                                            float cr_b = cr, cg_b = cg, cb_b = cb;
+                                            const float hl = (std::isfinite(hr) && std::isfinite(hg) && std::isfinite(hb))
+                                                ? std::max(0.f, luma(hr, hg, hb)) : 0.f;
+                                            clamp_opaque_cur_3x3(hl, cr_b, cg_b, cb_b);
                                             const float prev_n = std::max(1.f, -hp.history_len);
                                             const float new_n = std::min(prev_n + 1.f, static_cast<float>(eff_bcap));
                                             const float alpha = 1.f / new_n;
-                                            out.r = (1.f - alpha) * hr + alpha * cr;
-                                            out.g = (1.f - alpha) * hg + alpha * cg;
-                                            out.b = (1.f - alpha) * hb + alpha * cb;
+                                            out.r = (1.f - alpha) * hr + alpha * cr_b;
+                                            out.g = (1.f - alpha) * hg + alpha * cg_b;
+                                            out.b = (1.f - alpha) * hb + alpha * cb_b;
                                             const float olum = luma(out.r, out.g, out.b);
                                             out.m1 = olum;
                                             out.m2 = olum * olum;
@@ -4438,8 +4715,11 @@ private:
                             }
                         }
                         if (!ball_ok) {
-                            out.r = cr; out.g = cg; out.b = cb;
-                            out.m1 = clum; out.m2 = clum * clum;
+                            float cr_b = cr, cg_b = cg, cb_b = cb;
+                            clamp_opaque_cur_3x3(0.f, cr_b, cg_b, cb_b);
+                            const float clum_b = luma(cr_b, cg_b, cb_b);
+                            out.r = cr_b; out.g = cg_b; out.b = cb_b;
+                            out.m1 = clum_b; out.m2 = clum_b * clum_b;
                             out.history_len = -1.f;
                         }
                     } else if ((rtag_i & 0x1Fu) != 0u && !skip_amort) {
@@ -5304,6 +5584,13 @@ private:
         // Save history & geometry/mesh tables for next frame via O(1) pointer swap (zero 29.5 MB copy).
         prev_geom_.swap(geom_);
         prev_mesh_id_.swap(mesh_id_);
+        if (!alb_.empty() && !prev_alb_.empty()) {
+            if (ball_qreproj != 0u) {
+                prev_alb_.swap(alb_);
+            } else {
+                std::memset(prev_alb_.data(), 0, prev_alb_.size() * sizeof(std::uint32_t));
+            }
+        }
         if (!in_place_hist) {
             prev_hist_.swap(next_hist_);
         }
@@ -5794,6 +6081,7 @@ private:
         for (int y = 0; y < h; ++y) {
             const size_t row_i = static_cast<size_t>(y) * w;
             const bool inner_y = (y >= step && y + step < h);
+            (void)inner_y;
             const int rx0_row = use_ring_no_l0_wb_ ? row_ring_x0_[static_cast<size_t>(y)] : w;
             const int rx1_row = use_ring_no_l0_wb_ ? row_ring_x1_[static_cast<size_t>(y)] : -1;
             (void)rx0_row; (void)rx1_row;
@@ -6566,6 +6854,7 @@ private:
 
             const size_t row_i = static_cast<size_t>(y) * w;
             const bool inner_y = (y >= step && y + step < h);
+            (void)inner_y;
             const int rx0_row = use_ring_no_l0_wb_ ? row_ring_x0_[static_cast<size_t>(y)] : w;
             const int rx1_row = use_ring_no_l0_wb_ ? row_ring_x1_[static_cast<size_t>(y)] : -1;
             (void)rx0_row; (void)rx1_row;
@@ -6891,6 +7180,7 @@ private:
                 const float inv_phi_l = svar_row[x] * 0.6931471805599453f;
                 float sum_r = w0 * cc.r, sum_g = w0 * cc.g, sum_b = w0 * cc.b;
                 float sum_v = WriteVar ? ((w0 * w0) * hv_mid[x]) : 0.f;
+                (void)sum_v;
                 float sum_w = w0;
                 if (is_flat) {
                     for (int dy = -Radius; dy <= Radius; ++dy) {
@@ -7039,6 +7329,7 @@ private:
     bool prev_ball_temporal_ = false;
     bool ball_glass_micro_filter_ = false;
     bool ball_opaque_micro_filter_ = false;
+    std::uint8_t ball_mat_class_[16] = {};
     float ball_micro_scale_[16] = {1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f,1.f};
     int prev_adaptive_levels_ = 0;
     std::uint32_t prev_adaptive_lvl1_mask_ = 0u;
@@ -7056,6 +7347,7 @@ private:
     float mesh_ref_z_[32]{}, mesh_ref_nx_[32]{}, mesh_ref_ny_[32]{}, mesh_ref_nz_[32]{};
     std::vector<AtrousGeom> geom_, prev_geom_;
     std::vector<std::int16_t> mesh_id_, prev_mesh_id_;
+    std::vector<std::uint32_t> alb_, prev_alb_;
     std::vector<HistoryPixel> prev_hist_, next_hist_;
     std::vector<DirectHist> direct_hist_;
     std::uint32_t prev_direct_split_key_ = 0u;

@@ -101,6 +101,17 @@ inline constexpr float kV2LogitInvScale = 16.0f;
 inline constexpr float kV2BetaNScale    = 32.0f;
 inline constexpr float kV2BetaZScale    = 2.0f;
 
+// Wave-21 opt-in KPCN2 apply guard bitmask (default guard_flags = 0u => bit-exact Wave-20):
+//   - Bit 0 (kKpcn2GuardGeom):       4-neighbor stationary-ball rim bypass on Felt & hard ndot >= 0.80f cutoff.
+//   - Bit 1 (kKpcn2GuardCrossScene): beta_l >= 0.22f floor + Step>=2 anti-doughnut cap (q_k <= q_center + 0.5f)
+//                                    on non-direct-split surfaces or S1 Canonical (is_s1_canon != 0).
+//   - Bit 2 (kKpcn2WriteFinalVar):   propagate post-KPCN2 variance into p.dst_var even when FuseRemod == true.
+//   - Bit 3 (kKpcn2GuardSymSig):     symmetric luminance edge-stop sqrt(max(cvar, nvar)) (only for retrained weights).
+inline constexpr std::uint8_t kKpcn2GuardGeom       = 1u << 0;
+inline constexpr std::uint8_t kKpcn2GuardCrossScene = 1u << 1;
+inline constexpr std::uint8_t kKpcn2WriteFinalVar   = 1u << 2;
+inline constexpr std::uint8_t kKpcn2GuardSymSig     = 1u << 3;
+
 // ---- Pure ACG_HD scalar, signed IEEE-754 FP16, and SMEM swizzle helpers ----
 
 ACG_HD inline float kpcn_min(float a, float b) noexcept { return a < b ? a : b; }
@@ -2263,8 +2274,8 @@ struct alignas(16) Kpcn2Params {
     float ball_micro_scale[16] = {};
     std::uint8_t direct_timber_top_only = 0u;
     std::uint8_t use_ring_no_l0_wb = 0u;
-    std::uint8_t pad0 = 0u;
-    std::uint8_t pad1 = 0u;
+    std::uint8_t guard_flags = 0u;
+    std::uint8_t is_s1_canon = 0u;
 };
 static_assert(std::is_trivially_copyable_v<Kpcn2Params> &&
               sizeof(Kpcn2Params) % 16 == 0 &&
@@ -2274,7 +2285,9 @@ static_assert(std::is_trivially_copyable_v<Kpcn2Params> &&
 inline Kpcn2Params make_kpcn2_params(
     const acg_svgf_cuda::CudaSvgfParams& sp,
     Kpcn2Logits* logits = nullptr,
-    const KpcnV2DeviceWeights* weights = nullptr) noexcept {
+    const KpcnV2DeviceWeights* weights = nullptr,
+    std::uint8_t guard_flags = 0u,
+    std::uint8_t is_s1_canon = 0u) noexcept {
     Kpcn2Params p{};
     p.src_col = sp.src_col;
     p.dst_col = sp.dst_col;
@@ -2304,6 +2317,8 @@ inline Kpcn2Params make_kpcn2_params(
     for (int b = 0; b < 16; ++b) p.ball_micro_scale[b] = sp.ball_micro_scale[b];
     p.direct_timber_top_only = sp.direct_timber_top_only;
     p.use_ring_no_l0_wb = sp.use_ring_no_l0_wb;
+    p.guard_flags = guard_flags;
+    p.is_s1_canon = is_s1_canon;
     return p;
 }
 
@@ -2506,18 +2521,45 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
 
     const std::size_t sw = static_cast<std::size_t>(p.w);
     const std::size_t idx = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
-    const acg_svgf::GBufferPixel gb = p.gbuf[idx];
-    const std::int16_t mid = gb.mesh_id;
-    const std::uint8_t flg = (p.flags != nullptr)
-        ? p.flags[idx]
-        : static_cast<std::uint8_t>((gb.demodulate ? 1u : 0u) | (gb.is_glass ? 2u : 0u));
+    const bool use_compact_geom = (p.geom != nullptr && p.mesh_id != nullptr && p.flags != nullptr);
+    const std::uint8_t gflags = p.guard_flags;
+    const bool guard_geom = (gflags & kKpcn2GuardGeom) != 0u;
+    const bool guard_sym_sig = (gflags & kKpcn2GuardSymSig) != 0u;
+    const bool write_final_var = (gflags & kKpcn2WriteFinalVar) != 0u;
+
+    std::int16_t mid = -1;
+    std::uint8_t flg = 0u;
+    bool active_px = false;
+    float cnx_raw = 0.f, cny_raw = 0.f, cnz_raw = 0.f, cdep_raw = 0.f;
+    if (use_compact_geom) {
+        mid = p.mesh_id[idx];
+        flg = p.flags[idx];
+        active_px = ((flg & 2u) == 0u) && (mid >= 0) && (mid < 29);
+    } else {
+        const acg_svgf::GBufferPixel gb0 = p.gbuf[idx];
+        mid = gb0.mesh_id;
+        flg = (p.flags != nullptr)
+            ? p.flags[idx]
+            : static_cast<std::uint8_t>((gb0.demodulate ? 1u : 0u) | (gb0.is_glass ? 2u : 0u));
+        active_px = is_kpcn_active(gb0);
+        cnx_raw = gb0.nx; cny_raw = gb0.ny; cnz_raw = gb0.nz; cdep_raw = gb0.depth;
+    }
 
     const auto* const src_col = static_cast<const acg_svgf_cuda::GpuWorkingColor<UseFp16>*>(p.src_col);
+    auto sanitize_src_var = [&](std::size_t k) noexcept -> float {
+        if (p.src_var == nullptr) return 0.f;
+        const float v = p.src_var[k];
+        return (kpcn_isfinite(v) && v > 0.f) ? kpcn_min(v, 1.0e6f) : 0.f;
+    };
 
     // 1. Strict 100% bypass on glass, miss (<0), emissive EdgeLamp/Halo/Lamp (29/30/31), and all balls (>=100).
     //    Early return keeps ball/glass micro-filter register live ranges disjoint from bilateral loop.
-    if (!is_kpcn_active(gb)) {
+    if (!active_px) {
         if constexpr (FuseRemod) {
+            if (write_final_var && p.dst_var != nullptr && p.src_var != nullptr) {
+                p.dst_var[idx] = sanitize_src_var(idx);
+            }
+            const acg_svgf::GBufferPixel gb = p.gbuf[idx];
             if (p.next_hist != nullptr &&
                 (mid == 29 || mid == 30 ||
                  (p.glass_temporal != 0 && (flg & 2u) != 0u) ||
@@ -2548,7 +2590,7 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
         } else {
             auto* const dst_col = static_cast<acg_svgf_cuda::GpuWorkingColor<UseFp16>*>(p.dst_col);
             if (dst_col != nullptr) dst_col[idx] = src_col[idx];
-            if (p.dst_var != nullptr && p.src_var != nullptr) p.dst_var[idx] = p.src_var[idx];
+            if (p.dst_var != nullptr && p.src_var != nullptr) p.dst_var[idx] = sanitize_src_var(idx);
             if constexpr (WriteHist) {
                 if (p.next_hist != nullptr) {
                     if (mid == 29 || mid == 30 ||
@@ -2581,21 +2623,37 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
     const float cvar = (p.src_var != nullptr && kpcn_isfinite(p.src_var[idx]) && p.src_var[idx] > 0.f)
                            ? kpcn_min(p.src_var[idx], 1.0e6f) : 0.f;
 
-    // Respect SVGF moving-ball silhouette/contact ring & coarse adaptive-skip flags so
-    // dilated KPCN2 passes never smear Felt into ball DoF silhouettes:
+    // Respect SVGF moving-ball silhouette/contact ring, coarse adaptive-skip flags, and
+    // optional stationary-ball 4-neighbor rim bypass so dilated KPCN2 passes never smear Felt
+    // into ball DoF silhouettes:
     //   - ring_tag & 0x20u (2-px moving-ball silhouette ring): bypass all KPCN2 scales
     //   - Step >= 2 && ((flg & 0x10u) || (ring_tag & 0x1Fu)): bypass coarse dilated scales
+    //   - kKpcn2GuardGeom && mid == 0: bypass if any 4-cardinal neighbor is a ball (mesh_id >= 100)
     const std::uint8_t rtag = (p.ring_tag != nullptr && mid == 0) ? p.ring_tag[idx] : static_cast<std::uint8_t>(0u);
-    const bool skip_scale =
+    bool skip_scale =
         ((rtag & 0x20u) != 0u) ||
         ((Step >= 2) && (((flg & 0x10u) != 0u) || ((rtag & 0x1Fu) != 0u)));
+    if (!skip_scale && guard_geom && mid == 0) {
+        auto nb_is_ball = [&](std::size_t ni) noexcept -> bool {
+            return (p.mesh_id != nullptr ? p.mesh_id[ni] : p.gbuf[ni].mesh_id) >= 100;
+        };
+        if ((x > 0 && nb_is_ball(idx - 1u)) ||
+            (x + 1 < p.w && nb_is_ball(idx + 1u)) ||
+            (y > 0 && nb_is_ball(idx - sw)) ||
+            (y + 1 < p.h && nb_is_ball(idx + sw))) {
+            skip_scale = true;
+        }
+    }
     if (skip_scale) {
         if constexpr (FuseRemod) {
-            detail::store_kpcn2_remod<UseFp16>(p, idx, gb, cr, cg, cb, false);
+            if (write_final_var && p.dst_var != nullptr && p.src_var != nullptr) {
+                p.dst_var[idx] = cvar;
+            }
+            detail::store_kpcn2_remod<UseFp16>(p, idx, p.gbuf[idx], cr, cg, cb, false);
         } else {
             auto* const dst_col = static_cast<acg_svgf_cuda::GpuWorkingColor<UseFp16>*>(p.dst_col);
             if (dst_col != nullptr) dst_col[idx] = src_col[idx];
-            if (p.dst_var != nullptr && p.src_var != nullptr) p.dst_var[idx] = p.src_var[idx];
+            if (p.dst_var != nullptr && p.src_var != nullptr) p.dst_var[idx] = cvar;
         }
         return;
     }
@@ -2603,22 +2661,36 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
     float out_r = cr, out_g = cg, out_b = cb, out_var = cvar;
 
     if (p.logits != nullptr) {
+        if (use_compact_geom) {
+            const acg_svgf::AtrousGeom cg0 = p.geom[idx];
+            cnx_raw = cg0.nx; cny_raw = cg0.ny; cnz_raw = cg0.nz; cdep_raw = cg0.depth;
+        }
+        const float cnx = kpcn_isfinite(cnx_raw) ? cnx_raw : 0.f;
+        const float cny = kpcn_isfinite(cny_raw) ? cny_raw : 0.f;
+        const float cnz = kpcn_isfinite(cnz_raw) ? cnz_raw : 0.f;
+        const float cdep = kpcn_isfinite(cdep_raw) ? kpcn_clamp(cdep_raw, 0.f, 1.0e4f) : 0.f;
+        const float gz = kpcn_min(compute_kpcn2_grad_z(p.gbuf, p.grad_z, p.w, p.h, x, y, mid, cdep), 1.0e4f);
+
         const std::int8_t* const qrow = p.logits[idx].v;
-        const float beta_l = kpcn_softplus(dequantize_kpcn2_logit(qrow[kLogitOff + 9]));
+        const bool guard_cross = ((gflags & kKpcn2GuardCrossScene) != 0u) &&
+            ((p.is_s1_canon != 0u) ||
+             !acg_svgf_cuda::gpu_is_direct_px(
+                 mid, cny, p.direct_hist, p.direct_mid_mask, p.direct_timber_top_only));
+
+        float beta_l = kpcn_softplus(dequantize_kpcn2_logit(qrow[kLogitOff + 9]));
+        if (guard_cross) {
+            beta_l = kpcn_max(beta_l, 0.22f);
+        }
         const float beta_n = kV2BetaNScale * kpcn_softplus(dequantize_kpcn2_logit(qrow[30]));
         const float beta_z = kV2BetaZScale * kpcn_softplus(dequantize_kpcn2_logit(qrow[31]));
 
-        const float cnx = kpcn_isfinite(gb.nx) ? gb.nx : 0.f;
-        const float cny = kpcn_isfinite(gb.ny) ? gb.ny : 0.f;
-        const float cnz = kpcn_isfinite(gb.nz) ? gb.nz : 0.f;
-        const float cdep = kpcn_isfinite(gb.depth) ? kpcn_clamp(gb.depth, 0.f, 1.0e4f) : 0.f;
-        const float gz = kpcn_min(compute_kpcn2_grad_z(p.gbuf, p.grad_z, p.w, p.h, x, y, mid, cdep), 1.0e4f);
-
         const float inv_sig_l = beta_l / (sqrtf(cvar) + 1.0e-4f);
         const float inv_sig_z = beta_z / (gz * static_cast<float>(Step) + 1.0e-4f);
+        const bool track_var = (!FuseRemod) || (write_final_var && p.dst_var != nullptr);
 
         // Single-pass online flash-softmax anchored at center tap k=4 (dx=0, dy=0).
-        float m_max = dequantize_kpcn2_logit(qrow[kLogitOff + 4]);
+        const float center_logit = dequantize_kpcn2_logit(qrow[kLogitOff + 4]);
+        float m_max = center_logit;
         float sum_w = 1.0f;
         float sum_r = cr;
         float sum_g = cg;
@@ -2637,8 +2709,22 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
                 const int nx = x + dx * Step;
                 if (nx < 0 || nx >= p.w) continue;
                 const std::size_t ni = row_off + static_cast<std::size_t>(nx);
-                const acg_svgf::GBufferPixel ngb = p.gbuf[ni];
-                if (ngb.is_glass != 0u || ngb.mesh_id != mid) continue;
+
+                float nnx = 0.f, nny = 0.f, nnz = 0.f, ndep_raw = 0.f;
+                if (use_compact_geom) {
+                    if (p.mesh_id[ni] != mid || (p.flags[ni] & 2u) != 0u) continue;
+                    const acg_svgf::AtrousGeom ng = p.geom[ni];
+                    nnx = ng.nx; nny = ng.ny; nnz = ng.nz; ndep_raw = ng.depth;
+                } else {
+                    const acg_svgf::GBufferPixel ngb = p.gbuf[ni];
+                    if (ngb.is_glass != 0u || ngb.mesh_id != mid) continue;
+                    nnx = ngb.nx; nny = ngb.ny; nnz = ngb.nz; ndep_raw = ngb.depth;
+                }
+
+                const float ndot = kpcn_clamp(cnx * nnx + cny * nny + cnz * nnz, 0.f, 1.f);
+                if (guard_geom && ndot < 0.80f) continue;
+                const float ndep = kpcn_isfinite(ndep_raw) ? kpcn_clamp(ndep_raw, 0.f, 1.0e4f) : cdep;
+                const float z_diff = fabsf(ndep - cdep);
 
                 const acg_svgf::AtrousColor nc = acg_svgf_cuda::unpack_gpu_color(src_col[ni]);
                 const float nr = kpcn_isfinite(nc.r) ? kpcn_clamp(nc.r, 0.f, 1.0e4f) : 0.f;
@@ -2647,12 +2733,30 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
                 const float nlum = kpcn_isfinite(nc.lum) ? kpcn_clamp(nc.lum, 0.f, 1.0e4f)
                                                          : acg_svgf_cuda::gpu_luma(nr, ng, nb);
 
-                const float ndot = kpcn_clamp(cnx * ngb.nx + cny * ngb.ny + cnz * ngb.nz, 0.f, 1.f);
-                const float ndep = kpcn_isfinite(ngb.depth) ? kpcn_clamp(ngb.depth, 0.f, 1.0e4f) : cdep;
-                const float z_diff = fabsf(ndep - cdep);
+                float nv = 0.f;
+                float inv_sig_ij = inv_sig_l;
+                if (guard_sym_sig) {
+                    if (p.src_var != nullptr) {
+                        const float raw_nv = p.src_var[ni];
+                        if (kpcn_isfinite(raw_nv) && raw_nv > 0.f) {
+                            nv = kpcn_min(raw_nv, 1.0e6f);
+                        }
+                    }
+                    if (nv > cvar) {
+                        inv_sig_ij = beta_l / (sqrtf(nv) + 1.0e-4f);
+                    }
+                }
+
                 const int k = ky_off + (dx + 1);
-                const float lk = dequantize_kpcn2_logit(qrow[kLogitOff + k])
-                                 - fabsf(nlum - clum) * inv_sig_l
+                float q_k = dequantize_kpcn2_logit(qrow[kLogitOff + k]);
+                if constexpr (Step >= 2) {
+                    const float nb_q_cap = center_logit + 0.5f;
+                    if (guard_cross && q_k > nb_q_cap) {
+                        q_k = nb_q_cap;
+                    }
+                }
+                const float lk = q_k
+                                 - fabsf(nlum - clum) * inv_sig_ij
                                  - beta_n * (1.0f - ndot)
                                  - z_diff * inv_sig_z;
 
@@ -2662,15 +2766,19 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
                     sum_r *= sc;
                     sum_g *= sc;
                     sum_b *= sc;
-                    if constexpr (!FuseRemod) sum_v *= (sc * sc);
+                    if (track_var) sum_v *= (sc * sc);
                     m_max = lk;
                     sum_w += 1.0f;
                     sum_r += nr;
                     sum_g += ng;
                     sum_b += nb;
-                    if constexpr (!FuseRemod) {
-                        const float nv = (p.src_var != nullptr && kpcn_isfinite(p.src_var[ni]) && p.src_var[ni] > 0.f)
-                                             ? kpcn_min(p.src_var[ni], 1.0e6f) : 0.f;
+                    if (track_var) {
+                        if (!guard_sym_sig && p.src_var != nullptr) {
+                            const float raw_nv = p.src_var[ni];
+                            if (kpcn_isfinite(raw_nv) && raw_nv > 0.f) {
+                                nv = kpcn_min(raw_nv, 1.0e6f);
+                            }
+                        }
                         sum_v += nv;
                     }
                 } else {
@@ -2681,9 +2789,13 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
                         sum_r = fmaf(wk, nr, sum_r);
                         sum_g = fmaf(wk, ng, sum_g);
                         sum_b = fmaf(wk, nb, sum_b);
-                        if constexpr (!FuseRemod) {
-                            const float nv = (p.src_var != nullptr && kpcn_isfinite(p.src_var[ni]) && p.src_var[ni] > 0.f)
-                                                 ? kpcn_min(p.src_var[ni], 1.0e6f) : 0.f;
+                        if (track_var) {
+                            if (!guard_sym_sig && p.src_var != nullptr) {
+                                const float raw_nv = p.src_var[ni];
+                                if (kpcn_isfinite(raw_nv) && raw_nv > 0.f) {
+                                    nv = kpcn_min(raw_nv, 1.0e6f);
+                                }
+                            }
                             sum_v = fmaf(wk * wk, nv, sum_v);
                         }
                     }
@@ -2695,13 +2807,16 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
         out_r = sum_r * inv_w;
         out_g = sum_g * inv_w;
         out_b = sum_b * inv_w;
-        if constexpr (!FuseRemod) {
+        if (track_var) {
             out_var = sum_v * (inv_w * inv_w);
         }
     }
 
     if constexpr (FuseRemod) {
-        detail::store_kpcn2_remod<UseFp16>(p, idx, gb, out_r, out_g, out_b, false);
+        if (write_final_var && p.dst_var != nullptr) {
+            p.dst_var[idx] = out_var;
+        }
+        detail::store_kpcn2_remod<UseFp16>(p, idx, p.gbuf[idx], out_r, out_g, out_b, false);
     } else {
         auto* const dst_col = static_cast<acg_svgf_cuda::GpuWorkingColor<UseFp16>*>(p.dst_col);
         if (dst_col != nullptr) {
@@ -3366,7 +3481,9 @@ inline void apply_kpcn2_cpu_impl(
     const KpcnV2Weights& weights,
     bool fuse_remod,
     bool use_mma_emu,
-    Kpcn2Logits* out_logits) {
+    Kpcn2Logits* out_logits,
+    std::uint8_t guard_flags = 0u,
+    std::uint8_t is_s1_canon = 0u) {
     if (sp.w <= 0 || sp.h <= 0 || !sp.gbuf || !sp.src_col) return;
     const std::size_t n = static_cast<std::size_t>(sp.w) * static_cast<std::size_t>(sp.h);
 
@@ -3391,7 +3508,7 @@ inline void apply_kpcn2_cpu_impl(
         pong_var = local_pong_var.data();
     }
 
-    Kpcn2Params p1 = make_kpcn2_params(sp, logits_ptr, nullptr);
+    Kpcn2Params p1 = make_kpcn2_params(sp, logits_ptr, nullptr, guard_flags, is_s1_canon);
     p1.dst_col = pong_col;
     p1.dst_var = pong_var;
 
@@ -3451,11 +3568,15 @@ inline void apply_kpcn2_cpu(
     bool is_fp16 = false,
     bool fuse_remod = true,
     bool use_mma_emu = false,
-    Kpcn2Logits* out_logits = nullptr) {
+    Kpcn2Logits* out_logits = nullptr,
+    std::uint8_t guard_flags = 0u,
+    std::uint8_t is_s1_canon = 0u) {
     if (is_fp16) {
-        detail::apply_kpcn2_cpu_impl<true>(sp, weights, fuse_remod, use_mma_emu, out_logits);
+        detail::apply_kpcn2_cpu_impl<true>(
+            sp, weights, fuse_remod, use_mma_emu, out_logits, guard_flags, is_s1_canon);
     } else {
-        detail::apply_kpcn2_cpu_impl<false>(sp, weights, fuse_remod, use_mma_emu, out_logits);
+        detail::apply_kpcn2_cpu_impl<false>(
+            sp, weights, fuse_remod, use_mma_emu, out_logits, guard_flags, is_s1_canon);
     }
 }
 
@@ -3615,15 +3736,16 @@ public:
     }
 
     void process_v2(const acg_svgf_cuda::CudaSvgfParams& sp, bool is_fp16,
-                    bool fuse_remod, cudaStream_t stream = 0) {
+                    bool fuse_remod, cudaStream_t stream = 0,
+                    std::uint8_t guard_flags = 0u, std::uint8_t is_s1_canon = 0u) {
         if (sp.w <= 0 || sp.h <= 0 || !sp.gbuf || !sp.src_col || !sp.dst_col) return;
         ensure_v2_logits(sp.w, sp.h);
         if (!v2_weights_uploaded_ || !d_v2_weights_) upload_v2_weights(h_v2_weights_, stream);
 
         if (is_fp16) {
-            process_v2_impl<true>(sp, fuse_remod, stream);
+            process_v2_impl<true>(sp, fuse_remod, stream, guard_flags, is_s1_canon);
         } else {
-            process_v2_impl<false>(sp, fuse_remod, stream);
+            process_v2_impl<false>(sp, fuse_remod, stream, guard_flags, is_s1_canon);
         }
     }
 
@@ -3669,12 +3791,13 @@ private:
     }
 
     template<bool UseFp16>
-    void process_v2_impl(const acg_svgf_cuda::CudaSvgfParams& sp, bool fuse_remod, cudaStream_t stream) {
+    void process_v2_impl(const acg_svgf_cuda::CudaSvgfParams& sp, bool fuse_remod, cudaStream_t stream,
+                         std::uint8_t guard_flags, std::uint8_t is_s1_canon) {
         const dim3 block(128u, 1u, 1u);
         const dim3 grid(static_cast<unsigned>((sp.w + kTileW - 1) / kTileW),
                         static_cast<unsigned>((sp.h + kTileH - 1) / kTileH), 1u);
 
-        Kpcn2Params p1 = make_kpcn2_params(sp, d_kpcn2_logits_, d_v2_weights_);
+        Kpcn2Params p1 = make_kpcn2_params(sp, d_kpcn2_logits_, d_v2_weights_, guard_flags, is_s1_canon);
 
         // Pass 1: Hopper sm_90 Tensor Core encoder -> 32 int8 logits/px in L2-resident buffer.
         cuda_kpcn2_pred_kernel<UseFp16><<<grid, block, 0, stream>>>(p1);
@@ -3827,8 +3950,10 @@ public:
     }
 
     void process_v2(const acg_svgf_cuda::CudaSvgfParams& sp, bool is_fp16,
-                    bool fuse_remod, bool use_mma_emu = false) {
-        apply_kpcn2_cpu(sp, h_v2_weights_, is_fp16, fuse_remod, use_mma_emu, nullptr);
+                    bool fuse_remod, bool use_mma_emu = false,
+                    std::uint8_t guard_flags = 0u, std::uint8_t is_s1_canon = 0u) {
+        apply_kpcn2_cpu(sp, h_v2_weights_, is_fp16, fuse_remod, use_mma_emu, nullptr,
+                        guard_flags, is_s1_canon);
     }
 
     int width() const noexcept { return w_; }

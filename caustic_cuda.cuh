@@ -117,8 +117,8 @@ inline CausticParams build_caustic_params(
                     const bool along_z = (e < 2);
                     const float hl = along_z ? edge_line_half_z : edge_line_half_x;
                     const Vec ec = along_z
-                        ? Vec{(e == 0) ? rail_x : -rail_x, edge_light_y, 0.f}
-                        : Vec{0.f, edge_light_y, (e == 2) ? rail_z : -rail_z};
+                        ? Vec{(e == 0) ? rail_x : -rail_x, edge_light_y, clamp(gc.z, -hl, hl)}
+                        : Vec{clamp(gc.x, -hl, hl), edge_light_y, (e == 2) ? rail_z : -rail_z};
                     const Vec d = gc - ec;
                     const float d2 = dot(d, d);
                     if (d2 > (gr + edge_lamp_r) * (gr + edge_lamp_r)) {
@@ -171,14 +171,18 @@ struct PhotonDeposit {
 };
 
 // Pure ACG_HD single-photon physically-based refractive caustic tracer (unit-testable on CPU).
+// When secondary_mode >= 3 and out_refl_dep != nullptr, glass entries also emit the outer-Fresnel
+// reflected caustic photon with full playable-Felt + balls + static-table occlusion verification.
 ACG_HD inline PhotonDeposit trace_caustic_photon(
     int photon_idx,
     const CausticParams& p,
     const acg_scene_detail::Balls& balls,
     float override_ior = -1.f,
-    bool ignore_absorption = false) {
+    bool ignore_absorption = false,
+    PhotonDeposit* out_refl_dep = nullptr) {
     using namespace acg_scene_detail;
     PhotonDeposit dep{};
+    if (out_refl_dep) *out_refl_dep = PhotonDeposit{};
 #ifdef ACG_NO_REFRACTION
     (void)photon_idx; (void)p; (void)balls; (void)override_ior; (void)ignore_absorption;
     return dep;
@@ -342,6 +346,47 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
     } else {
         const float ior = (override_ior > 0.f) ? override_ior : glass_ior(gslot);
         const GlassInterface gi_in = glass_interface(ray0.d, n_in, true, ior);
+        if (out_refl_dep && p.secondary_mode >= 3 && gi_in.reflectance > 0.f) {
+            const Vec flux_r = flux * gi_in.reflectance;
+            if (peak(flux_r) > 1e-9f) {
+                const Vec rdir = unit(ray0.d - n_in * (2.f * dot(ray0.d, n_in)));
+                const Vec refl_org = p_in + n_in * (2.f * eps);
+                if (rdir.y < -1e-4f && refl_org.y > 0.f) {
+                    const float t_f = -refl_org.y / rdir.y;
+                    if (t_f > eps && t_f < 4.f) {
+                        const Vec p_f = refl_org + rdir * t_f;
+                        if (fabsf(p_f.x) < table_nose_x && fabsf(p_f.z) < table_nose_z &&
+                            !pocket_cutout({p_f.x, 0.f, p_f.z})) {
+                            const Ray r_refl{refl_org, rdir};
+                            const float lim_r = t_f - 3.f * eps;
+                            bool blocked = false;
+                            if (lim_r > eps) {
+                                for (int s = 0; s < 16; ++s) {
+                                    if (s == gslot || !(balls.c[s].y > -0.5f)) continue;
+                                    float tb = 0.f;
+                                    if (sphere_t(r_refl, balls.c[s], ball_surface_radius(s, 2), eps, lim_r, tb)) {
+                                        blocked = true;
+                                        break;
+                                    }
+                                }
+                                if (!blocked) {
+                                    const Vec inv_r = invdir(r_refl.d);
+                                    if (any_hit_table_dispatch(room(), r_refl, inv_r, lim_r, false))
+                                        blocked = true;
+                                }
+                            }
+                            if (!blocked) {
+                                out_refl_dep->valid = true;
+                                out_refl_dep->entry_kind = 0u;
+                                out_refl_dep->x = p_f.x;
+                                out_refl_dep->z = p_f.z;
+                                out_refl_dep->flux = flux_r;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         const float t_prob_in = 1.f - gi_in.reflectance;
         if (!(t_prob_in > 1e-5f)) return dep;
 
@@ -418,50 +463,57 @@ void caustic_photon_trace_kernel(const __grid_constant__ CausticParams p) {
     const int idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     if (idx >= p.num_photons || !p.balls || !p.map_rgb || p.num_entries <= 0) return;
 
-    const PhotonDeposit dep = trace_caustic_photon(idx, p, *p.balls);
-    if (!dep.valid) return;
-    if (!(isfinite(dep.x) && isfinite(dep.z) &&
-          isfinite(dep.flux.x) && isfinite(dep.flux.y) && isfinite(dep.flux.z)))
-        return;
+    PhotonDeposit refl_dep{};
+    const PhotonDeposit dep = trace_caustic_photon(
+        idx, p, *p.balls, -1.f, false, (p.secondary_mode >= 3) ? &refl_dep : nullptr);
 
     using namespace acg_scene_detail;
-    const float u = (dep.x + table_nose_x) / (2.f * table_nose_x) * static_cast<float>(kMapW) - 0.5f;
-    const float v = (dep.z + table_nose_z) / (2.f * table_nose_z) * static_cast<float>(kMapH) - 0.5f;
-    const int x0 = static_cast<int>(floorf(u));
-    const int y0 = static_cast<int>(floorf(v));
-    const float fx = u - static_cast<float>(x0);
-    const float fy = v - static_cast<float>(y0);
-    const float w00 = (1.f - fx) * (1.f - fy);
-    const float w10 = fx * (1.f - fy);
-    const float w01 = (1.f - fx) * fy;
-    const float w11 = fx * fy;
-    const float ex = dep.flux.x * p.inv_texel_area;
-    const float ey = dep.flux.y * p.inv_texel_area;
-    const float ez = dep.flux.z * p.inv_texel_area;
-    if (!(isfinite(ex) && isfinite(ey) && isfinite(ez))) return;
-    // Clamp extreme single-photon grazing singularities (tighter 80 cap on conductor entries,
-    // preserving full 400 cap on refractive glass caustics, scaled by photon count).
-    const float peak_e = hi(ex, hi(ey, ez));
-    const float ff_base = (dep.entry_kind == 1u) ? 80.f : 400.f;
-    const float ff_limit = hi(ff_base, ff_base * (262144.f / hi(1.f, static_cast<float>(p.num_photons))));
-    const float sc = (peak_e > ff_limit) ? (ff_limit / peak_e) : 1.f;
-    const float sx = ex * sc, sy = ey * sc, sz = ez * sc;
-    if (!(isfinite(sx) && isfinite(sy) && isfinite(sz))) return;
+    auto splat_deposit = [&](const PhotonDeposit& d) {
+        if (!d.valid) return;
+        if (!(isfinite(d.x) && isfinite(d.z) &&
+              isfinite(d.flux.x) && isfinite(d.flux.y) && isfinite(d.flux.z)))
+            return;
 
-    // Clamp splat coordinates to map edges so valid boundary photons conserve 100% of their flux.
-    auto splat = [&](int tx, int ty, float wt) {
-        if (!(wt > 0.f)) return;
-        const int cx = (tx < 0) ? 0 : ((tx >= kMapW) ? (kMapW - 1) : tx);
-        const int cy = (ty < 0) ? 0 : ((ty >= kMapH) ? (kMapH - 1) : ty);
-        const size_t off = (static_cast<size_t>(cy) * static_cast<size_t>(kMapW) + static_cast<size_t>(cx)) * 3u;
-        atomicAdd(&p.map_rgb[off + 0], sx * wt);
-        atomicAdd(&p.map_rgb[off + 1], sy * wt);
-        atomicAdd(&p.map_rgb[off + 2], sz * wt);
+        const float u = (d.x + table_nose_x) / (2.f * table_nose_x) * static_cast<float>(kMapW) - 0.5f;
+        const float v = (d.z + table_nose_z) / (2.f * table_nose_z) * static_cast<float>(kMapH) - 0.5f;
+        const int x0 = static_cast<int>(floorf(u));
+        const int y0 = static_cast<int>(floorf(v));
+        const float fx = u - static_cast<float>(x0);
+        const float fy = v - static_cast<float>(y0);
+        const float w00 = (1.f - fx) * (1.f - fy);
+        const float w10 = fx * (1.f - fy);
+        const float w01 = (1.f - fx) * fy;
+        const float w11 = fx * fy;
+        const float ex = d.flux.x * p.inv_texel_area;
+        const float ey = d.flux.y * p.inv_texel_area;
+        const float ez = d.flux.z * p.inv_texel_area;
+        if (!(isfinite(ex) && isfinite(ey) && isfinite(ez))) return;
+        // Clamp extreme single-photon grazing singularities (tighter 80 cap on conductor entries,
+        // preserving full 400 cap on refractive glass caustics, scaled by photon count).
+        const float peak_e = hi(ex, hi(ey, ez));
+        const float ff_base = (d.entry_kind == 1u) ? 80.f : 400.f;
+        const float ff_limit = hi(ff_base, ff_base * (262144.f / hi(1.f, static_cast<float>(p.num_photons))));
+        const float sc = (peak_e > ff_limit) ? (ff_limit / peak_e) : 1.f;
+        const float sx = ex * sc, sy = ey * sc, sz = ez * sc;
+        if (!(isfinite(sx) && isfinite(sy) && isfinite(sz))) return;
+
+        // Clamp splat coordinates to map edges so valid boundary photons conserve 100% of their flux.
+        auto splat = [&](int tx, int ty, float wt) {
+            if (!(wt > 0.f)) return;
+            const int cx = (tx < 0) ? 0 : ((tx >= kMapW) ? (kMapW - 1) : tx);
+            const int cy = (ty < 0) ? 0 : ((ty >= kMapH) ? (kMapH - 1) : ty);
+            const size_t off = (static_cast<size_t>(cy) * static_cast<size_t>(kMapW) + static_cast<size_t>(cx)) * 3u;
+            atomicAdd(&p.map_rgb[off + 0], sx * wt);
+            atomicAdd(&p.map_rgb[off + 1], sy * wt);
+            atomicAdd(&p.map_rgb[off + 2], sz * wt);
+        };
+        splat(x0,     y0,     w00);
+        splat(x0 + 1, y0,     w10);
+        splat(x0,     y0 + 1, w01);
+        splat(x0 + 1, y0 + 1, w11);
     };
-    splat(x0,     y0,     w00);
-    splat(x0 + 1, y0,     w10);
-    splat(x0,     y0 + 1, w01);
-    splat(x0 + 1, y0 + 1, w11);
+    splat_deposit(dep);
+    if (p.secondary_mode >= 3) splat_deposit(refl_dep);
 }
 
 __global__ __launch_bounds__(128, 4)
@@ -612,8 +664,24 @@ struct CudaCausticState {
         }
     }
 
+    struct SecViewCache {
+        bool valid = false;
+        const float* map_rgb = nullptr;
+        int secondary_mode = 0;
+        int owen_sobol = 0;
+    };
+    static SecViewCache& sec_view_cache() {
+        static SecViewCache c{};
+        return c;
+    }
+
     void release() noexcept {
-        if (d_map) { cudaFree(d_map); d_map = nullptr; }
+        if (d_map) {
+            auto& cache = sec_view_cache();
+            if (cache.valid && cache.map_rgb == d_map) cache.valid = false;
+            cudaFree(d_map);
+            d_map = nullptr;
+        }
         if (d_tmp) { cudaFree(d_tmp); d_tmp = nullptr; }
     }
 
@@ -657,12 +725,23 @@ struct CudaCausticState {
         };
         // Never leak a CUDA device pointer into host_sec_caustic.map_rgb.
         acg_scene_detail::host_sec_caustic = {nullptr, 0, owen_sobol};
+        auto& cache = sec_view_cache();
+        if (cache.valid &&
+            cache.map_rgb == dev_view.map_rgb &&
+            cache.secondary_mode == dev_view.secondary_mode &&
+            cache.owen_sobol == dev_view.owen_sobol) {
+            return;
+        }
         const cudaError_t ce = cudaMemcpyToSymbol(
             acg_scene_detail::device_sec_caustic, &dev_view, sizeof(dev_view), 0,
             cudaMemcpyHostToDevice);
         if (ce != cudaSuccess) {
             throw std::runtime_error(std::string("caustic cudaMemcpyToSymbol: ") + cudaGetErrorString(ce));
         }
+        cache.valid = true;
+        cache.map_rgb = dev_view.map_rgb;
+        cache.secondary_mode = dev_view.secondary_mode;
+        cache.owen_sobol = dev_view.owen_sobol;
     }
 
     void shade_felt_async(
