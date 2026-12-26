@@ -7,6 +7,7 @@
 - 24×24 重叠 + 羽化 + k=28 改进报告：[pca-24x24-overlap-k28-report.md](../.agents/docs/pca-24x24-overlap-k28-report.md)
 - 24×24 下不同采样布局对比报告：[pca-24x24-sampling-layouts-report.md](../.agents/docs/pca-24x24-sampling-layouts-report.md)
 - **项目经历（含 PCA 前后对比图）**：[project-experience-pca.md](../.agents/docs/project-experience-pca.md)
+- **实现级技术报告**（可复现的完整实现细节、公式、参数与排错）：[pca-final-implementation-report.md](../.agents/docs/pca-final-implementation-report.md)
 - 46 帧视频最终报告：[final-pca-video-report.md](../.agents/docs/final-pca-video-report.md)
 - 移动发光透明球 46 帧视频报告：[final-glowing-glass-video.md](../.agents/docs/final-glowing-glass-video.md)
 - 透明球中心点光源试验：[glass-center-pointlight.md](../.agents/docs/glass-center-pointlight.md)
