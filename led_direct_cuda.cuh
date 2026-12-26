@@ -99,6 +99,10 @@ constexpr std::uint16_t kMatFlagMetallic = 1u << 0; // Brass: diffuse=0, f0=(ar,
 constexpr std::uint16_t kMatFlagValid    = 1u << 1;
 constexpr std::uint16_t kMatFlagVisShift = 4u;      // bits 4..7: 4-bit static LED horizon mask
 
+// static_vis_flag bit layout (1 B/px).
+constexpr std::uint8_t kStaticVisLedMask    = 0x0Fu;   // bits 0..3: 4-bit per-LED static visibility mask
+constexpr std::uint8_t kStaticVisPureTimber = 1u << 4; // bit 4: sampled co-planar Timber thin-lens DoF certification
+
 // LedReservoir flag bits.
 constexpr std::uint32_t kResFlagValid    = 1u << 0;
 constexpr std::uint32_t kResFlagBsdfCand = 1u << 1;
@@ -357,7 +361,8 @@ ACG_HD inline std::uint8_t is_led_owned_pixel(
     int x, int y, int w, int h,
     const acg_svgf::GBufferPixel* gbuf,
     const std::uint8_t* ball_halo = nullptr,
-    bool relax_static_seams = false) {
+    bool relax_static_seams = false,
+    bool pure_timber_dof = false) {
     if (!gbuf || x < 0 || x >= w || y < 0 || y >= h) return 0u;
     const std::size_t sw = static_cast<std::size_t>(w);
     const std::size_t idx = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
@@ -377,6 +382,19 @@ ACG_HD inline std::uint8_t is_led_owned_pixel(
             if (nx == x && ny == y) continue;
             const std::size_t ni = row + static_cast<std::size_t>(nx);
             const acg_svgf::GBufferPixel& nb = gbuf[ni];
+            // Safe d=2 Timber ownership: when startup thin-lens DoF bake certified that all
+            // sampled DoF rays hit co-planar Timber (zero EdgeLamp hits), ignore 1-px
+            // EdgeLamp-dilation (mid==30) mesh-ID mismatch while preserving depth/normal
+            // discontinuity rejection and rejecting balls, glass halos, and direct EdgeLamp (mid==29).
+            if (pure_timber_dof && gp.mesh_id == 2 && nb.mesh_id == 30 && nb.is_glass == 0u) {
+                const float ndot = gp.nx * nb.nx + gp.ny * nb.ny + gp.nz * nb.nz;
+                if (!(nb.depth > 0.f &&
+                      fabsf(nb.depth - gp.depth) <= kLedOwnedDepthDiffMax &&
+                      ndot >= kLedOwnedNormalCosMin)) {
+                    return 0u;
+                }
+                continue;
+            }
             if (relax_static_seams) {
                 if (!is_static_led_eligible_mesh_id(nb.mesh_id) || nb.is_glass != 0u) {
                     return 0u;
@@ -408,14 +426,18 @@ inline void compute_led_owned_mask(
     int w, int h,
     const acg_svgf::GBufferPixel* gbuf,
     const std::uint8_t* ball_halo = nullptr,
-    bool relax_static_seams = false) {
+    bool relax_static_seams = false,
+    const std::uint8_t* static_vis_flag = nullptr) {
     if (!out_owned || w <= 0 || h <= 0) return;
     const std::size_t sw = static_cast<std::size_t>(w);
     for (int y = 0; y < h; ++y) {
         const std::size_t row = static_cast<std::size_t>(y) * sw;
         for (int x = 0; x < w; ++x) {
-            out_owned[row + static_cast<std::size_t>(x)] =
-                is_led_owned_pixel(x, y, w, h, gbuf, ball_halo, relax_static_seams);
+            const std::size_t idx = row + static_cast<std::size_t>(x);
+            const bool pure_timber_dof = (static_vis_flag != nullptr) &&
+                ((static_vis_flag[idx] & kStaticVisPureTimber) != 0u);
+            out_owned[idx] =
+                is_led_owned_pixel(x, y, w, h, gbuf, ball_halo, relax_static_seams, pure_timber_dof);
         }
     }
 }
@@ -1053,24 +1075,96 @@ ACG_HD inline float eval_ggx_vndf_pdf(
     return (view.d_view_factor * (h2 * h2)) / (t * t);
 }
 
+// Exact thin-lens camera ray matching acg_scene_detail::camera(...) bit-for-bit
+// (camera_aperture = 0.004f focused at y = radius), driven by explicit 4D
+// (jx, jy, u_rad, u_phase) in [0, 1)^4 so pixel XY and lens XY are jointly stratified.
+ACG_HD inline acg_scene_detail::Ray make_thin_lens_camera_ray(
+    int x, int y, int w, int h, int stage, float pitch,
+    float jx, float jy, float u_rad, float u_phase) {
+    using namespace acg_scene_detail;
+#ifdef ACG_NO_AA
+    jx = 0.5f;
+    jy = 0.5f;
+#endif
+    const Ray guide = camera_guide(
+        camera_plane(static_cast<float>(x) + jx, static_cast<float>(y) + jy, w, h, pitch),
+        stage);
+    if (stage == 0) return guide;
+    const float rad = camera_aperture * sqrtf(u_rad);
+    const float phase = u_phase;
+#if defined(ACG_LENS_LUT) && !defined(ACG_PINHOLE)
+    const auto direction = azimuth_direction(phase);
+    const float u = rad * direction.x;
+    const float v = rad * direction.z;
+#else
+    const SinCos sc = fast_sincos_turn(phase);
+    const float u = rad * sc.c;
+    const float v = rad * sc.s;
+#endif
+    Vec lens = {u, (stage == 2) ? (-camera_sin * v) : 0.f, (stage == 2) ? (camera_cos * v) : v};
+#ifdef ACG_PINHOLE
+    lens = {0.f, 0.f, 0.f};
+#endif
+#if !defined(ACG_NO_FAST_HOTPATH)
+    constexpr float focus_stage2 = (camera_height - radius) / camera_cos;
+    constexpr float focus_stage1 = camera_height - radius;
+    const float focus = (stage == 2) ? focus_stage2 : focus_stage1;
+#else
+    const float focus = (camera_height - radius) / (-guide.d.y);
+#endif
+#if (defined(ACG_LENS_RADIAL) || !defined(ACG_NO_FAST_HOTPATH)) && !defined(ACG_PINHOLE)
+    constexpr float inverse_focus = 1.f / (camera_height - radius);
+    const float inverse = (stage == 2) ? (inverse_focus * camera_cos) : inverse_focus;
+    const float aperture_ratio = rad * inverse;
+    const float correction = 1.f - 0.5f * aperture_ratio * aperture_ratio;
+    return {guide.o + lens, (guide.d * focus - lens) * (inverse * correction)};
+#else
+    return {guide.o + lens, unit(guide.d * focus - lens)};
+#endif
+}
+
+// Fast primary static intersection using outlined intersect_primary_static_fast when enabled
+// (keeps LedBake register & stack budgets minimal while supporting arbitrary t0 > eps).
+ACG_HD inline bool intersect_primary_static_bake(
+    acg_scene_detail::Ray r, int stage, float t0, float t1, acg_scene_detail::Hit& h) {
+    using namespace acg_scene_detail;
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+#ifndef ACG_NO_PRIMARY_SLATE
+    if (stage == 2) {
+        const float depth = primary_slate_cross_depth_lazy(r, t0, t1);
+        if (depth < t1) {
+            record(h, depth, {0.f, 1.f, 0.f}, Felt, BoredBlock);
+            return true;
+        }
+    }
+#endif
+    return intersect_primary_static_fast(r, invdir(r.d), stage, t0, t1, h);
+#else
+    return intersect_primary_static(r, stage, t0, t1, h);
+#endif
+}
+
 // One-time static per-LED direct radiance bake (Mode::AnalyticRatio).
-// When mis_supersample == true (Wave-20 default):
-//   - Evaluates a 2x2 subpixel grid (x + 0.25/0.75, y + 0.25/0.75), skipping subpixels that
-//     miss or hit Lamp/EdgeLamp/Grille, normalizing by valid subpixels (falling back to pixel
-//     center if all 4 subpixels miss).
-//   - Integrates 32x4 area strata per visible LED with exact Power-Heuristic MIS against 8
-//     Owen-stratified GGX VNDF BSDF samples when m.rough < 0.5 && peak(m.f0) > 0.01 (pure 32x4
-//     area strata with w_mis=1 and zero BSDF rays on rough/diffuse surfaces).
-//   - Always populates out_mat_cache from the center pixel ray (x + 0.5, y + 0.5).
-// When mis_supersample == false (Wave-19 legacy):
-//   - Center pixel only, 16x4 area strata per visible LED, w_mis=1, zero BSDF rays.
+// When dof_bake_spp > 1 (Wave-22 4D Thin-Lens DoF Bake):
+//   - Traces dof_bake_spp jointly Owen-scrambled 4D Sobol (pixel XY x thin-lens aperture XY)
+//     camera rays matching acg_scene_detail::camera (camera_aperture = 0.004f focused at y = radius).
+//   - Transparent Grille holes (coverage(p)) continue traversal to underlying geometry.
+//   - Direct Lamp/EdgeLamp self-emission hits contribute 0 reflected LED direct radiance so
+//     mixed pixels naturally scale by (1 - alpha_led) when normalizing by dof_bake_spp.
+//   - Populates out_mat_cache from the canonical center ray (x + 0.5, y + 0.5) and certifies
+//     kStaticVisPureTimber when the center ray and ALL dof_bake_spp DoF rays hit front-facing
+//     Timber with dot(hit.normal, center_n) > 0.85f (zero EdgeLamp hits).
+// When dof_bake_spp <= 1 (legacy default = 0):
+//   - 100% bit-exact legacy behavior: 2x2 pinhole AA subpixels when mis_supersample == true
+//     (center pixel only with 16x4 area strata when mis_supersample == false).
 ACG_HD inline void bake_static_led_pixel(
     int x, int y, int w, int h, float footprint, int stage,
     const acg_scene_detail::Balls& empty_balls,
     StaticLedRadiance16* out_static_led,
     std::uint8_t* out_static_vis_flag,
     StaticMatCache* out_mat_cache,
-    bool mis_supersample = true) {
+    bool mis_supersample = true,
+    int dof_bake_spp = 0) {
     using namespace acg_scene_detail;
     if (x < 0 || x >= w || y < 0 || y >= h) return;
     const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
@@ -1097,18 +1191,57 @@ ACG_HD inline void bake_static_led_pixel(
     constexpr float n_bsdf_f = static_cast<float>(kStaticBakeMisBsdfSpp);
     constexpr float inv_bsdf = 1.f / n_bsdf_f;
 
-    // Unified sp=0..4 loop keeps ONE syntactic call site for intersect_primary_static/material.
-    // sp=0..3: 2x2 subpixels (0.25/0.75); sp=4: center (0.5, 0.5) for mat_cache & fallback.
-    for (int sp = mis_supersample ? 0 : 4; sp < 5; ++sp) {
-        if (sp == 4 && mis_supersample && valid_sub > 0 && out_mat_cache == nullptr) break;
-        const float ox = (sp == 4) ? 0.5f : ((sp & 1) ? 0.75f : 0.25f);
-        const float oy = (sp == 4) ? 0.5f : ((sp & 2) ? 0.75f : 0.25f);
-        const Ray ray = camera_guide(camera_plane(static_cast<float>(x) + ox,
-                                                  static_cast<float>(y) + oy, w, h, footprint), stage);
+    const bool use_dof = (dof_bake_spp > 1);
+    const int sp_begin = use_dof ? -1 : (mis_supersample ? 0 : 4);
+    const int sp_end   = use_dof ? dof_bake_spp : 5;
+    const std::uint32_t dof_seed = hash32(px_hash ^ 0x517cc1b7u);
+    bool pure_timber_all = false;
+    Vec center_n{0.f, 1.f, 0.f};
+    Vec center_p{0.f, 0.f, 0.f};
+
+    // Unified loop keeps ONE syntactic call site for intersect_primary_static_bake/material.
+    // Legacy (use_dof == false): sp=0..3 are 2x2 pinhole subpixels; sp=4 is center (mat_cache & fallback).
+    // DoF    (use_dof == true):  sp=-1 is center (mat_cache & center_n); sp=0..dof_bake_spp-1 are 4D thin-lens rays.
+    for (int sp = sp_begin; sp < sp_end; ++sp) {
+        const bool is_center = use_dof ? (sp == -1) : (sp == 4);
+        if (!use_dof && is_center && mis_supersample && valid_sub > 0 && out_mat_cache == nullptr) break;
+
+        Ray ray{};
+        if (use_dof && !is_center) {
+            const float jx      = primary_sobol_owen(static_cast<std::uint32_t>(sp), 0, dof_seed);
+            const float jy      = primary_sobol_owen(static_cast<std::uint32_t>(sp), 1, dof_seed);
+            const float u_rad   = primary_sobol_owen(static_cast<std::uint32_t>(sp), 2, dof_seed);
+            const float u_phase = primary_sobol_owen(static_cast<std::uint32_t>(sp), 3, dof_seed);
+            ray = make_thin_lens_camera_ray(x, y, w, h, stage, footprint, jx, jy, u_rad, u_phase);
+        } else {
+            const float ox = is_center ? 0.5f : ((sp & 1) ? 0.75f : 0.25f);
+            const float oy = is_center ? 0.5f : ((sp & 2) ? 0.75f : 0.25f);
+            ray = camera_guide(camera_plane(static_cast<float>(x) + ox,
+                                            static_cast<float>(y) + oy, w, h, footprint), stage);
+        }
+
         Hit hit{};
-        if (!intersect_primary_static(ray, stage, eps, far_t, hit) ||
-            hit.mat == Lamp || hit.mat == EdgeLamp || hit.mat == Grille) {
-            if (sp == 4 && out_mat_cache) out_mat_cache[idx] = StaticMatCache{};
+        bool found = false;
+        const int max_g_iter = (use_dof && !is_center) ? 4 : 1;
+        float t0 = eps;
+        for (int g_iter = 0; g_iter < max_g_iter; ++g_iter) {
+            found = intersect_primary_static_bake(ray, stage, t0, far_t, hit);
+            if (!found || !use_dof || is_center || hit.mat != Grille) break;
+            const float cov = coverage(ray.o + ray.d * hit.t);
+            if (cov >= 1.f) break;
+            const float u_cov = (g_iter == 0)
+                ? primary_sobol_owen(static_cast<std::uint32_t>(sp), 4, dof_seed)
+                : static_cast<float>(hash32(dof_seed ^ (static_cast<std::uint32_t>(sp * 17 + g_iter) * 0x9e3779b9u)) >> 8) * 0x1p-24f;
+            if (u_cov < cov) break;
+            t0 = hit.t + eps;
+            found = false;
+        }
+
+        const bool skip_hit = !found || hit.mat == Lamp || hit.mat == EdgeLamp ||
+                              ((!use_dof || is_center) && hit.mat == Grille);
+        if (skip_hit) {
+            if (is_center && out_mat_cache) out_mat_cache[idx] = StaticMatCache{};
+            if (use_dof) pure_timber_all = false;
             continue;
         }
 
@@ -1117,6 +1250,26 @@ ACG_HD inline void bake_static_led_pixel(
         const float ncos = dot(wo, hit.normal);
         const bool front = (ncos > 0.f);
         const Vec geometric = front ? hit.normal : -hit.normal;
+
+        if (use_dof) {
+            if (is_center) {
+                if (hit.mat == Timber && front) {
+                    pure_timber_all = true;
+                    center_n = geometric;
+                    center_p = p;
+                } else {
+                    pure_timber_all = false;
+                }
+            } else if (pure_timber_all) {
+                const float plane_off = fabsf(dot(p - center_p, center_n));
+                if (hit.mat != Timber || !front || !(dot(hit.normal, center_n) > 0.85f) ||
+                    !(plane_off <= 0.005f)) {
+                    pure_timber_all = false;
+                }
+            }
+            if (is_center && out_mat_cache == nullptr) continue;
+        }
+
         const float fp = (0.5f * footprint) / hi(0.20f, fabsf(ncos));
         const Material m = material(hit, p, empty_balls, 0.f, stage, fp, 0.f);
         const Vec n = surface_relief_enabled ? relief_normal(geometric, wo, m.gradient, front) : geometric;
@@ -1139,11 +1292,11 @@ ACG_HD inline void bake_static_led_pixel(
             }
         }
 
-        if (sp == 4 && out_mat_cache) {
+        if (is_center && out_mat_cache) {
             out_mat_cache[idx] = pack_static_mat_cache(m, n, sub_hor_bits);
         }
 
-        const bool eval_led = (sp < 4) || (valid_sub == 0);
+        const bool eval_led = use_dof ? !is_center : (!is_center || (valid_sub == 0));
         if (!eval_led) continue;
         ++valid_sub;
 
@@ -1153,7 +1306,7 @@ ACG_HD inline void bake_static_led_pixel(
                 const Vec Le = edge_lamp_radiance();
                 const bool use_bsdf_mis = mis_supersample &&
                     (m.rough < 0.5f) && (peak(m.f0) > 0.01f) && (view.specular_probability > 0.f);
-                const std::uint32_t sub_hash = mis_supersample
+                const std::uint32_t sub_hash = (mis_supersample || use_dof)
                     ? hash32(px_hash ^ (static_cast<std::uint32_t>(sp + 1) * 0x27d4eb2du))
                     : px_hash;
                 std::uint8_t area_led_mask = 0u;
@@ -1320,8 +1473,9 @@ ACG_HD inline void bake_static_led_pixel(
 
     Vec e_rad[4] = {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}, {0.f, 0.f, 0.f}};
     std::uint8_t vis_bits = 0u;
-    if (valid_sub > 0) {
-        const float inv_sub = 1.f / static_cast<float>(valid_sub);
+    const int norm_count = use_dof ? dof_bake_spp : valid_sub;
+    if (norm_count > 0 && valid_sub > 0) {
+        const float inv_sub = 1.f / static_cast<float>(norm_count);
         const Vec raw[4] = {e_rad0 * inv_sub, e_rad1 * inv_sub, e_rad2 * inv_sub, e_rad3 * inv_sub};
         #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -1330,6 +1484,9 @@ ACG_HD inline void bake_static_led_pixel(
                 vis_bits = static_cast<std::uint8_t>(vis_bits | (1u << e));
             }
         }
+    }
+    if (use_dof && pure_timber_all) {
+        vis_bits = static_cast<std::uint8_t>(vis_bits | kStaticVisPureTimber);
     }
 
     if (out_static_led) out_static_led[idx] = pack_static_led(e_rad);
@@ -1369,8 +1526,10 @@ ACG_HD inline void eval_led_analytic_pixel(
         }
         return;
     } else {
+        const std::uint8_t vis_flag = (static_vis_flag != nullptr) ? static_vis_flag[idx] : 0u;
+        const bool pure_timber_dof = (vis_flag & kStaticVisPureTimber) != 0u;
         const std::uint8_t owned = (stage == 2 && static_led && static_vis_flag)
-            ? is_led_owned_pixel(x, y, w, h, gbuf, ball_halo, relax_static_seams)
+            ? is_led_owned_pixel(x, y, w, h, gbuf, ball_halo, relax_static_seams, pure_timber_dof)
             : 0u;
         if (out_led_owned) out_led_owned[idx] = owned;
         if (!owned) {
@@ -1382,8 +1541,7 @@ ACG_HD inline void eval_led_analytic_pixel(
             return;
         }
 
-        const std::uint8_t vis_flag = static_vis_flag[idx];
-        if ((vis_flag & 0x0Fu) == 0u) {
+        if ((vis_flag & kStaticVisLedMask) == 0u) {
             if (out_led_direct) {
                 out_led_direct[3u * idx + 0u] = 0.f;
                 out_led_direct[3u * idx + 1u] = 0.f;
@@ -2053,6 +2211,7 @@ struct alignas(16) BakeStaticLedParams {
     int h = 0;
     int stage = 2;
     float footprint = 0.f;
+    int dof_bake_spp = 0;
     std::uint8_t mis_supersample = 1u;
 };
 static_assert(std::is_trivially_copyable_v<BakeStaticLedParams> &&
@@ -2158,7 +2317,8 @@ void bake_static_led_kernel(const ACG_GRID_CONSTANT BakeStaticLedParams p) {
 
     bake_static_led_pixel(
         x, y, p.w, p.h, p.footprint, p.stage, *s_empty_balls,
-        p.static_led, p.static_vis_flag, p.mat_cache, p.mis_supersample != 0u);
+        p.static_led, p.static_vis_flag, p.mat_cache,
+        p.mis_supersample != 0u, p.dof_bake_spp);
 }
 
 __global__ __launch_bounds__(128, 2)
@@ -2319,6 +2479,7 @@ public:
     void invalidate_static() noexcept {
         static_analytic_baked_ = false;
         static_analytic_mis_ = true;
+        static_analytic_dof_spp_ = 0;
         static_mat_baked_ = false;
         has_prev_restir_ = false;
     }
@@ -2327,14 +2488,22 @@ public:
         has_prev_restir_ = false;
     }
 
-    void ensure_static_baked_async(Mode mode, StreamHandle stream = nullptr, bool mis_supersample = true) {
+    void ensure_static_baked_async(
+        Mode mode, StreamHandle stream = nullptr,
+        bool mis_supersample = true, int dof_bake_spp = 0) {
         if (n_ == 0u || mode == Mode::Off) return;
         if (mode == Mode::AnalyticRatio) {
             ensure_analytic_buffers();
-            if (static_analytic_baked_ && static_analytic_mis_ == mis_supersample) return;
-            launch_bake_static_led(stream, mis_supersample);
+            const int eff_dof_spp = (dof_bake_spp > 1) ? dof_bake_spp : 0;
+            if (static_analytic_baked_ &&
+                static_analytic_mis_ == mis_supersample &&
+                static_analytic_dof_spp_ == eff_dof_spp) {
+                return;
+            }
+            launch_bake_static_led(stream, mis_supersample, eff_dof_spp);
             static_analytic_baked_ = true;
             static_analytic_mis_ = mis_supersample;
+            static_analytic_dof_spp_ = eff_dof_spp;
             static_mat_baked_ = true;
         } else if (mode == Mode::RestirDI) {
             ensure_restir_buffers();
@@ -2344,8 +2513,11 @@ public:
         }
     }
 
-    void bake_static_async(StreamHandle stream = nullptr, bool mis_supersample = true) {
-        ensure_static_baked_async(Mode::AnalyticRatio, stream, mis_supersample);
+    void bake_static_async(
+        StreamHandle stream = nullptr,
+        bool mis_supersample = true,
+        int dof_bake_spp = 0) {
+        ensure_static_baked_async(Mode::AnalyticRatio, stream, mis_supersample, dof_bake_spp);
     }
 
     void run_analytic_async(
@@ -2519,6 +2691,7 @@ public:
         footprint_ = 0.f;
         static_analytic_baked_ = false;
         static_analytic_mis_ = true;
+        static_analytic_dof_spp_ = 0;
         static_mat_baked_ = false;
         has_prev_restir_ = false;
     }
@@ -2573,6 +2746,8 @@ public:
         return false;
     }
 
+    int static_dof_bake_spp() const noexcept { return static_analytic_dof_spp_; }
+
 private:
     int w_ = 0;
     int h_ = 0;
@@ -2581,6 +2756,7 @@ private:
     float footprint_ = 0.f;
     bool static_analytic_baked_ = false;
     bool static_analytic_mis_ = true;
+    int static_analytic_dof_spp_ = 0;
     bool static_mat_baked_ = false;
     bool has_prev_restir_ = false;
 
@@ -2632,7 +2808,7 @@ private:
         alloc_buf(d_res_b_, n_, "cudaMalloc(res_b)");
     }
 
-    void launch_bake_static_led(StreamHandle stream, bool mis_supersample) {
+    void launch_bake_static_led(StreamHandle stream, bool mis_supersample, int dof_bake_spp) {
         BakeStaticLedParams p{};
         p.static_led = d_static_led_;
         p.static_vis_flag = d_static_vis_flag_;
@@ -2641,6 +2817,7 @@ private:
         p.h = h_;
         p.stage = stage_;
         p.footprint = footprint_;
+        p.dof_bake_spp = dof_bake_spp;
         p.mis_supersample = mis_supersample ? 1u : 0u;
         const acg_launch::TileGrid tg = acg_launch::acg_tile_grid(w_, h_);
         const dim3 grid(static_cast<unsigned>(tg.gx), static_cast<unsigned>(tg.gy), 1u);
@@ -2704,7 +2881,7 @@ private:
         if (h_res_b_.size() != n_) h_res_b_.assign(n_, LedReservoir{});
     }
 
-    void launch_bake_static_led(StreamHandle, bool mis_supersample) {
+    void launch_bake_static_led(StreamHandle, bool mis_supersample, int dof_bake_spp) {
         acg_scene_detail::Balls empty_balls{};
         init_empty_balls(empty_balls);
         for (int y = 0; y < h_; ++y) {
@@ -2712,7 +2889,7 @@ private:
                 bake_static_led_pixel(
                     x, y, w_, h_, footprint_, stage_, empty_balls,
                     h_static_led_.data(), h_static_vis_flag_.data(), h_mat_cache_.data(),
-                    mis_supersample);
+                    mis_supersample, dof_bake_spp);
             }
         }
     }

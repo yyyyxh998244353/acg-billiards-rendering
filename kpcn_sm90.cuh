@@ -101,16 +101,18 @@ inline constexpr float kV2LogitInvScale = 16.0f;
 inline constexpr float kV2BetaNScale    = 32.0f;
 inline constexpr float kV2BetaZScale    = 2.0f;
 
-// Wave-21 opt-in KPCN2 apply guard bitmask (default guard_flags = 0u => bit-exact Wave-20):
+// Wave-21/22 opt-in KPCN2 apply guard bitmask (default guard_flags = 0u => bit-exact Wave-20):
 //   - Bit 0 (kKpcn2GuardGeom):       4-neighbor stationary-ball rim bypass on Felt & hard ndot >= 0.80f cutoff.
 //   - Bit 1 (kKpcn2GuardCrossScene): beta_l >= 0.22f floor + Step>=2 anti-doughnut cap (q_k <= q_center + 0.5f)
 //                                    on non-direct-split surfaces or S1 Canonical (is_s1_canon != 0).
 //   - Bit 2 (kKpcn2WriteFinalVar):   propagate post-KPCN2 variance into p.dst_var even when FuseRemod == true.
 //   - Bit 3 (kKpcn2GuardSymSig):     symmetric luminance edge-stop sqrt(max(cvar, nvar)) (only for retrained weights).
+//   - Bit 4 (kKpcn2GuardRimBidir):   8-neighbor ball-rim bypass on Felt & bidirectional 4-cardinal neighbor exclusion.
 inline constexpr std::uint8_t kKpcn2GuardGeom       = 1u << 0;
 inline constexpr std::uint8_t kKpcn2GuardCrossScene = 1u << 1;
 inline constexpr std::uint8_t kKpcn2WriteFinalVar   = 1u << 2;
 inline constexpr std::uint8_t kKpcn2GuardSymSig     = 1u << 3;
+inline constexpr std::uint8_t kKpcn2GuardRimBidir   = 1u << 4;
 
 // ---- Pure ACG_HD scalar, signed IEEE-754 FP16, and SMEM swizzle helpers ----
 
@@ -2629,18 +2631,32 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
     //   - ring_tag & 0x20u (2-px moving-ball silhouette ring): bypass all KPCN2 scales
     //   - Step >= 2 && ((flg & 0x10u) || (ring_tag & 0x1Fu)): bypass coarse dilated scales
     //   - kKpcn2GuardGeom && mid == 0: bypass if any 4-cardinal neighbor is a ball (mesh_id >= 100)
+    //   - kKpcn2GuardRimBidir && mid == 0: bypass if any 8-neighbor is a ball, and exclude ball-adjacent
+    //     Felt neighbors inside the bilateral loop so outer Felt cannot pull rim spikes at Step=1,2,4
     const std::uint8_t rtag = (p.ring_tag != nullptr && mid == 0) ? p.ring_tag[idx] : static_cast<std::uint8_t>(0u);
     bool skip_scale =
         ((rtag & 0x20u) != 0u) ||
         ((Step >= 2) && (((flg & 0x10u) != 0u) || ((rtag & 0x1Fu) != 0u)));
-    if (!skip_scale && guard_geom && mid == 0) {
-        auto nb_is_ball = [&](std::size_t ni) noexcept -> bool {
-            return (p.mesh_id != nullptr ? p.mesh_id[ni] : p.gbuf[ni].mesh_id) >= 100;
-        };
-        if ((x > 0 && nb_is_ball(idx - 1u)) ||
-            (x + 1 < p.w && nb_is_ball(idx + 1u)) ||
-            (y > 0 && nb_is_ball(idx - sw)) ||
-            (y + 1 < p.h && nb_is_ball(idx + sw))) {
+    auto nb_is_ball = [&](std::size_t k) noexcept -> bool {
+        return (p.mesh_id != nullptr ? p.mesh_id[k] : p.gbuf[k].mesh_id) >= 100;
+    };
+    auto nb4_has_ball = [&](int px, int py, std::size_t pi) noexcept -> bool {
+        return (px > 0 && nb_is_ball(pi - 1u)) ||
+               (px + 1 < p.w && nb_is_ball(pi + 1u)) ||
+               (py > 0 && nb_is_ball(pi - sw)) ||
+               (py + 1 < p.h && nb_is_ball(pi + sw));
+    };
+    const bool guard_rim_felt = ((gflags & kKpcn2GuardRimBidir) != 0u) && (mid == 0);
+    if (!skip_scale && ((guard_geom && mid == 0) || guard_rim_felt)) {
+        bool adj_ball = nb4_has_ball(x, y, idx);
+        if (!adj_ball && guard_rim_felt) {
+            adj_ball =
+                (y > 0 && x > 0 && nb_is_ball(idx - sw - 1u)) ||
+                (y > 0 && x + 1 < p.w && nb_is_ball(idx - sw + 1u)) ||
+                (y + 1 < p.h && x > 0 && nb_is_ball(idx + sw - 1u)) ||
+                (y + 1 < p.h && x + 1 < p.w && nb_is_ball(idx + sw + 1u));
+        }
+        if (adj_ball) {
             skip_scale = true;
         }
     }
@@ -2720,6 +2736,8 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
                     if (ngb.is_glass != 0u || ngb.mesh_id != mid) continue;
                     nnx = ngb.nx; nny = ngb.ny; nnz = ngb.nz; ndep_raw = ngb.depth;
                 }
+
+                if (guard_rim_felt && nb4_has_ball(nx, ny, ni)) continue;
 
                 const float ndot = kpcn_clamp(cnx * nnx + cny * nny + cnz * nnz, 0.f, 1.f);
                 if (guard_geom && ndot < 0.80f) continue;

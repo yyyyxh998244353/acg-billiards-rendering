@@ -510,6 +510,7 @@ struct GpuSvgfExtOptions {
     float ball_prev_q[16][4] = {};       // previous-frame (w, x, y, z) quaternion per ball slot
     float ball_curr_q[16][4] = {};       // current-frame (w, x, y, z) quaternion per ball slot
     std::uint8_t ball_mat_class[16] = {}; // 0=matte diel, 1=glossy diel, 2=med conductor, 3=smooth conductor
+    std::uint8_t short_hist_guard = 0u;   // 1=variance-only Pass-3 short_hist on Felt (mid==0) with 4-cardinal ball-silhouette isolation
 };
 using CudaSvgfExtParams = GpuSvgfExtOptions;
 
@@ -4094,7 +4095,9 @@ ACG_HD inline void gpu_svgf_short_hist_pixel(
     const std::uint8_t* flags,
     const float* grad_z,
     GpuWorkingColor<UseFp16>* ping_col,
-    float* ping_var) {
+    float* ping_var,
+    const std::uint8_t* ring_tag = nullptr,
+    std::uint8_t short_hist_guard = 0u) {
     const std::size_t sw = static_cast<std::size_t>(w);
     const std::size_t i = static_cast<std::size_t>(y) * sw + static_cast<std::size_t>(x);
     const std::uint8_t flg = flags[i];
@@ -4105,6 +4108,14 @@ ACG_HD inline void gpu_svgf_short_hist_pixel(
     if (mid == 29 || mid == 30) return;
     const acg_svgf::AtrousGeom g = geom[i];
     const float inv_z_tol = 1.f / gpu_max(0.02f, 3.0f * grad_z[i]);
+    const bool guard_felt = (short_hist_guard != 0u) && (mid == 0);
+    auto is_ball_sil_4 = [&](int px, int py, std::size_t pi) -> bool {
+        if (ring_tag != nullptr && (ring_tag[pi] & 0x20u) != 0u) return true;
+        return (px > 0 && mesh_id[pi - 1u] >= 100) ||
+               (px + 1 < w && mesh_id[pi + 1u] >= 100) ||
+               (py > 0 && mesh_id[pi - sw] >= 100) ||
+               (py + 1 < h && mesh_id[pi + sw] >= 100);
+    };
 
     float wsum = 0.f, m1 = 0.f, m2 = 0.f;
     float sr = 0.f, sg = 0.f, sb = 0.f;
@@ -4117,6 +4128,7 @@ ACG_HD inline void gpu_svgf_short_hist_pixel(
         for (int nx = x0; nx <= x1; ++nx) {
             const std::size_t ni = n_row + static_cast<std::size_t>(nx);
             if (mesh_id[ni] != mid) continue;
+            if (guard_felt && !(nx == x && ny == y) && is_ball_sil_4(nx, ny, ni)) continue;
             const acg_svgf::AtrousGeom ng = geom[ni];
             const float ndot = g.nx * ng.nx + g.ny * ng.ny + g.nz * ng.nz;
             float wn = gpu_pow128(gpu_max0(ndot));
@@ -4127,7 +4139,9 @@ ACG_HD inline void gpu_svgf_short_hist_pixel(
             const float w_ij = wz * wn;
             const acg_svgf::HistoryPixel nh = next_hist[ni];
             const float nl = gpu_luma(nh.r, nh.g, nh.b);
-            sr += w_ij * nh.r; sg += w_ij * nh.g; sb += w_ij * nh.b;
+            if (!guard_felt) {
+                sr += w_ij * nh.r; sg += w_ij * nh.g; sb += w_ij * nh.b;
+            }
             m1 += w_ij * nl; m2 += w_ij * nl * nl;
             wsum += w_ij;
         }
@@ -4138,8 +4152,10 @@ ACG_HD inline void gpu_svgf_short_hist_pixel(
         const float var = gpu_max0(m2 * inv - mean1 * mean1);
         const float new_var = var * (4.f / gpu_max(1.f, cur.history_len));
         ping_var[i] = ((flg & 0x20u) != 0u) ? gpu_min(ping_var[i], new_var) : new_var;
-        const float rr = sr * inv, rg = sg * inv, rb = sb * inv;
-        pack_gpu_color(ping_col + i, rr, rg, rb, gpu_luma(rr, rg, rb));
+        if (!guard_felt) {
+            const float rr = sr * inv, rg = sg * inv, rb = sb * inv;
+            pack_gpu_color(ping_col + i, rr, rg, rb, gpu_luma(rr, rg, rb));
+        }
     }
 }
 
@@ -4891,6 +4907,7 @@ struct alignas(16) CudaSvgfParams {
     std::uint8_t ball_rim_ff_guard = 0u;
     std::uint8_t op_ball_ff = 0u;
     std::uint8_t ball_qreproj = 0u;
+    std::uint8_t short_hist_guard = 0u;
     bool disocclude_has_wake = true;
 };
 
@@ -4898,6 +4915,7 @@ inline void populate_wave21_svgf_params(CudaSvgfParams& p, const GpuSvgfExtOptio
     p.ball_rim_ff_guard = ext.ball_rim_ff_guard;
     p.op_ball_ff = ext.op_ball_ff;
     p.ball_qreproj = ext.ball_qreproj;
+    p.short_hist_guard = ext.short_hist_guard;
     std::uint16_t qmask = 0u;
     for (int b = 0; b < 16; ++b) {
         p.ball_scr_r[b] = ext.ball_scr_r[b];
@@ -5003,7 +5021,8 @@ ACG_HD inline void kernel_body_short_hist(int bx, int by, int tid, const CudaSvg
     if (x >= p.w || y >= p.h) return;
     gpu_svgf_short_hist_pixel<UseFp16>(
         x, y, p.w, p.h, p.next_hist, p.geom, p.mesh_id, p.flags, p.grad_z,
-        static_cast<GpuWorkingColor<UseFp16>*>(p.src_col), p.src_var);
+        static_cast<GpuWorkingColor<UseFp16>*>(p.src_col), p.src_var,
+        p.ring_tag, p.short_hist_guard);
 }
 
 ACG_HD inline void kernel_body_smooth_var(int bx, int by, int tid, const CudaSvgfParams& p) {

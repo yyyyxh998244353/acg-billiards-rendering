@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <math.h>
 #include <stdexcept>
 #include <string>
@@ -121,6 +122,34 @@ ACG_HD constexpr std::size_t warp_tile_count(int w, int h) noexcept {
 //   wt_y = py >> 2 = (by << 1) | (warp >> 1).
 ACG_HD constexpr int warp_tile_id(int px, int py, int tile_nx) noexcept {
     return (py >> 2) * tile_nx + (px >> 3);
+}
+
+// Phase-homogeneous amort-aligned warp-tile grid dimensions matching acg_launch::acg_tile_grid_amort
+// and acg_launch::acg_tile_pixel_amort (for rt_amortize >= 3 with ACG_NEYMAN_AMORT_ALIGN=1).
+// Each warp covers a 4-px horizontal strip x 8 even-or-odd rows where (px >> 2) and
+// (((py >> 4) << 1) | (py & 1)) are constant across all 32 lanes of the warp.
+ACG_HD constexpr int amort_warp_tile_stride_x(int w) noexcept {
+    return acg_launch::acg_tile_grid_amort(w, 1).gx * 4;
+}
+
+ACG_HD constexpr int amort_warp_tile_stride_y(int h) noexcept {
+    return acg_launch::acg_tile_grid_amort(1, h).gy;
+}
+
+ACG_HD constexpr std::size_t amort_warp_tile_count(int w, int h) noexcept {
+    const acg_launch::TileGrid ag = acg_launch::acg_tile_grid_amort(w, h);
+    return static_cast<std::size_t>(ag.gx) * static_cast<std::size_t>(ag.gy) * 4u;
+}
+
+// O(1) pixel -> amort-aligned warp-tile index matching acg_launch::acg_tile_pixel_amort:
+//   wt_x_amort = px >> 2 = (tile_x << 2) | qx,
+//   wt_y_amort = ((py >> 4) << 1) | (py & 1) = by_raw.
+ACG_HD constexpr int warp_tile_id_amort(int px, int py, int tile_nx) noexcept {
+    return (((py >> 4) << 1) | (py & 1)) * tile_nx + (px >> 2);
+}
+
+ACG_HD constexpr int warp_tile_id(int px, int py, int tile_nx, std::uint8_t amort_align) noexcept {
+    return (amort_align != 0u) ? warp_tile_id_amort(px, py, tile_nx) : warp_tile_id(px, py, tile_nx);
 }
 
 // Static non-emissive, non-glass eligibility predicate:
@@ -367,7 +396,8 @@ struct alignas(16) NeymanParams {
     float kpcn_var_weight = 0.f;                            // blend weight in [0, 1] for provenance-safe kpcn_var
     std::uint8_t has_prev = 0u;
     std::uint8_t fix_spp3_cliff = 1u;                       // 1 => smooth 2-spp intermediate tier when eff_base >= 3
-    std::uint8_t pad0[2] = {0u, 0u};
+    std::uint8_t amort_align = 0u;                          // 1 => align 32-lane warp tiles to acg_tile_pixel_amort (rt_amortize >= 3)
+    std::uint8_t pad0 = 0u;
 };
 
 static_assert(std::is_trivially_copyable_v<NeymanParams> &&
@@ -380,6 +410,7 @@ struct NeymanPlanView {
     const std::uint8_t* px_hot_spp = nullptr;
     int tile_nx = 0;
     int tile_ny = 0;
+    std::uint8_t amort_align = 0u;
 };
 
 // Shared pure ACG_HD 1-frame-lagged primal-dual multiplier & wake EMA update.
@@ -608,7 +639,11 @@ void cuda_neyman_plan_kernel(const ACG_GRID_CONSTANT NeymanParams p) {
     const int warp = tid >> 5;
 
     int x = 0, y = 0;
-    acg_launch::acg_tile_pixel(bx, by, tid, x, y);
+    if (p.amort_align != 0u) {
+        acg_launch::acg_tile_pixel_amort(bx, by, tid, x, y);
+    } else {
+        acg_launch::acg_tile_pixel(bx, by, tid, x, y);
+    }
     const bool in_bounds = (x < p.w && y < p.h);
 
     const float dual_scale = (p.dual_scale_override > 0.f && neyman_isfinite(p.dual_scale_override))
@@ -661,9 +696,14 @@ void cuda_neyman_plan_kernel(const ACG_GRID_CONSTANT NeymanParams p) {
             n_max, n_mean, warp_non_hot_cnt, all_safe_owned,
             p.base_spp, eff_max_tile, static_cast<int>(warp_dis_min), p.fix_spp3_cliff);
 
-        const int wt_x = (bx << 1) | (warp & 1);
-        const int wt_y = (by << 1) | (warp >> 1);
-        const int tile_id = wt_y * p.tile_nx + wt_x;
+        int tile_id = 0;
+        if (p.amort_align != 0u) {
+            tile_id = by * p.tile_nx + (x >> 2);
+        } else {
+            const int wt_x = (bx << 1) | (warp & 1);
+            const int wt_y = (by << 1) | (warp >> 1);
+            tile_id = wt_y * p.tile_nx + wt_x;
+        }
         p.tile_pass1_spp[tile_id] = tile_spp;
 
         if (p.ctrl != nullptr && warp_eligible_cnt > 0u) {
@@ -736,6 +776,7 @@ public:
             return;
         }
         const acg_launch::TileGrid tg = acg_launch::acg_tile_grid(w, h);
+        const acg_launch::TileGrid ag = acg_launch::acg_tile_grid_amort(w, h);
         if (tg.gy > acg_launch::kMaxGridDimY) {
             throw std::length_error("CudaNeymanState height exceeds CUDA 2D grid limit");
         }
@@ -746,7 +787,12 @@ public:
         h_ = h;
         tile_nx_ = tg.gx * 2;
         tile_ny_ = tg.gy * 2;
-        tile_count_ = static_cast<std::size_t>(tg.gx) * static_cast<std::size_t>(tg.gy) * 4u;
+        const std::size_t reg_tiles = static_cast<std::size_t>(tg.gx) * static_cast<std::size_t>(tg.gy) * 4u;
+        const std::size_t amort_tiles = static_cast<std::size_t>(ag.gx) * static_cast<std::size_t>(ag.gy) * 4u;
+        tile_count_ = (amort_tiles > reg_tiles) ? amort_tiles : reg_tiles;
+        if (tile_count_ > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            throw std::length_error("CudaNeymanState tile count exceeds signed 32-bit index limit");
+        }
         n_ = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
         try {
             alloc_buf(d_tile_pass1_spp_, tile_count_, "cudaMalloc(tile_pass1_spp)");
@@ -807,9 +853,23 @@ public:
         if (!p.tile_pass1_spp) p.tile_pass1_spp = d_tile_pass1_spp_;
         if (!p.px_hot_spp) p.px_hot_spp = d_px_hot_spp_;
         if (!p.ctrl) p.ctrl = d_ctrl_;
-        p.tile_nx = tile_nx_;
+        const bool use_amort = (p.amort_align != 0u);
+        const acg_launch::TileGrid tg = use_amort
+            ? acg_launch::acg_tile_grid_amort(w_, h_)
+            : acg_launch::acg_tile_grid(w_, h_);
+        if (tg.gy > acg_launch::kMaxGridDimY) {
+            throw std::length_error("CudaNeymanState amortized height exceeds CUDA 2D grid limit");
+        }
+        const int eff_tile_nx = use_amort ? (tg.gx * 4) : (tg.gx * 2);
+        const int eff_tile_ny = use_amort ? tg.gy : (tg.gy * 2);
+        if (static_cast<std::size_t>(eff_tile_nx) * static_cast<std::size_t>(eff_tile_ny) >
+            static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            throw std::length_error("CudaNeymanState plan tile count exceeds signed 32-bit index limit");
+        }
+        tile_nx_ = eff_tile_nx;
+        tile_ny_ = eff_tile_ny;
+        p.tile_nx = eff_tile_nx;
 
-        const acg_launch::TileGrid tg = acg_launch::acg_tile_grid(w_, h_);
         const dim3 grid(static_cast<unsigned>(tg.gx), static_cast<unsigned>(tg.gy), 1u);
         const dim3 block(acg_launch::kTileBlockThreads, 1u, 1u);
         cuda_neyman_plan_kernel<<<grid, block, 0, stream>>>(p);
@@ -821,7 +881,7 @@ public:
             cuda_check(cudaGetLastError(), "cuda_neyman_update_dual_kernel");
         }
         record_stream_done(stream);
-        return {p.tile_pass1_spp, p.px_hot_spp, tile_nx_, tile_ny_};
+        return {p.tile_pass1_spp, p.px_hot_spp, eff_tile_nx, eff_tile_ny, p.amort_align};
     }
 
     // Optional opt-in telemetry readback for offline benchmarks/tests (never called per frame).
@@ -912,9 +972,16 @@ inline NeymanPlanView plan_neyman_cpu(const NeymanParams& in_params, bool update
     }
 
     NeymanParams p = in_params;
-    const acg_launch::TileGrid tg = acg_launch::acg_tile_grid(p.w, p.h);
-    const int tile_nx = tg.gx * 2;
-    const int tile_ny = tg.gy * 2;
+    const bool use_amort = (p.amort_align != 0u);
+    const acg_launch::TileGrid tg = use_amort
+        ? acg_launch::acg_tile_grid_amort(p.w, p.h)
+        : acg_launch::acg_tile_grid(p.w, p.h);
+    const int tile_nx = use_amort ? (tg.gx * 4) : (tg.gx * 2);
+    const int tile_ny = use_amort ? tg.gy : (tg.gy * 2);
+    if (static_cast<std::size_t>(tile_nx) * static_cast<std::size_t>(tile_ny) >
+        static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::length_error("plan_neyman_cpu tile count exceeds signed 32-bit index limit");
+    }
     p.tile_nx = tile_nx;
 
     const float dual_scale = (p.dual_scale_override > 0.f && neyman_isfinite(p.dual_scale_override))
@@ -929,70 +996,92 @@ inline NeymanPlanView plan_neyman_cpu(const NeymanParams& in_params, bool update
     const int d_wake = (p.dis_budget_dev != nullptr) ? p.dis_budget_dev[1] : p.dis_wake_spp;
     const int eff_max_tile = neyman_clamp_i((p.max_tile_spp > 0) ? p.max_tile_spp : p.base_spp, 1, 4);
 
-    for (int wt_y = 0; wt_y < tile_ny; ++wt_y) {
-        for (int wt_x = 0; wt_x < tile_nx; ++wt_x) {
-            bool all_safe_owned = true;
-            std::uint32_t non_hot_cnt = 0u;
-            std::uint32_t eligible_cnt = 0u;
-            std::uint32_t hot_px = 0u;
-            std::uint32_t hot_samples = 0u;
-            std::uint32_t tile_dis_min = 0u;
-            std::uint32_t wake_cnt = 0u;
-            float n_max = 0.f;
-            float n_sum = 0.f;
-            float wake_sum = 0.f;
+    // Unified 32-lane warp evaluator mirroring CUDA's 5-stage butterfly reduction (offsets 16,8,4,2,1)
+    // so CPU reference FP32 rounding matches cuda_neyman_plan_kernel bit-for-bit on both layouts.
+    auto eval_warp = [&](int bx, int by, int warp) {
+        bool all_safe_owned = true;
+        std::uint32_t non_hot_cnt = 0u;
+        std::uint32_t eligible_cnt = 0u;
+        std::uint32_t hot_px = 0u;
+        std::uint32_t hot_samples = 0u;
+        std::uint32_t tile_dis_min = 0u;
+        std::uint32_t wake_cnt = 0u;
+        float n_max = 0.f;
+        float lane_n_sum[32]{};
+        float lane_wake_sum[32]{};
+        int x0_w = 0, y0_w = 0;
 
-            for (int ly = 0; ly < acg_launch::kWarpTileH; ++ly) {
-                const int y = wt_y * acg_launch::kWarpTileH + ly;
-                for (int lx = 0; lx < acg_launch::kWarpTileW; ++lx) {
-                    const int x = wt_x * acg_launch::kWarpTileW + lx;
-                    if (x >= p.w || y >= p.h) continue;
-                    const std::size_t idx =
-                        static_cast<std::size_t>(y) * static_cast<std::size_t>(p.w) +
-                        static_cast<std::size_t>(x);
-                    const detail::PixelPlanSample ps =
-                        detail::eval_pixel_plan(idx, p, dual_scale, wake_ema, d_unc, d_wake, eff_max_tile);
-                    p.px_hot_spp[idx] = ps.hot_spp;
-
-                    if (ps.safe_owned_ok == 0u) all_safe_owned = false;
-                    if (ps.eligible != 0u) ++eligible_cnt;
-                    if (ps.non_hot_static != 0u) {
-                        ++non_hot_cnt;
-                        if (ps.n_non_hot > n_max) n_max = ps.n_non_hot;
-                        n_sum += ps.n_non_hot;
-                        if (ps.dis_min_non_hot > tile_dis_min) tile_dis_min = ps.dis_min_non_hot;
-                    }
-                    if (ps.hot_spp != 0u) {
-                        ++hot_px;
-                        hot_samples += static_cast<std::uint32_t>(ps.hot_spp);
-                    }
-                    if (ps.wake_observed != 0u) {
-                        ++wake_cnt;
-                        wake_sum += ps.wake_raw_sigma;
-                    }
-                }
+        for (int lane = 0; lane < 32; ++lane) {
+            int x = 0, y = 0;
+            const int tid = (warp << 5) | lane;
+            if (use_amort) {
+                acg_launch::acg_tile_pixel_amort(bx, by, tid, x, y);
+            } else {
+                acg_launch::acg_tile_pixel(bx, by, tid, x, y);
             }
+            if (lane == 0) { x0_w = x; y0_w = y; }
+            if (x >= p.w || y >= p.h) continue;
+            const std::size_t idx =
+                static_cast<std::size_t>(y) * static_cast<std::size_t>(p.w) +
+                static_cast<std::size_t>(x);
+            const detail::PixelPlanSample ps =
+                detail::eval_pixel_plan(idx, p, dual_scale, wake_ema, d_unc, d_wake, eff_max_tile);
+            p.px_hot_spp[idx] = ps.hot_spp;
 
-            const float n_mean = (non_hot_cnt > 0u) ? (n_sum / static_cast<float>(non_hot_cnt)) : 0.f;
-            const std::uint8_t tile_spp = quantize_tile_pass1_spp(
-                n_max, n_mean, non_hot_cnt, all_safe_owned,
-                p.base_spp, eff_max_tile, static_cast<int>(tile_dis_min), p.fix_spp3_cliff);
-            p.tile_pass1_spp[wt_y * tile_nx + wt_x] = tile_spp;
+            if (ps.safe_owned_ok == 0u) all_safe_owned = false;
+            if (ps.eligible != 0u) ++eligible_cnt;
+            if (ps.non_hot_static != 0u) {
+                ++non_hot_cnt;
+                if (ps.n_non_hot > n_max) n_max = ps.n_non_hot;
+                lane_n_sum[lane] = ps.n_non_hot;
+                if (ps.dis_min_non_hot > tile_dis_min) tile_dis_min = ps.dis_min_non_hot;
+            }
+            if (ps.hot_spp != 0u) {
+                ++hot_px;
+                hot_samples += static_cast<std::uint32_t>(ps.hot_spp);
+            }
+            if (ps.wake_observed != 0u) {
+                ++wake_cnt;
+                lane_wake_sum[lane] = ps.wake_raw_sigma;
+            }
+        }
+        (void)y0_w;
+        for (int off : {16, 8, 4, 2, 1}) {
+            for (int lane = 0; lane < off; ++lane) {
+                lane_n_sum[lane] += lane_n_sum[lane + off];
+                lane_wake_sum[lane] += lane_wake_sum[lane + off];
+            }
+        }
+        const float n_mean = (non_hot_cnt > 0u) ? (lane_n_sum[0] / static_cast<float>(non_hot_cnt)) : 0.f;
+        const std::uint8_t tile_spp = quantize_tile_pass1_spp(
+            n_max, n_mean, non_hot_cnt, all_safe_owned,
+            p.base_spp, eff_max_tile, static_cast<int>(tile_dis_min), p.fix_spp3_cliff);
+        const int tile_id = use_amort
+            ? (by * tile_nx + (x0_w >> 2))
+            : (((by << 1) | (warp >> 1)) * tile_nx + ((bx << 1) | (warp & 1)));
+        p.tile_pass1_spp[tile_id] = tile_spp;
 
-            if (p.ctrl != nullptr && eligible_cnt > 0u) {
-                p.ctrl->planned_samples +=
-                    static_cast<unsigned long long>(hot_samples) +
-                    static_cast<unsigned long long>(non_hot_cnt) *
-                        static_cast<unsigned long long>(tile_spp);
-                p.ctrl->planned_static_pixels += static_cast<unsigned long long>(eligible_cnt);
-                p.ctrl->hot_pixel_count += hot_px;
-                if (non_hot_cnt > 0u && tile_spp == 1u) {
-                    p.ctrl->tile_spp1_count += 1u;
-                }
-                if (wake_cnt > 0u) {
-                    p.ctrl->wake_sigma_sum += wake_sum;
-                    p.ctrl->wake_sigma_count += wake_cnt;
-                }
+        if (p.ctrl != nullptr && eligible_cnt > 0u) {
+            p.ctrl->planned_samples +=
+                static_cast<unsigned long long>(hot_samples) +
+                static_cast<unsigned long long>(non_hot_cnt) *
+                    static_cast<unsigned long long>(tile_spp);
+            p.ctrl->planned_static_pixels += static_cast<unsigned long long>(eligible_cnt);
+            p.ctrl->hot_pixel_count += hot_px;
+            if (non_hot_cnt > 0u && tile_spp == 1u) {
+                p.ctrl->tile_spp1_count += 1u;
+            }
+            if (wake_cnt > 0u) {
+                p.ctrl->wake_sigma_sum += lane_wake_sum[0];
+                p.ctrl->wake_sigma_count += wake_cnt;
+            }
+        }
+    };
+
+    for (int by = 0; by < tg.gy; ++by) {
+        for (int bx = 0; bx < tg.gx; ++bx) {
+            for (int warp = 0; warp < 4; ++warp) {
+                eval_warp(bx, by, warp);
             }
         }
     }
@@ -1000,7 +1089,7 @@ inline NeymanPlanView plan_neyman_cpu(const NeymanParams& in_params, bool update
     if (update_ctrl && p.ctrl != nullptr) {
         update_neyman_ctrl(*p.ctrl, p.base_spp, p.target_budget_ratio);
     }
-    return {p.tile_pass1_spp, p.px_hot_spp, tile_nx, tile_ny};
+    return {p.tile_pass1_spp, p.px_hot_spp, tile_nx, tile_ny, p.amort_align};
 }
 
 inline NeymanPlanView plan_neyman_cpu(
@@ -1014,7 +1103,9 @@ inline NeymanPlanView plan_neyman_cpu(
         out_px_hot_spp.clear();
         return {};
     }
-    const std::size_t n_tiles = warp_tile_count(in_params.w, in_params.h);
+    const std::size_t n_tiles = (in_params.amort_align != 0u)
+        ? amort_warp_tile_count(in_params.w, in_params.h)
+        : warp_tile_count(in_params.w, in_params.h);
     const std::size_t n_px = static_cast<std::size_t>(in_params.w) * static_cast<std::size_t>(in_params.h);
     out_tile_pass1_spp.assign(n_tiles, static_cast<std::uint8_t>(1u));
     out_px_hot_spp.assign(n_px, static_cast<std::uint8_t>(0u));
