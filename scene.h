@@ -5034,6 +5034,41 @@ ACG_HD inline Vec brdf(const Material& m,Vec n,Vec wo,Vec wi,float b,const BrdfV
 #endif
 }
 
+// Exact non-negative diffuse / specular BRDF decomposition sharing identical Fresnel and PDF
+// (guarantees f_diff >= 0, f_spec >= 0, and f_diff + f_spec == brdf_eval().f).
+struct BrdfSplitEval { Vec f_diff, f_spec; float pdf; };
+template<bool NeedPdf=true>
+ACG_HD inline BrdfSplitEval brdf_eval_split(
+    const Material& m,Vec n,Vec wo,const Vec& wi,float b,const BrdfView& view) {
+    const float a=view.cosine;
+    if(a<=0.f || b<=0.f) return {grey(0),grey(0),0.f};
+    const float ps=view.specular_probability;
+    const float base_pdf=NeedPdf?(view.diffuse_pdf_factor*b):0.f;
+    if(ps==0.f) return {view.diffuse_over_pi,grey(0),base_pdf};
+    const Vec h_raw=wo+wi;
+    const float h2=dot(h_raw,h_raw);
+    const float smith_arg=view.alpha_squared+(view.one_minus_a2*b)*b;
+    const float denom_b=b+sqrtf(smith_arg);
+    if(!(h2>1.e-6f)) {
+        const float inv_h=(h2>1.e-24f)?(1.f/sqrtf(h2)):0.f;
+        const float nh=clamp(dot(n,h_raw)*inv_h,0.f,1.f);
+        const float d=1.f-(nh*nh)*view.one_minus_a2;
+        const float visible_density=view.d_view_factor/(d*d);
+        const float pdf=NeedPdf?(base_pdf+ps*visible_density):0.f;
+        const Vec F=fresnel(m.f0,dot(wi,h_raw)*inv_h);
+        return {(grey(1)-F)*view.diffuse_over_pi,F*(visible_density*(2.f/denom_b)),pdf};
+    }
+    const float h_len=sqrtf(h2);
+    const float nh_raw=hi(dot(n,h_raw),0.f);
+    const float nh_sq=lo(nh_raw*nh_raw,h2);
+    const float t=h2-nh_sq*view.one_minus_a2;
+    const float inv_prod=1.f/(t*t*denom_b);
+    const float scale=(view.d_view_factor*(h2*h2))*inv_prod;
+    const float pdf=NeedPdf?(base_pdf+ps*(scale*denom_b)):0.f;
+    const Vec F=fresnel(m.f0,.5f*h_len);
+    return {(grey(1)-F)*view.diffuse_over_pi,F*(2.f*scale),pdf};
+}
+
 #if defined(ACG_BSDF_LUT) || (defined(ACG_LENS_LUT) && !defined(ACG_PINHOLE))
 struct AzimuthTable {
     static constexpr unsigned steps=256;
@@ -6193,6 +6228,21 @@ ACG_HD inline float eval_edge_lamp_weight_p(Vec p, int i) {
     return (isfinite(w) && w > 0.f) ? w : 0.f;
 }
 
+// Normal-weighted importance weight for physical cylinder i in {0..3} (suppresses back-facing rails
+// while retaining a 0.05 floor so full support is preserved for strictly unbiased MIS).
+ACG_HD inline float eval_edge_lamp_weight_pn(Vec p, Vec n, int i) {
+    const float wp = eval_edge_lamp_weight_p(p, i);
+    if (!(wp > 0.f)) return 0.f;
+    const Vec mid = (i == 0) ? Vec{rail_x, edge_light_y, 0.f}
+                  : (i == 1) ? Vec{-rail_x, edge_light_y, 0.f}
+                  : (i == 2) ? Vec{0.f, edge_light_y, rail_z}
+                             : Vec{0.f, edge_light_y, -rail_z};
+    const Vec dm = mid - p;
+    const float d2 = dot(dm, dm);
+    const float cos_m = (d2 > 1e-12f) ? (dot(n, dm) / sqrtf(d2)) : 1.f;
+    return hi(0.05f, cos_m) * wp;
+}
+
 ACG_HD inline float eval_edge_lamp_pmf(Vec p, int i) {
     const float w0 = eval_edge_lamp_weight_p(p, 0);
     const float w1 = eval_edge_lamp_weight_p(p, 1);
@@ -6250,10 +6300,13 @@ ACG_HD inline float edge_lamp_bsdf_mis_weight(
 }
 
 // Single physical cylinder NEE evaluation with exact Power-Heuristic MIS (eff_scale = N_i or pmf_i).
+// Optional mis_scale (> 0) decouples MIS weight PMF from sampling PMF so normal-weighted sampling stays
+// 100% strictly unbiased against position-only edge_lamp_bsdf_mis_weight (w_nee + w_bsdf === 1).
 ACG_HD inline Vec eval_edge_lamp_one_mis(
     int i, Vec p, Vec n, Vec wo, Vec geometric, Vec origin,
     const Material& m, const BrdfView& view, const Balls& balls, int stage,
-    float u_s, float u_phi, float eff_scale, bool compete) {
+    float u_s, float u_phi, float eff_scale, bool compete,
+    float mis_scale = -1.f) {
     const bool along_z = (i < 2);
     const float hl = along_z ? edge_line_half_z : edge_line_half_x;
     const float ca = along_z ? ((i == 0) ? rail_x : -rail_x)
@@ -6310,17 +6363,82 @@ ACG_HD inline Vec eval_edge_lamp_one_mis(
     const float inv_lp = cos_l / (d2 * eff_scale * p_A);
     float w_mis = 1.f;
     if (compete) {
-        const float u_m = bsdf_pdf * inv_lp;
+        const float inv_lp_mis = (mis_scale > 0.f) ? (cos_l / (d2 * mis_scale * p_A)) : inv_lp;
+        const float u_m = bsdf_pdf * inv_lp_mis;
         w_mis = 1.f / (1.f + u_m * u_m);
     }
     return f * edge_lamp_radiance() * (vis * cos_p * w_mis * inv_lp);
+}
+
+// Exact diffuse/specular split counterpart of eval_edge_lamp_one_mis (used on opaque dielectric balls).
+ACG_HD inline void eval_edge_lamp_one_mis_split(
+    int i, Vec p, Vec n, Vec wo, Vec geometric, Vec origin,
+    const Material& m, const BrdfView& view, const Balls& balls, int stage,
+    float u_s, float u_phi, float eff_scale, bool compete,
+    Vec& out_diff, Vec& out_spec) {
+    const bool along_z = (i < 2);
+    const float hl = along_z ? edge_line_half_z : edge_line_half_x;
+    const float ca = along_z ? ((i == 0) ? rail_x : -rail_x)
+                             : ((i == 2) ? rail_z : -rail_z);
+    const float va = (along_z ? p.x : p.z) - ca;
+    const float vy = p.y - edge_light_y;
+    const float h2 = va * va + vy * vy;
+    constexpr float min_h = edge_lamp_r + 1e-4f;
+    if (!(h2 > min_h * min_h)) return;
+    const float h = sqrtf(h2);
+    const float inv_h = 1.f / h;
+    const float e1_a = va * inv_h, e1_y = vy * inv_h;
+    const float e2_a = -e1_y, e2_y = e1_a;
+    const float ps = along_z ? p.z : p.x;
+    const float t0 = atan2f(-hl - ps, h);
+    const float t1 = atan2f( hl - ps, h);
+    const float dt = t1 - t0;
+    if (!(dt > 1e-6f)) return;
+    const float theta = t0 + u_s * dt;
+    const float s = clamp(ps + h * tanf(theta), -hl, hl);
+    const float ds = s - ps;
+    const float p_s = h / (dt * (h2 + ds * ds));
+    const float sin_phi = 2.f * u_phi - 1.f;
+    const float cos_phi = sqrtf(hi(0.f, 1.f - sin_phi * sin_phi));
+    if (!(cos_phi > 0.f)) return;
+    const float n_a = e1_a * cos_phi + e2_a * sin_phi;
+    const float n_y = e1_y * cos_phi + e2_y * sin_phi;
+    const Vec n_l = along_z ? Vec{n_a, n_y, 0.f} : Vec{0.f, n_y, n_a};
+    const Vec q = along_z
+        ? Vec{ca + edge_lamp_r * n_a, edge_light_y + edge_lamp_r * n_y, s}
+        : Vec{s, edge_light_y + edge_lamp_r * n_y, ca + edge_lamp_r * n_a};
+    const Vec delta = q - p;
+    const float nd = dot(n, delta);
+    if (nd <= 0.f || dot(geometric, delta) < 0.f) return;
+    const float nl_neg = -dot(n_l, delta);
+    if (!(nl_neg > 0.f)) return;
+    const float d2 = dot(delta, delta);
+    if (!(d2 > 1e-8f)) return;
+    const float vis = visibility_to_light(origin, q, balls, stage, i);
+    if (vis == 0.f) return;
+    const float inv_dist = 1.f / sqrtf(d2);
+    const Vec wi = delta * inv_dist;
+    const float cos_p = nd * inv_dist;
+    const float cos_l = nl_neg * inv_dist;
+    const BrdfSplitEval ev = brdf_eval_split<true>(m, n, wo, wi, cos_p, view);
+    const float p_A = p_s * (0.5f * cos_phi / edge_lamp_r);
+    const float inv_lp = cos_l / (d2 * eff_scale * p_A);
+    float w_mis = 1.f;
+    if (compete) {
+        const float u_m = ev.pdf * inv_lp;
+        w_mis = 1.f / (1.f + u_m * u_m);
+    }
+    const Vec w_rad = edge_lamp_radiance() * (vis * cos_p * w_mis * inv_lp);
+    out_diff = out_diff + ev.f_diff * w_rad;
+    out_spec = out_spec + ev.f_spec * w_rad;
 }
 
 // Depth>=1 full-BRDF 1-of-4 irradiance-weighted NEE + exact Power-Heuristic MIS (replaces diffuse-only hack).
 // Also reused at depth-0 when control.edge_wake_strat == 3u (non-wake SVGF fast 1-of-4 MIS).
 ACG_HD inline Vec edge_lamp_direct_bounce(
     Vec p, Vec n, Vec wo, Vec geometric, const Material& m, const BrdfView& view,
-    const Balls& balls, int stage, Rng& rng, bool compete, bool floor_led_umbra = true);
+    const Balls& balls, int stage, Rng& rng, bool compete, bool floor_led_umbra = true,
+    bool normal_weight = false);
 
 // Zero-ABI-overhead secondary caustic map + Owen-Sobol view (lives in __constant__ on CUDA).
 struct SecondaryCausticView {
@@ -6427,10 +6545,52 @@ ACG_HD inline Vec edge_lamp_direct_d0(
     return out;
 }
 
+// Outlined normal-weighted 1-of-4 physical edge-lamp NEE for post-glass bounce (zero extra live regs in P2_Glass).
+// Uses eval_edge_lamp_weight_pn for unbiased sampling PMF and position-only pmf_p for MIS weight so
+// w_nee + w_bsdf === 1.0 against edge_lamp_bsdf_mis_weight without keeping prev_n live across bounces.
+ACG_HD ACG_NOINLINE inline Vec edge_lamp_direct_bounce_pn_cold(
+    Vec p, Vec n, Vec wo, Vec geometric, const Material& m, const BrdfView& view,
+    const Balls& balls, int stage, Rng& rng, bool compete, bool floor_led_umbra) {
+    const Vec origin = p + geometric * eps;
+    if constexpr (phys_edge_lights_enabled && floor_led_umbra_rect_valid) {
+        if (floor_led_umbra && stage == 2 &&
+            origin.y >= room_min_y && origin.y < -0.5f &&
+            fabsf(origin.x) <= kFloorLedUmbraX && fabsf(origin.z) <= kFloorLedUmbraZ)
+            return {};
+    } else {
+        (void)floor_led_umbra;
+    }
+    const float u_sel = rng.next();
+    const float u_s = rng.next();
+    const float u_phi = rng.next();
+    const float w0 = eval_edge_lamp_weight_pn(p, n, 0);
+    const float w1 = eval_edge_lamp_weight_pn(p, n, 1);
+    const float w2 = eval_edge_lamp_weight_pn(p, n, 2);
+    const float w3 = eval_edge_lamp_weight_pn(p, n, 3);
+    const float sum_w = w0 + w1 + w2 + w3;
+    if (!(sum_w > 0.f)) return {};
+    const float target = u_sel * sum_w;
+    int chosen = -1;
+    float w_chosen = 0.f, acc = 0.f;
+    if (w0 > 0.f) { chosen = 0; w_chosen = w0; acc += w0; }
+    if (w1 > 0.f && !(chosen >= 0 && target < acc)) { chosen = 1; w_chosen = w1; acc += w1; }
+    if (w2 > 0.f && !(chosen >= 0 && target < acc)) { chosen = 2; w_chosen = w2; acc += w2; }
+    if (w3 > 0.f && !(chosen >= 0 && target < acc)) { chosen = 3; w_chosen = w3; acc += w3; }
+    if (chosen < 0) return {};
+    const float pmf_pn = w_chosen / sum_w;
+    if (!(pmf_pn > 0.f)) return {};
+    const float pmf_p = eval_edge_lamp_pmf(p, chosen);
+    return eval_edge_lamp_one_mis(chosen, p, n, wo, geometric, origin, m, view, balls, stage,
+                                  u_s, u_phi, pmf_pn, compete, pmf_p);
+}
+
 // Depth>=1 full-BRDF 1-of-4 irradiance-weighted NEE + exact Power-Heuristic MIS (replaces diffuse-only hack).
 ACG_HD inline Vec edge_lamp_direct_bounce(
     Vec p, Vec n, Vec wo, Vec geometric, const Material& m, const BrdfView& view,
-    const Balls& balls, int stage, Rng& rng, bool compete, bool floor_led_umbra) {
+    const Balls& balls, int stage, Rng& rng, bool compete, bool floor_led_umbra,
+    bool normal_weight) {
+    if (normal_weight)
+        return edge_lamp_direct_bounce_pn_cold(p, n, wo, geometric, m, view, balls, stage, rng, compete, floor_led_umbra);
     const Vec origin = p + geometric * eps;
     if constexpr (phys_edge_lights_enabled && floor_led_umbra_rect_valid) {
         if (floor_led_umbra && stage == 2 &&
@@ -6678,22 +6838,27 @@ ACG_HD inline float glass_core_point_visibility(Vec origin,const Balls& balls,in
     }
 }
 // Single shared predicate matching render.cu's direct-split static surface set
-// (Felt + CushionCloth + flat-top Timber when direct_all_static, + Floor when include_floor; Felt-only otherwise).
+// (Felt + CushionCloth + flat-top Timber [or +45-deg Timber bevel when direct_timber_bevel] when direct_all_static,
+//  + Floor when include_floor; Felt-only otherwise).
 ACG_HD inline bool is_direct_split_static_hit(Surface mat, bool front, Vec geometric, Vec p,
-                                              bool direct_all_static, bool include_floor = false) {
+                                              bool direct_all_static, bool include_floor = false,
+                                              bool direct_timber_bevel = false) {
     if (!direct_all_static)
         return (mat == Felt && front && geometric.y == 1.f && fabsf(p.y) < eps) || (include_floor && mat == Floor);
+    const float timber_ny = direct_timber_bevel ? 0.5f : 0.99f;
     return (mat == Felt) || (mat == CushionCloth) ||
-           (mat == Timber && geometric.y > 0.99f) ||
+           (mat == Timber && geometric.y > timber_ny) ||
            (include_floor && mat == Floor);
 }
 ACG_HD constexpr bool is_direct_split_static_mesh_id(int16_t mesh_id, float ny,
-                                                     bool direct_all_static, bool include_floor = false) {
+                                                     bool direct_all_static, bool include_floor = false,
+                                                     bool direct_timber_bevel = false) {
     if (!direct_all_static)
         return (mesh_id == 0) || (include_floor && mesh_id == static_cast<int16_t>(1 + static_cast<int>(Floor)));
+    const float timber_ny = direct_timber_bevel ? 0.5f : 0.99f;
     return (mesh_id == 0) ||
            (mesh_id == static_cast<int16_t>(1 + static_cast<int>(CushionCloth))) ||
-           (mesh_id == static_cast<int16_t>(1 + static_cast<int>(Timber)) && ny > 0.99f) ||
+           (mesh_id == static_cast<int16_t>(1 + static_cast<int>(Timber)) && ny > timber_ny) ||
            (include_floor && mesh_id == static_cast<int16_t>(1 + static_cast<int>(Floor)));
 }
 
@@ -8447,10 +8612,11 @@ ACG_HD ACG_ALWAYS_INLINE bool felt_is_unocc_d0(const Hit& hit,Vec p,Vec geometri
            p.z>=penumbra.rz0 && p.z<=penumbra.rz1;
 }
 
-// Strictly unbiased depth-0 pre-sample RR survival probability (0-ULP identical to legacy for rr_mode <= 5).
-ACG_HD ACG_ALWAYS_INLINE bool rr_should_skip_d0(uint8_t rr_mode,bool primary_ball,Surface mat,bool unocc_felt) {
+// Strictly unbiased depth-0 pre-sample RR survival probability (0-ULP identical to legacy for rr_mode <= 5 & edge_wake_mask == 0).
+ACG_HD ACG_ALWAYS_INLINE bool rr_should_skip_d0(uint8_t rr_mode,bool primary_ball,Surface mat,bool unocc_felt,uint8_t edge_wake_mask=0u) {
     if(rr_mode>=1 && primary_ball) return true;
     if(ACG_UNLIKELY(rr_mode>=4 && mat==Felt && !unocc_felt)) return true;
+    if(ACG_UNLIKELY(mat==Felt && edge_wake_mask!=0u)) return true;
     if(ACG_UNLIKELY(rr_mode>=6 && mat==Floor)) return true;
     return false;
 }
@@ -9046,7 +9212,7 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
             constexpr bool use_emitter_sample=false;
 #endif
             const bool use_bounce_stbn=(control.bounce_stbn!=0) &&
-                depth==1 && first.stbn!=0 && first.sample!=~0u;
+                (depth==1 || (HasGlassFirst && depth==2 && delta)) && first.stbn!=0 && first.sample!=~0u;
             const FirstSample* const bounce_fs=(use_bounce_stbn && !use_emitter_sample)?&first:nullptr;
             float next_area_scale=float(area_samples);
             const ShadePoint sp{p,n,wo,geometric,next_origin};
@@ -9083,7 +9249,8 @@ ACG_HD ACG_ALWAYS_INLINE Vec trace_bounce_loop(
                 }
                 if constexpr (phys_edge_lights_enabled) {
                     if(stage==2)
-                        out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path,control.floor_led_umbra!=0);
+                        out=out+beta*edge_lamp_direct_bounce(p,n,wo,geometric,m,view,balls,stage,rng,continue_path,
+                                                             control.floor_led_umbra!=0,HasGlassFirst && depth==2);
                 } else if constexpr (edge_light_gain > 0.f) {
                     if(stage==2)
                         out=out+beta*edge_light_direct_diffuse(p,n,wo,geometric,m,balls,stage,rng);
@@ -9797,7 +9964,7 @@ ACG_NOINLINE inline Vec trace_primary_cv_tail_cold(
             if(u_rr>=q) return out;
             beta_scale=1.f/q;
         }
-    } else if(control.rr_start<=0 && !rr_should_skip_d0(control.rr_mode,primary_ball,mat,unocc_felt)) {
+    } else if(control.rr_start<=0 && !rr_should_skip_d0(control.rr_mode,primary_ball,mat,unocc_felt,control.edge_wake_mask)) {
         const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
         const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
         const float q=rr_survival_d0(control.rr_mode,refl,mat,unocc_felt);
@@ -9845,24 +10012,46 @@ ACG_HD ACG_NOINLINE inline Vec trace_primary_continue(
     const AnalyticMode penumbra_mode=static_cast<AnalyticMode>((flags>>3)&3u);
     const bool primary_felt=((flags>>5)&1u)!=0u;
     const bool primary_ball=((flags>>6)&1u)!=0u;
+    const bool ball_spec_split=((flags>>7)&1u)!=0u;
     const Vec wi=sample_direction_sp(sp,m.rough,view.specular_probability,rng,first);
     const float c=dot(sp.n,wi);
-    if(c<=0 || dot(wi,sp.geometric)<=0) return out;
-    const BrdfEval ev=brdf_eval_sp<true>(m,sp,wi,c,view);
-    Vec f=ev.f; const float prev_pdf=ev.pdf;
-    if(prev_pdf<=0) return out;
+    if(c<=0 || dot(wi,sp.geometric)<=0) {
+        if(ACG_UNLIKELY(ball_spec_split && out_direct!=nullptr)) *out_direct={};
+        return out;
+    }
+    Vec f;
+    float prev_pdf;
+    if(ACG_UNLIKELY(ball_spec_split && out_direct!=nullptr)) {
+        const BrdfSplitEval sev=brdf_eval_split<true>(m,sp.n,sp.wo,wi,c,view);
+        f=sev.f_diff+sev.f_spec;
+        prev_pdf=sev.pdf;
+        if(prev_pdf<=0.f) {
+            *out_direct={};
+            return out;
+        }
+        *out_direct={
+            f.x>0.f?clamp(sev.f_spec.x/f.x,0.f,1.f):0.f,
+            f.y>0.f?clamp(sev.f_spec.y/f.y,0.f,1.f):0.f,
+            f.z>0.f?clamp(sev.f_spec.z/f.z,0.f,1.f):0.f
+        };
+    } else {
+        const BrdfEval ev=brdf_eval_sp<true>(m,sp,wi,c,view);
+        f=ev.f; prev_pdf=ev.pdf;
+        if(prev_pdf<=0) return out;
+    }
     if constexpr(Pass!=FeltPass::Full) f=area_brdf<Pass>(f,m);
     const Vec beta=(grey(beta_scale)*f)*(c/prev_pdf);
+    Vec* const bnc_dir=ball_spec_split?nullptr:out_direct;
 #if !defined(ACG_NO_FAST_HOTPATH)
     return trace_bounce_loop_dry<FixedStage>(
         {sp.origin,wi},out,beta,sp.p,prev_pdf,next_area_scale,
         ACG_MAX_HITS,primary_felt,first,
-        balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control,primary_ball,out_direct);
+        balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control,primary_ball,bnc_dir);
 #else
     return trace_bounce_loop<FixedStage,false>(
         {sp.origin,wi},out,beta,sp.p,prev_pdf,next_area_scale,1.f,
         -1,ACG_MAX_HITS,false,primary_felt,first,
-        balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control,primary_ball,1,out_direct);
+        balls,stage,t,rng,analytic,half_pixel,penumbra_mode,control,primary_ball,1,bnc_dir);
 #endif
 }
 
@@ -9968,6 +10157,314 @@ ACG_HD ACG_NOINLINE inline Vec lighting_primary_sp_cold(
 }
 #endif
 
+// Outlined depth-0 exact diffuse/specular direct lighting split for opaque dielectric balls (P2_Hot).
+// Evaluates point fill + overhead area + edge lamps + optional glass-core point light in a single pass
+// using brdf_eval_split (identical visibility/MIS/RNG), writing exact L_spec_d0 into out_spec and
+// returning L_diff_d0 + L_spec_d0 (both strictly >= 0, zero extra live registers on static paths).
+ACG_HD ACG_NOINLINE inline Vec lighting_ball_split_d0_cold(
+    const ShadePoint& sp,const Material& m,const BrdfView& view,const Balls& balls,int stage,
+    Rng& rng,int ball_id,float cached,bool continue_path,
+    const FirstSample& first,const PathControl& control,
+    float* out_nee_scale,Vec& out_spec) {
+    const Vec p=sp.p, n=sp.n, wo=sp.wo, geometric=sp.geometric, origin=sp.origin;
+    Vec diff_acc{}, spec_acc{};
+    // 1. Point fill light
+    {
+        const Vec I=stage==2?Vec{.36f,.326f,.304f}:Vec{8.05f,7.35f,6.37f};
+        bool eval_pt=true;
+#if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
+        if(stage==2 && cached<0.f && occluded_by_lamp_fast(origin,point_light_position))
+            eval_pt=false;
+#endif
+        Vec pt_I=I;
+        if(eval_pt && control.primary_nee>=2 && stage==2 && p.y<light_y && cached<0.f) {
+            float p_pt=.25f;
+            if(control.flux_nee) {
+                const Vec d_pt=point_light_position-p;
+                const float nd_pt=dot(n,d_pt);
+                if(nd_pt<=0.f || dot(geometric,d_pt)<0.f) {
+                    eval_pt=false;
+                } else {
+                    bool area_valid=false;
+                    const float e_area=area_light_irradiance_proxy(sp,area_valid);
+                    if(!area_valid) {
+                        p_pt=1.f;
+                    } else {
+                        constexpr float I_luma=0.2126f*.36f+0.7152f*.326f+0.0722f*.304f;
+                        const float d2_pt=hi(dot(d_pt,d_pt),1.e-6f);
+                        const float e_pt=I_luma*nd_pt/(d2_pt*sqrtf(d2_pt));
+                        p_pt=clamp(2.5f*e_pt/hi(e_area+e_pt,1.e-30f),.10f,1.f);
+                    }
+                }
+            }
+            if(eval_pt && p_pt<1.f) {
+                float u_pt;
+                if(first.stbn && first.sample!=~0u) {
+                    rng.advance();
+                    u_pt=primary_stbn_sample(first,StbnPtRR);
+                } else {
+                    u_pt=rng.next();
+                }
+                if(u_pt<p_pt) pt_I=I*(1.f/p_pt);
+                else eval_pt=false;
+            }
+        }
+        if(eval_pt) {
+            const Vec delta=point_light_position-p;
+            const float nd=dot(n,delta);
+            if(nd>0.f && dot(geometric,delta)>=0.f) {
+                float vis=cached;
+                if(vis<0.f) vis=visibility_to_light(origin,point_light_position,balls,stage);
+                if(vis!=0.f) {
+                    const float d2=dot(delta,delta);
+                    const float inv_dist=1.f/sqrtf(d2);
+                    const Vec wi=delta*inv_dist;
+                    const float c=nd*inv_dist;
+                    const BrdfSplitEval ev=brdf_eval_split<false>(m,n,wo,wi,c,view);
+                    const Vec w_rad=pt_I*(vis*c*(inv_dist*inv_dist));
+                    diff_acc=diff_acc+ev.f_diff*w_rad;
+                    spec_acc=spec_acc+ev.f_spec*w_rad;
+                }
+            }
+        }
+    }
+    // 2. Overhead rectangular area light
+    const bool pnee_one=(control.primary_nee>0 && stage==2);
+    if(out_nee_scale) *out_nee_scale=pnee_one?1.f:float(area_samples);
+    if(stage==2 && p.y<light_y) {
+        auto eval_area_one=[&](Vec q,float nee_scale) {
+            const Vec delta=q-p;
+            const float nd=dot(n,delta);
+            if(nd<=0.f || dot(geometric,delta)<0.f || delta.y<=0.f) return;
+#if !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
+            const float vis=visibility_to_area_light(origin,q,balls);
+#else
+            const float vis=visibility_to_light(origin,q,balls,stage);
+#endif
+            if(vis==0.f) return;
+            const float d2=dot(delta,delta);
+            const float inv_dist=1.f/sqrtf(d2);
+            const Vec wi=delta*inv_dist;
+            const float c=nd*inv_dist;
+            const BrdfSplitEval ev=brdf_eval_split<true>(m,n,wo,wi,c,view);
+            const float inv_lp_scaled=wi.y*(inv_dist*inv_dist)*(light_area/nee_scale);
+            float weight=1.f;
+            if(continue_path) {
+                const float u_m=ev.pdf*inv_lp_scaled;
+                weight=1.f/(1.f+u_m*u_m);
+            }
+            const Vec w_rad=emission()*(vis*c*weight*inv_lp_scaled);
+            diff_acc=diff_acc+ev.f_diff*w_rad;
+            spec_acc=spec_acc+ev.f_spec*w_rad;
+        };
+        const bool r2=first.sample!=~0u;
+        if(pnee_one) {
+            float u,v;
+            if(r2) {
+                rng.advance_pair();
+                if(control.area_stratify && !first.sobol) {
+                    const uint32_t base_u=first.stbn?stbn_shift_u32(first,EmitterX):hash32(first.key^0xa4aba1c3u);
+                    const uint32_t base_v=first.stbn?stbn_shift_u32(first,EmitterZ):hash32(first.key^0x392fe91bu);
+                    const uint32_t k=first.sample>>1;
+                    uint32_t half=base_u>>31;
+                    uint32_t j23=((base_u<<1)+0xc13fa9a9u*k)>>9;
+                    v=float((base_v+0x91e10da5u*k)>>8)*0x1p-24f;
+                    if(first.sample&1u) {
+                        half^=1u;
+                        constexpr float kMaxU=1.f-0x1p-24f;
+                        const float h_scale=.30f*(light_y-p.y);
+                        const bool anti_x=fabsf(p.x+h_scale*n.x)>.58f*light_hx;
+                        const bool anti_z=fabsf((p.z-light_z)+h_scale*n.z)>.53f*light_hz;
+                        if(anti_x) j23=0x7fffffu-j23;
+                        v=anti_z?(kMaxU-v):(v>=.5f?v-.5f:v+.5f);
+                    }
+                    u=float((half<<23)|j23)*0x1p-24f;
+                } else {
+                    const Vec stratum=first.sobol?Vec{primary_sobol(first,EmitterX),0,primary_sobol(first,EmitterZ)}
+                                                 :first_light_r2(first);
+                    u=stratum.x; v=stratum.z;
+                }
+            } else {
+                u=rng.next(); v=rng.next();
+            }
+            eval_area_one({(2.f*u-1.f)*light_hx,light_y,light_z+(2.f*v-1.f)*light_hz},1.f);
+        } else {
+            const Vec stratum=first.sobol?Vec{primary_sobol(first,EmitterX),0,primary_sobol(first,EmitterZ)}:
+                (r2?first_light_r2(first):Vec{});
+#ifdef ACG_STRATIFY_LIGHT_2D
+            const int flip=int(hash32(rng.s^0x640f32d1u)>>31);
+#endif
+            const bool strat_pair=(area_samples==2 && ACG_UNLIKELY(control.area_stratify!=0));
+            bool anti_x=false, anti_z=false;
+            float pair_jx=0.f, pair_v=0.f;
+            if(ACG_UNLIKELY(strat_pair)) {
+                const float h_scale=.30f*(light_y-p.y);
+                anti_x=fabsf(p.x+h_scale*n.x)>.58f*light_hx;
+                anti_z=fabsf((p.z-light_z)+h_scale*n.z)>.53f*light_hz;
+            }
+            for(int i=0;i<area_samples;++i) {
+                float jx,v;
+                if(r2) {
+                    rng.advance_pair();
+                    jx=stratum.x; v=stratum.z;
+                    if(i!=0) {
+                        if(ACG_UNLIKELY(strat_pair)) {
+                            constexpr float kMaxU=1.f-0x1p-24f;
+                            if(anti_x) jx=kMaxU-jx;
+                            v=anti_z?(kMaxU-v):(v>=.5f?v-.5f:v+.5f);
+                        } else {
+                            v+=.5f;
+                            if(v>=1.f) v-=1.f;
+                        }
+                    }
+                } else if(ACG_UNLIKELY(strat_pair)) {
+                    if(i==0) {
+                        pair_jx=rng.next(); pair_v=rng.next();
+                        jx=pair_jx; v=pair_v;
+                    } else {
+                        rng.advance_pair();
+                        constexpr float kMaxU=1.f-0x1p-24f;
+                        jx=anti_x?(kMaxU-pair_jx):pair_jx;
+                        v=anti_z?(kMaxU-pair_v):(pair_v>=.5f?pair_v-.5f:pair_v+.5f);
+                    }
+                } else {
+                    jx=rng.next(); v=rng.next();
+                }
+#ifdef ACG_STRATIFY_LIGHT_2D
+                if(!r2 && !strat_pair) v=((i^flip)+v)*.5f;
+#endif
+                const float u=ACG_UNLIKELY(strat_pair)?lo((i+jx)/area_samples,1.f-0x1p-24f):(i+jx)/area_samples;
+                eval_area_one({(2.f*u-1.f)*light_hx,light_y,light_z+(2.f*v-1.f)*light_hz},float(area_samples));
+            }
+        }
+    }
+    // 3. Edge lamps (physical cylinder LEDs or legacy line edge lights)
+    if constexpr (phys_edge_lights_enabled) {
+        if(stage==2 && !control.skip_d0_edge_led) {
+            if(control.edge_wake_strat==3u) {
+                const float u_sel=rng.next(), u_s=rng.next(), u_phi=rng.next();
+                const float w0=eval_edge_lamp_weight_p(p,0), w1=eval_edge_lamp_weight_p(p,1);
+                const float w2=eval_edge_lamp_weight_p(p,2), w3=eval_edge_lamp_weight_p(p,3);
+                const float sum_w=w0+w1+w2+w3;
+                if(sum_w>0.f) {
+                    const float target=u_sel*sum_w;
+                    int chosen=-1; float w_c=0.f, acc=0.f;
+                    if(w0>0.f) { chosen=0; w_c=w0; acc+=w0; }
+                    if(w1>0.f && !(chosen>=0 && target<acc)) { chosen=1; w_c=w1; acc+=w1; }
+                    if(w2>0.f && !(chosen>=0 && target<acc)) { chosen=2; w_c=w2; acc+=w2; }
+                    if(w3>0.f && !(chosen>=0 && target<acc)) { chosen=3; w_c=w3; acc+=w3; }
+                    if(chosen>=0 && w_c>0.f) {
+                        eval_edge_lamp_one_mis_split(chosen,p,n,wo,geometric,origin,m,view,balls,stage,
+                                                     u_s,u_phi,w_c/sum_w,continue_path,diff_acc,spec_acc);
+                    }
+                }
+            } else {
+                const SecondaryCausticView sec=active_sec_caustic();
+                const bool use_owen=(sec.owen_sobol!=0) && (first.sample!=~0u);
+                const uint32_t owen_base=use_owen
+                    ? hash32(first.key^(uint32_t(first.px)*0x27d4eb2du)^
+                             (uint32_t(first.py)*0x165667b1u)^(uint32_t(first.frame)*0x9e3779b9u))
+                    : 0u;
+                for(int i=0;i<4;++i) {
+                    float u_s,u_phi;
+                    if(use_owen) {
+                        rng.advance_pair();
+                        const uint32_t s_i=owen_base^(0x85ebca6bu*uint32_t(i+1));
+                        u_s=primary_sobol_owen(first.sample,EmitterX,s_i);
+                        u_phi=primary_sobol_owen(first.sample,EmitterZ,s_i^0xc2b2ae35u);
+                    } else {
+                        u_s=rng.next(); u_phi=rng.next();
+                    }
+                    const Vec e0=(i==0)?Vec{rail_x,edge_light_y,-edge_line_half_z}:
+                                 (i==1)?Vec{-rail_x,edge_light_y,-edge_line_half_z}:
+                                 (i==2)?Vec{-edge_line_half_x,edge_light_y,rail_z}:
+                                        Vec{-edge_line_half_x,edge_light_y,-rail_z};
+                    const Vec e1=(i==0)?Vec{rail_x,edge_light_y,edge_line_half_z}:
+                                 (i==1)?Vec{-rail_x,edge_light_y,edge_line_half_z}:
+                                 (i==2)?Vec{edge_line_half_x,edge_light_y,rail_z}:
+                                        Vec{edge_line_half_x,edge_light_y,-rail_z};
+                    if(hi(dot(n,e0-p),dot(n,e1-p))+edge_lamp_r<=0.f ||
+                       hi(dot(geometric,e0-p),dot(geometric,e1-p))+edge_lamp_r<0.f)
+                        continue;
+                    const int n_s=edge_lamp_d0_samples(control,i);
+                    if(n_s<=1) {
+                        eval_edge_lamp_one_mis_split(i,p,n,wo,geometric,origin,m,view,balls,stage,
+                                                     u_s,u_phi,1.f,continue_path,diff_acc,spec_acc);
+                    } else {
+                        const float inv_n=1.f/float(n_s);
+                        for(int k=0;k<n_s;++k) {
+                            const float uk=(float(k)+u_s)*inv_n;
+                            const float vk=(k&1)?(1.f-u_phi):u_phi;
+                            eval_edge_lamp_one_mis_split(i,p,n,wo,geometric,origin,m,view,balls,stage,
+                                                         uk,vk,float(n_s),continue_path,diff_acc,spec_acc);
+                        }
+                    }
+                }
+            }
+        }
+    } else if constexpr (edge_light_gain > 0.f) {
+        if(stage==2 && !control.skip_d0_edge_led) {
+            const Vec base_intensity=edge_light_color()*edge_light_gain;
+            constexpr float ly=edge_light_y;
+            for(int i=0;i<4;++i) {
+                const float u=rng.next();
+                const Vec e0=(i==0)?Vec{rail_x,ly,-edge_line_half_z}:
+                             (i==1)?Vec{-rail_x,ly,-edge_line_half_z}:
+                             (i==2)?Vec{-edge_line_half_x,ly,rail_z}:
+                                    Vec{-edge_line_half_x,ly,-rail_z};
+                const Vec e1=(i==0)?Vec{rail_x,ly,edge_line_half_z}:
+                             (i==1)?Vec{-rail_x,ly,edge_line_half_z}:
+                             (i==2)?Vec{edge_line_half_x,ly,rail_z}:
+                                    Vec{edge_line_half_x,ly,-rail_z};
+                if(hi(dot(n,e0-p),dot(n,e1-p))<=0.f || hi(dot(geometric,e0-p),dot(geometric,e1-p))<0.f)
+                    continue;
+                const EdgeLineEqui eq=prep_edge_line_equiangular(i,p);
+                float w_eq=1.f;
+                const Vec lp=sample_edge_line_equiangular(i,eq,u,w_eq);
+                const Vec delta=lp-p;
+                const float nd=dot(n,delta);
+                if(nd<=0.f || dot(geometric,delta)<0.f) continue;
+                const float d2=dot(delta,delta);
+                if(!(d2>1e-8f)) continue;
+                const float vis=visibility_to_light(origin,lp,balls,stage);
+                if(vis==0.f) continue;
+                const float inv_dist=1.f/sqrtf(d2);
+                const Vec wi=delta*inv_dist;
+                const float c=nd*inv_dist;
+                const BrdfSplitEval ev=brdf_eval_split<false>(m,n,wo,wi,c,view);
+                const Vec w_rad=base_intensity*(w_eq*vis*c*(inv_dist*inv_dist));
+                diff_acc=diff_acc+ev.f_diff*w_rad;
+                spec_acc=spec_acc+ev.f_spec*w_rad;
+            }
+        }
+    }
+    // 4. Optional glass-core point light
+    if constexpr (glass_core_light_enabled) {
+        if(stage==2 && ball_id!=glass_core_light_slot && glass_core_ball_active(balls)) {
+            const Vec center=balls.c[glass_core_light_slot];
+            const Vec dc=center-p;
+            const float nd=dot(n,dc);
+            if(nd>0.f && dot(geometric,dc)>0.f && dot(dc,dc)>radius*radius*0.25f) {
+                const float vis=glass_core_point_visibility(origin,balls,stage,center,ball_id);
+                if(vis!=0.f) {
+                    const float d2=dot(dc,dc);
+                    const float inv_dist=1.f/sqrtf(d2);
+                    const Vec wi=dc*inv_dist;
+                    const float c=nd*inv_dist;
+                    const BrdfSplitEval ev=brdf_eval_split<false>(m,n,wo,wi,c,view);
+                    const Vec w_rad=(glass_core_light_color()*glass_core_light_gain)*(vis*c*(inv_dist*inv_dist));
+                    diff_acc=diff_acc+ev.f_diff*w_rad;
+                    spec_acc=spec_acc+ev.f_spec*w_rad;
+                }
+            }
+        }
+    } else {
+        (void)ball_id;
+    }
+    out_spec=spec_acc;
+    return diff_acc+spec_acc;
+}
+
 template<FeltPass Pass,int FixedStage=-1,bool AllowPrimaryGlass=true>
 ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage,float t,Rng &rng,
                                   bool analytic=false,float cached=-1,Vec irradiance={},float pixel_width=0,
@@ -9976,7 +10473,9 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                   const PathControl& control={},
                                   Vec* out_direct=nullptr,
                                   bool direct_all_static=false,
-                                  bool direct_include_floor=false) {
+                                  bool direct_include_floor=false,
+                                  bool direct_timber_bevel=false,
+                                  bool split_ball_spec=false) {
     if(out_direct) *out_direct={};
     const int stage=FixedStage<0?requested_stage:FixedStage;
     constexpr int ordinary_max_hits=ACG_MAX_HITS;
@@ -10074,11 +10573,16 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     const BrdfView view=prepare_brdf_view(m,n,wo);
     float next_area_scale=float(area_samples);
     const ShadePoint sp{p,n,wo,geometric,next_origin};
+    const bool is_ball_spec_split=split_ball_spec && (Pass==FeltPass::Full) && (out_direct!=nullptr) &&
+        (hit.mat==Ball) && (peak(m.diffuse)>0.05f);
     Vec out;
     if constexpr(felt) {
         out=lighting_sp<Pass>(sp,m,view,balls,stage,rng,hit,false,-1.f,continue_path,first,
                               {},{},0,nullptr,control.area_stratify,0);
         if constexpr(Pass==FeltPass::Residual) out=out+irradiance*felt_diffuse_basis(m);
+    } else if(ACG_UNLIKELY(is_ball_spec_split)) {
+        out=lighting_ball_split_d0_cold(sp,m,view,balls,stage,rng,hit.id,vis,continue_path,
+                                        first,control,&next_area_scale,*out_direct);
     } else if(control.primary_nee>0 && stage==2) {
         out=lighting_primary_nee_sp(sp,m,view,balls,stage,rng,hit,
                                     analytic,vis,continue_path,first,
@@ -10091,15 +10595,17 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                                      analytic,vis,continue_path,first,
                                      penumbra,temporal,&next_area_scale,control);
     }
-    if constexpr (phys_edge_lights_enabled) {
-        if(stage==2 && Pass!=FeltPass::Basis && !control.skip_d0_edge_led)
-            out=out+edge_lamp_direct_d0(p,n,wo,geometric,m,view,balls,stage,rng,control,continue_path,first);
-    } else if constexpr (edge_light_gain > 0.f) {
-        if(stage==2 && Pass!=FeltPass::Basis && !control.skip_d0_edge_led)
-            out=out+edge_light_direct(p,n,wo,geometric,m,view,balls,stage,rng,control.edge_wake_strat,control.edge_wake_mask);
+    if(!is_ball_spec_split) {
+        if constexpr (phys_edge_lights_enabled) {
+            if(stage==2 && Pass!=FeltPass::Basis && !control.skip_d0_edge_led)
+                out=out+edge_lamp_direct_d0(p,n,wo,geometric,m,view,balls,stage,rng,control,continue_path,first);
+        } else if constexpr (edge_light_gain > 0.f) {
+            if(stage==2 && Pass!=FeltPass::Basis && !control.skip_d0_edge_led)
+                out=out+edge_light_direct(p,n,wo,geometric,m,view,balls,stage,rng,control.edge_wake_strat,control.edge_wake_mask);
+        }
     }
-    const bool is_ds_hit = (out_direct != nullptr) && (Pass == FeltPass::Full) &&
-        is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor);
+    const bool is_ds_hit = !is_ball_spec_split && (out_direct != nullptr) && (Pass == FeltPass::Full) &&
+        is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor, direct_timber_bevel);
     if(is_ds_hit) *out_direct=out;
     // Route depth-1 BSDF->Lamp/EdgeLamp MIS into *out_direct strictly under direct_split_mode >= 5
     // (direct_include_floor == true) so direct_split_mode = 1..4 stays 0-LSB unchanged.
@@ -10109,9 +10615,9 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     // never accumulates 20-frame SVGF temporal lag, amortization staleness, or a-trous shadow smear.
     // Raw MC (out_direct == nullptr) and balls remain 0-LSB unchanged.
     if constexpr (glass_core_light_enabled) {
-        if(stage==2 && Pass==FeltPass::Full) {
+        if(stage==2 && Pass==FeltPass::Full && !is_ball_spec_split) {
             const bool core_deferred = (out_direct != nullptr) &&
-                is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor);
+                is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor, direct_timber_bevel);
             if(!core_deferred)
                 out=out+glass_core_point_direct(p,n,wo,geometric,m,view,balls,stage,hit.mat==Ball?hit.id:-1);
         }
@@ -10121,7 +10627,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     const bool primary_felt=(Pass==FeltPass::Full) && hit.mat==Felt && front && hit.normal.y==1 && fabsf(p.y)<eps;
 #if !defined(__CUDA_ARCH__)
     if constexpr(Pass==FeltPass::Full) {
-        if(ACG_UNLIKELY(stage==2 && (control.indirect_cv>=2 || (ACG_INDIRECT_CV_D0_CV1 && control.indirect_cv!=0)))) {
+        if(ACG_UNLIKELY(!is_ball_spec_split && stage==2 && (control.indirect_cv>=2 || (ACG_INDIRECT_CV_D0_CV1 && control.indirect_cv!=0)))) {
             const bool unocc_felt=(control.rr_mode>=4 || control.indirect_cv>=2) &&
                 felt_is_unocc_d0(hit,p,geometric,penumbra);
             const uint32_t cv_tail_flags=static_cast<uint32_t>(stage&3) |
@@ -10139,7 +10645,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
     float beta_scale=1.f;
     if(control.rr_start<=0) {
         const bool unocc_felt=ACG_UNLIKELY(control.rr_mode>=4) && felt_is_unocc_d0(hit,p,geometric,penumbra);
-        if(!rr_should_skip_d0(control.rr_mode,primary_ball,hit.mat,unocc_felt)) {
+        if(!rr_should_skip_d0(control.rr_mode,primary_ball,hit.mat,unocc_felt,control.edge_wake_mask)) {
             const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
             const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
             const float q=rr_survival_d0(control.rr_mode,refl,hit.mat,unocc_felt);
@@ -10158,7 +10664,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         (analytic?4u:0u) | (static_cast<uint32_t>(penumbra.mode)<<3) | (primary_felt?32u:0u) | (primary_ball?64u:0u);
 #if !defined(__CUDA_ARCH__)
     if constexpr(Pass==FeltPass::Full) {
-        if(ACG_UNLIKELY(stage==2 && control.indirect_cv!=0)) {
+        if(ACG_UNLIKELY(!is_ball_spec_split && stage==2 && control.indirect_cv!=0)) {
             return trace_primary_continue_cv1_cold<FixedStage>(
                 sp,m,view,out,beta_scale,next_area_scale,first,
                 balls,rng,control,t,hi(.5f*pixel_width,.0015f),cont_flags,
@@ -10166,10 +10672,20 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
         }
     }
 #endif
+    if(ACG_UNLIKELY(is_ball_spec_split)) {
+        const Vec d0_spec=*out_direct;
+        const Vec v_bounce=trace_primary_continue<Pass,FixedStage>(
+            sp,m,view,grey(0),beta_scale,next_area_scale,first,
+            balls,rng,control,t,hi(.5f*pixel_width,.0015f),cont_flags|128u,out_direct);
+        const Vec spec_frac=*out_direct;
+        *out_direct=d0_spec+v_bounce*spec_frac;
+        return out+v_bounce;
+    }
     return trace_primary_continue<Pass,FixedStage>(sp,m,view,out,beta_scale,next_area_scale,first,
                                                    balls,rng,control,t,hi(.5f*pixel_width,.0015f),cont_flags,
                                                    bnc_direct);
 #else
+    (void)split_ball_spec;
     Vec out={},beta=grey(1),prev={};
     float prev_pdf=0,eta_scale=1;
     float prev_area_scale=float(area_samples);
@@ -10392,7 +10908,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                 }
             }
             if(out_direct && depth==0 && Pass==FeltPass::Full &&
-               is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor)) {
+               is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor, direct_timber_bevel)) {
                 *out_direct=out;
                 ds_active=true;
             }
@@ -10400,7 +10916,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
                 if(stage==2 && Pass==FeltPass::Full) {
                     if(depth==0) {
                         const bool core_deferred = (out_direct != nullptr) &&
-                            is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor);
+                            is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor, direct_timber_bevel);
                         if(!core_deferred)
                             out=out+beta*glass_core_point_direct(p,n,wo,geometric,m,view,balls,stage,hit.mat==Ball?hit.id:-1);
                     } else {
@@ -10480,7 +10996,7 @@ ACG_HD inline Vec trace_felt_pass(Ray ray,const Balls &balls,int requested_stage
             } else if(control.rr_start<3 && depth>=control.rr_start && depth<3 && medium<0) {
                 const bool unocc_felt=(depth==0) && ACG_UNLIKELY(control.rr_mode>=4) && felt_is_unocc_d0(hit,p,geometric,penumbra);
                 const bool skip_rr=(depth==0)
-                    ? rr_should_skip_d0(control.rr_mode,primary_ball,hit.mat,unocc_felt)
+                    ? rr_should_skip_d0(control.rr_mode,primary_ball,hit.mat,unocc_felt,control.edge_wake_mask)
                     : ((depth==1) && (control.rr_mode==2 || (control.rr_mode>=1 && primary_ball)));
                 if(!skip_rr) {
                     const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
@@ -10741,7 +11257,7 @@ ACG_NOINLINE inline Vec trace_primary_felt_precomputed(
     float beta_scale=1.f;
     if(control.rr_start<=0) {
         const bool unocc_felt=ACG_UNLIKELY(control.rr_mode>=4) && cell_unocc_felt;
-        if(!rr_should_skip_d0(control.rr_mode,false,Felt,unocc_felt)) {
+        if(!rr_should_skip_d0(control.rr_mode,false,Felt,unocc_felt,control.edge_wake_mask)) {
             const float fx=clamp(1.f-view.cosine,0.f,1.f), fx2=fx*fx, f5=fx2*fx2*fx;
             const float refl=lo(1.f,peak(m.diffuse)+peak(m.f0)*(1.f-f5)+f5);
             const float q=rr_survival_d0(control.rr_mode,refl,Felt,unocc_felt);
@@ -11284,15 +11800,16 @@ inline void build_primary_ball_tile_mask(uint16_t* masks, int w, int h, float pi
 ACG_HD inline Vec eval_glass_core_direct_static_pixel(
     int x, int y, int w, int h, float footprint, int stage,
     const Balls& balls, int16_t mesh_id, float gp_ny, float gp_depth,
-    bool direct_all_static, bool direct_include_floor = false) {
+    bool direct_all_static, bool direct_include_floor = false,
+    bool direct_timber_bevel = false) {
     if constexpr (!glass_core_light_enabled) {
         (void)x; (void)y; (void)w; (void)h; (void)footprint; (void)stage;
         (void)balls; (void)mesh_id; (void)gp_ny; (void)gp_depth;
-        (void)direct_all_static; (void)direct_include_floor;
+        (void)direct_all_static; (void)direct_include_floor; (void)direct_timber_bevel;
         return {};
     } else {
         if (stage != 2 || !glass_core_ball_active(balls)) return {};
-        if (!is_direct_split_static_mesh_id(mesh_id, gp_ny, direct_all_static, direct_include_floor)) return {};
+        if (!is_direct_split_static_mesh_id(mesh_id, gp_ny, direct_all_static, direct_include_floor, direct_timber_bevel)) return {};
         const Ray ray = camera_guide(camera_plane(float(x) + 0.5f, float(y) + 0.5f, w, h, footprint), stage);
         const Vec wo = -ray.d;
         if (mesh_id == 0) {
@@ -11319,7 +11836,7 @@ ACG_HD inline Vec eval_glass_core_direct_static_pixel(
         const float ncos = dot(wo, hit.normal);
         const bool front = ncos > 0.f;
         const Vec geometric = front ? hit.normal : -hit.normal;
-        if (!is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor)) return {};
+        if (!is_direct_split_static_hit(hit.mat, front, geometric, p, direct_all_static, direct_include_floor, direct_timber_bevel)) return {};
         const float fp = (0.5f * footprint) / hi(0.20f, fabsf(ncos));
         const Material m = material(hit, p, balls, 0.f, stage, fp, 0.f);
         const Vec n = surface_relief_enabled ? relief_normal(geometric, wo, m.gradient, front) : geometric;

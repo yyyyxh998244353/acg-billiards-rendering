@@ -136,7 +136,7 @@ PT_COMMON_ENV = {
     'ACG_SVGF_SEPARABLE': '1',
     'ACG_SVGF_FP16': '1',
     'ACG_SVGF_SPEC_DEMOD': '2',
-    'ACG_SVGF_DIRECT_SPLIT': '5',
+    'ACG_SVGF_DIRECT_SPLIT': '6',
     'ACG_SVGF_STATIC_CAP': '1',
     'ACG_SVGF_STATIC_ALPHA_MIN': '0.05',
     'ACG_SVGF_STATIC_PENUMBRA': '4',
@@ -172,6 +172,9 @@ PT_COMMON_ENV = {
     'ACG_CAUSTIC_PHOTONS': '524288',
     'ACG_CAUSTIC_SECONDARY': '2',
     'ACG_LED_DIRECT_MODE': '1',
+    'ACG_LED_BAKE_MIS': '1',
+    'ACG_NEYMAN': '1',
+    'ACG_KPCN': '2',
     # Frozen cross-platform reference traversal default (H100 + M5 Pro CPU).
     # Pass --pt-bvh sah (default in scripts/run_live_pt.sh h100) for ACG_BVH=auto ACG_BVH_SAH=1.
     'ACG_BVH': 'scan',
@@ -184,9 +187,17 @@ PT_CUDA_ONLY_ENV_KEYS = frozenset({
     'ACG_CAUSTIC_PHOTONS',
     'ACG_CAUSTIC_SECONDARY',
     'ACG_LED_DIRECT_MODE',
+    'ACG_LED_BAKE_MIS',
+    'ACG_LED_SEAM_RELAX',
+    'ACG_SVGF_WAKE_FF',
+    'ACG_NEYMAN',
+    'ACG_NEYMAN_BUDGET',
     'ACG_WALR',
     'ACG_BALL_RIDGE',
     'ACG_KPCN',
+    'ACG_KPCN_WEIGHTS',
+    'ACG_KPCN_DUMP_DIR',
+    'ACG_KPCN_DUMP_STAGE',
 })
 
 PT_PRESETS = {
@@ -827,6 +838,10 @@ class PathTraceWorker:
             env.pop('ACG_BVH_SAH', None)
         if self._extra_env:
             env.update(self._extra_env)
+        if env.get('ACG_PCA_ONLINE', '0') not in ('', '0') and (
+            not self._extra_env or 'ACG_NEYMAN' not in self._extra_env
+        ):
+            env['ACG_NEYMAN'] = '0'
         if shm_ring is not None:
             env['ACG_LIVE_SHM_NAME'] = shm_ring.name
             env['ACG_LIVE_SHM_SLOTS'] = str(shm_ring.slots)
@@ -2102,6 +2117,7 @@ def main():
         parser.error(str(exc))
     if args.pt_pca == 'on' and 'ACG_PCA_ONLINE' not in pt_env:
         pt_env['ACG_PCA_ONLINE'] = '1'
+        pt_env.setdefault('ACG_NEYMAN', '0')
 
     pt_bin_arg = _AUTO_PT_BIN if args.pt_bin is None else args.pt_bin
     resolved_pt_bin = discover_pt_bin(pt_bin_arg)

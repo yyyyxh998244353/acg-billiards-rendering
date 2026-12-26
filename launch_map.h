@@ -141,6 +141,8 @@ struct alignas(16) CudaFrameParams {
     const std::uint8_t* pca_tile_converged = nullptr;   // PCA++ per-tile convergence tier (0/1/2) for anchor SPP decay
     const std::int16_t* pca_grid_tile_id = nullptr;     // PCA++ grid_nx*grid_ny O(1) (tx,ty)->tid lookup
     const std::uint8_t* led_owned = nullptr;            // Wave-19 decoupled LED-direct ownership mask (1=owned)
+    const std::uint8_t* neyman_tile_pass1_spp = nullptr; // Wave-20 Neyman per-8x4 warp-tile Pass1 spp
+    const std::uint8_t* neyman_px_hot_spp = nullptr;     // Wave-20 Neyman per-pixel hot-queue spp (0 or 4/6/8)
     std::size_t count = 0;
 
     // Frame dimensions & dispatch metadata
@@ -206,6 +208,9 @@ struct alignas(16) CudaFrameParams {
     std::uint8_t pca_anchor_edge_all = 0;
     std::uint8_t ball_inee = 0;
     std::uint8_t led_direct_mode = 0;
+    int neyman_tile_nx = 0;
+    std::uint8_t direct_timber_bevel = 0;
+    std::uint8_t split_ball_spec = 0;
 
     // Scene sub-structures
     acg_scene_detail::PenumbraGridView penumbra{};

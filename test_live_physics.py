@@ -815,13 +815,16 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertNotEqual(PT_COMMON_ENV['ACG_SVGF'], '0')
         self.assertEqual(PT_RAW_MC_ENV['ACG_SVGF'], '0')
 
-        # Wave-18 / Wave-19 real-time quality defaults & monotonic preset ladder.
+        # Wave-18 / Wave-19 / Wave-20 real-time quality defaults & monotonic preset ladder.
         self.assertEqual(PT_COMMON_ENV['ACG_RT_ADAPTIVE'], '3')
-        self.assertEqual(PT_COMMON_ENV['ACG_SVGF_DIRECT_SPLIT'], '5')
+        self.assertEqual(PT_COMMON_ENV['ACG_SVGF_DIRECT_SPLIT'], '6')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_STATIC_PENUMBRA'], '4')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_KERNEL'], '5')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_LEVELS'], '3')
         self.assertEqual(PT_COMMON_ENV['ACG_LED_DIRECT_MODE'], '1')
+        self.assertEqual(PT_COMMON_ENV['ACG_LED_BAKE_MIS'], '1')
+        self.assertEqual(PT_COMMON_ENV['ACG_NEYMAN'], '1')
+        self.assertEqual(PT_COMMON_ENV['ACG_KPCN'], '2')
         self.assertEqual(PT_COMMON_ENV['ACG_CAUSTIC_SECONDARY'], '2')
         self.assertEqual(set(PT_PRESETS['balanced']['env']) & set(PT_COMMON_ENV), set())
         self.assertLess(PT_PRESETS['fast']['spp'], PT_PRESETS['balanced']['spp'])
@@ -857,8 +860,17 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         )
         cuda_env = cuda_worker._build_env()
         self.assertEqual(cuda_env['ACG_LED_DIRECT_MODE'], '1')
+        self.assertEqual(cuda_env['ACG_LED_BAKE_MIS'], '1')
+        self.assertEqual(cuda_env['ACG_NEYMAN'], '1')
+        self.assertEqual(cuda_env['ACG_KPCN'], '2')
         self.assertEqual(cuda_env['ACG_CAUSTIC_SECONDARY'], '2')
         self.assertEqual(cuda_env['ACG_CAUSTICS'], '1')
+        # Opt-in --pt-pca on (ACG_PCA_ONLINE=1) automatically clears ACG_NEYMAN unless explicitly overridden.
+        pca_worker = live_server.PathTraceWorker(
+            lambda: None, pt_bin='/bin/true', preset='balanced', denoise=True,
+            extra_env={'ACG_PCA_ONLINE': '1'}, build_info={'backend': 'cuda'},
+        )
+        self.assertEqual(pca_worker._build_env()['ACG_NEYMAN'], '0')
 
     def test_run_live_pt_launcher_pca_option_and_validation(self):
         launcher = Path(__file__).resolve().parent / 'scripts' / 'run_live_pt.sh'
@@ -870,7 +882,7 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertEqual(help_res.returncode, 0, help_res.stderr)
         self.assertIn('--pca on|off', help_res.stdout)
         self.assertIn('sah on h100', help_res.stdout)
-        self.assertIn('on on h100', help_res.stdout)
+        self.assertIn('default: off', help_res.stdout)
         bad_pca = subprocess.run(
             ['bash', str(launcher), 'h100', '--pca', 'bogus'],
             capture_output=True, text=True, check=False, timeout=10,

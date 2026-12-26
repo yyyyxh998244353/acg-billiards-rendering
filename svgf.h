@@ -663,8 +663,8 @@ struct Options {
     const float* direct_rgb = nullptr; // optional depth-0 direct NEE RGB (length 3*w*h); linear_rgb then holds indirect on split static surfaces (mesh_id==0 for mode 1|2, masked static 0<=mesh_id<31 for mode 3..5)
     int direct_split_mode = 0;         // 0=off, 1=Felt L0 indirect (keeps L1 skip), 2=Felt full L0+L1 indirect, 3=certified table surfaces (Felt/Cushion/Timber_Top) full L0+L1 indirect, 4=+wake-safe L2 indirect pass (promotes levels==2 to 3, skipping lvl>=2 on static_safe==0u), 5=+include Floor in static direct split & route depth-1 BSDF->Lamp/EdgeLamp MIS into direct_rgb
     bool disocclude_has_wake = true;   // false when opts.disocclude carries geometry-only flags (e.g. ACG_RT_DISOCCLUDE=1) without shadow-wake bits
-    std::uint32_t direct_split_mask = (1u << 0) | (1u << 2) | (1u << 12); // static mesh_id mask (<31) split under mode 3|4 (default: Felt=0, Timber=2, CushionCloth=12)
-    bool direct_split_timber_top_only = true; // when true under mode 3|4, split flat-top Timber (ny>0.99f) while keeping unstratified Timber_Side in SVGF
+    std::uint32_t direct_split_mask = (1u << 0) | (1u << 2) | (1u << 12); // static mesh_id mask (<29) split under mode 3|4 (default: Felt=0, Timber=2, CushionCloth=12)
+    std::uint8_t direct_split_timber_top_only = 1u; // under mode 3+: 0=all Timber, 1=flat-top Timber only (ny>0.99f, legacy bool true), 2=+45-deg Timber bevels (ny>0.5f)
     int static_penumbra_mode = 0;      // 0..2=legacy (0-byte exact), 3=+co-moving Felt indirect ring around moving balls & wake/uncover DirectHist 5-tap bilateral
     const float* ball_scr_cx = nullptr;  // optional length-16 current ball screen-space X centers (pixels)
     const float* ball_scr_cy = nullptr;  // optional length-16 current ball screen-space Y centers (pixels)
@@ -688,6 +688,10 @@ ACG_SVGF_HD ACG_ALWAYS_INLINE bool rt_amortize_should_skip(
     std::uint8_t dis_flg, bool is_ball_halo,
     const GBufferPixel* gb_row = nullptr, bool felt_unocc_ok = true) {
     if (!static_safe_row || !prev_hist_row || dis_flg != 0u || is_ball_halo) return false;
+    if (gb_row != nullptr) {
+        const std::int16_t mid = gb_row[x].mesh_id;
+        if (mid == 29 || mid == 30) return false;
+    }
     if (rt_amortize_mode <= 0) return false;
     if (rt_amortize_mode <= 2) {
         return (((x ^ y ^ frame_parity) & 1) == 0) &&
@@ -773,6 +777,12 @@ ACG_ALWAYS_INLINE int rt_amortize_tile4_state(
             std::memcpy(&halo4, ball_halo_row + x, 4);
             if (halo4 != 0u) return -1;
         }
+        if (gb_row) {
+            for (int k = 0; k < 4; ++k) {
+                const std::int16_t m = gb_row[x + k].mesh_id;
+                if (m == 29 || m == 30) return -1;
+            }
+        }
         const HistoryPixel* const hp = prev_hist_row + x;
         return ((hp[0].history_len >= 12.f) && (hp[1].history_len >= 12.f) &&
                 (hp[2].history_len >= 12.f) && (hp[3].history_len >= 12.f)) ? 1 : -1;
@@ -792,6 +802,12 @@ ACG_ALWAYS_INLINE int rt_amortize_tile4_state(
         std::uint32_t halo4 = 0u;
         std::memcpy(&halo4, ball_halo_row + x, 4);
         if (halo4 != 0u) return -1;
+    }
+    if (gb_row) {
+        for (int k = 0; k < 4; ++k) {
+            const std::int16_t m = gb_row[x + k].mesh_id;
+            if (m == 29 || m == 30) return -1;
+        }
     }
     const HistoryPixel* const hp = prev_hist_row + x;
     if (rt_amortize_mode >= 5) {
@@ -852,14 +868,16 @@ inline void compute_glass_temporal_caps_slots(
     int* out_cap, const int* glass_slots, int nslots,
     const float curr_c[16][3], const float prev_c[16][3],
     bool has_prev, float footprint, int max_cap = 8,
-    float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f) {
+    float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f,
+    bool tight_glass_rhard = false) {
     for (int g = 0; g < nslots; ++g) out_cap[g] = 1;
     if (!has_prev || max_cap <= 1 || !(footprint > 0.f) || !(v_px_thresh >= 0.f) || !(r_infl >= 0.f)) return;
     const float u_thresh = v_px_thresh * footprint;
     const float u2_thresh = u_thresh * u_thresh;
     const float r_infl2 = r_infl * r_infl;
-    const float r_hard = 0.35f * r_infl;
+    const float r_hard = tight_glass_rhard ? (0.18f * r_infl) : (0.35f * r_infl);
     const float r_hard2 = r_hard * r_hard;
+    const int ramp_floor = tight_glass_rhard ? std::min(3, max_cap) : 2;
     float move2[16];
     for (int b = 0; b < 16; ++b) {
         const float dx = curr_c[b][0] - prev_c[b][0];
@@ -902,8 +920,9 @@ inline void compute_glass_temporal_caps_slots(
             const float d = std::sqrt(min_d2);
             const float u = std::clamp((d - r_hard) / (r_infl - r_hard), 0.f, 1.f);
             const float smooth = u * u * (3.f - 2.f * u);
-            const int cap_i = static_cast<int>(std::lround(2.f + static_cast<float>(max_cap - 2) * smooth));
-            out_cap[g] = std::clamp(cap_i, 2, max_cap);
+            const int cap_i = static_cast<int>(std::lround(
+                static_cast<float>(ramp_floor) + static_cast<float>(max_cap - ramp_floor) * smooth));
+            out_cap[g] = std::clamp(cap_i, ramp_floor, max_cap);
         }
     }
 }
@@ -911,17 +930,21 @@ inline void compute_glass_temporal_caps_slots(
 inline void compute_glass_temporal_caps(
     int out_cap[2], const float curr_c[16][3], const float prev_c[16][3],
     bool has_prev, float footprint, int max_cap = 8,
-    float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f) {
+    float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f,
+    bool tight_glass_rhard = false) {
     constexpr int glass_slots[2] = {6, 9};
-    compute_glass_temporal_caps_slots(out_cap, glass_slots, 2, curr_c, prev_c, has_prev, footprint, max_cap, v_px_thresh, r_infl);
+    compute_glass_temporal_caps_slots(out_cap, glass_slots, 2, curr_c, prev_c, has_prev, footprint,
+                                      max_cap, v_px_thresh, r_infl, tight_glass_rhard);
 }
 
 inline void compute_extra_glass_temporal_caps(
     int out_cap[2], const float curr_c[16][3], const float prev_c[16][3],
     bool has_prev, float footprint, int max_cap = 8,
-    float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f) {
+    float v_px_thresh = 0.015f, float r_infl = 10.f * 0.028575f,
+    bool tight_glass_rhard = false) {
     constexpr int extra_slots[2] = {1, 14};
-    compute_glass_temporal_caps_slots(out_cap, extra_slots, 2, curr_c, prev_c, has_prev, footprint, max_cap, v_px_thresh, r_infl);
+    compute_glass_temporal_caps_slots(out_cap, extra_slots, 2, curr_c, prev_c, has_prev, footprint,
+                                      max_cap, v_px_thresh, r_infl, tight_glass_rhard);
 }
 
 // Compute per-opaque-ball temporal accumulation caps for slots 0..15.
@@ -1026,13 +1049,17 @@ inline void compute_ball_temporal_caps(
 //     class 1 (glossy dielectric, diffuse>0 & mean_rough<0.40) -> 0.75x (floor min(cur, max(base_spp, sta_s)))
 //     class 0 (matte dielectric,  diffuse>0 & mean_rough>=0.40)-> 0.50x (floor min(cur, max(base_spp, 3)))
 //   (when ball_mat_class == nullptr or entry > 3, falls back cleanly to mode 3).
+// Optional `glass_cap[4]` is indexed in ascending glass-slot order matching `scene.h::kGlassSlots`
+// (i.e., {slot 1, slot 6, slot 9, slot 14} in 4-glass LHF or {slot 6, slot 9} in 2-glass builds):
+// stationary glass balls whose temporal cap dropped to <= 2 receive a 2x SPP boost instead of starving.
 inline void compute_rt_ball_spp_table(
     std::uint16_t out_spp[16], const float ball_dx[16], const float ball_dy[16],
     const int ball_cap[16], bool has_prev, int mode, int base_spp,
     int rt_ball_spp, int rt_static_ball_spp, int rt_glass_spp,
     bool ball_temporal, int ball_reproj,
     std::uint16_t glass_ball_mask = kDefaultGlassBallMask,
-    const std::uint8_t* ball_mat_class = nullptr) {
+    const std::uint8_t* ball_mat_class = nullptr,
+    const int glass_cap[4] = nullptr) {
     const int b_base = std::max(1, base_spp);
     const int max_opq = (rt_ball_spp > 0) ? std::min(65535, std::max(rt_ball_spp, 64)) : 0;
     const int max_gl = (rt_glass_spp > 0) ? std::min(65535, std::max(rt_glass_spp, 256)) : 0;
@@ -1042,9 +1069,11 @@ inline void compute_rt_ball_spp_table(
         const int lo_s = std::min(b_base, rt_ball_spp);
         sta_s = std::max(lo_s, std::min(raw_sta, rt_ball_spp));
     }
+    int gi = 0;
     for (int b = 0; b < 16; ++b) {
         const bool is_g = (((glass_ball_mask >> b) & 1u) != 0u);
         if (is_g) {
+            const int g_idx = gi++;
             if (rt_glass_spp <= 0) {
                 out_spp[b] = 0u;
                 continue;
@@ -1058,6 +1087,8 @@ inline void compute_rt_ball_spp_table(
                     s_val = std::min(max_gl, mult);
                 } else if (spd > 0.015f) {
                     s_val = std::min(max_gl, (rt_glass_spp * 3 + 1) / 2);
+                } else if (glass_cap != nullptr && g_idx < 4 && glass_cap[g_idx] > 0 && glass_cap[g_idx] <= 2) {
+                    s_val = std::min(max_gl, rt_glass_spp * 2);
                 }
             }
             out_spp[b] = static_cast<std::uint16_t>(std::max(0, std::min(s_val, max_gl)));
@@ -1586,9 +1617,13 @@ public:
     static inline std::uint32_t compute_direct_split_key(const Options& opts) noexcept {
         if (!opts.direct_rgb) return 0u;
         if (opts.direct_split_mode >= 3) {
-            const std::uint32_t m = opts.direct_split_mask & 0x7FFFFFFFu;
+            const std::uint32_t m = opts.direct_split_mask & 0x1FFFFFFFu;
             if (m == 0u) return 0u;
-            return m | ((opts.direct_split_timber_top_only && ((m & (1u << 2)) != 0u)) ? 0x80000000u : 0u);
+            const std::uint32_t tbits = ((m & (1u << 2)) != 0u)
+                ? ((opts.direct_split_timber_top_only >= 2u) ? 0x40000000u
+                    : ((opts.direct_split_timber_top_only == 1u) ? 0x80000000u : 0u))
+                : 0u;
+            return m | tbits;
         }
         return 1u;
     }
@@ -1704,8 +1739,9 @@ private:
                      : ((opts.direct_split_mode == 2) ? 2 : 1))))
             : 0;
         const int direct_split_scope = (direct_split_mode >= 3) ? 2 : ((direct_split_mode >= 1) ? 1 : 0);
-        const std::uint32_t direct_mid_mask = direct_split_key & 0x7FFFFFFFu;
-        const bool direct_timber_top_only = (direct_split_scope >= 2) && opts.direct_split_timber_top_only;
+        const std::uint32_t direct_mid_mask = direct_split_key & 0x1FFFFFFFu;
+        const std::uint8_t direct_timber_top_only = (direct_split_scope >= 2) ? opts.direct_split_timber_top_only : static_cast<std::uint8_t>(0u);
+        const float direct_timber_ny_thresh = (direct_timber_top_only >= 2u) ? 0.5f : 0.99f;
         if (direct_split_mode >= 4 && levels == 2) {
             levels = 3;
             stats.a_trous_levels = levels;
@@ -2802,9 +2838,9 @@ private:
             //    owning row y exclusively mutates flags_[row_off + x] (strictly race-free standard C++17).
             const AtrousGeom* const geoms_all = geom_.data();
             auto is_direct_px = [&](size_t idx, std::int16_t m) -> bool {
-                if (!direct_rgb || m < 0 || m >= 31) return false;
+                if (!direct_rgb || m < 0 || m >= 29) return false;
                 if (((direct_mid_mask >> m) & 1u) == 0u) return false;
-                if (direct_timber_top_only && m == 2) return geoms_all[idx].ny > 0.99f;
+                if (direct_timber_top_only != 0u && m == 2) return geoms_all[idx].ny > direct_timber_ny_thresh;
                 return true;
             };
             const std::uint8_t* const flgs_r = flags_.data();
@@ -3309,9 +3345,11 @@ private:
                                 can_vec_ss = (mdiff == 0ull);
                                 use_flat_neon_fma = can_vec_ss;
                             }
-                            if (can_vec_ss && direct_timber_top_only && mid == 2) {
-                                const int ny_cnt = (geoms_all[i + 0].ny > 0.99f) + (geoms_all[i + 1].ny > 0.99f) +
-                                                   (geoms_all[i + 2].ny > 0.99f) + (geoms_all[i + 3].ny > 0.99f);
+                            if (can_vec_ss && direct_timber_top_only != 0u && mid == 2) {
+                                const int ny_cnt = (geoms_all[i + 0].ny > direct_timber_ny_thresh) +
+                                                   (geoms_all[i + 1].ny > direct_timber_ny_thresh) +
+                                                   (geoms_all[i + 2].ny > direct_timber_ny_thresh) +
+                                                   (geoms_all[i + 3].ny > direct_timber_ny_thresh);
                                 if (ny_cnt != 0 && ny_cnt != 4) can_vec_ss = false;
                             }
                             if (can_vec_ss && ring_active && mid == 0 && x + 3 >= rx0 && x <= rx1) {
@@ -3420,8 +3458,8 @@ private:
                                             : vminnmq_f32(one_v, vmaxnmq_f32(vdupq_n_f32(s_var_floor), vdivq_f32(one_v, vmaxnmq_f32(one_v, new_len))));
                                     ovar = vmulq_f32(ovar, vscale);
                                     if (direct_rgb) {
-                                        const bool pa_dm = (mid < 31) && (((direct_mid_mask >> mid) & 1u) != 0u) &&
-                                                           !(direct_timber_top_only && mid == 2 && !(geoms_all[i].ny > 0.99f));
+                                        const bool pa_dm = (mid < 29) && (((direct_mid_mask >> mid) & 1u) != 0u) &&
+                                                           !(direct_timber_top_only != 0u && mid == 2 && !(geoms_all[i].ny > direct_timber_ny_thresh));
                                         if (pa_dm) {
                                             if (!all_skip) {
                                                 const float32x4x3_t drgb = vld3q_f32(direct_rgb + 3 * i);
@@ -3609,9 +3647,9 @@ private:
                         std::uint32_t s4 = 0u;
                         if (static_safe) std::memcpy(&s4, static_safe + i, sizeof(s4));
                         // fast_reproj_mask certifies constant per-mesh normal g_ny[mid] across the entire frame.
-                        const bool pb_dm = (direct_rgb != nullptr) && (mid < 31) &&
+                        const bool pb_dm = (direct_rgb != nullptr) && (mid < 29) &&
                                            (((direct_mid_mask >> mid) & 1u) != 0u) &&
-                                           !(direct_timber_top_only && mid == 2 && !(g_ny[mid] > 0.99f));
+                                           !(direct_timber_top_only != 0u && mid == 2 && !(g_ny[mid] > direct_timber_ny_thresh));
                         bool ring_ok_b = true;
                         if (ring_active && mid == 0 && x + 3 >= rx0 && x <= rx1) {
                             std::uint32_t rt4;
@@ -4705,7 +4743,7 @@ private:
                                     }
                                     const bool dw_surf = (mid == 0) ||
                                         (mid == 12 && (use_wake_taper || ((dflg & (kDisWakeMask | kDisWakeEdgePen)) != 0u))) ||
-                                        (use_wake_taper && mid == 2 && geoms_all[i].ny > 0.99f);
+                                        (use_wake_taper && mid == 2 && geoms_all[i].ny > direct_timber_ny_thresh);
                                     const bool dw_hit = use_wake_taper
                                         ? (dh.len > 0.f && dh.len <= 2.5f)
                                         : (((dflg & (dw_mask | kDisWakeEdgePen)) != 0u) && dh.len > 0.f && dh.len <= 1.5f);
@@ -4891,7 +4929,7 @@ private:
                                     const bool is_g = ((in_flgs_r[i] & 2u) != 0u);
                                     const bool dw_surf = (cmid_w == 0) ||
                                         (!is_g && cmid_w == 12) ||
-                                        (!is_g && cmid_w == 2 && geoms_all[i].ny > 0.99f);
+                                        (!is_g && cmid_w == 2 && geoms_all[i].ny > direct_timber_ny_thresh);
                                     if (!dw_surf) continue;
                                     const DirectHist c = dhist_all[i];
                                     const bool wake_elig = is_g
@@ -4923,7 +4961,15 @@ private:
                                             if (adx == 0 && ady == 0) continue;
                                             const size_t ni = n_row + static_cast<size_t>(nx);
                                             if (mids_all[ni] != cmid_w) continue;
-                                            if (cmid_w == 2 && !(geoms_all[ni].ny > 0.99f)) continue;
+                                            if (cmid_w == 2) {
+                                                if (!(geoms_all[ni].ny > direct_timber_ny_thresh)) continue;
+                                                if (direct_timber_top_only >= 2u) {
+                                                    const float nd = geoms_all[i].nx * geoms_all[ni].nx +
+                                                                     geoms_all[i].ny * geoms_all[ni].ny +
+                                                                     geoms_all[i].nz * geoms_all[ni].nz;
+                                                    if (!(nd > 0.95f)) continue;
+                                                }
+                                            }
                                             const DirectHist& nb = dhist_all[ni];
                                             if (!(nb.len > 0.f) || !std::isfinite(nb.r) || !std::isfinite(nb.g) || !std::isfinite(nb.b)) continue;
                                             const float nl = luma(nb.r, nb.g, nb.b);
@@ -4956,6 +5002,7 @@ private:
                                 flags_[i] = static_cast<std::uint8_t>(flg & ~4u);
                                 const HistoryPixel& cur = acc_all[i];
                                 const std::int16_t mid = mids_all[i];
+                                if (mid == 29 || mid == 30) continue;
                                 const bool is_flat = (mid >= 0 && mid < 32 && (((flat_mask >> mid) & 1u) != 0u));
                                 if (is_flat && (flg & 8u)) {
                                     // Uniform 3x3 on certified flat plane: all 9 weights == 1.0f.
@@ -5631,7 +5678,7 @@ private:
                 continue;
             }
             const std::int16_t mid = mids_all[i];
-            if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
+            if (mid < 0 || mid == 29 || mid == 30 || (flg & 2u) || (ball_temporal && mid >= 100)) {
                 continue;
             }
             const int x0 = x > 0 ? x - 1 : 0;
@@ -5824,10 +5871,11 @@ private:
                         continue;
                     }
                 }
-                if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
+                if (mid < 0 || mid == 29 || mid == 30 || (flg & 2u) || (ball_temporal && mid >= 100)) {
                     if constexpr (FuseRemod) {
                         if ((glass_temporal && (flg & 2u)) ||
-                            (ball_temporal && mid >= 100 && !(flg & 2u))) {
+                            (ball_temporal && mid >= 100 && !(flg & 2u)) ||
+                            mid == 29 || mid == 30) {
                             float br, bg, bb;
                             if (ball_glass_micro_filter_ && (flg & 2u) && is_glass_mesh_id(mid)) {
                                 eval_ball_glass_micro_filter(x, y, i, mid, nhist, br, bg, bb);
@@ -6292,7 +6340,7 @@ private:
                         continue;
                     }
                 }
-                if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
+                if (mid < 0 || mid == 29 || mid == 30 || (flg & 2u) || (ball_temporal && mid >= 100)) {
                     out_col[x] = src_col[i];
                     if constexpr (WriteVar) out_var[x] = src_var[i];
                     continue;
@@ -6665,10 +6713,11 @@ private:
                         continue;
                     }
                 }
-                if (mid < 0 || (flg & 2u) || (ball_temporal && mid >= 100)) {
+                if (mid < 0 || mid == 29 || mid == 30 || (flg & 2u) || (ball_temporal && mid >= 100)) {
                     if constexpr (FuseRemod) {
                         if ((glass_temporal && (flg & 2u)) ||
-                            (ball_temporal && mid >= 100 && !(flg & 2u))) {
+                            (ball_temporal && mid >= 100 && !(flg & 2u)) ||
+                            mid == 29 || mid == 30) {
                             float br, bg, bb;
                             if (ball_glass_micro_filter_ && (flg & 2u) && is_glass_mesh_id(mid)) {
                                 eval_ball_glass_micro_filter(x, y, i, mid, nhist, br, bg, bb);

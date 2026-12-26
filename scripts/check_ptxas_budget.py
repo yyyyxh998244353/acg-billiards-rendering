@@ -54,6 +54,12 @@ PROFILE_BUDGETS: dict[str, dict[str, tuple[str, int, int, int, int, int]]] = {
     "kpcn": {
         "KpcnPredH":  ("kpcn_sm90_predict_apply_h_kernel",         96,  128,   0,   0, 32768),
         "KpcnApplyV": ("kpcn_sm90_apply_v_remod_kernel",           64,   64,   0,   0,  4096),
+        "Kpcn2Pred":  ("cuda_kpcn2_pred_kernel",                   96,  128,   0,   0, 32768),
+        "Kpcn2Apply": ("cuda_kpcn2_apply_kernel",                  64,   64,   0,   0,  4096),
+    },
+    "neyman": {
+        "NeymanPlan": ("cuda_neyman_plan_kernel",                  64,    0,   0,   0,  4096),
+        "NeymanDual": ("cuda_neyman_update_dual_kernel",           32,    0,   0,   0,  4096),
     },
 }
 
@@ -126,8 +132,8 @@ def parse_ptxas_log(path: Path, budgets: dict[str, tuple[str, int, int, int, int
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Static sm_90 ptxas budget gate")
-    ap.add_argument("--profiles", default="core,led_direct,walr,kpcn",
-                    help="Comma-separated budget profiles (core,led_direct,walr,kpcn)")
+    ap.add_argument("--profiles", default="core,led_direct,walr,kpcn,neyman",
+                    help="Comma-separated budget profiles (core,led_direct,walr,kpcn,neyman)")
     ap.add_argument("--baseline", default=None, help="Optional baseline JSON to report deltas")
     ap.add_argument("--json-out", default=None, help="Optional JSON summary output path")
     ap.add_argument("--strict-unbudgeted", action="store_true",
