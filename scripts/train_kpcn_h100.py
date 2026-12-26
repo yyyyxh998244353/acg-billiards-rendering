@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import struct
 import sys
 import time
@@ -51,11 +52,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 # ---- Binary format & architecture constants (must match kpcn_sm90.cuh) ----
 
 MAGIC = b"KPCN1\x00\x00\x00"
+MAGIC_V2 = b"KPCN2\x00\x00\x00"
 HEADER_FMT = "<8s8I"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 assert HEADER_SIZE == 40
 
 FORMAT_VERSION = 1
+FORMAT_VERSION_V2 = 2
 DTYPE_FP32 = 0
 DTYPE_FP16 = 1
 
@@ -65,20 +68,36 @@ C_OUT = 16
 K_SPATIAL = 5
 K_RADIUS = 2
 
-DW1_COUNT = C_IN * 9       # 144
-PW1_COUNT = C_HID * C_IN   # 512
-DW2_COUNT = C_HID * 9      # 288
-PW2_COUNT = C_HID * C_HID  # 1024
-PW3_COUNT = C_OUT * C_HID  # 512
+C_OUT_V2 = 32
+K_SPATIAL_V2 = 3
+N_SCALES_V2 = 3
+V2_STEPS = (1, 2, 4)
+
+DW1_COUNT = C_IN * 9           # 144
+PW1_COUNT = C_HID * C_IN       # 512
+DW2_COUNT = C_HID * 9          # 288
+PW2_COUNT = C_HID * C_HID      # 1024
+PW3_COUNT = C_OUT * C_HID      # 512
+PW3_COUNT_V2 = C_OUT_V2 * C_HID  # 1024
 
 ALPHA_MIN = 0.05
 ALPHA_SPAN = 0.95
+
+# KPCN2 fixed int8 logit scale (1/16, range [-8.0, +7.9375]) and edge-stop scales
+V2_LOGIT_SCALE = 1.0 / 16.0
+V2_LOGIT_INV_SCALE = 16.0
+V2_BETA_N_SCALE = 32.0
+V2_BETA_Z_SCALE = 2.0
+
+# Native render.cu ACG_KPCN_DUMP_DIR binary dump magic ('KDMP')
+KDMP_MAGIC = 0x4B444D50
 
 # Disocclusion bit constants matching svgf.h
 DIS_GEO_UNCOVER = 1 << 0
 DIS_WAKE_AREA = 1 << 2
 DIS_WAKE_FILL = 1 << 3
 DIS_WAKE_EDGE_PEN = 1 << 6
+DIS_WAKE_STATIC_STRIP = DIS_GEO_UNCOVER | DIS_WAKE_AREA | DIS_WAKE_FILL
 DIS_WAKE_ALL = DIS_GEO_UNCOVER | DIS_WAKE_AREA | DIS_WAKE_FILL | DIS_WAKE_EDGE_PEN
 
 
@@ -215,28 +234,134 @@ def write_kpcn_bin(weights: Dict[str, Sequence[float]], out_path: Path, as_fp16:
     return len(header) + len(payload)
 
 
+def _softplus_inv_scalar(y: float) -> float:
+    yc = max(float(y), 1.0e-6)
+    if yc > 20.0:
+        return yc
+    return math.log(math.expm1(yc))
+
+
+def build_analytic_v2_svgf_weights_dict() -> Dict[str, List[float]]:
+    """Build exact epoch-0 SVGF 3-level 3x3 weights matching acg_kpcn::init_kpcn2_svgf_default_weights."""
+    dw1_w = [0.0] * DW1_COUNT
+    pw1_w = [0.0] * PW1_COUNT
+    pw1_b = [0.0] * C_HID
+    dw2_w = [0.0] * DW2_COUNT
+    pw2_w = [0.0] * PW2_COUNT
+    pw2_b = [0.0] * C_HID
+    pw3_w = [0.0] * PW3_COUNT_V2
+    pw3_b = [0.0] * C_OUT_V2
+
+    for c in range(C_IN):
+        dw1_w[c * 9 + 4] = 1.0
+
+    k3x3 = (
+        1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0,
+        2.0 / 16.0, 4.0 / 16.0, 2.0 / 16.0,
+        1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0,
+    )
+    bl_init = _softplus_inv_scalar(0.25)
+    for s in range(N_SCALES_V2):
+        base = s * 10
+        for k in range(9):
+            pw3_b[base + k] = math.log(k3x3[k])
+        pw3_b[base + 9] = bl_init
+    pw3_b[30] = _softplus_inv_scalar(128.0 / V2_BETA_N_SCALE)
+    pw3_b[31] = _softplus_inv_scalar(1.0 / V2_BETA_Z_SCALE)
+
+    return {
+        "dw1_w": dw1_w,
+        "pw1_w": pw1_w,
+        "pw1_b": pw1_b,
+        "dw2_w": dw2_w,
+        "pw2_w": pw2_w,
+        "pw2_b": pw2_b,
+        "pw3_w": pw3_w,
+        "pw3_b": pw3_b,
+    }
+
+
+def write_kpcn2_bin(weights: Dict[str, Sequence[float]], out_path: Path, as_fp16: bool = True) -> int:
+    """Serialize KPCN2 weights dict into exact KPCN2 binary format matching kpcn_sm90.cuh."""
+    expected = (
+        ("dw1_w", DW1_COUNT),
+        ("pw1_w", PW1_COUNT),
+        ("pw1_b", C_HID),
+        ("dw2_w", DW2_COUNT),
+        ("pw2_w", PW2_COUNT),
+        ("pw2_b", C_HID),
+        ("pw3_w", PW3_COUNT_V2),
+        ("pw3_b", C_OUT_V2),
+    )
+    for name, count in expected:
+        if len(weights[name]) != count:
+            raise ValueError(f"{name}: expected {count} values, got {len(weights[name])}")
+
+    payload = b"".join([
+        _pack_weights_seq(weights["dw1_w"], as_fp16),
+        _pack_weights_seq(weights["pw1_w"], as_fp16),
+        _pack_f32_seq(weights["pw1_b"]),
+        _pack_weights_seq(weights["dw2_w"], as_fp16),
+        _pack_weights_seq(weights["pw2_w"], as_fp16),
+        _pack_f32_seq(weights["pw2_b"]),
+        _pack_weights_seq(weights["pw3_w"], as_fp16),
+        _pack_f32_seq(weights["pw3_b"]),
+    ])
+    checksum = fnv1a_32(payload)
+    header = struct.pack(
+        HEADER_FMT,
+        MAGIC_V2,
+        FORMAT_VERSION_V2,
+        DTYPE_FP16 if as_fp16 else DTYPE_FP32,
+        C_IN,
+        C_HID,
+        C_OUT_V2,
+        K_SPATIAL_V2,
+        N_SCALES_V2,
+        checksum,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(header + payload)
+    return len(header) + len(payload)
+
+
 def read_kpcn_bin(path: Path) -> Tuple[Dict[str, Any], Dict[str, List[float]]]:
-    """Read & validate a KPCN1 binary file (pure stdlib, zero external deps)."""
+    """Read & validate a KPCN1 or KPCN2 binary file (pure stdlib, zero external deps)."""
     raw = path.read_bytes()
     if len(raw) < HEADER_SIZE:
         raise ValueError(f"truncated KPCN header in {path} ({len(raw)} bytes)")
     magic, ver, dtype, c_in, c_hid, c_out, k_sp, flags, checksum = struct.unpack(
         HEADER_FMT, raw[:HEADER_SIZE]
     )
-    if magic != MAGIC:
-        raise ValueError(f"invalid magic {magic!r} (expected {MAGIC!r})")
-    if ver != FORMAT_VERSION:
-        raise ValueError(f"unsupported version {ver}")
+    if magic == MAGIC:
+        arch = "v1"
+        if ver != FORMAT_VERSION:
+            raise ValueError(f"unsupported KPCN1 version {ver}")
+        if (c_in, c_hid, c_out, k_sp) != (C_IN, C_HID, C_OUT, K_SPATIAL):
+            raise ValueError(f"KPCN1 shape mismatch: got {(c_in, c_hid, c_out, k_sp)}")
+        pw3_count = PW3_COUNT
+        c_out_exp = C_OUT
+        n_scales = 1
+    elif magic == MAGIC_V2:
+        arch = "v2"
+        if ver != FORMAT_VERSION_V2:
+            raise ValueError(f"unsupported KPCN2 version {ver}")
+        if (c_in, c_hid, c_out, k_sp) != (C_IN, C_HID, C_OUT_V2, K_SPATIAL_V2) or flags not in (0, N_SCALES_V2):
+            raise ValueError(f"KPCN2 shape mismatch: got {(c_in, c_hid, c_out, k_sp, flags)}")
+        pw3_count = PW3_COUNT_V2
+        c_out_exp = C_OUT_V2
+        n_scales = N_SCALES_V2
+    else:
+        raise ValueError(f"invalid magic {magic!r} (expected {MAGIC!r} or {MAGIC_V2!r})")
+
     if dtype not in (DTYPE_FP32, DTYPE_FP16):
         raise ValueError(f"unsupported dtype {dtype}")
-    if (c_in, c_hid, c_out, k_sp) != (C_IN, C_HID, C_OUT, K_SPATIAL):
-        raise ValueError(f"shape mismatch: got {(c_in, c_hid, c_out, k_sp)}")
 
     payload = raw[HEADER_SIZE:]
     w_elem_bytes = 2 if dtype == DTYPE_FP16 else 4
     expected_payload = (
-        (DW1_COUNT + PW1_COUNT + DW2_COUNT + PW2_COUNT + PW3_COUNT) * w_elem_bytes
-        + (C_HID + C_HID + C_OUT) * 4
+        (DW1_COUNT + PW1_COUNT + DW2_COUNT + PW2_COUNT + pw3_count) * w_elem_bytes
+        + (C_HID + C_HID + c_out_exp) * 4
     )
     if len(payload) != expected_payload:
         raise ValueError(
@@ -271,16 +396,19 @@ def read_kpcn_bin(path: Path) -> Tuple[Dict[str, Any], Dict[str, List[float]]]:
         "dw2_w": take_w(DW2_COUNT),
         "pw2_w": take_w(PW2_COUNT),
         "pw2_b": take_f32(C_HID),
-        "pw3_w": take_w(PW3_COUNT),
-        "pw3_b": take_f32(C_OUT),
+        "pw3_w": take_w(pw3_count),
+        "pw3_b": take_f32(c_out_exp),
     }
     meta = {
+        "arch": arch,
+        "magic": magic.rstrip(b"\x00").decode("ascii"),
         "version": ver,
         "dtype": "fp16" if dtype == DTYPE_FP16 else "fp32",
         "c_in": c_in,
         "c_hid": c_hid,
         "c_out": c_out,
         "k_spatial": k_sp,
+        "n_scales": n_scales,
         "flags": flags,
         "checksum": checksum,
         "file_bytes": len(raw),
@@ -406,14 +534,30 @@ def _parse_npz_dict(z: Dict[str, Any], src_label: str, gt_override=None) -> Dict
         dis = z["disocclude"].astype(np.uint8)
         wake_flag = ((dis & DIS_WAKE_ALL) != 0).astype(np.float32)
         geo_uncover = ((dis & DIS_GEO_UNCOVER) != 0).astype(np.uint8)
+        dis_strip = (dis & DIS_WAKE_STATIC_STRIP) != 0
     else:
         wake_flag = opt("wake_flag", np.zeros((h, w), dtype=np.float32)).astype(np.float32)
         geo_uncover = opt("geo_uncover", np.zeros((h, w), dtype=np.uint8)).astype(np.uint8)
+        dis_strip = (geo_uncover != 0) | (wake_flag > 0.5)
 
+    if "static_safe" in z:
+        static_safe = ((z["static_safe"].astype(np.uint8) != 0) & (~dis_strip)).astype(np.uint8)
+    else:
+        static_safe = (
+            (~dis_strip) & (is_glass == 0) & (mesh_id >= 0) & (mesh_id < 29) & (hist_len >= 4.0)
+        ).astype(np.uint8)
+
+    albedo_eff = np.where(demodulate[..., None] > 0, albedo, np.ones_like(albedo))
     if gt_override is not None:
         gt_irrad = gt_override.astype(np.float32)
+        gt_rgb = (gt_irrad * albedo_eff + direct_rgb + additive_rgb).astype(np.float32)
     elif "gt_irrad" in z:
         gt_irrad = z["gt_irrad"].astype(np.float32)
+        gt_rgb = (
+            z["gt_rgb"].astype(np.float32)
+            if "gt_rgb" in z
+            else (gt_irrad * albedo_eff + direct_rgb + additive_rgb).astype(np.float32)
+        )
     elif "gt_rgb" in z:
         gt_rgb = z["gt_rgb"].astype(np.float32)
         rem = np.maximum(gt_rgb - direct_rgb - additive_rgb, 0.0)
@@ -425,6 +569,7 @@ def _parse_npz_dict(z: Dict[str, Any], src_label: str, gt_override=None) -> Dict
     return {
         "irrad": irrad,
         "gt_irrad": gt_irrad,
+        "gt_rgb": gt_rgb,
         "mesh_id": mesh_id,
         "is_glass": is_glass,
         "albedo": albedo,
@@ -437,6 +582,7 @@ def _parse_npz_dict(z: Dict[str, Any], src_label: str, gt_override=None) -> Dict
         "depth": depth,
         "wake_flag": wake_flag,
         "geo_uncover": geo_uncover,
+        "static_safe": static_safe,
     }
 
 
@@ -447,13 +593,172 @@ def load_npz_frame(path: Path) -> Dict[str, Any]:
         return _parse_npz_dict(dict(z), str(path))
 
 
+def load_kdmp_frame(path: Path, gt_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Native loader for render.cu ACG_KPCN_DUMP_DIR binary dumps (magic 0x4B444D50 'KDMP')."""
+    np = _require_numpy()
+    raw = path.read_bytes()
+    if len(raw) < 16:
+        raise ValueError(f"truncated KDMP header in {path} ({len(raw)} bytes)")
+    magic, w, h, flags = struct.unpack("<4I", raw[:16])
+    if magic != KDMP_MAGIC:
+        raise ValueError(f"invalid KDMP magic 0x{magic:08x} in {path} (expected 0x{KDMP_MAGIC:08x})")
+    npix = int(w) * int(h)
+    base_bytes = 16 + npix * 77
+    if len(raw) < base_bytes:
+        raise ValueError(f"truncated KDMP payload in {path}: got {len(raw)} bytes, need >= {base_bytes}")
+
+    off = 16
+
+    def take_arr(count: int, dtype, shape):
+        nonlocal off
+        dt = np.dtype(dtype)
+        nb = count * dt.itemsize
+        arr = np.frombuffer(raw, dtype=dt, count=count, offset=off).reshape(shape).copy()
+        off += nb
+        return arr
+
+    irrad = take_arr(3 * npix, "<f4", (h, w, 3))
+    var_luma = take_arr(npix, "<f4", (h, w))
+    hist_len = take_arr(npix, "<f4", (h, w))
+    direct_rgb = take_arr(3 * npix, "<f4", (h, w, 3))
+    additive_rgb = take_arr(3 * npix, "<f4", (h, w, 3))
+    albedo = take_arr(3 * npix, "<f4", (h, w, 3))
+    normal = take_arr(3 * npix, "<f4", (h, w, 3))
+    depth = take_arr(npix, "<f4", (h, w))
+    mesh_id = take_arr(npix, "<i2", (h, w))
+    is_glass = take_arr(npix, np.uint8, (h, w))
+    demodulate = take_arr(npix, np.uint8, (h, w))
+    disocclude = take_arr(npix, np.uint8, (h, w))
+
+    dis_strip = (disocclude & DIS_WAKE_STATIC_STRIP) != 0
+    if ((flags & 1) != 0 or (len(raw) - off) >= npix):
+        raw_ss = take_arr(npix, np.uint8, (h, w))
+        static_safe = ((raw_ss != 0) & (~dis_strip)).astype(np.uint8)
+    else:
+        static_safe = (
+            (~dis_strip) & (is_glass == 0) & (mesh_id >= 0) & (mesh_id < 29) & (hist_len >= 4.0)
+        ).astype(np.uint8)
+
+    wake_flag = ((disocclude & DIS_WAKE_ALL) != 0).astype(np.float32)
+    geo_uncover = ((disocclude & DIS_GEO_UNCOVER) != 0).astype(np.uint8)
+
+    if gt_path is None:
+        raise ValueError(f"KDMP dump {path} requires a paired GT target (--gt-dir)")
+    gt_img = load_image_any(gt_path)
+    if gt_img.shape != (h, w, 3):
+        raise ValueError(f"GT shape {gt_img.shape} != KDMP shape {(h, w, 3)} for {path.name} / {gt_path.name}")
+    gt_rgb = gt_img.astype(np.float32)
+    rem = np.maximum(gt_rgb - direct_rgb - additive_rgb, 0.0)
+    safe_alb = np.where(albedo > 1e-4, albedo, 1.0)
+    gt_irrad = np.where((demodulate[..., None] > 0) & (albedo > 1e-4), rem / safe_alb, rem).astype(np.float32)
+
+    return {
+        "irrad": irrad,
+        "gt_irrad": gt_irrad,
+        "gt_rgb": gt_rgb,
+        "mesh_id": mesh_id,
+        "is_glass": is_glass,
+        "albedo": albedo,
+        "demodulate": demodulate,
+        "direct_rgb": direct_rgb,
+        "additive_rgb": additive_rgb,
+        "var_luma": var_luma,
+        "hist_len": hist_len,
+        "normal": normal,
+        "depth": depth,
+        "wake_flag": wake_flag,
+        "geo_uncover": geo_uncover,
+        "static_safe": static_safe,
+    }
+
+
+def _extract_trailing_frame_idx(stem: str) -> Optional[int]:
+    m = re.search(r"(\d+)$", stem)
+    return int(m.group(1)) if m else None
+
+
+def _load_paired_sequence_dir(in_dir: Path, gt_dir: Path) -> List[Dict[str, Any]]:
+    np = _require_numpy()
+    in_files = sorted(
+        p for p in in_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".bin", ".npz", ".npy", ".pfm", ".ppm")
+    )
+    if not in_files:
+        raise FileNotFoundError(f"no supported input files in {in_dir}")
+
+    gt_exts = (".ppm", ".pfm", ".npy", ".npz")
+    gt_files = sorted(
+        p for p in gt_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in gt_exts
+    )
+    gt_by_idx: Dict[int, Path] = {}
+    for gf in gt_files:
+        fidx = _extract_trailing_frame_idx(gf.stem)
+        if fidx is not None and fidx not in gt_by_idx:
+            gt_by_idx[fidx] = gf
+
+    seq: List[Dict[str, Any]] = []
+    for inf in in_files:
+        gt_candidates = [gt_dir / inf.name] + [
+            gt_dir / f"{inf.stem}{ext}" for ext in gt_exts
+        ]
+        gtf = next((c for c in gt_candidates if c.is_file()), None)
+        if gtf is None:
+            fidx = _extract_trailing_frame_idx(inf.stem)
+            if fidx is not None:
+                gtf = gt_by_idx.get(fidx)
+        if gtf is None:
+            raise FileNotFoundError(f"no matching GT file for {inf.name} in {gt_dir}")
+
+        suf = inf.suffix.lower()
+        if suf == ".bin":
+            seq.append(load_kdmp_frame(inf, gtf))
+        elif suf == ".npz":
+            with np.load(inf) as z_in:
+                z = dict(z_in)
+            if "irrad" not in z:
+                z["irrad"] = load_image_any(inf)
+            gt_ovr = None if ("gt_irrad" in z or "gt_rgb" in z) else load_image_any(gtf)
+            seq.append(_parse_npz_dict(z, str(inf), gt_override=gt_ovr))
+        else:
+            irrad = load_image_any(inf)
+            gt_irrad = load_image_any(gtf)
+            h, w, _ = irrad.shape
+            luma = 0.2126 * irrad[..., 0] + 0.7152 * irrad[..., 1] + 0.0722 * irrad[..., 2]
+            pad = np.pad(luma, 1, mode="edge")
+            mean3 = (
+                pad[:-2, :-2] + pad[:-2, 1:-1] + pad[:-2, 2:]
+                + pad[1:-1, :-2] + pad[1:-1, 1:-1] + pad[1:-1, 2:]
+                + pad[2:, :-2] + pad[2:, 1:-1] + pad[2:, 2:]
+            ) / 9.0
+            var_luma = np.square(luma - mean3).astype(np.float32)
+            seq.append({
+                "irrad": irrad,
+                "gt_irrad": gt_irrad,
+                "gt_rgb": gt_irrad.copy(),
+                "mesh_id": np.zeros((h, w), dtype=np.int16),
+                "is_glass": np.zeros((h, w), dtype=np.uint8),
+                "albedo": np.ones((h, w, 3), dtype=np.float32),
+                "demodulate": np.ones((h, w), dtype=np.uint8),
+                "direct_rgb": np.zeros((h, w, 3), dtype=np.float32),
+                "additive_rgb": np.zeros((h, w, 3), dtype=np.float32),
+                "var_luma": var_luma,
+                "hist_len": np.full((h, w), 16.0, dtype=np.float32),
+                "normal": np.broadcast_to(np.array([0.0, 1.0, 0.0], np.float32), (h, w, 3)).copy(),
+                "depth": np.full((h, w), 2.5, dtype=np.float32),
+                "wake_flag": np.zeros((h, w), dtype=np.float32),
+                "geo_uncover": np.zeros((h, w), dtype=np.uint8),
+                "static_safe": np.ones((h, w), dtype=np.uint8),
+            })
+    return seq
+
+
 def load_sequences_from_disk(
     data_dir: Optional[Path],
     input_dir: Optional[Path],
     gt_dir: Optional[Path],
 ) -> List[List[Dict[str, Any]]]:
-    """Load one or more temporal sequences of frame dicts."""
-    np = _require_numpy()
+    """Load one or more temporal sequences of frame dicts (.npz or native KDMP .bin + GT)."""
     sequences: List[List[Dict[str, Any]]] = []
     if data_dir is not None:
         subdirs = sorted(p for p in data_dir.iterdir() if p.is_dir())
@@ -470,57 +775,13 @@ def load_sequences_from_disk(
         return sequences
 
     if input_dir is not None and gt_dir is not None:
-        in_files = sorted(
-            p for p in input_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in (".npz", ".npy", ".pfm", ".ppm")
-        )
-        if not in_files:
-            raise FileNotFoundError(f"no supported input files in {input_dir}")
-        seq: List[Dict[str, Any]] = []
-        for inf in in_files:
-            gt_candidates = [gt_dir / inf.name] + [
-                gt_dir / f"{inf.stem}{ext}" for ext in (".npz", ".npy", ".pfm", ".ppm")
-            ]
-            gtf = next((c for c in gt_candidates if c.is_file()), None)
-            if gtf is None:
-                raise FileNotFoundError(f"no matching GT file for {inf.name} in {gt_dir}")
-            if inf.suffix.lower() == ".npz":
-                with np.load(inf) as z_in:
-                    z = dict(z_in)
-                if "irrad" not in z:
-                    z["irrad"] = load_image_any(inf)
-                gt_ovr = None if ("gt_irrad" in z or "gt_rgb" in z) else load_image_any(gtf)
-                seq.append(_parse_npz_dict(z, str(inf), gt_override=gt_ovr))
-            else:
-                irrad = load_image_any(inf)
-                gt_irrad = load_image_any(gtf)
-                h, w, _ = irrad.shape
-                # Estimate local spatial variance proxy when raw images have no SVGF variance dump.
-                luma = 0.2126 * irrad[..., 0] + 0.7152 * irrad[..., 1] + 0.0722 * irrad[..., 2]
-                pad = np.pad(luma, 1, mode="edge")
-                mean3 = (
-                    pad[:-2, :-2] + pad[:-2, 1:-1] + pad[:-2, 2:]
-                    + pad[1:-1, :-2] + pad[1:-1, 1:-1] + pad[1:-1, 2:]
-                    + pad[2:, :-2] + pad[2:, 1:-1] + pad[2:, 2:]
-                ) / 9.0
-                var_luma = np.square(luma - mean3).astype(np.float32)
-                seq.append({
-                    "irrad": irrad,
-                    "gt_irrad": gt_irrad,
-                    "mesh_id": np.zeros((h, w), dtype=np.int16),
-                    "is_glass": np.zeros((h, w), dtype=np.uint8),
-                    "albedo": np.ones((h, w, 3), dtype=np.float32),
-                    "demodulate": np.ones((h, w), dtype=np.uint8),
-                    "direct_rgb": np.zeros((h, w, 3), dtype=np.float32),
-                    "additive_rgb": np.zeros((h, w, 3), dtype=np.float32),
-                    "var_luma": var_luma,
-                    "hist_len": np.full((h, w), 16.0, dtype=np.float32),
-                    "normal": np.broadcast_to(np.array([0.0, 1.0, 0.0], np.float32), (h, w, 3)).copy(),
-                    "depth": np.full((h, w), 2.5, dtype=np.float32),
-                    "wake_flag": np.zeros((h, w), dtype=np.float32),
-                    "geo_uncover": np.zeros((h, w), dtype=np.uint8),
-                })
-        sequences.append(seq)
+        in_subdirs = sorted(p for p in input_dir.iterdir() if p.is_dir())
+        matched_subdirs = [(sd, gt_dir / sd.name) for sd in in_subdirs if (gt_dir / sd.name).is_dir()]
+        if matched_subdirs:
+            for sd_in, sd_gt in matched_subdirs:
+                sequences.append(_load_paired_sequence_dir(sd_in, sd_gt))
+            return sequences
+        sequences.append(_load_paired_sequence_dir(input_dir, gt_dir))
         return sequences
 
     raise ValueError("must supply --data-dir, (--input-dir and --gt-dir), or --synthetic")
@@ -548,12 +809,17 @@ def generate_synthetic_sequences(
         ball_r = 10.0
         prev_ball_mask = np.zeros((height, width), dtype=bool)
 
-        # Static surfaces: Felt (0), Timber rail (2), Cushion (12), Background (-1)
+        # Static surfaces: Felt (0), Timber rail (2), Cushion (12), Background (-1),
+        # plus emissive EdgeLamp (29), Halo (30), and Lamp (31) bypass pixels.
         static_mid = np.zeros((height, width), dtype=np.int16)
         static_mid[:10, :] = 2
         static_mid[-10:, :] = 2
         static_mid[:, :10] = 12
         static_mid[:4, :4] = -1
+        if width >= 12 and height >= 4:
+            static_mid[0:2, -6:-4] = 29
+            static_mid[0:2, -4:-2] = 30
+            static_mid[0:2, -2:] = 31
 
         # High-frequency micro-weave felt albedo (must never be blurred by KPCN!)
         weave = 0.92 + 0.08 * np.sin(xx * 1.7) * np.cos(yy * 1.9)
@@ -594,31 +860,40 @@ def generate_synthetic_sequences(
                 base_grad * shadow * 0.92,
             ], axis=-1).astype(np.float32)
             gt_irrad[mesh_id == 2] *= np.array([1.25, 1.10, 0.95], np.float32)
+            gt_irrad[mesh_id == 29] = np.array([12.0, 12.0, 12.0], np.float32)
+            gt_irrad[mesh_id == 30] = np.array([6.0, 6.0, 6.0], np.float32)
+            gt_irrad[mesh_id == 31] = np.array([25.0, 24.0, 22.0], np.float32)
             gt_irrad[mesh_id == 103] = np.array([0.9, 0.15, 0.15], np.float32)
             gt_irrad[mesh_id == 106] = np.array([1.4, 1.5, 1.6], np.float32)
             gt_irrad[mesh_id < 0] = 0.02
 
-            # Spatially varying post-SVGF residual noise (higher in moving shadow wakes)
+            # Spatially varying residual noise (higher in moving shadow wakes)
             sigma = np.where(wake_flag > 0.5, 0.20, 0.06).astype(np.float32)
             noise = rng.normal(0.0, 1.0, size=gt_irrad.shape).astype(np.float32) * sigma[..., None]
             irrad = np.maximum(gt_irrad + noise, 0.0).astype(np.float32)
             # Keep bypass pixels identical so tests can verify exact 0.0 bypass error
-            irrad[ball_mask | glass_mask | (mesh_id < 0)] = gt_irrad[ball_mask | glass_mask | (mesh_id < 0)]
+            bypass = ball_mask | glass_mask | (mesh_id < 0) | (mesh_id >= 29)
+            irrad[bypass] = gt_irrad[bypass]
 
             normal = np.broadcast_to(np.array([0.0, 1.0, 0.0], np.float32), (height, width, 3)).copy()
             normal[mesh_id == 12] = np.array([0.7, 0.714, 0.0], np.float32)
-            depth = np.where(mesh_id == 2, 2.1, 2.6).astype(np.float32)
+            depth = np.where(mesh_id == 2, 2.1, 2.6 + 0.002 * yy).astype(np.float32)
             hist_len = np.where(wake_flag > 0.5, 2.0, 28.0).astype(np.float32)
-            direct_rgb = (0.35 * gt_irrad * albedo_static).astype(np.float32)
+            demodulate = ((mesh_id >= 0) & (mesh_id < 29)).astype(np.uint8)
+            albedo = albedo_static.copy()
+            direct_rgb = (0.35 * gt_irrad * np.where(demodulate[..., None] > 0, albedo, 1.0)).astype(np.float32)
             additive_rgb = np.zeros_like(gt_irrad)
+            static_safe = ((wake_flag < 0.5) & (geo_uncover == 0) & (~bypass)).astype(np.uint8)
+            gt_rgb = (gt_irrad * np.where(demodulate[..., None] > 0, albedo, 1.0) + direct_rgb + additive_rgb).astype(np.float32)
 
             seq.append({
                 "irrad": irrad,
                 "gt_irrad": gt_irrad,
+                "gt_rgb": gt_rgb,
                 "mesh_id": mesh_id,
                 "is_glass": is_glass,
-                "albedo": albedo_static.copy(),
-                "demodulate": (mesh_id >= 0).astype(np.uint8),
+                "albedo": albedo,
+                "demodulate": demodulate,
                 "direct_rgb": direct_rgb,
                 "additive_rgb": additive_rgb,
                 "var_luma": (sigma * sigma).astype(np.float32),
@@ -627,6 +902,7 @@ def generate_synthetic_sequences(
                 "depth": depth,
                 "wake_flag": wake_flag,
                 "geo_uncover": geo_uncover,
+                "static_safe": static_safe,
             })
         sequences.append(seq)
     return sequences
@@ -740,7 +1016,7 @@ def build_torch_components():
             wv = F.softmax(logits[:, 5:10, :, :], dim=1)
             alpha = ALPHA_MIN + ALPHA_SPAN * torch.sigmoid(logits[:, 10:11, :, :].clamp(-30.0, 30.0))
 
-            active = (is_glass == 0) & (mesh_id >= 0) & (mesh_id < 100)  # [B, 1, H, W]
+            active = (is_glass == 0) & (mesh_id >= 0) & (mesh_id < 29)  # [B, 1, H, W]
 
             # Pass H: mesh-masked 5-tap horizontal filter (dx = -2..2) with renormalization.
             ir_pad_h = F.pad(irrad.float(), (K_RADIUS, K_RADIUS, 0, 0), mode="constant", value=0.0)
@@ -843,6 +1119,222 @@ def build_torch_components():
         ly = ((dy_p - dy_g).abs() * my.float()).sum() / (my.float().sum() * 3.0 + 1e-6)
         return 0.5 * (lx + ly)
 
+    def compute_grad_z_torch(depth, mesh_id):
+        """Exact 4-neighbor same-mesh_id max |depth - nb.depth| matching kpcn_sm90.cuh::compute_kpcn2_grad_z."""
+        d = torch.nan_to_num(depth.float(), nan=0.0, posinf=1000.0, neginf=0.0)
+        gz = torch.zeros_like(d)
+        valid_c = mesh_id >= 0
+        if d.shape[-1] > 1:
+            same_x = mesh_id[:, :, :, 1:] == mesh_id[:, :, :, :-1]
+            diff_x = (d[:, :, :, 1:] - d[:, :, :, :-1]).abs()
+            mr = valid_c[:, :, :, :-1] & same_x
+            ml = valid_c[:, :, :, 1:] & same_x
+            gz[:, :, :, :-1] = torch.where(mr, torch.maximum(gz[:, :, :, :-1], diff_x), gz[:, :, :, :-1])
+            gz[:, :, :, 1:] = torch.where(ml, torch.maximum(gz[:, :, :, 1:], diff_x), gz[:, :, :, 1:])
+        if d.shape[-2] > 1:
+            same_y = mesh_id[:, :, 1:, :] == mesh_id[:, :, :-1, :]
+            diff_y = (d[:, :, 1:, :] - d[:, :, :-1, :]).abs()
+            md = valid_c[:, :, :-1, :] & same_y
+            mu = valid_c[:, :, 1:, :] & same_y
+            gz[:, :, :-1, :] = torch.where(md, torch.maximum(gz[:, :, :-1, :], diff_y), gz[:, :, :-1, :])
+            gz[:, :, 1:, :] = torch.where(mu, torch.maximum(gz[:, :, 1:, :], diff_y), gz[:, :, 1:, :])
+        return gz
+
+    def build_input_features_v2(
+        irrad,
+        var_luma,
+        direct_rgb,
+        hist_len,
+        normal,
+        depth,
+        grad_z,
+        wake_flag,
+        albedo,
+        demodulate,
+        static_safe,
+    ):
+        """Construct exact 16-channel KPCN2 tensor [B, 16, H, W] matching extract_kpcn2_features."""
+        ir_f = log1p_safe(irrad)
+        vl_f = log1p_safe(var_luma)
+        dr_f = log1p_safe(direct_rgb)
+        hl_f = torch.nan_to_num(hist_len, nan=0.0, posinf=64.0, neginf=0.0).clamp(0.0, 64.0) * (1.0 / 64.0)
+        n_f = torch.nan_to_num(normal, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+        d_raw = torch.nan_to_num(depth, nan=0.0, posinf=1000.0, neginf=0.0).clamp(0.0, 1000.0)
+        d_f = d_raw / (1.0 + d_raw)
+        gz_f = (20.0 * torch.nan_to_num(grad_z, nan=0.0, posinf=1000.0, neginf=0.0).clamp_min(0.0)).clamp(0.0, 1.0)
+        w_f = (wake_flag > 0.5).to(irrad.dtype)
+        alb_clean = torch.nan_to_num(albedo, nan=0.0, posinf=1.0, neginf=0.0).clamp_min(0.0)
+        alb_lum_raw = (
+            0.2126 * alb_clean[:, 0:1] + 0.7152 * alb_clean[:, 1:2] + 0.0722 * alb_clean[:, 2:3]
+        ).clamp(0.0, 1.0)
+        alb_f = torch.where(demodulate > 0, alb_lum_raw, torch.ones_like(alb_lum_raw)).to(irrad.dtype)
+        ss_f = (static_safe > 0).to(irrad.dtype)
+        return torch.cat([ir_f, vl_f, dr_f, hl_f, n_f, d_f, gz_f, w_f, alb_f, ss_f], dim=1)
+
+    class KpcnV2Net(nn.Module):
+        """Exact 16 -> 32 -> 32 -> 32 Hopper sm_90 3-scale Neural-Bilateral KPCN2 matching kpcn_sm90.cuh."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.dw1 = nn.Conv2d(C_IN, C_IN, kernel_size=3, padding=1, padding_mode="replicate",
+                                 groups=C_IN, bias=False)
+            self.pw1 = nn.Conv2d(C_IN, C_HID, kernel_size=1, bias=True)
+            self.dw2 = nn.Conv2d(C_HID, C_HID, kernel_size=3, padding=1, padding_mode="replicate",
+                                 groups=C_HID, bias=False)
+            self.pw2 = nn.Conv2d(C_HID, C_HID, kernel_size=1, bias=True)
+            self.pw3 = nn.Conv2d(C_HID, C_OUT_V2, kernel_size=1, bias=True)
+            self.init_analytic_default()
+
+        @torch.no_grad()
+        def init_analytic_default(self, jitter: float = 0.0) -> None:
+            w = build_analytic_v2_svgf_weights_dict()
+            self.load_from_weights_dict(w)
+            if jitter > 0.0:
+                # Tiny symmetry-breaking jitter on hidden layers while keeping epoch-0 right at SVGF.
+                self.pw1.weight.add_(torch.randn_like(self.pw1.weight) * jitter)
+                self.dw2.weight.add_(torch.randn_like(self.dw2.weight) * jitter)
+                self.pw2.weight.add_(torch.randn_like(self.pw2.weight) * jitter)
+                self.pw3.weight.add_(torch.randn_like(self.pw3.weight) * (jitter * 0.1))
+
+        @torch.no_grad()
+        def load_from_weights_dict(self, w: Dict[str, Sequence[float]]) -> None:
+            dev = self.pw1.weight.device
+            dt = self.pw1.weight.dtype
+            self.dw1.weight.copy_(torch.tensor(w["dw1_w"], dtype=dt, device=dev).view(C_IN, 1, 3, 3))
+            self.pw1.weight.copy_(torch.tensor(w["pw1_w"], dtype=dt, device=dev).view(C_HID, C_IN, 1, 1))
+            self.pw1.bias.copy_(torch.tensor(w["pw1_b"], dtype=dt, device=dev).view(C_HID))
+            self.dw2.weight.copy_(torch.tensor(w["dw2_w"], dtype=dt, device=dev).view(C_HID, 1, 3, 3))
+            self.pw2.weight.copy_(torch.tensor(w["pw2_w"], dtype=dt, device=dev).view(C_HID, C_HID, 1, 1))
+            self.pw2.bias.copy_(torch.tensor(w["pw2_b"], dtype=dt, device=dev).view(C_HID))
+            self.pw3.weight.copy_(torch.tensor(w["pw3_w"], dtype=dt, device=dev).view(C_OUT_V2, C_HID, 1, 1))
+            self.pw3.bias.copy_(torch.tensor(w["pw3_b"], dtype=dt, device=dev).view(C_OUT_V2))
+
+        def to_weights_dict(self) -> Dict[str, List[float]]:
+            return {
+                "dw1_w": self.dw1.weight.detach().float().cpu().reshape(-1).tolist(),
+                "pw1_w": self.pw1.weight.detach().float().cpu().reshape(-1).tolist(),
+                "pw1_b": self.pw1.bias.detach().float().cpu().reshape(-1).tolist(),
+                "dw2_w": self.dw2.weight.detach().float().cpu().reshape(-1).tolist(),
+                "pw2_w": self.pw2.weight.detach().float().cpu().reshape(-1).tolist(),
+                "pw2_b": self.pw2.bias.detach().float().cpu().reshape(-1).tolist(),
+                "pw3_w": self.pw3.weight.detach().float().cpu().reshape(-1).tolist(),
+                "pw3_b": self.pw3.bias.detach().float().cpu().reshape(-1).tolist(),
+            }
+
+        def forward_logits(self, x):
+            h1 = F.relu(self.pw1(self.dw1(x)))
+            h2 = F.relu(self.pw2(self.dw2(h1)) + h1)
+            return self.pw3(h2)
+
+        @staticmethod
+        def quantize_logits_ste(z):
+            """Exact int8 fixed-scale (1/16, [-8.0, +7.9375]) quantization with STE gradients."""
+            z_f = z.float()
+            z_c = z_f.clamp(-8.0, 127.0 * V2_LOGIT_SCALE)
+            q = torch.round(z_c * V2_LOGIT_INV_SCALE) * V2_LOGIT_SCALE
+            return z_c + (q - z_c).detach()
+
+        def forward(
+            self,
+            features,
+            irrad,
+            var_luma,
+            normal,
+            depth,
+            grad_z,
+            mesh_id,
+            is_glass,
+        ):
+            """Predict 32 int8-STE logits and apply 3 dilated 3x3 bilateral scales (step=1,2,4)."""
+            raw_logits = self.forward_logits(features).float()
+            qlogits = self.quantize_logits_ste(raw_logits)
+
+            active = (is_glass == 0) & (mesh_id >= 0) & (mesh_id < 29)  # [B, 1, H, W]
+            beta_n = V2_BETA_N_SCALE * F.softplus(qlogits[:, 30:31])
+            beta_z = V2_BETA_Z_SCALE * F.softplus(qlogits[:, 31:32])
+
+            cur_irrad = torch.nan_to_num(irrad.float(), nan=0.0, posinf=1e4, neginf=0.0).clamp_min(0.0)
+            cur_var = torch.nan_to_num(var_luma.float(), nan=0.0, posinf=1e6, neginf=0.0).clamp_min(0.0)
+            nrm = torch.nan_to_num(normal.float(), nan=0.0, posinf=1.0, neginf=-1.0)
+            dep = torch.nan_to_num(depth.float(), nan=0.0, posinf=1000.0, neginf=0.0)
+            gz = torch.nan_to_num(grad_z.float(), nan=0.0, posinf=1000.0, neginf=0.0).clamp_min(0.0)
+
+            h_dim, w_dim = cur_irrad.shape[-2], cur_irrad.shape[-1]
+            scale0_irrad = cur_irrad
+            scale_weights = []
+
+            for s_idx, step in enumerate(V2_STEPS):
+                off = s_idx * 10
+                a_s = qlogits[:, off : off + 9]
+                beta_l = F.softplus(qlogits[:, off + 9 : off + 10])
+                inv_sig_l = beta_l / (torch.sqrt(cur_var.clamp_min(0.0)) + 1.0e-4)
+                inv_sig_z = beta_z / (gz * float(step) + 1.0e-4)
+
+                cur_lum = (
+                    0.2126 * cur_irrad[:, 0:1] + 0.7152 * cur_irrad[:, 1:2] + 0.0722 * cur_irrad[:, 2:3]
+                ).clamp_min(0.0)
+
+                ir_pad = F.pad(cur_irrad, (step, step, step, step), mode="constant", value=0.0)
+                lum_pad = F.pad(cur_lum, (step, step, step, step), mode="constant", value=0.0)
+                var_pad = F.pad(cur_var, (step, step, step, step), mode="constant", value=0.0)
+                nrm_pad = F.pad(nrm, (step, step, step, step), mode="constant", value=0.0)
+                dep_pad = F.pad(dep, (step, step, step, step), mode="constant", value=0.0)
+                mid_pad = F.pad(mesh_id, (step, step, step, step), mode="constant", value=-999)
+                gls_pad = F.pad(is_glass, (step, step, step, step), mode="constant", value=1)
+
+                logits_k = []
+                nb_ir_list = []
+                nb_var_list = []
+                for dy in (-1, 0, 1):
+                    y0 = (1 + dy) * step
+                    y1 = y0 + h_dim
+                    for dx in (-1, 0, 1):
+                        x0 = (1 + dx) * step
+                        x1 = x0 + w_dim
+                        k = (dy + 1) * 3 + (dx + 1)
+                        nb_ir = ir_pad[:, :, y0:y1, x0:x1]
+                        nb_var = var_pad[:, :, y0:y1, x0:x1]
+                        nb_ir_list.append(nb_ir)
+                        nb_var_list.append(nb_var)
+                        if k == 4:
+                            logits_k.append(a_s[:, 4:5])
+                        else:
+                            nb_mid = mid_pad[:, :, y0:y1, x0:x1]
+                            nb_gls = gls_pad[:, :, y0:y1, x0:x1]
+                            valid_k = (nb_gls == 0) & (nb_mid == mesh_id)
+                            nb_lum = lum_pad[:, :, y0:y1, x0:x1]
+                            nb_nrm = nrm_pad[:, :, y0:y1, x0:x1]
+                            nb_dep = dep_pad[:, :, y0:y1, x0:x1]
+                            ndot = (nrm * nb_nrm).sum(dim=1, keepdim=True).clamp(0.0, 1.0)
+                            pen = (
+                                (nb_lum - cur_lum).abs() * inv_sig_l
+                                + beta_n * (1.0 - ndot)
+                                + (nb_dep - dep).abs() * inv_sig_z
+                            )
+                            lk = a_s[:, k : k + 1] - pen
+                            logits_k.append(torch.where(valid_k, lk, torch.full_like(lk, -1.0e9)))
+
+                w_k = F.softmax(torch.cat(logits_k, dim=1), dim=1)  # [B, 9, H, W]
+                scale_weights.append(w_k)
+
+                next_irrad = torch.zeros_like(cur_irrad)
+                next_var = torch.zeros_like(cur_var)
+                for k in range(9):
+                    wk = w_k[:, k : k + 1]
+                    next_irrad = next_irrad + wk * nb_ir_list[k]
+                    next_var = next_var + (wk * wk) * nb_var_list[k]
+
+                cur_irrad = torch.where(active, next_irrad, cur_irrad)
+                cur_var = torch.where(active, next_var, cur_var)
+                if s_idx == 0:
+                    scale0_irrad = cur_irrad
+
+            # Preserve untouched input irrad/var strictly on bypassed pixels.
+            out_irrad = torch.where(active, cur_irrad, irrad.float())
+            out_var = torch.where(active, cur_var, var_luma.float())
+            scale0_irrad = torch.where(active, scale0_irrad, irrad.float())
+            return out_irrad, out_var, scale0_irrad, qlogits, scale_weights
+
     return (
         torch,
         nn,
@@ -852,6 +1344,9 @@ def build_torch_components():
         reinhard_srgb_proxy,
         ssim_loss_masked,
         gradient_loss_same_mesh,
+        compute_grad_z_torch,
+        build_input_features_v2,
+        KpcnV2Net,
     )
 
 
@@ -887,7 +1382,7 @@ def verify_exported_weights_agreement(model, bin_path: Path, as_fp16: bool) -> D
     is_glass = to_t(f1["is_glass"], False, torch.int32)
     geo_unc = to_t(f1["geo_uncover"], False, torch.int32)
 
-    active = (is_glass == 0) & (mid >= 0) & (mid < 100)
+    active = (is_glass == 0) & (mid >= 0) & (mid < 29)
     prev_valid = (prev_mid == mid) & (geo_unc == 0)
     feats = build_input_features(
         irrad, var_luma, prev_kpcn, hist_len, direct_rgb, normal, depth, wake, active, prev_valid
@@ -984,6 +1479,208 @@ def verify_exported_weights_agreement(model, bin_path: Path, as_fp16: bool) -> D
     }
 
 
+def verify_exported_weights_agreement_v2(model, bin_path: Path, as_fp16: bool) -> Dict[str, float]:
+    """Verify exported KPCN2 .bin forward output matches PyTorch + pure NumPy exact 3-scale layout."""
+    np = _require_numpy()
+    (
+        torch, _, _F, _build_v1, _NetV1, _reinhard, _ssim, _grad,
+        compute_grad_z_torch, build_input_features_v2, KpcnV2Net,
+    ) = build_torch_components()
+
+    meta, w_loaded = read_kpcn_bin(bin_path)
+    if meta["arch"] != "v2":
+        raise ValueError(f"expected KPCN2 binary in {bin_path}, got {meta['magic']}")
+    dev = next(model.parameters()).device
+
+    seq = generate_synthetic_sequences(num_seqs=1, frames_per_seq=2, height=24, width=32, seed=1234)[0]
+    f1 = seq[1]
+
+    def to_t(arr, channels_last: bool = True, dtype=torch.float32):
+        if channels_last:
+            t = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+        else:
+            t = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)
+        return t.to(device=dev, dtype=dtype)
+
+    irrad = to_t(f1["irrad"])
+    var_luma = to_t(f1["var_luma"], False)
+    hist_len = to_t(f1["hist_len"], False)
+    direct_rgb = to_t(f1["direct_rgb"])
+    normal = to_t(f1["normal"])
+    depth = to_t(f1["depth"], False)
+    wake = to_t(f1["wake_flag"], False)
+    albedo = to_t(f1["albedo"])
+    demod = to_t(f1["demodulate"], False, torch.int32)
+    static_safe = to_t(f1["static_safe"], False, torch.int32)
+    mid = to_t(f1["mesh_id"], False, torch.int32)
+    is_glass = to_t(f1["is_glass"], False, torch.int32)
+
+    active = (is_glass == 0) & (mid >= 0) & (mid < 29)
+    grad_z = compute_grad_z_torch(depth, mid)
+    feats = build_input_features_v2(
+        irrad, var_luma, direct_rgb, hist_len, normal, depth, grad_z, wake, albedo, demod, static_safe
+    )
+
+    # 1. Original PyTorch model forward
+    model.eval()
+    with torch.no_grad():
+        out_orig, _, _, _, _ = model(feats, irrad, var_luma, normal, depth, grad_z, mid, is_glass)
+
+    # 2. Independent PyTorch model loaded strictly from exported KPCN2 .bin
+    reloaded = KpcnV2Net().to(dev)
+    reloaded.load_from_weights_dict(w_loaded)
+    reloaded.eval()
+    with torch.no_grad():
+        z_torch = reloaded.forward_logits(feats)[0].detach().cpu().numpy().astype(np.float32)
+        out_bin, var_bin, _, qlog_bin, w_scales = reloaded(
+            feats, irrad, var_luma, normal, depth, grad_z, mid, is_glass
+        )
+
+    # 3. Independent pure-NumPy forward directly from raw .bin arrays (encoder + int8 + 3-scale apply)
+    x_np = feats[0].detach().cpu().numpy().astype(np.float32)
+    h, w = x_np.shape[1], x_np.shape[2]
+    dw1_w = np.array(w_loaded["dw1_w"], dtype=np.float32).reshape(C_IN, 3, 3)
+    pw1_w = np.array(w_loaded["pw1_w"], dtype=np.float32).reshape(C_HID, C_IN)
+    pw1_b = np.array(w_loaded["pw1_b"], dtype=np.float32)
+    dw2_w = np.array(w_loaded["dw2_w"], dtype=np.float32).reshape(C_HID, 3, 3)
+    pw2_w = np.array(w_loaded["pw2_w"], dtype=np.float32).reshape(C_HID, C_HID)
+    pw2_b = np.array(w_loaded["pw2_b"], dtype=np.float32)
+    pw3_w = np.array(w_loaded["pw3_w"], dtype=np.float32).reshape(C_OUT_V2, C_HID)
+    pw3_b = np.array(w_loaded["pw3_b"], dtype=np.float32)
+
+    def dw3x3_np(inp, kernel):
+        _, hh, ww = inp.shape
+        padded = np.pad(inp, ((0, 0), (1, 1), (1, 1)), mode="edge")
+        out = np.zeros_like(inp)
+        for dy in range(3):
+            for dx in range(3):
+                out += padded[:, dy : dy + hh, dx : dx + ww] * kernel[:, dy, dx][:, None, None]
+        return out
+
+    u1 = dw3x3_np(x_np, dw1_w)
+    h1 = np.maximum(0.0, np.einsum("oi,ihw->ohw", pw1_w, u1) + pw1_b[:, None, None])
+    u2 = dw3x3_np(h1, dw2_w)
+    h2 = np.maximum(0.0, np.einsum("oi,ihw->ohw", pw2_w, u2) + pw2_b[:, None, None] + h1)
+    z_np = np.einsum("oi,ihw->ohw", pw3_w, h2) + pw3_b[:, None, None]
+
+    q_np = np.rint(np.clip(z_np * V2_LOGIT_INV_SCALE, -128.0, 127.0)).astype(np.float32) * V2_LOGIT_SCALE
+    q_torch = qlog_bin[0].detach().cpu().numpy().astype(np.float32)
+
+    def softplus_np(a):
+        return np.where(a > 20.0, a, np.log1p(np.exp(np.clip(a, -30.0, 20.0))))
+
+    # Run pure-NumPy 3-scale bilateral apply
+    cur_ir = np.maximum(f1["irrad"].astype(np.float32), 0.0).copy()       # [H, W, 3]
+    cur_v = np.maximum(f1["var_luma"].astype(np.float32), 0.0).copy()     # [H, W]
+    nrm_np = f1["normal"].astype(np.float32)                              # [H, W, 3]
+    dep_np = f1["depth"].astype(np.float32)                               # [H, W]
+    mid_np = f1["mesh_id"].astype(np.int32)                               # [H, W]
+    gls_np = f1["is_glass"].astype(np.int32)                              # [H, W]
+    gz_np = grad_z[0, 0].detach().cpu().numpy().astype(np.float32)        # [H, W]
+    act_np = (gls_np == 0) & (mid_np >= 0) & (mid_np < 29)
+
+    bn_np = V2_BETA_N_SCALE * softplus_np(q_np[30])
+    bz_np = V2_BETA_Z_SCALE * softplus_np(q_np[31])
+
+    for s_idx, step in enumerate(V2_STEPS):
+        off = s_idx * 10
+        bl_np = softplus_np(q_np[off + 9])
+        inv_sl = bl_np / (np.sqrt(np.maximum(cur_v, 0.0)) + 1.0e-4)
+        inv_sz = bz_np / (gz_np * float(step) + 1.0e-4)
+        clum = np.maximum(0.2126 * cur_ir[..., 0] + 0.7152 * cur_ir[..., 1] + 0.0722 * cur_ir[..., 2], 0.0)
+
+        nxt_ir = cur_ir.copy()
+        nxt_v = cur_v.copy()
+        for y in range(h):
+            for x in range(w):
+                if not act_np[y, x]:
+                    continue
+                cmid = mid_np[y, x]
+                lks = np.full(9, -1.0e9, dtype=np.float32)
+                nirs = np.zeros((9, 3), dtype=np.float32)
+                nvs = np.zeros(9, dtype=np.float32)
+                for dy in (-1, 0, 1):
+                    ny = y + dy * step
+                    for dx in (-1, 0, 1):
+                        nx = x + dx * step
+                        k = (dy + 1) * 3 + (dx + 1)
+                        if k == 4:
+                            lks[4] = q_np[off + 4, y, x]
+                            nirs[4] = cur_ir[y, x]
+                            nvs[4] = cur_v[y, x]
+                            continue
+                        if ny < 0 or ny >= h or nx < 0 or nx >= w:
+                            continue
+                        if gls_np[ny, nx] != 0 or mid_np[ny, nx] != cmid:
+                            continue
+                        ndot = float(np.clip(np.dot(nrm_np[y, x], nrm_np[ny, nx]), 0.0, 1.0))
+                        pen = (
+                            abs(float(clum[ny, nx]) - float(clum[y, x])) * float(inv_sl[y, x])
+                            + float(bn_np[y, x]) * (1.0 - ndot)
+                            + abs(float(dep_np[ny, nx]) - float(dep_np[y, x])) * float(inv_sz[y, x])
+                        )
+                        lks[k] = float(q_np[off + k, y, x]) - pen
+                        nirs[k] = cur_ir[ny, nx]
+                        nvs[k] = cur_v[ny, nx]
+                mmax = float(np.max(lks))
+                ew = np.exp(np.clip(lks - mmax, -60.0, 0.0))
+                ew[lks < -1.0e8] = 0.0
+                wk = ew / np.sum(ew)
+                nxt_ir[y, x] = np.sum(wk[:, None] * nirs, axis=0)
+                nxt_v[y, x] = float(np.sum((wk * wk) * nvs))
+        cur_ir = nxt_ir
+        cur_v = nxt_v
+
+    out_bin_np = out_bin[0].detach().cpu().permute(1, 2, 0).numpy().astype(np.float32)
+    var_bin_np = var_bin[0, 0].detach().cpu().numpy().astype(np.float32)
+
+    max_logit_diff = float(np.max(np.abs(z_np - z_torch)))
+    max_qlogit_diff = float(np.max(np.abs(q_np - q_torch)))
+    max_np_out_diff = float(np.max(np.abs(cur_ir - out_bin_np)))
+    max_np_var_diff = float(np.max(np.abs(cur_v - var_bin_np)))
+
+    max_out_diff = float((out_orig - out_bin).abs().max().item())
+    denom_ref = float(out_orig.abs().max().clamp_min(1e-4).item())
+    rel_out_diff = max_out_diff / denom_ref
+    mean_rel_out_diff = float((out_orig - out_bin).abs().mean().item()) / denom_ref
+
+    bypass_mask = ~active
+    bypass_err = float((out_bin - irrad).abs().masked_select(bypass_mask.expand_as(out_bin)).max().item())
+    w_sum_err = max(float((ws.sum(dim=1) - 1.0).abs().max().item()) for ws in w_scales)
+
+    if max_logit_diff > 1e-4:
+        raise AssertionError(f"KPCN2 NumPy vs PyTorch logit mismatch: {max_logit_diff:.3e}")
+    if max_np_out_diff > 1e-4 or max_np_var_diff > 1e-4:
+        raise AssertionError(
+            f"KPCN2 NumPy vs PyTorch 3-scale output mismatch: out={max_np_out_diff:.3e}, var={max_np_var_diff:.3e}"
+        )
+    if as_fp16:
+        if mean_rel_out_diff > 2e-3 or rel_out_diff > 5e-2:
+            raise AssertionError(
+                f"Exported KPCN2 FP16 agreement exceeded tol: rel_max={rel_out_diff:.6f}, rel_mean={mean_rel_out_diff:.6f}"
+            )
+    else:
+        if rel_out_diff > 1e-5:
+            raise AssertionError(f"Exported KPCN2 FP32 agreement exceeded 1e-5: rel_diff={rel_out_diff:.6f}")
+    if bypass_err > 1e-7:
+        raise AssertionError(f"KPCN2 bypass pixels modified: max_err={bypass_err:.3e}")
+    if w_sum_err > 1e-5:
+        raise AssertionError(f"KPCN2 softmax sum != 1: max_err={w_sum_err:.3e}")
+
+    return {
+        "file_bytes": float(meta["file_bytes"]),
+        "max_logit_diff_np_vs_torch": max_logit_diff,
+        "max_qlogit_diff_np_vs_torch": max_qlogit_diff,
+        "max_out_diff_np_vs_torch": max_np_out_diff,
+        "max_var_diff_np_vs_torch": max_np_var_diff,
+        "max_out_diff_orig_vs_bin": max_out_diff,
+        "rel_out_diff_orig_vs_bin": rel_out_diff,
+        "mean_rel_out_diff_orig_vs_bin": mean_rel_out_diff,
+        "bypass_max_err": bypass_err,
+        "w_sum_err": w_sum_err,
+    }
+
+
 def train_kpcn(args: argparse.Namespace) -> int:
     np = _require_numpy()
     (
@@ -995,7 +1692,11 @@ def train_kpcn(args: argparse.Namespace) -> int:
         reinhard_srgb_proxy,
         ssim_loss_masked,
         gradient_loss_same_mesh,
+        compute_grad_z_torch,
+        build_input_features_v2,
+        KpcnV2Net,
     ) = build_torch_components()
+    is_v2 = (args.arch == "v2")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -1015,9 +1716,9 @@ def train_kpcn(args: argparse.Namespace) -> int:
         torch.backends.cudnn.benchmark = True
         gpu_name = torch.cuda.get_device_name(device)
         vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
-        print(f"[kpcn] CUDA device: {gpu_name} ({vram_gb:.1f} GB)")
+        print(f"[kpcn] arch={args.arch} CUDA device: {gpu_name} ({vram_gb:.1f} GB)")
     else:
-        print(f"[kpcn] Running on device: {device}")
+        print(f"[kpcn] arch={args.arch} Running on device: {device}")
 
     if args.synthetic:
         sequences = generate_synthetic_sequences(
@@ -1056,16 +1757,21 @@ def train_kpcn(args: argparse.Namespace) -> int:
             for st in range(0, n_f - clip_len + 1):
                 train_clips.append((si, st))
 
-    model = SeparableKpcnNet().to(device)
+    model = KpcnV2Net().to(device) if is_v2 else SeparableKpcnNet().to(device)
     if args.resume_bin:
-        _, loaded_w = read_kpcn_bin(Path(args.resume_bin))
+        meta_r, loaded_w = read_kpcn_bin(Path(args.resume_bin))
+        if meta_r["arch"] != args.arch:
+            raise ValueError(
+                f"--resume-bin {args.resume_bin} is {meta_r['magic']} (arch={meta_r['arch']}), "
+                f"does not match --arch {args.arch}"
+            )
         model.load_from_weights_dict(loaded_w)
-        print(f"[kpcn] Resumed weights from {args.resume_bin}")
+        print(f"[kpcn] Resumed {meta_r['magic']} weights from {args.resume_bin}")
     else:
         model.init_analytic_default(jitter=args.init_jitter)
 
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"[kpcn] Model parameters: {n_params} ({n_params * 2 / 1024.0:.2f} KB FP16)")
+    print(f"[kpcn] Model parameters ({args.arch}): {n_params} ({n_params * 2 / 1024.0:.2f} KB FP16)")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     warmup_epochs = min(5, max(1, args.epochs // 10))
@@ -1092,7 +1798,6 @@ def train_kpcn(args: argparse.Namespace) -> int:
 
     def sample_batch_clip(seqs, clip_specs, crop_sz: int, augment: bool):
         frames_t = min(clip_len, min(len(seqs[si]) - st for si, st in clip_specs))
-        # Determine spatial crop size
         h0, w0 = seqs[clip_specs[0][0]][0]["irrad"].shape[:2]
         ch = min(crop_sz, h0) if crop_sz > 0 else h0
         cw = min(crop_sz, w0) if crop_sz > 0 else w0
@@ -1107,12 +1812,12 @@ def train_kpcn(args: argparse.Namespace) -> int:
             flip_y = bool(augment and rng.random() < 0.5)
             crops.append((si, st, y0, x0, flip_x, flip_y))
 
+        keys = (
+            "irrad", "gt_irrad", "gt_rgb", "mesh_id", "is_glass", "albedo", "demodulate",
+            "direct_rgb", "additive_rgb", "var_luma", "hist_len", "normal",
+            "depth", "wake_flag", "geo_uncover", "static_safe",
+        )
         for dt_idx in range(frames_t):
-            keys = (
-                "irrad", "gt_irrad", "mesh_id", "is_glass", "albedo", "demodulate",
-                "direct_rgb", "additive_rgb", "var_luma", "hist_len", "normal",
-                "depth", "wake_flag", "geo_uncover",
-            )
             stacked: Dict[str, List[Any]] = {k: [] for k in keys}
             for si, st, y0, x0, flip_x, flip_y in crops:
                 fr = seqs[si][st + dt_idx]
@@ -1134,16 +1839,17 @@ def train_kpcn(args: argparse.Namespace) -> int:
                     t = torch.from_numpy(np_b).permute(0, 3, 1, 2)
                 else:
                     t = torch.from_numpy(np_b).unsqueeze(1)
-                if k in ("mesh_id", "is_glass", "demodulate", "geo_uncover"):
+                if k in ("mesh_id", "is_glass", "demodulate", "geo_uncover", "static_safe"):
                     t_dict[k] = t.to(device=device, dtype=torch.int32)
                 else:
                     t_dict[k] = t.to(device=device, dtype=torch.float32)
             batch_by_t.append(t_dict)
         return batch_by_t
 
-    def eval_clip_loss(batch_by_t):
+    def eval_clip_loss_v1(batch_by_t):
         total_loss = torch.tensor(0.0, device=device)
         l1_sum = 0.0
+        mse_sum = 0.0
         ssim_sum = 0.0
         temp_sum = 0.0
         prev_pred = None
@@ -1151,7 +1857,7 @@ def train_kpcn(args: argparse.Namespace) -> int:
         prev_pred_disp = None
         prev_mid = None
 
-        for t_idx, fr in enumerate(batch_by_t):
+        for fr in batch_by_t:
             irrad = fr["irrad"]
             gt_irrad = fr["gt_irrad"]
             mid = fr["mesh_id"]
@@ -1161,7 +1867,7 @@ def train_kpcn(args: argparse.Namespace) -> int:
             direct = fr["direct_rgb"]
             additive = fr["additive_rgb"]
 
-            active = (is_glass == 0) & (mid >= 0) & (mid < 100)
+            active = (is_glass == 0) & (mid >= 0) & (mid < 29)
             if prev_pred is None:
                 prev_valid = torch.zeros_like(active)
                 prev_in = irrad
@@ -1177,16 +1883,16 @@ def train_kpcn(args: argparse.Namespace) -> int:
             with amp_ctx():
                 pred_irrad, _, _, _ = model(feats, irrad, mid, is_glass, prev_in, prev_valid)
 
-            # Remodulate + add untouched direct & planar caustics for perceptual display loss.
             albedo_eff = torch.where(demod > 0, albedo, torch.ones_like(albedo))
             pred_lin = pred_irrad * albedo_eff + direct + additive
-            gt_lin = gt_irrad * albedo_eff + direct + additive
+            gt_lin = fr["gt_rgb"]
             pred_disp = reinhard_srgb_proxy(pred_lin)
             gt_disp = reinhard_srgb_proxy(gt_lin)
 
             m = active.float()
             denom = m.sum() * 3.0 + 1e-6
             loss_l1_disp = ((pred_disp - gt_disp).abs() * m).sum() / denom
+            loss_mse_disp = ((pred_disp - gt_disp).square() * m).sum() / denom
             loss_l1_lin = ((pred_irrad - gt_irrad).abs() * m).sum() / denom
             loss_ssim = ssim_loss_masked(pred_disp, gt_disp, active)
             loss_grad = gradient_loss_same_mesh(pred_disp, gt_disp, mid, active)
@@ -1209,6 +1915,7 @@ def train_kpcn(args: argparse.Namespace) -> int:
 
             total_loss = total_loss + step_loss
             l1_sum += float(loss_l1_disp.item())
+            mse_sum += float(loss_mse_disp.item())
             ssim_sum += float(loss_ssim.item())
 
             prev_pred = pred_irrad
@@ -1217,7 +1924,95 @@ def train_kpcn(args: argparse.Namespace) -> int:
             prev_mid = mid
 
         n_t = float(len(batch_by_t))
-        return total_loss / n_t, l1_sum / n_t, ssim_sum / n_t, temp_sum / max(1.0, n_t - 1.0)
+        return total_loss / n_t, l1_sum / n_t, mse_sum / n_t, ssim_sum / n_t, temp_sum / max(1.0, n_t - 1.0)
+
+    def eval_clip_loss_v2(batch_by_t):
+        """End-to-end 3-scale KPCN2 temporal unrolling with step=1 next_hist feedback."""
+        total_loss = torch.tensor(0.0, device=device)
+        l1_sum = 0.0
+        mse_sum = 0.0
+        ssim_sum = 0.0
+        temp_sum = 0.0
+        prev_scale0 = None
+        prev_irrad_in = None
+        prev_static_safe = None
+        prev_gt_disp = None
+        prev_pred_disp = None
+        prev_mid = None
+
+        for fr in batch_by_t:
+            irrad = fr["irrad"]
+            mid = fr["mesh_id"]
+            is_glass = fr["is_glass"]
+            albedo = fr["albedo"]
+            demod = fr["demodulate"]
+            direct = fr["direct_rgb"]
+            additive = fr["additive_rgb"]
+            static_safe = fr["static_safe"]
+
+            active = (is_glass == 0) & (mid >= 0) & (mid < 29)
+            if prev_scale0 is None:
+                prev_valid = torch.zeros_like(active)
+                eff_irrad = irrad
+            else:
+                prev_valid = (prev_mid == mid) & (fr["geo_uncover"] == 0)
+                # Differentiable step=1 next_hist feedback on !eff_static_safe pixels matching SVGF Pass 2 + L0 writeback.
+                fb_mask = active & prev_valid & (prev_static_safe == 0)
+                alpha_t = (1.0 / fr["hist_len"].clamp(1.0, 20.0)).clamp(0.05, 1.0)
+                fb_irrad = (irrad + (1.0 - alpha_t) * (prev_scale0 - prev_irrad_in)).clamp_min(0.0)
+                eff_irrad = torch.where(fb_mask, fb_irrad, irrad)
+
+            grad_z = compute_grad_z_torch(fr["depth"], mid)
+            feats = build_input_features_v2(
+                eff_irrad, fr["var_luma"], direct, fr["hist_len"], fr["normal"],
+                fr["depth"], grad_z, fr["wake_flag"], albedo, demod, static_safe,
+            )
+
+            with amp_ctx():
+                pred_irrad, _, scale0_irrad, _, _ = model(
+                    feats, eff_irrad, fr["var_luma"], fr["normal"], fr["depth"], grad_z, mid, is_glass
+                )
+
+            albedo_eff = torch.where(demod > 0, albedo, torch.ones_like(albedo))
+            pred_lin = pred_irrad * albedo_eff + direct + additive
+            gt_lin = fr["gt_rgb"]
+            pred_disp = reinhard_srgb_proxy(pred_lin)
+            gt_disp = reinhard_srgb_proxy(gt_lin)
+
+            m = active.float()
+            denom = m.sum() * 3.0 + 1e-6
+            loss_l1_disp = ((pred_disp - gt_disp).abs() * m).sum() / denom
+            loss_mse_disp = ((pred_disp - gt_disp).square() * m).sum() / denom
+            loss_ssim = ssim_loss_masked(pred_disp, gt_disp, active)
+
+            # Display-space L1 + 1.0*MSE + w_ssim*(1-SSIM) + w_temp*temp_L1
+            step_loss = loss_l1_disp + 1.0 * loss_mse_disp + args.w_ssim * loss_ssim
+
+            if prev_pred_disp is not None:
+                tmask = (active & prev_valid).float()
+                t_denom = tmask.sum() * 3.0 + 1e-6
+                pred_dt = pred_disp - prev_pred_disp
+                gt_dt = gt_disp - prev_gt_disp
+                loss_temp = ((pred_dt - gt_dt).abs() * tmask).sum() / t_denom
+                step_loss = step_loss + args.w_temp * loss_temp
+                temp_sum += float(loss_temp.item())
+
+            total_loss = total_loss + step_loss
+            l1_sum += float(loss_l1_disp.item())
+            mse_sum += float(loss_mse_disp.item())
+            ssim_sum += float(loss_ssim.item())
+
+            prev_scale0 = scale0_irrad
+            prev_irrad_in = eff_irrad.detach()
+            prev_static_safe = static_safe
+            prev_pred_disp = pred_disp
+            prev_gt_disp = gt_disp
+            prev_mid = mid
+
+        n_t = float(len(batch_by_t))
+        return total_loss / n_t, l1_sum / n_t, mse_sum / n_t, ssim_sum / n_t, temp_sum / max(1.0, n_t - 1.0)
+
+    eval_clip_loss = eval_clip_loss_v2 if is_v2 else eval_clip_loss_v1
 
     best_val = float("inf")
     best_weights = model.to_weights_dict()
@@ -1234,17 +2029,18 @@ def train_kpcn(args: argparse.Namespace) -> int:
             batch = sample_batch_clip(train_seqs, specs, args.patch_size, augment=True)
 
             optimizer.zero_grad(set_to_none=True)
-            loss, _, _, _ = eval_clip_loss(batch)
+            loss, _, _, _, _ = eval_clip_loss(batch)
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
             scaler.step(optimizer)
             scaler.update()
 
-            # Keep padding rows 11..15 exact zero.
-            with torch.no_grad():
-                model.pw3.weight[11:].zero_()
-                model.pw3.bias[11:].zero_()
+            if not is_v2:
+                # Keep KPCN1 padding rows 11..15 exact zero.
+                with torch.no_grad():
+                    model.pw3.weight[11:].zero_()
+                    model.pw3.bias[11:].zero_()
 
             ep_loss += float(loss.item())
             n_steps += 1
@@ -1255,7 +2051,7 @@ def train_kpcn(args: argparse.Namespace) -> int:
         with torch.no_grad():
             val_specs = [(0, 0)]
             val_batch = sample_batch_clip(val_seqs, val_specs, crop_sz=0, augment=False)
-            val_loss, val_l1, val_ssim, val_temp = eval_clip_loss(val_batch)
+            val_loss, val_l1, val_mse, val_ssim, val_temp = eval_clip_loss(val_batch)
             val_v = float(val_loss.item())
         if val_v < best_val:
             best_val = val_v
@@ -1263,44 +2059,63 @@ def train_kpcn(args: argparse.Namespace) -> int:
 
         if epoch == 1 or epoch == args.epochs or (epoch % max(1, args.log_every) == 0):
             lr_now = optimizer.param_groups[0]["lr"]
+            val_psnr = -10.0 * math.log10(max(val_mse, 1e-10))
             print(
-                f"[kpcn] epoch {epoch:3d}/{args.epochs} | lr={lr_now:.2e} "
+                f"[kpcn:{args.arch}] epoch {epoch:3d}/{args.epochs} | lr={lr_now:.2e} "
                 f"| train={ep_loss / max(1, n_steps):.5f} "
-                f"| val={val_v:.5f} (l1={val_l1:.5f}, 1-ssim={val_ssim:.5f}, temp={val_temp:.5f}) "
+                f"| val={val_v:.5f} (l1={val_l1:.5f}, mse={val_mse:.5f}, psnr={val_psnr:.2f}dB, "
+                f"1-ssim={val_ssim:.5f}, temp={val_temp:.5f}) "
                 f"| best={best_val:.5f}"
             )
 
     elapsed = time.perf_counter() - t0
-    print(f"[kpcn] Training done in {elapsed:.2f}s; best val loss = {best_val:.5f}")
+    print(f"[kpcn:{args.arch}] Training done in {elapsed:.2f}s; best val loss = {best_val:.5f}")
 
     # Load best weights, export .bin, and verify forward numerical agreement.
     model.load_from_weights_dict(best_weights)
     out_path = Path(args.out)
     as_fp16 = not args.export_fp32
-    nbytes = write_kpcn_bin(best_weights, out_path, as_fp16=as_fp16)
-    print(f"[kpcn] Exported {'FP16' if as_fp16 else 'FP32'} weights to {out_path} ({nbytes} bytes)")
-
-    report = verify_exported_weights_agreement(model, out_path, as_fp16=as_fp16)
-    print(
-        "[kpcn] Forward agreement verified: "
-        f"rel_out_diff={report['rel_out_diff_orig_vs_bin']:.6f}, "
-        f"np_vs_torch_logit={report['max_logit_diff_np_vs_torch']:.6f}, "
-        f"bypass_err={report['bypass_max_err']:.2e}, "
-        f"wh_sum_err={report['wh_sum_err']:.2e}, wv_sum_err={report['wv_sum_err']:.2e}, "
-        f"alpha=[{report['alpha_min']:.3f}, {report['alpha_max']:.3f}]"
-    )
+    if is_v2:
+        nbytes = write_kpcn2_bin(best_weights, out_path, as_fp16=as_fp16)
+        print(f"[kpcn:v2] Exported {'FP16' if as_fp16 else 'FP32'} KPCN2 weights to {out_path} ({nbytes} bytes)")
+        report = verify_exported_weights_agreement_v2(model, out_path, as_fp16=as_fp16)
+        print(
+            "[kpcn:v2] Forward agreement verified: "
+            f"rel_out_diff={report['rel_out_diff_orig_vs_bin']:.6f} "
+            f"(mean={report['mean_rel_out_diff_orig_vs_bin']:.6f}), "
+            f"np_vs_torch_logit={report['max_logit_diff_np_vs_torch']:.2e}, "
+            f"np_vs_torch_qlogit={report['max_qlogit_diff_np_vs_torch']:.2e}, "
+            f"np_vs_torch_out={report['max_out_diff_np_vs_torch']:.2e}, "
+            f"np_vs_torch_var={report['max_var_diff_np_vs_torch']:.2e}, "
+            f"bypass_err={report['bypass_max_err']:.2e}, "
+            f"w_sum_err={report['w_sum_err']:.2e}"
+        )
+    else:
+        nbytes = write_kpcn_bin(best_weights, out_path, as_fp16=as_fp16)
+        print(f"[kpcn] Exported {'FP16' if as_fp16 else 'FP32'} weights to {out_path} ({nbytes} bytes)")
+        report = verify_exported_weights_agreement(model, out_path, as_fp16=as_fp16)
+        print(
+            "[kpcn] Forward agreement verified: "
+            f"rel_out_diff={report['rel_out_diff_orig_vs_bin']:.6f}, "
+            f"np_vs_torch_logit={report['max_logit_diff_np_vs_torch']:.6f}, "
+            f"bypass_err={report['bypass_max_err']:.2e}, "
+            f"wh_sum_err={report['wh_sum_err']:.2e}, wv_sum_err={report['wv_sum_err']:.2e}, "
+            f"alpha=[{report['alpha_min']:.3f}, {report['alpha_max']:.3f}]"
+        )
     return 0
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="H100 trainer & KPCN1 binary exporter for kpcn_sm90.cuh")
+    p = argparse.ArgumentParser(description="H100 trainer & KPCN1/KPCN2 binary exporter for kpcn_sm90.cuh")
+    p.add_argument("--arch", type=str, default="v1", choices=("v1", "v2"),
+                   help="Architecture: v1 (post-SVGF separable 5+5 KPCN1) or v2 (pre-SVGF 3-scale bilateral KPCN2)")
     p.add_argument("--data-dir", type=str, default=None, help="Directory of .npz frame sequences")
-    p.add_argument("--input-dir", type=str, default=None, help="Directory of 2-spp SVGF input dumps")
-    p.add_argument("--gt-dir", type=str, default=None, help="Directory of 4096-spp GT targets")
+    p.add_argument("--input-dir", type=str, default=None, help="Directory of 2-spp SVGF / KDMP .bin input dumps")
+    p.add_argument("--gt-dir", type=str, default=None, help="Directory of 4096-spp GT targets (.ppm/.pfm/.npy/.npz)")
     p.add_argument("--synthetic", action="store_true", help="Train/verify on synthetic moving-shadow clips")
     p.add_argument("--synthetic-seqs", type=int, default=3, help="Number of synthetic sequences")
-    p.add_argument("--out", type=str, default="kpcn_weights_sm90.bin", help="Output KPCN1 .bin path")
-    p.add_argument("--resume-bin", type=str, default=None, help="Optional initial KPCN1 .bin weights")
+    p.add_argument("--out", type=str, default="kpcn_weights_sm90.bin", help="Output KPCN1/KPCN2 .bin path")
+    p.add_argument("--resume-bin", type=str, default=None, help="Optional initial KPCN1/KPCN2 .bin weights")
     p.add_argument("--epochs", type=int, default=80, help="Number of training epochs")
     p.add_argument("--batch-size", type=int, default=8, help="Clips per batch")
     p.add_argument("--clip-len", type=int, default=4, help="Unrolled temporal clip length")
@@ -1309,7 +2124,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-4, help="AdamW weight decay")
     p.add_argument("--init-jitter", type=float, default=0.02, help="Symmetry-breaking init jitter")
     p.add_argument("--w-ssim", type=float, default=0.20, help="Weight for (1 - SSIM) loss")
-    p.add_argument("--w-grad", type=float, default=0.15, help="Weight for same-mesh spatial gradient loss")
+    p.add_argument("--w-grad", type=float, default=0.15, help="Weight for same-mesh spatial gradient loss (v1)")
     p.add_argument("--w-temp", type=float, default=0.25, help="Weight for temporal consistency loss")
     p.add_argument("--amp", action="store_true", help="Enable CUDA AMP (BF16/FP16) on H100")
     p.add_argument("--export-fp32", action="store_true", help="Export FP32 weights instead of FP16")
@@ -1317,13 +2132,13 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--export-default", type=str, default=None,
-                   help="Export analytic default KPCN1 .bin (no PyTorch required) and exit")
+                   help="Export analytic default KPCN1/KPCN2 .bin (no PyTorch required) and exit")
     p.add_argument("--export-identity", type=str, default=None,
                    help="Export analytic identity KPCN1 .bin (no PyTorch required) and exit")
     p.add_argument("--inspect-bin", type=str, default=None,
-                   help="Inspect & validate a KPCN1 .bin file (no PyTorch required) and exit")
+                   help="Inspect & validate a KPCN1 or KPCN2 .bin file (no PyTorch required) and exit")
     p.add_argument("--verify-bin", type=str, default=None,
-                   help="Verify forward agreement of an existing KPCN1 .bin file using PyTorch + NumPy")
+                   help="Verify forward agreement of an existing KPCN1 or KPCN2 .bin file using PyTorch + NumPy")
     return p.parse_args(argv)
 
 
@@ -1331,9 +2146,12 @@ def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
     if args.export_default:
         out_p = Path(args.export_default)
-        n = write_kpcn_bin(build_analytic_weights_dict(identity=False), out_p, as_fp16=(not args.export_fp32))
+        if args.arch == "v2":
+            n = write_kpcn2_bin(build_analytic_v2_svgf_weights_dict(), out_p, as_fp16=(not args.export_fp32))
+        else:
+            n = write_kpcn_bin(build_analytic_weights_dict(identity=False), out_p, as_fp16=(not args.export_fp32))
         meta, _ = read_kpcn_bin(out_p)
-        print(f"[kpcn] Exported default KPCN1 weights to {out_p} ({n} bytes, checksum=0x{meta['checksum']:08x})")
+        print(f"[kpcn] Exported default {meta['magic']} weights to {out_p} ({n} bytes, checksum=0x{meta['checksum']:08x})")
         return 0
     if args.export_identity:
         out_p = Path(args.export_identity)
@@ -1344,22 +2162,29 @@ def main(argv: Sequence[str]) -> int:
     if args.inspect_bin:
         meta, w = read_kpcn_bin(Path(args.inspect_bin))
         print(
-            f"[kpcn] Valid KPCN1: bytes={meta['file_bytes']} dtype={meta['dtype']} "
+            f"[kpcn] Valid {meta['magic']}: bytes={meta['file_bytes']} dtype={meta['dtype']} "
             f"shape={meta['c_in']}->{meta['c_hid']}->{meta['c_hid']}->{meta['c_out']} "
-            f"k={meta['k_spatial']} checksum=0x{meta['checksum']:08x}"
+            f"k={meta['k_spatial']} n_scales={meta['n_scales']} checksum=0x{meta['checksum']:08x}"
         )
         for k, vals in w.items():
             mn, mx = min(vals), max(vals)
             print(f"  {k:6s}: n={len(vals):4d} range=[{mn:+.4f}, {mx:+.4f}]")
         return 0
     if args.verify_bin:
-        _, _, _, _, SeparableKpcnNet, *_ = build_torch_components()
+        (
+            _, _, _, _, SeparableKpcnNet, _, _, _, _, _, KpcnV2Net,
+        ) = build_torch_components()
         bin_p = Path(args.verify_bin)
         meta, w = read_kpcn_bin(bin_p)
-        model = SeparableKpcnNet()
-        model.load_from_weights_dict(w)
-        rep = verify_exported_weights_agreement(model, bin_p, as_fp16=(meta["dtype"] == "fp16"))
-        print(f"[kpcn] Verified {bin_p}: {rep}")
+        if meta["arch"] == "v2":
+            model = KpcnV2Net()
+            model.load_from_weights_dict(w)
+            rep = verify_exported_weights_agreement_v2(model, bin_p, as_fp16=(meta["dtype"] == "fp16"))
+        else:
+            model = SeparableKpcnNet()
+            model.load_from_weights_dict(w)
+            rep = verify_exported_weights_agreement(model, bin_p, as_fp16=(meta["dtype"] == "fp16"))
+        print(f"[kpcn] Verified {meta['magic']} {bin_p}: {rep}")
         return 0
     return train_kpcn(args)
 

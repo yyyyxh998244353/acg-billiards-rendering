@@ -710,8 +710,11 @@ ACG_HD inline void store_walr_pixel(
                     out_b = db * gb.ab;
                 }
             }
-            if (acg_svgf_cuda::gpu_is_direct_px(
-                    mid, gb.ny, p.direct_hist, p.direct_mid_mask, p.direct_timber_top_only != 0u)) {
+            const bool add_ball_spec = (p.ball_reproj >= 8) && (p.ball_temporal != 0) &&
+                (p.direct_hist != nullptr) && (mid >= 100) && ((flg & 2u) == 0u) && (gb.demodulate != 0u);
+            if (add_ball_spec ||
+                acg_svgf_cuda::gpu_is_direct_px(
+                    mid, gb.ny, p.direct_hist, p.direct_mid_mask, p.direct_timber_top_only)) {
                 const acg_svgf::DirectHist d = p.direct_hist[i];
                 out_r += d.r;
                 out_g += d.g;
@@ -741,7 +744,8 @@ ACG_HD inline void store_walr_pixel(
     if (allow_write_history && p.write_history != 0u && p.next_hist != nullptr) {
         const bool eff_static_safe = (p.static_safe != nullptr && p.static_safe[i] != 0u &&
             (!p.disocclude || (p.disocclude[i] & (acg_svgf::kDisWakeMask | acg_svgf::kDisGeoUncover)) == 0u));
-        if ((p.glass_temporal && (flg & 2u) != 0u) ||
+        if (mid == 29 || mid == 30 ||
+            (p.glass_temporal && (flg & 2u) != 0u) ||
             (p.ball_temporal && mid >= 100 && (flg & 2u) == 0u)) {
             // Preserve exact FP32 temporal EMA written in Pass 2 without FP16 round-trip.
         } else if (p.use_ring_no_l0_wb != 0u && p.ring_tag != nullptr && mid == 0 && (flg & 2u) == 0u &&
@@ -805,10 +809,11 @@ ACG_HD inline void walr_lite_pixel(int x, int y, const WalrLiteParams& p) noexce
         return;
     }
 
-    // 2. Strict bypass on glass, miss/background (mid < 0), emissive EdgeLamp halo / Lamp (30, 31), and all balls (mid >= 100).
-    if ((flg & 2u) != 0u || cmid < 0 || cmid == 30 || cmid == 31 || cmid >= 100) {
+    // 2. Strict bypass on glass, miss/background (mid < 0), emissive EdgeLamp/Halo/Lamp (29, 30, 31), and all balls (mid >= 100).
+    if ((flg & 2u) != 0u || cmid < 0 || cmid == 29 || cmid == 30 || cmid == 31 || cmid >= 100) {
         if constexpr (FuseRemod) {
-            if (p.next_hist && ((p.glass_temporal && (flg & 2u) != 0u) ||
+            if (p.next_hist && (cmid == 29 || cmid == 30 ||
+                                (p.glass_temporal && (flg & 2u) != 0u) ||
                                 (p.ball_temporal && cmid >= 100 && (flg & 2u) == 0u))) {
                 float out_r = 0.f, out_g = 0.f, out_b = 0.f;
                 if (p.ball_reproj >= 4 && p.glass_temporal && (flg & 2u) != 0u &&
@@ -826,7 +831,7 @@ ACG_HD inline void walr_lite_pixel(int x, int y, const WalrLiteParams& p) noexce
                     } else {
                         acg_svgf_cuda::gpu_eval_ball_opaque_micro_filter(
                             x, y, p.w, p.h, i, cmid, p.next_hist, p.geom, p.mesh_id, p.flags,
-                            p.gbuf, p.ball_micro_scale, out_r, out_g, out_b);
+                            p.gbuf, p.ball_micro_scale, out_r, out_g, out_b, p.ball_reproj);
                     }
                 } else {
                     const acg_svgf::HistoryPixel nh = p.next_hist[i];
@@ -841,8 +846,11 @@ ACG_HD inline void walr_lite_pixel(int x, int y, const WalrLiteParams& p) noexce
                         out_g *= gb.ag;
                         out_b *= gb.ab;
                     }
-                    if (gpu_is_direct_px(cmid, gb.ny, p.direct_hist, p.direct_mid_mask,
-                                         p.direct_timber_top_only != 0u)) {
+                    const bool add_ball_spec = (p.ball_reproj >= 8) && (p.ball_temporal != 0) &&
+                        (p.direct_hist != nullptr) && (cmid >= 100) && ((flg & 2u) == 0u) && (gb.demodulate != 0u);
+                    if (add_ball_spec ||
+                        gpu_is_direct_px(cmid, gb.ny, p.direct_hist, p.direct_mid_mask,
+                                         p.direct_timber_top_only)) {
                         const acg_svgf::DirectHist d = p.direct_hist[i];
                         out_r += d.r;
                         out_g += d.g;
@@ -1220,7 +1228,8 @@ void cuda_walr_remod_kernel(const ACG_GRID_CONSTANT WalrLiteParams p) {
     const std::size_t i = static_cast<std::size_t>(y) * static_cast<std::size_t>(p.w) + static_cast<std::size_t>(x);
     const std::int16_t cmid = p.mesh_id[i];
     const std::uint8_t flg = p.flags[i];
-    if (p.next_hist && ((p.glass_temporal && (flg & 2u) != 0u) ||
+    if (p.next_hist && (cmid == 29 || cmid == 30 ||
+                        (p.glass_temporal && (flg & 2u) != 0u) ||
                         (p.ball_temporal && cmid >= 100 && (flg & 2u) == 0u))) {
         float out_r = 0.f, out_g = 0.f, out_b = 0.f;
         if (p.ball_reproj >= 4 && p.glass_temporal && (flg & 2u) != 0u &&
@@ -1238,7 +1247,7 @@ void cuda_walr_remod_kernel(const ACG_GRID_CONSTANT WalrLiteParams p) {
             } else {
                 acg_svgf_cuda::gpu_eval_ball_opaque_micro_filter(
                     x, y, p.w, p.h, i, cmid, p.next_hist, p.geom, p.mesh_id, p.flags,
-                    p.gbuf, p.ball_micro_scale, out_r, out_g, out_b);
+                    p.gbuf, p.ball_micro_scale, out_r, out_g, out_b, p.ball_reproj);
             }
         } else {
             const acg_svgf::HistoryPixel nh = p.next_hist[i];

@@ -11,6 +11,7 @@
 #include "led_direct_cuda.cuh"
 #include "walr_cuda.cuh"
 #include "kpcn_sm90.cuh"
+#include "neyman_cuda.cuh"
 #include "topic1_extras.h"
 #include <array>
 #include <cstdio>
@@ -25273,6 +25274,402 @@ int main() {
                                                     }
                                                 }
                                                 std::printf("Wave-19 LED-Direct, Secondary Caustics, PCA++, WALR-Lite, Ball-Ridge & KPCN (W19-1..W19-6, pbr=%d) passed.\n",
+                                                            pbr_final_enabled ? 1 : 0);
+                                            }
+                                            // ---- Wave-20 Apex Quality & Infra Suite (W20-1..W20-6) ----
+                                            {
+                                                // W20-1: LED-Direct owen_radical_inv stratification, mid==29 exclusion, relax_static_seams & MIS bake
+                                                {
+                                                    int qcnt[4]{};
+                                                    float vals[16]{};
+                                                    for (std::uint32_t k = 0; k < 16u; ++k) {
+                                                        const float u = acg_led_direct::owen_radical_inv(k, 0x9e3779b9u);
+                                                        if (!std::isfinite(u) || u < 0.f || u >= 1.f) {
+                                                            std::fprintf(stderr, "W20-1 owen_radical_inv out of [0,1): k=%u u=%f\n", k, u);
+                                                            return 1;
+                                                        }
+                                                        vals[k] = u;
+                                                        ++qcnt[std::min(3, static_cast<int>(u * 4.f))];
+                                                    }
+                                                    if (qcnt[0] != 4 || qcnt[1] != 4 || qcnt[2] != 4 || qcnt[3] != 4) {
+                                                        std::fprintf(stderr, "W20-1 owen_radical_inv quartile imbalance: %d/%d/%d/%d\n",
+                                                                     qcnt[0], qcnt[1], qcnt[2], qcnt[3]);
+                                                        return 1;
+                                                    }
+                                                    for (int a = 0; a < 16; ++a) {
+                                                        for (int b = a + 1; b < 16; ++b) {
+                                                            if (std::fabs(vals[a] - vals[b]) < 1e-6f) {
+                                                                std::fprintf(stderr, "W20-1 owen_radical_inv duplicate value at %d,%d: %f\n", a, b, vals[a]);
+                                                                return 1;
+                                                            }
+                                                        }
+                                                    }
+                                                    if (acg_led_direct::is_static_led_eligible_mesh_id(29) ||
+                                                        acg_led_direct::is_static_led_eligible_mesh_id(30) ||
+                                                        acg_led_direct::is_static_led_eligible_mesh_id(31) ||
+                                                        acg_led_direct::is_static_led_eligible_mesh_id(-1) ||
+                                                        acg_led_direct::is_static_led_eligible_mesh_id(100)) {
+                                                        std::fprintf(stderr, "W20-1 is_static_led_eligible_mesh_id failed to exclude 29/30/31/-1/100\n");
+                                                        return 1;
+                                                    }
+                                                    constexpr int lw = 16, lh = 12;
+                                                    const float lfp = acg_scene_detail::camera_pixel_width(lw, lh);
+                                                    std::vector<acg_svgf::GBufferPixel> lgb(lw * lh);
+                                                    for (int y = 0; y < lh; ++y) {
+                                                        for (int x = 0; x < lw; ++x) {
+                                                            auto& g = lgb[static_cast<size_t>(y) * lw + x];
+                                                            g = {};
+                                                            g.mesh_id = 2; // Timber bevel with ny=0.707
+                                                            g.nx = 0.f; g.ny = 0.7071f; g.nz = 0.7071f;
+                                                            g.depth = acg_scene_detail::camera_height - 0.04f;
+                                                            g.ar = 0.3f; g.ag = 0.2f; g.ab = 0.1f;
+                                                            g.demodulate = 1u;
+                                                        }
+                                                    }
+                                                    // Place EdgeLamp(29) at (0,0), EdgeLamp-halo(30) at (2,6), co-planar Brass/Cushion(3/12) at (8,6),
+                                                    // and a Timber-to-Floor 0.80m depth cliff at (12,6) -> must reject cliff & halo!
+                                                    lgb[0].mesh_id = 29; lgb[0].demodulate = 0u;
+                                                    lgb[6 * lw + 2].mesh_id = 30; lgb[6 * lw + 2].demodulate = 0u;
+                                                    lgb[6 * lw + 8].mesh_id = 12; // Co-planar CushionCloth seam neighbor
+                                                    lgb[6 * lw + 12].mesh_id = 6; // Floor 0.80m deeper (outer-rail cliff)
+                                                    lgb[6 * lw + 12].depth = acg_scene_detail::camera_height + 0.76f;
+                                                    acg_scene_detail::Balls lb{};
+                                                    place_balls(lb, 0.f, nullptr);
+                                                    acg_led_direct::LedDirectState lds;
+                                                    lds.init(lw, lh, 2, lfp);
+                                                    lds.ensure_static_baked_async(acg_led_direct::Mode::AnalyticRatio, nullptr, true);
+                                                    lds.run_analytic_async(&lb, lgb.data(), nullptr, nullptr, nullptr, 0u, 0x63d83595u, nullptr, false);
+                                                    const std::uint8_t strict_nb = lds.device_led_owned()[6 * lw + 7];
+                                                    lds.run_analytic_async(&lb, lgb.data(), nullptr, nullptr, nullptr, 0u, 0x63d83595u, nullptr, true);
+                                                    const std::uint8_t relax_nb = lds.device_led_owned()[6 * lw + 7];
+                                                    const std::uint8_t relax_halo_nb = lds.device_led_owned()[6 * lw + 3];
+                                                    const std::uint8_t relax_cliff_nb = lds.device_led_owned()[6 * lw + 11];
+                                                    if (lds.device_led_owned()[0] != 0u || relax_halo_nb != 0u || relax_cliff_nb != 0u) {
+                                                        std::fprintf(stderr, "W20-1 relax_static_seams wrongly claimed mid==29/halo30/depth-cliff: m29=%u halo=%u cliff=%u\n",
+                                                                     unsigned(lds.device_led_owned()[0]), unsigned(relax_halo_nb), unsigned(relax_cliff_nb));
+                                                        return 1;
+                                                    }
+                                                    if constexpr (acg_scene_detail::phys_edge_lights_enabled) {
+                                                        if (strict_nb != 0u || relax_nb != 1u) {
+                                                            std::fprintf(stderr, "W20-1 relax_static_seams failed on co-planar Timber/Cushion seam: strict=%u relax=%u\n",
+                                                                         unsigned(strict_nb), unsigned(relax_nb));
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                                // W20-2: mid==29/30 EdgeLamp/Halo SVGF bypass, direct_timber_top_only=2 bevels, Felt wake RR skip
+                                                {
+                                                    if (!acg_svgf_cuda::gpu_is_direct_px(2, 0.707f, reinterpret_cast<const acg_svgf::DirectHist*>(1),
+                                                                                         acg_svgf_cuda::kGpuDirectSplitMaskWithFloor, 2u) ||
+                                                        acg_svgf_cuda::gpu_is_direct_px(2, 0.707f, reinterpret_cast<const acg_svgf::DirectHist*>(1),
+                                                                                        acg_svgf_cuda::kGpuDirectSplitMaskWithFloor, 1u) ||
+                                                        acg_svgf_cuda::gpu_is_direct_px(2, 0.20f, reinterpret_cast<const acg_svgf::DirectHist*>(1),
+                                                                                        acg_svgf_cuda::kGpuDirectSplitMaskWithFloor, 2u)) {
+                                                        std::fprintf(stderr, "W20-2 gpu_is_direct_px timber bevel mode=2 mismatch\n");
+                                                        return 1;
+                                                    }
+                                                    if (!acg_scene_detail::is_direct_split_static_mesh_id(2, 0.707f, true, true, true) ||
+                                                        acg_scene_detail::is_direct_split_static_mesh_id(2, 0.707f, true, true, false) ||
+                                                        acg_scene_detail::is_direct_split_static_mesh_id(2, 0.20f, true, true, true)) {
+                                                        std::fprintf(stderr, "W20-2 is_direct_split_static_mesh_id timber bevel mismatch\n");
+                                                        return 1;
+                                                    }
+                                                    if (!acg_scene_detail::rr_should_skip_d0(3u, false, Felt, true, 0x11u) ||
+                                                        acg_scene_detail::rr_should_skip_d0(3u, false, Felt, true, 0x00u) ||
+                                                        acg_scene_detail::rr_should_skip_d0(3u, false, Timber, false, 0x11u)) {
+                                                        std::fprintf(stderr, "W20-2 rr_should_skip_d0 Felt wake override mismatch\n");
+                                                        return 1;
+                                                    }
+                                                    constexpr int ew = 16, eh = 16, en = ew * eh;
+                                                    acg_svgf_cuda::EmuSvgfState est;
+                                                    est.reset(ew, eh, false);
+                                                    std::vector<acg_svgf::GBufferPixel> egb(en);
+                                                    std::vector<float> elin(en * 3, 0.f);
+                                                    std::vector<std::uint8_t> ess(en, 1u);
+                                                    for (int y = 0; y < eh; ++y) {
+                                                        for (int x = 0; x < ew; ++x) {
+                                                            const size_t i = static_cast<size_t>(y) * ew + x;
+                                                            egb[i] = {};
+                                                            egb[i].ny = 1.f; egb[i].depth = 2.0f;
+                                                            egb[i].ar = 1.f; egb[i].ag = 1.f; egb[i].ab = 1.f;
+                                                            if (x == 8 && y == 8) {
+                                                                egb[i].mesh_id = 29; egb[i].demodulate = 0u;
+                                                                elin[3 * i + 0] = 50.f; elin[3 * i + 1] = 40.f; elin[3 * i + 2] = 30.f;
+                                                            } else if (x == 9 && y == 8) {
+                                                                egb[i].mesh_id = 30; egb[i].demodulate = 0u;
+                                                                elin[3 * i + 0] = 10.f; elin[3 * i + 1] = 8.f; elin[3 * i + 2] = 6.f;
+                                                            } else {
+                                                                egb[i].mesh_id = 2; egb[i].demodulate = 1u;
+                                                                egb[i].ar = 0.25f; egb[i].ag = 0.25f; egb[i].ab = 0.25f;
+                                                                elin[3 * i + 0] = 0.25f; elin[3 * i + 1] = 0.25f; elin[3 * i + 2] = 0.25f;
+                                                            }
+                                                        }
+                                                    }
+                                                    float bdx[16]{}, bdy[16]{};
+                                                    acg_svgf_cuda::GpuSvgfExtOptions gext{};
+                                                    gext.wake_ff_tight = 1u;
+                                                    std::vector<float> eout = elin;
+                                                    est.process(eout.data(), egb.data(), bdx, bdy, 2, 4, 5, false, 2, ess.data(), 0.05f, nullptr, gext);
+                                                    const size_t i29 = 8 * ew + 8, i30 = 8 * ew + 9, i2 = 8 * ew + 10;
+                                                    if (std::fabs(eout[3 * i29] - 50.f) > 1e-3f ||
+                                                        std::fabs(eout[3 * i30] - 10.f) > 1e-3f ||
+                                                        std::fabs(eout[3 * i2] - 0.25f) > 1e-2f) {
+                                                        std::fprintf(stderr, "W20-2 mid==29/30 SVGF bypass leaked radiance: m29=%.4f m30=%.4f m2=%.4f\n",
+                                                                     eout[3 * i29], eout[3 * i30], eout[3 * i2]);
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W20-3: ball_reproj=8 diffuse/spec split conservation, tight_glass_rhard & glass_cap SPP boost
+                                                {
+                                                    acg_scene_detail::Balls bs{};
+                                                    place_balls(bs, 0.f, nullptr);
+                                                    const Vec c0 = bs.c[0]; // Cue ball (dielectric varnish)
+                                                    const Ray r_ball{Vec{c0.x + 0.005f, c0.y + 0.4f, c0.z + 0.004f}, Vec{0.f, -1.f, 0.f}};
+                                                    const FirstSample fs{0u, 0x12345678u, false};
+                                                    PathControl pc{};
+                                                    Rng rng_a{0x55aa1122u}, rng_b{0x55aa1122u};
+                                                    Vec vd_spec{};
+                                                    const Vec v_tot0 = trace_felt_pass<FeltPass::Full, 2, false>(
+                                                        r_ball, bs, 2, 0.f, rng_a, false, -1.f, {}, 0.002f, fs, {}, {}, pc, nullptr, true, true, true, false);
+                                                    const Vec v_tot1 = trace_felt_pass<FeltPass::Full, 2, false>(
+                                                        r_ball, bs, 2, 0.f, rng_b, false, -1.f, {}, 0.002f, fs, {}, {}, pc, &vd_spec, true, true, true, true);
+                                                    if (std::fabs(v_tot0.x - v_tot1.x) > 1e-5f ||
+                                                        std::fabs(v_tot0.y - v_tot1.y) > 1e-5f ||
+                                                        std::fabs(v_tot0.z - v_tot1.z) > 1e-5f ||
+                                                        !std::isfinite(vd_spec.x) || vd_spec.x < -1e-6f || vd_spec.x > v_tot1.x + 1e-4f) {
+                                                        std::fprintf(stderr, "W20-3 split_ball_spec failed energy conservation: tot0=(%.5f,%.5f,%.5f) tot1=(%.5f,%.5f,%.5f) spec=(%.5f,%.5f,%.5f)\n",
+                                                                     v_tot0.x, v_tot0.y, v_tot0.z, v_tot1.x, v_tot1.y, v_tot1.z, vd_spec.x, vd_spec.y, vd_spec.z);
+                                                        return 1;
+                                                    }
+                                                    // tight_glass_rhard keeps stationary glass at cap>=3 when a moving ball passes at 2.5R (between 1.8R and 3.5R)
+                                                    float prev_c[16][3]{}, curr_c[16][3]{};
+                                                    for (int b = 0; b < 16; ++b) {
+                                                        prev_c[b][0] = curr_c[b][0] = 0.5f + 0.12f * float(b % 4);
+                                                        prev_c[b][1] = curr_c[b][1] = acg_scene_detail::radius;
+                                                        prev_c[b][2] = curr_c[b][2] = -0.3f + 0.12f * float(b / 4);
+                                                    }
+                                                    prev_c[6][0] = curr_c[6][0] = 0.f;
+                                                    prev_c[6][2] = curr_c[6][2] = 0.f;
+                                                    // Move ball 0 at distance 2.5R from stationary glass slot 6
+                                                    prev_c[0][0] = -0.05f; curr_c[0][0] = 0.05f;
+                                                    prev_c[0][2] = curr_c[0][2] = 2.5f * acg_scene_detail::radius;
+                                                    int cap_loose[2]{}, cap_tight[2]{};
+                                                    acg_svgf::compute_glass_temporal_caps(
+                                                        cap_loose, curr_c, prev_c, true, 0.002f, 8, 0.015f, 10.f * acg_scene_detail::radius, false);
+                                                    acg_svgf::compute_glass_temporal_caps(
+                                                        cap_tight, curr_c, prev_c, true, 0.002f, 8, 0.015f, 10.f * acg_scene_detail::radius, true);
+                                                    if (cap_loose[0] != 1 || cap_tight[0] < 3) {
+                                                        std::fprintf(stderr, "W20-3 tight_glass_rhard mismatch: loose=%d tight=%d\n", cap_loose[0], cap_tight[0]);
+                                                        return 1;
+                                                    }
+                                                    // Verify glass_cap <= 2 boosts stationary glass SPP in compute_rt_ball_spp_table
+                                                    float zdx[16]{}, zdy[16]{};
+                                                    int gcap_hi[4] = {8, 8, 8, 8};
+                                                    int gcap_lo[4] = {8, 1, 8, 8};
+                                                    std::uint16_t spp_hi[16]{}, spp_lo[16]{};
+                                                    const std::uint16_t gmask = static_cast<std::uint16_t>(acg_scene_detail::kGlassSlotMask);
+                                                    acg_svgf::compute_rt_ball_spp_table(spp_hi, zdx, zdy, nullptr, true, 4, 2, 10, 4, 32, true, 8, gmask, nullptr, gcap_hi);
+                                                    acg_svgf::compute_rt_ball_spp_table(spp_lo, zdx, zdy, nullptr, true, 4, 2, 10, 4, 32, true, 8, gmask, nullptr, gcap_lo);
+                                                    const int gslot_check = acg_svgf::kHasExtraGlassBalls ? 6 : 9;
+                                                    if (!(spp_lo[gslot_check] > spp_hi[gslot_check])) {
+                                                        std::fprintf(stderr, "W20-3 glass_cap<=2 failed to boost stationary glass spp: hi=%u lo=%u\n",
+                                                                     unsigned(spp_hi[gslot_check]), unsigned(spp_lo[gslot_check]));
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W20-4: Caustic 4D Owen-Sobol stratification & conductor/glass firefly cap constants
+                                                {
+                                                    int cquad[4]{};
+                                                    for (std::uint32_t k = 0; k < 64u; ++k) {
+                                                        const float u0 = acg_scene_detail::primary_sobol_owen(k, 0, 0x51a7c31du);
+                                                        const float u1 = acg_scene_detail::primary_sobol_owen(k, 1, 0x51a7c31du);
+                                                        const float u2 = acg_scene_detail::primary_sobol_owen(k, 2, 0x51a7c31du);
+                                                        const float u3 = acg_scene_detail::primary_sobol_owen(k, 3, 0x51a7c31du);
+                                                        if (!std::isfinite(u0) || u0 < 0.f || u0 >= 1.f ||
+                                                            !std::isfinite(u1) || u1 < 0.f || u1 >= 1.f ||
+                                                            !std::isfinite(u2) || u2 < 0.f || u2 >= 1.f ||
+                                                            !std::isfinite(u3) || u3 < 0.f || u3 >= 1.f) {
+                                                            std::fprintf(stderr, "W20-4 caustic 4D Sobol out of range at k=%u\n", k);
+                                                            return 1;
+                                                        }
+                                                        ++cquad[(u0 >= 0.5f ? 1 : 0) + (u1 >= 0.5f ? 2 : 0)];
+                                                    }
+                                                    if (cquad[0] != 16 || cquad[1] != 16 || cquad[2] != 16 || cquad[3] != 16) {
+                                                        std::fprintf(stderr, "W20-4 caustic 2D Sobol quadrant imbalance: %d/%d/%d/%d\n",
+                                                                     cquad[0], cquad[1], cquad[2], cquad[3]);
+                                                        return 1;
+                                                    }
+                                                    acg_caustic::PhotonDeposit dp{};
+                                                    dp.entry_kind = 1u;
+                                                    if (dp.entry_kind != 1u) {
+                                                        std::fprintf(stderr, "W20-4 PhotonDeposit::entry_kind missing\n");
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W20-5: Neyman perceptual Jacobian, wake-floor guard, bevel floor & primal-dual convergence
+                                                {
+                                                    const float s_dark = acg_neyman::display_luma_slope(0.05f);
+                                                    const float s_bright = acg_neyman::display_luma_slope(1.0f);
+                                                    if (!(s_dark / s_bright > 10.f)) {
+                                                        std::fprintf(stderr, "W20-5 display_luma_slope ratio too low: dark=%.4f bright=%.4f\n", s_dark, s_bright);
+                                                        return 1;
+                                                    }
+                                                    acg_svgf::GBufferPixel gb_felt{};
+                                                    gb_felt.mesh_id = 0; gb_felt.demodulate = 1u;
+                                                    gb_felt.ar = 0.05f; gb_felt.ag = 0.25f; gb_felt.ab = 0.12f;
+                                                    const float sig_wake = acg_neyman::pixel_display_sigma(
+                                                        gb_felt, 0.2f, 0.f, 32.f, acg_svgf::kDisWakeArea, 1u, 0u, 0.018f);
+                                                    if (std::fabs(sig_wake - 0.018f) > 1e-6f) {
+                                                        std::fprintf(stderr, "W20-5 wake floor ignored stale prev_var=0: got=%.6f\n", sig_wake);
+                                                        return 1;
+                                                    }
+                                                    acg_svgf::GBufferPixel gb_bevel{};
+                                                    gb_bevel.mesh_id = 2; gb_bevel.demodulate = 1u;
+                                                    gb_bevel.ar = 0.3f; gb_bevel.ag = 0.2f; gb_bevel.ab = 0.1f;
+                                                    const float sig_bevel = acg_neyman::pixel_display_sigma(
+                                                        gb_bevel, 0.5f, 0.f, 0.f, 0u, 0u, 1u, 0.016f);
+                                                    if (!(sig_bevel >= acg_neyman::kUnownedBevelSigmaFloor - 1e-6f)) {
+                                                        std::fprintf(stderr, "W20-5 unowned bevel floor failed: got=%.6f\n", sig_bevel);
+                                                        return 1;
+                                                    }
+                                                    constexpr int nw = 32, nh = 16, nn = nw * nh;
+                                                    std::vector<acg_svgf::GBufferPixel> ngb(nn);
+                                                    std::vector<acg_svgf::HistoryPixel> nhist(nn);
+                                                    std::vector<std::uint8_t> nss(nn, 1u), nown(nn, 1u), ndis(nn, 0u);
+                                                    for (int y = 0; y < nh; ++y) {
+                                                        for (int x = 0; x < nw; ++x) {
+                                                            const size_t i = static_cast<size_t>(y) * nw + x;
+                                                            ngb[i] = {};
+                                                            ngb[i].mesh_id = (x < 16) ? 0 : 4; // Felt left, Floor right
+                                                            ngb[i].ny = 1.f; ngb[i].demodulate = 1u;
+                                                            ngb[i].ar = (x < 16) ? 0.05f : 0.15f;
+                                                            ngb[i].ag = (x < 16) ? 0.25f : 0.15f;
+                                                            ngb[i].ab = (x < 16) ? 0.12f : 0.15f;
+                                                            nhist[i].m1 = (x < 16) ? 1.2f : (0.06f + 0.04f * float(x - 16));
+                                                            const float v_r = 0.0005f + 0.0025f * float((x - 16) + 1);
+                                                            nhist[i].m2 = nhist[i].m1 * nhist[i].m1 + ((x < 16) ? 1e-4f : v_r);
+                                                            nhist[i].history_len = 20.f;
+                                                        }
+                                                    }
+                                                    acg_neyman::NeymanCtrl nctrl = acg_neyman::make_default_ctrl(0.85f);
+                                                    std::vector<std::uint8_t> ntiles, nhot;
+                                                    acg_neyman::NeymanParams np{};
+                                                    np.gbuf = ngb.data(); np.prev_hist = nhist.data();
+                                                    np.static_safe = nss.data(); np.led_owned = nown.data(); np.disocclude = ndis.data();
+                                                    np.w = nw; np.h = nh; np.base_spp = 2; np.max_tile_spp = 2; np.max_hot_spp = 6;
+                                                    np.target_budget_ratio = 0.85f; np.has_prev = 1u;
+                                                    for (int f = 0; f < 16; ++f) {
+                                                        acg_neyman::plan_neyman_cpu(np, nctrl, ntiles, nhot, true);
+                                                    }
+                                                    if (!(nctrl.last_budget_ratio >= 0.75f && nctrl.last_budget_ratio <= 1.25f) ||
+                                                        ntiles[0] != 1u) {
+                                                        std::fprintf(stderr, "W20-5 Neyman primal-dual failed: ratio=%.4f tile0=%u\n",
+                                                                     nctrl.last_budget_ratio, unsigned(ntiles[0]));
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W20-6: KPCN2 MMA parity, mid==29/30 bypass & ball_reproj=8 opaque dielectric remod parity
+                                                {
+                                                    constexpr int kw = 16, kh = 16, kn = kw * kh;
+                                                    acg_kpcn::KpcnV2Weights v2w{};
+                                                    acg_kpcn::init_kpcn2_svgf_default_weights(v2w);
+                                                    std::vector<acg_svgf::AtrousColor> src_ref(kn), src_emu(kn), pong(kn);
+                                                    std::vector<float> svar(kn, 0.02f), dvar(kn, 0.f), lin_ref(kn * 3, 0.f), lin_emu(kn * 3, 0.f);
+                                                    std::vector<acg_svgf::GBufferPixel> kgb(kn);
+                                                    std::vector<acg_svgf::AtrousGeom> kgm(kn);
+                                                    std::vector<std::int16_t> kmid(kn, 0);
+                                                    std::vector<std::uint8_t> kflg(kn, 1u), kss(kn, 1u);
+                                                    std::vector<acg_svgf::HistoryPixel> knh(kn);
+                                                    std::vector<acg_svgf::DirectHist> kdh(kn);
+                                                    for (int y = 0; y < kh; ++y) {
+                                                        for (int x = 0; x < kw; ++x) {
+                                                            const size_t i = static_cast<size_t>(y) * kw + x;
+                                                            src_ref[i] = {0.4f + 0.01f * x, 0.5f + 0.01f * y, 0.3f, 0.45f};
+                                                            src_emu[i] = src_ref[i];
+                                                            kgb[i] = {};
+                                                            kgb[i].mesh_id = 0; kgb[i].ny = 1.f; kgb[i].depth = 2.5f;
+                                                            kgb[i].ar = 0.2f; kgb[i].ag = 0.6f; kgb[i].ab = 0.3f;
+                                                            kgb[i].demodulate = 1u;
+                                                            kgm[i] = {0.f, 1.f, 0.f, 2.5f};
+                                                            kmid[i] = 0; kflg[i] = 1u;
+                                                            knh[i] = {0.4f, 0.5f, 0.3f, 0.45f, 0.22f, 12.f};
+                                                            kdh[i] = {0.1f, 0.2f, 0.3f, 8.f};
+                                                        }
+                                                    }
+                                                    // Inject mid=29 EdgeLamp at (0,0), opaque dielectric ball (mid=100, demod=1) at (1,0), Timber bevel (ny=0.707) at (2,0)
+                                                    kgb[0].mesh_id = 29; kgb[0].demodulate = 0u; kmid[0] = 29; kflg[0] = 0u;
+                                                    knh[0] = {42.f, 32.f, 22.f, 34.f, 1200.f, 16.f};
+                                                    kgb[1].mesh_id = 100; kgb[1].demodulate = 1u; kgb[1].ar = 0.5f; kgb[1].ag = 0.4f; kgb[1].ab = 0.3f;
+                                                    kmid[1] = 100; kflg[1] = 1u;
+                                                    knh[1] = {2.0f, 3.0f, 4.0f, 2.9f, 9.f, -12.f}; // negative hlen => stationary/reproj ball history
+                                                    kdh[1] = {0.5f, 0.6f, 0.7f, 10.f};
+                                                    kgb[2].mesh_id = 2; kgb[2].ny = 0.7071f; kgb[2].nz = 0.7071f; kmid[2] = 2;
+                                                    kgm[2] = {0.f, 0.7071f, 0.7071f, 2.5f};
+                                                    kdh[2] = {0.25f, 0.35f, 0.45f, 8.f};
+                                                    auto make_sp = [&](std::vector<acg_svgf::AtrousColor>& sc, std::vector<float>& out_lin) {
+                                                        acg_svgf_cuda::CudaSvgfParams sp{};
+                                                        sp.w = kw; sp.h = kh;
+                                                        sp.src_col = sc.data(); sp.dst_col = pong.data();
+                                                        sp.src_var = svar.data(); sp.dst_var = dvar.data();
+                                                        sp.gbuf = kgb.data(); sp.geom = kgm.data();
+                                                        sp.mesh_id = kmid.data(); sp.flags = kflg.data();
+                                                        sp.static_safe = kss.data();
+                                                        sp.next_hist = knh.data(); sp.direct_hist = kdh.data();
+                                                        sp.linear_rgb = out_lin.data();
+                                                        sp.direct_mid_mask = acg_svgf_cuda::kGpuDirectSplitMaskWithFloor;
+                                                        sp.direct_timber_top_only = 2u;
+                                                        sp.ball_temporal = 1; sp.glass_temporal = 1; sp.ball_reproj = 8;
+                                                        for (int b = 0; b < 16; ++b) sp.ball_micro_scale[b] = 1.f;
+                                                        return sp;
+                                                    };
+                                                    std::vector<acg_kpcn::Kpcn2Logits> q_ref(kn), q_emu(kn);
+                                                    acg_kpcn::apply_kpcn2_cpu(make_sp(src_ref, lin_ref), v2w, false, true, false, q_ref.data());
+                                                    acg_kpcn::apply_kpcn2_cpu(make_sp(src_emu, lin_emu), v2w, false, true, true, q_emu.data());
+                                                    int max_qdiff = 0;
+                                                    for (int i = 0; i < kn; ++i) {
+                                                        if (!acg_kpcn::is_kpcn_active(kgb[i])) continue;
+                                                        for (int c = 0; c < acg_kpcn::kV2OutChannels; ++c) {
+                                                            max_qdiff = std::max(max_qdiff, std::abs(int(q_ref[i].v[c]) - int(q_emu[i].v[c])));
+                                                        }
+                                                    }
+                                                    // Check exact bypass on mid=29 (FP32 next_hist=42/32/22) and ball_reproj=8 opaque ball (2*0.5+0.5=1.5)
+                                                    if (max_qdiff > 1 ||
+                                                        std::fabs(lin_emu[0] - 42.f) > 1e-4f ||
+                                                        std::fabs(lin_emu[3] - 1.5f) > 1e-3f ||
+                                                        std::fabs(lin_emu[4] - 1.8f) > 1e-3f ||
+                                                        std::fabs(lin_emu[5] - 1.9f) > 1e-3f) {
+                                                        std::fprintf(stderr, "W20-6 KPCN2 parity/bypass failed: max_qdiff=%d m29=%.4f ball=(%.4f,%.4f,%.4f)\n",
+                                                                     max_qdiff, lin_emu[0], lin_emu[3], lin_emu[4], lin_emu[5]);
+                                                        return 1;
+                                                    }
+                                                    // Also verify built-in Wave-20 trained KPCN2 weights MMA parity & ring_tag silhouette skip.
+                                                    acg_kpcn::KpcnV2Weights v2t{};
+                                                    acg_kpcn::init_kpcn2_trained_default_weights(v2t);
+                                                    std::vector<std::uint8_t> krtag(kn, 0u);
+                                                    const size_t sil_i = 8u * kw + 8u;
+                                                    krtag[sil_i] = 0x21u; // moving-ball DoF silhouette ring
+                                                    src_ref[sil_i] = {9.5f, 1.5f, 1.0f, 3.0f};
+                                                    src_emu[sil_i] = src_ref[sil_i];
+                                                    auto sp_tr = make_sp(src_ref, lin_ref); sp_tr.ring_tag = krtag.data();
+                                                    auto sp_te = make_sp(src_emu, lin_emu); sp_te.ring_tag = krtag.data();
+                                                    acg_kpcn::apply_kpcn2_cpu(sp_tr, v2t, false, true, false, q_ref.data());
+                                                    acg_kpcn::apply_kpcn2_cpu(sp_te, v2t, false, true, true, q_emu.data());
+                                                    int max_qdiff_t = 0;
+                                                    for (int i = 0; i < kn; ++i) {
+                                                        if (!acg_kpcn::is_kpcn_active(kgb[i])) continue;
+                                                        for (int c = 0; c < acg_kpcn::kV2OutChannels; ++c) {
+                                                            max_qdiff_t = std::max(max_qdiff_t, std::abs(int(q_ref[i].v[c]) - int(q_emu[i].v[c])));
+                                                        }
+                                                    }
+                                                    // Silhouette pixel must bypass all 3 scales: 9.5*0.2 + 0.1 = 2.0 exact!
+                                                    const float want_sil_r = 9.5f * 0.2f + 0.1f;
+                                                    if (max_qdiff_t > 1 || std::fabs(lin_emu[3 * sil_i] - want_sil_r) > 1e-4f) {
+                                                        std::fprintf(stderr, "W20-6 trained KPCN2 parity or silhouette skip failed: qdiff=%d sil_r=%.5f (want %.5f)\n",
+                                                                     max_qdiff_t, lin_emu[3 * sil_i], want_sil_r);
+                                                        return 1;
+                                                    }
+                                                }
+                                                std::printf("Wave-20 Apex Quality & Infra (W20-1..W20-6, pbr=%d) passed.\n",
                                                             pbr_final_enabled ? 1 : 0);
                                             }
                                         }

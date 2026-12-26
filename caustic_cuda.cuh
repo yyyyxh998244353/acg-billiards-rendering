@@ -164,6 +164,7 @@ inline CausticParams build_caustic_params(
 
 struct PhotonDeposit {
     bool valid = false;
+    std::uint8_t entry_kind = 0u; // 0 = refractive glass, 1 = reflective metallic conductor
     float x = 0.f;
     float z = 0.f;
     Vec flux{}; // radiant flux (W) deposited on felt plane y=0
@@ -182,26 +183,54 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
     (void)photon_idx; (void)p; (void)balls; (void)override_ior; (void)ignore_absorption;
     return dep;
 #else
-    if (p.num_entries <= 0 || p.num_photons <= 0) return dep;
+    if (p.num_entries <= 0 || p.num_photons <= 0 || photon_idx < 0 || photon_idx >= p.num_photons) return dep;
 
-    Rng rng{hash32(p.seed ^ (static_cast<uint32_t>(photon_idx) * 0x9e3779b9u + 0x85ebca6bu))};
-    const float u_ent = rng.next();
+    // Stratified contiguous entry partition [ent_start, ent_start + ent_count):
+    // gives each (ball, emitter) entry a contiguous 0..ent_count-1 QMC index p_in_entry,
+    // exact warp coherence across entry_kind/light_id/glass_slot, and exact flux conservation.
+    int prev_end = 0;
     int ei = p.num_entries - 1;
+    int ent_start = 0;
+    int ent_count = p.num_photons;
     for (int k = 0; k < p.num_entries; ++k) {
-        if (u_ent <= p.entries[k].cdf) { ei = k; break; }
+        int end_k = (k + 1 == p.num_entries)
+            ? p.num_photons
+            : static_cast<int>(p.entries[k].cdf * static_cast<float>(p.num_photons) + 0.5f);
+        if (end_k < prev_end) end_k = prev_end;
+        if (end_k > p.num_photons) end_k = p.num_photons;
+        if (photon_idx < end_k) {
+            ei = k;
+            ent_start = prev_end;
+            ent_count = end_k - prev_end;
+            break;
+        }
+        prev_end = end_k;
     }
     const CausticEntry& ent = p.entries[ei];
-    if (!(ent.prob > 0.f)) return dep;
+    if (ent_count <= 0 || !(ent.prob > 0.f)) return dep;
+
+    const std::uint32_t p_in_entry = static_cast<std::uint32_t>(photon_idx - ent_start);
+    const std::uint32_t qmc_seed = hash32(
+        p.seed ^
+        (static_cast<std::uint32_t>(ent.glass_slot + 1) * 0x9e3779b9u) ^
+        (static_cast<std::uint32_t>(ent.light_id + 1) * 0x85ebca6bu) ^
+        (static_cast<std::uint32_t>(ent.entry_kind) * 0xc2b2ae35u));
+    Rng rng{hash32(p.seed ^ (static_cast<uint32_t>(photon_idx) * 0x9e3779b9u + 0x85ebca6bu))};
 
     const int gslot = ent.glass_slot;
+    if (gslot < 0 || gslot >= 16) return dep;
     const Vec gc = balls.c[gslot];
     const float gr = ball_surface_radius(gslot, 2);
+
+    // 4D Owen-scrambled Sobol sequence on p_in_entry: dims (0, 1) stratify emitter (u, v),
+    // dims (2, 3) stratify subtended sphere cone (u_c, u_p).
+    const float u_em = primary_sobol_owen(p_in_entry, 0, qmc_seed);
+    const float v_em = primary_sobol_owen(p_in_entry, 1, qmc_seed);
 
     Vec q_l{}, n_l{}, L_e{};
     float p_area = 0.f;
     if (ent.light_id == 0) {
-        const float u = rng.next(), v = rng.next();
-        q_l = {(2.f * u - 1.f) * light_hx, light_y, light_z + (2.f * v - 1.f) * light_hz};
+        q_l = {(2.f * u_em - 1.f) * light_hx, light_y, light_z + (2.f * v_em - 1.f) * light_hz};
         n_l = {0.f, -1.f, 0.f};
         L_e = emission();
         p_area = 1.f / light_area;
@@ -214,8 +243,8 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
             const float hl = along_z ? edge_line_half_z : edge_line_half_x;
             const float ca = along_z ? ((e == 0) ? rail_x : -rail_x)
                                      : ((e == 2) ? rail_z : -rail_z);
-            const float s = (2.f * rng.next() - 1.f) * hl;
-            const float phi = (2.f * pi) * rng.next();
+            const float s = (2.f * u_em - 1.f) * hl;
+            const float phi = (2.f * pi) * v_em;
             const SinCos sc = fast_sincos_rad(phi);
             if (along_z) {
                 n_l = {sc.c, sc.s, 0.f};
@@ -241,8 +270,8 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
     const float omega = 2.f * pi * (1.f - cos_max);
     if (!(omega > 1e-9f)) return dep;
 
-    const float u_c = rng.next();
-    const float u_p = rng.next();
+    const float u_c = primary_sobol_owen(p_in_entry, 2, qmc_seed);
+    const float u_p = primary_sobol_owen(p_in_entry, 3, qmc_seed);
     const float cos_t = 1.f - u_c * (1.f - cos_max);
     const float sin_t = sqrtf(hi(0.f, 1.f - cos_t * cos_t));
     const SinCos sc_p = fast_sincos_rad(2.f * pi * u_p);
@@ -271,9 +300,9 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
             return dep;
     }
 
-    // Photon radiant flux (W): L_e * cos_l * omega / (p_area * prob * N_photons).
+    // Photon radiant flux (W): L_e * cos_l * omega / (p_area * ent_count).
     // Flux is strictly conserved across refractive interfaces (no eta^2 radiance Jacobian!).
-    const float flux_scale = (cos_l * omega) / (p_area * ent.prob * static_cast<float>(p.num_photons));
+    const float flux_scale = (cos_l * omega) / (p_area * static_cast<float>(ent_count));
     Vec flux = L_e * flux_scale;
 
     const Vec p_in = ray0.o + ray0.d * t_enter;
@@ -374,6 +403,7 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
     }
 
     dep.valid = true;
+    dep.entry_kind = static_cast<std::uint8_t>(ent.entry_kind);
     dep.x = pf.x;
     dep.z = pf.z;
     dep.flux = flux;
@@ -409,9 +439,11 @@ void caustic_photon_trace_kernel(const __grid_constant__ CausticParams p) {
     const float ey = dep.flux.y * p.inv_texel_area;
     const float ez = dep.flux.z * p.inv_texel_area;
     if (!(isfinite(ex) && isfinite(ey) && isfinite(ez))) return;
-    // Clamp extreme single-photon grazing singularities (firefly guard scaled by photon count).
+    // Clamp extreme single-photon grazing singularities (tighter 80 cap on conductor entries,
+    // preserving full 400 cap on refractive glass caustics, scaled by photon count).
     const float peak_e = hi(ex, hi(ey, ez));
-    const float ff_limit = hi(400.f, 400.f * (262144.f / hi(1.f, static_cast<float>(p.num_photons))));
+    const float ff_base = (dep.entry_kind == 1u) ? 80.f : 400.f;
+    const float ff_limit = hi(ff_base, ff_base * (262144.f / hi(1.f, static_cast<float>(p.num_photons))));
     const float sc = (peak_e > ff_limit) ? (ff_limit / peak_e) : 1.f;
     const float sx = ex * sc, sy = ey * sc, sz = ez * sc;
     if (!(isfinite(sx) && isfinite(sy) && isfinite(sz))) return;
