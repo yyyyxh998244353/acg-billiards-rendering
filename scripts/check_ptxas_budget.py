@@ -2,7 +2,7 @@
 """Static ptxas -v register, stack, spill, shared-memory, and cmem budget checker for sm_90 H100 kernels.
 
 Usage:
-    python3 scripts/check_ptxas_budget.py [--profiles core[,led_direct,walr,kpcn]]
+    python3 scripts/check_ptxas_budget.py [--profiles core[,led_direct,walr,kpcn,neyman,wavefront]]
                                           [--baseline prev.json] [--json-out out.json]
                                           [--strict-unbudgeted]
                                           path/to/ptxas_S1.log [path/to/ptxas_S2.log ...]
@@ -60,6 +60,21 @@ PROFILE_BUDGETS: dict[str, dict[str, tuple[str, int, int, int, int, int]]] = {
     "neyman": {
         "NeymanPlan": ("cuda_neyman_plan_kernel",                  64,    0,   0,   0,  4096),
         "NeymanDual": ("cuda_neyman_update_dual_kernel",           32,    0,   0,   0,  4096),
+    },
+    "wavefront": {
+        "WfReset":    ("wf_reset_frame_kernel",                    32,    0,   0,   0,  4096),
+        "WfPrep":     ("wf_prep_bounce_kernel",                    32,    0,   0,   0,  4096),
+        "WfClamp":    ("wf_finalize_clamp_kernel",                 32,    0,   0,   0,  4096),
+        "WfGen":      ("wf_generate_kernel",                       96,   64,   0,   0,  4096),
+        "WfGlass":    ("wf_shade_glass_kernel",                   128,   64,   0,   0,  4096),
+        "WfShEdge":   ("wf_shadow_edge_kernel",                   128,  128,   0,   0,  4096),
+        "WfShOvh":    ("wf_shadow_overhead_kernel",               128,  128,   0,   0,  4096),
+        "WfIsD0":     ("wf_intersect_kernelILb1",                 168,  160,   0,   0,  4096),
+        "WfIsBnc":    ("wf_intersect_kernelILb0",                 168,  128,   0,   0,  4096),
+        "WfFastD0":   ("wf_shade_d0_fast_kernel",                 168,  384,   0,   0,  4096),
+        "WfPenD0":    ("wf_shade_d0_penumbra_kernel",             168,  576,   0,   0,  4096),
+        "WfOpqD0":    ("wf_shade_opaque_d0_kernel",               168,  576,   0,   0,  4096),
+        "WfOpqBnc":   ("wf_shade_opaque_bnc_kernel",              168,  320,   0,   0,  4096),
     },
 }
 
@@ -132,8 +147,8 @@ def parse_ptxas_log(path: Path, budgets: dict[str, tuple[str, int, int, int, int
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Static sm_90 ptxas budget gate")
-    ap.add_argument("--profiles", default="core,led_direct,walr,kpcn,neyman",
-                    help="Comma-separated budget profiles (core,led_direct,walr,kpcn,neyman)")
+    ap.add_argument("--profiles", default="core,led_direct,walr,kpcn,neyman,wavefront",
+                    help="Comma-separated budget profiles (core,led_direct,walr,kpcn,neyman,wavefront)")
     ap.add_argument("--baseline", default=None, help="Optional baseline JSON to report deltas")
     ap.add_argument("--json-out", default=None, help="Optional JSON summary output path")
     ap.add_argument("--strict-unbudgeted", action="store_true",

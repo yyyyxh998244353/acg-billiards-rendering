@@ -815,7 +815,7 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertNotEqual(PT_COMMON_ENV['ACG_SVGF'], '0')
         self.assertEqual(PT_RAW_MC_ENV['ACG_SVGF'], '0')
 
-        # Wave-18 / Wave-19 / Wave-20 / Wave-21 / Wave-22 / Wave-23 real-time quality defaults & monotonic preset ladder.
+        # Wave-18..Wave-24 real-time quality defaults & monotonic preset ladder.
         self.assertEqual(PT_COMMON_ENV['ACG_RT_ADAPTIVE'], '3')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_DIRECT_SPLIT'], '7')
         self.assertEqual(PT_COMMON_ENV['ACG_SVGF_STATIC_PENUMBRA'], '5')
@@ -834,14 +834,20 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertEqual(PT_COMMON_ENV['ACG_LED_DIRECT_MODE'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_LED_BAKE_MIS'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_LED_DOF_BAKE'], '32')
+        self.assertEqual(PT_COMMON_ENV['ACG_LED_SEAM_RELAX'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_NEYMAN'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_NEYMAN_AMORT_ALIGN'], '1')
         self.assertEqual(PT_COMMON_ENV['ACG_NEYMAN_KPCN_VAR'], '0.25')
         self.assertEqual(PT_COMMON_ENV['ACG_KPCN'], '2')
         self.assertEqual(PT_COMMON_ENV['ACG_KPCN_GUARD'], '59')
+        self.assertEqual(PT_COMMON_ENV['ACG_CAUSTIC_PHOTONS'], '1048576')
         self.assertEqual(PT_COMMON_ENV['ACG_CAUSTIC_SECONDARY'], '3')
-        self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_BALL_SPP'], '16')
-        self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_STATIC_BALL_SPP'], '8')
+        self.assertEqual(PT_COMMON_ENV['ACG_WAVEFRONT'], '1')
+        self.assertEqual(PT_RAW_MC_ENV['ACG_WAVEFRONT'], '1')
+        self.assertEqual(PT_PRESETS['balanced']['spp'], 4)
+        self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_GLASS_SPP'], '40')
+        self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_BALL_SPP'], '32')
+        self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_STATIC_BALL_SPP'], '16')
         self.assertEqual(set(PT_PRESETS['balanced']['env']) & set(PT_COMMON_ENV), set())
         self.assertLess(PT_PRESETS['fast']['spp'], PT_PRESETS['balanced']['spp'])
         self.assertLess(PT_PRESETS['balanced']['spp'], PT_PRESETS['hq']['spp'])
@@ -864,22 +870,26 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         # Non-CUDA binaries must have CUDA-only preset keys stripped (case-insensitive & unknown backend).
         with mock.patch.dict(os.environ, {}, clear=True):
             for non_cuda_info in ({'backend': 'cpu'}, {'backend': 'CPU'}, {'backend': 'unknown'}, {'scene': 'lhf'}):
-                cpu_worker = live_server.PathTraceWorker(
-                    lambda: None, pt_bin='/bin/true', preset='balanced', denoise=True,
-                    build_info=non_cuda_info,
-                )
-                cpu_env = cpu_worker._build_env()
-                for cuda_key in live_server.PT_CUDA_ONLY_ENV_KEYS:
-                    self.assertNotIn(cuda_key, cpu_env)
-                # Literal regression assertions independent of PT_CUDA_ONLY_ENV_KEYS oracle.
-                self.assertNotIn('ACG_LED_DOF_BAKE', cpu_env)
-                self.assertNotIn('ACG_NEYMAN_AMORT_ALIGN', cpu_env)
-                self.assertEqual(cpu_env['ACG_SVGF_SHORT_HIST_GUARD'], '1')
-                self.assertEqual(cpu_env['ACG_SVGF_STATIC_PENUMBRA'], '5')
-                self.assertEqual(cpu_env['ACG_SVGF_BALL_REPROJ'], '9')
-                self.assertEqual(cpu_env['ACG_BALL_RR_START'], '3')
+                for denoise_flag in (True, False):
+                    cpu_worker = live_server.PathTraceWorker(
+                        lambda: None, pt_bin='/bin/true', preset='balanced', denoise=denoise_flag,
+                        build_info=non_cuda_info,
+                    )
+                    cpu_env = cpu_worker._build_env()
+                    for cuda_key in live_server.PT_CUDA_ONLY_ENV_KEYS:
+                        self.assertNotIn(cuda_key, cpu_env)
+                    # Literal regression assertions independent of PT_CUDA_ONLY_ENV_KEYS oracle.
+                    self.assertNotIn('ACG_LED_DOF_BAKE', cpu_env)
+                    self.assertNotIn('ACG_LED_SEAM_RELAX', cpu_env)
+                    self.assertNotIn('ACG_NEYMAN_AMORT_ALIGN', cpu_env)
+                    self.assertNotIn('ACG_WAVEFRONT', cpu_env)
+                    if denoise_flag:
+                        self.assertEqual(cpu_env['ACG_SVGF_SHORT_HIST_GUARD'], '1')
+                        self.assertEqual(cpu_env['ACG_SVGF_STATIC_PENUMBRA'], '5')
+                        self.assertEqual(cpu_env['ACG_SVGF_BALL_REPROJ'], '9')
+                        self.assertEqual(cpu_env['ACG_BALL_RR_START'], '3')
             # Effective ACG_RT_STATIC_BALL_SPP & ACG_RT_BALL_SPP across all 3 presets (isolated env).
-            for preset_name, exp_ball, exp_static in (('fast', '6', '4'), ('balanced', '16', '8'), ('hq', '16', '8')):
+            for preset_name, exp_ball, exp_static in (('fast', '12', '6'), ('balanced', '32', '16'), ('hq', '48', '16')):
                 pw_pre = live_server.PathTraceWorker(
                     lambda: None, pt_bin='/bin/true', preset=preset_name, denoise=True,
                     build_info={'backend': 'cuda'},
@@ -895,6 +905,7 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertEqual(cuda_env['ACG_LED_DIRECT_MODE'], '1')
         self.assertEqual(cuda_env['ACG_LED_BAKE_MIS'], '1')
         self.assertEqual(cuda_env['ACG_LED_DOF_BAKE'], '32')
+        self.assertEqual(cuda_env['ACG_LED_SEAM_RELAX'], '1')
         self.assertEqual(cuda_env['ACG_NEYMAN'], '1')
         self.assertEqual(cuda_env['ACG_NEYMAN_AMORT_ALIGN'], '1')
         self.assertEqual(cuda_env['ACG_NEYMAN_KPCN_VAR'], '0.25')
@@ -904,17 +915,48 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertEqual(cuda_env['ACG_BALL_RR_START'], '3')
         self.assertEqual(cuda_env['ACG_KPCN'], '2')
         self.assertEqual(cuda_env['ACG_KPCN_GUARD'], '59')
-        self.assertEqual(cuda_env['ACG_RT_BALL_SPP'], '16')
-        self.assertEqual(cuda_env['ACG_RT_STATIC_BALL_SPP'], '8')
+        self.assertEqual(cuda_env['ACG_RT_GLASS_SPP'], '40')
+        self.assertEqual(cuda_env['ACG_RT_BALL_SPP'], '32')
+        self.assertEqual(cuda_env['ACG_RT_STATIC_BALL_SPP'], '16')
         self.assertEqual(cuda_env['ACG_BALL_INEE'], '1')
         self.assertEqual(cuda_env['ACG_CAUSTIC_SECONDARY'], '3')
         self.assertEqual(cuda_env['ACG_CAUSTICS'], '1')
+        self.assertEqual(cuda_env['ACG_CAUSTIC_PHOTONS'], '1048576')
+        self.assertEqual(cuda_env['ACG_WAVEFRONT'], '1')
         # Opt-in --pt-pca on (ACG_PCA_ONLINE=1) automatically clears ACG_NEYMAN unless explicitly overridden.
         pca_worker = live_server.PathTraceWorker(
             lambda: None, pt_bin='/bin/true', preset='balanced', denoise=True,
             extra_env={'ACG_PCA_ONLINE': '1'}, build_info={'backend': 'cuda'},
         )
         self.assertEqual(pca_worker._build_env()['ACG_NEYMAN'], '0')
+        # Explicit ACG_LED_DIRECT_MODE=0 automatically clears ACG_LED_SEAM_RELAX unless explicitly overridden.
+        no_led_worker = live_server.PathTraceWorker(
+            lambda: None, pt_bin='/bin/true', preset='balanced', denoise=True,
+            extra_env={'ACG_LED_DIRECT_MODE': '0'}, build_info={'backend': 'cuda'},
+        )
+        self.assertNotIn('ACG_LED_SEAM_RELAX', no_led_worker._build_env())
+        explicit_relax_worker = live_server.PathTraceWorker(
+            lambda: None, pt_bin='/bin/true', preset='balanced', denoise=True,
+            extra_env={'ACG_LED_DIRECT_MODE': '0', 'ACG_LED_SEAM_RELAX': '1'}, build_info={'backend': 'cuda'},
+        )
+        self.assertEqual(explicit_relax_worker._build_env().get('ACG_LED_SEAM_RELAX'), '1')
+        # Strict monotonicity across ball SPP and wake SPP presets.
+        self.assertLess(
+            int(PT_PRESETS['fast']['env']['ACG_RT_BALL_SPP']),
+            int(PT_PRESETS['balanced']['env']['ACG_RT_BALL_SPP']),
+        )
+        self.assertLess(
+            int(PT_PRESETS['balanced']['env']['ACG_RT_BALL_SPP']),
+            int(PT_PRESETS['hq']['env']['ACG_RT_BALL_SPP']),
+        )
+        self.assertLess(
+            int(PT_PRESETS['fast']['env']['ACG_RT_WAKE_SPP']),
+            int(PT_COMMON_ENV['ACG_RT_WAKE_SPP']),
+        )
+        self.assertLess(
+            int(PT_COMMON_ENV['ACG_RT_WAKE_SPP']),
+            int(PT_PRESETS['hq']['env']['ACG_RT_WAKE_SPP']),
+        )
 
     def test_run_live_pt_launcher_pca_option_and_validation(self):
         launcher = Path(__file__).resolve().parent / 'scripts' / 'run_live_pt.sh'
@@ -1190,7 +1232,7 @@ class PathTraceLiveServerTest(unittest.TestCase):
         self.assertGreaterEqual(stats['p95_e2e_ms'], stats['p50_e2e_ms'])
 
     def test_pt_preset_switch_restarts_worker_with_new_env_and_reset_history(self):
-        _, _, host, port = self._start_server(pt_bin=self.mock_bin, width=16, height=12, spp=2)
+        _, _, host, port = self._start_server(pt_bin=self.mock_bin, width=16, height=12, spp=PT_PRESETS['balanced']['spp'])
 
         # Initial balanced frame, then switch fast -> hq -> fast to verify clean restarts and env reset.
         sequence = ['balanced', 'fast', 'hq', 'fast']
