@@ -1276,7 +1276,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                 PathControl px_pc=path_control;
                 if constexpr(RtAdapt) {
                     if(is_glass_px && rt_glass_spp>0) {
-                        int g_spp=rt_glass_spp;
+                        const bool adj_g = (!is_glass_mesh_id(mid) && mid < 100 && rt_glass_spp > 32)
+                            ? acg_svgf::is_adj_glass_ball(ctx.gb_base, x, y, w, h) : false;
+                        int g_spp=(!is_glass_mesh_id(mid) && mid<100 && !adj_g && rt_glass_spp>32) ? 32 : rt_glass_spp;
                         if(rt_ball_spp_table && mid>=100 && mid<116) {
                             const int tbl=static_cast<int>(rt_ball_spp_table[mid-100]);
                             if(is_glass_mesh_id(mid)) {
@@ -1465,7 +1467,9 @@ static ACG_NOINLINE std::uint64_t render_row_fast(
                         px_spp=dis_wake_spp;
                 }
                 if(gb.is_glass && rt_glass_spp>0) {
-                    int g_spp=rt_glass_spp;
+                    const bool adj_g = (!is_glass_mesh_id(mid) && mid < 100 && rt_glass_spp > 32)
+                        ? acg_svgf::is_adj_glass_ball(ctx.gb_base, x, y, w, h) : false;
+                    int g_spp=(!is_glass_mesh_id(mid) && mid<100 && !adj_g && rt_glass_spp>32) ? 32 : rt_glass_spp;
                     if(rt_ball_spp_table && mid>=100 && mid<116) {
                         const int tbl=static_cast<int>(rt_ball_spp_table[mid-100]);
                         if(is_glass_mesh_id(mid)) {
@@ -2026,6 +2030,8 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
                                    (fp.disocclude != nullptr && (d_unc > 0 || d_wake > 0)))) {
             bool px_sobol = sampling.primary_sobol;
             acg_scene_detail::PathControl px_pc = sampling.path_control;
+            const bool adj_g = (fp.gbuf[i].is_glass != 0u && fp.gbuf[i].mesh_id < 100 && fp.rt_glass_spp > 32)
+                ? acg_svgf_cuda::gpu_is_adj_glass_ball(fp.gbuf, x, y, fp.w, fp.h) : false;
             acg_svgf_cuda::gpu_rt_adaptive_budget(
                 fp.gbuf[i],
                 is_ball_halo,
@@ -2038,7 +2044,8 @@ void render_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) {
                 fp.has_rt_ball_spp_table ? fp.rt_ball_spp_table : nullptr,
                 fp.edge_wake_mask ? fp.edge_wake_mask[i] : static_cast<std::uint8_t>(0u),
                 fp.ball_inee != 0u,
-                static_cast<int>(fp.ball_rr_start));
+                static_cast<int>(fp.ball_rr_start),
+                adj_g);
             sampling.primary_sobol = px_sobol;
             sampling.path_control = px_pc;
         }
@@ -2270,6 +2277,8 @@ __device__ __forceinline__ void process_split_fast_pixel(
     if (fp.gbuf != nullptr && (fp.rt_adaptive > 0 || fp.rt_glass_spp > 0 || fp.rt_ball_spp > 0 ||
                                fp.has_rt_ball_spp_table != 0u ||
                                (fp.disocclude != nullptr && (d_unc > 0 || d_wake > 0)))) {
+        const bool adj_g = (fp.gbuf[i].is_glass != 0u && fp.gbuf[i].mesh_id < 100 && fp.rt_glass_spp > 32)
+            ? acg_svgf_cuda::gpu_is_adj_glass_ball(fp.gbuf, x, y, fp.w, fp.h) : false;
         acg_svgf_cuda::gpu_rt_adaptive_budget(
             fp.gbuf[i], is_ball_halo, unocc_cell,
             fp.spp, fp.rt_adaptive, fp.rt_glass_spp, fp.rt_ball_spp,
@@ -2280,7 +2289,8 @@ __device__ __forceinline__ void process_split_fast_pixel(
             fp.has_rt_ball_spp_table ? fp.rt_ball_spp_table : nullptr,
             fp.edge_wake_mask ? fp.edge_wake_mask[i] : static_cast<std::uint8_t>(0u),
             fp.ball_inee != 0u,
-            static_cast<int>(fp.ball_rr_start));
+            static_cast<int>(fp.ball_rr_start),
+            adj_g);
     }
     if (fp.led_owned && fp.led_owned[i] != 0u) {
         px_pc.skip_d0_edge_led = 1u;
@@ -2567,6 +2577,8 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
         bool sobol = (fp.primary_sobol != 0u);
         PathControl px_pc = fp.path_control;
         if (fp.gbuf != nullptr) {
+            const bool adj_g = (fp.gbuf[i].is_glass != 0u && fp.gbuf[i].mesh_id < 100 && fp.rt_glass_spp > 32)
+                ? acg_svgf_cuda::gpu_is_adj_glass_ball(fp.gbuf, x, y, fp.w, fp.h) : false;
             acg_svgf_cuda::gpu_rt_adaptive_budget(
                 fp.gbuf[i], is_ball_halo, unocc_cell,
                 fp.spp, fp.rt_adaptive, fp.rt_glass_spp, fp.rt_ball_spp,
@@ -2577,7 +2589,8 @@ void render_hot_samples(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp) 
                 fp.has_rt_ball_spp_table ? fp.rt_ball_spp_table : nullptr,
                 fp.edge_wake_mask ? fp.edge_wake_mask[i] : static_cast<std::uint8_t>(0u),
                 fp.ball_inee != 0u,
-                static_cast<int>(fp.ball_rr_start));
+                static_cast<int>(fp.ball_rr_start),
+                adj_g);
         }
         if (fp.led_owned && fp.led_owned[i] != 0u) {
             px_pc.skip_d0_edge_led = 1u;
@@ -2824,6 +2837,8 @@ void render_pca_fallback_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         if (fp.gbuf != nullptr && (fp.rt_adaptive > 0 || fp.rt_glass_spp > 0 || fp.rt_ball_spp > 0 ||
                                    fp.has_rt_ball_spp_table != 0u ||
                                    (fp.disocclude != nullptr && (d_unc > 0 || d_wake > 0)))) {
+            const bool adj_g = (fp.gbuf[i].is_glass != 0u && fp.gbuf[i].mesh_id < 100 && fp.rt_glass_spp > 32)
+                ? acg_svgf_cuda::gpu_is_adj_glass_ball(fp.gbuf, x, y, fp.w, fp.h) : false;
             acg_svgf_cuda::gpu_rt_adaptive_budget(
                 fp.gbuf[i], is_ball_halo, unocc_cell,
                 fp.spp, fp.rt_adaptive, fp.rt_glass_spp, fp.rt_ball_spp,
@@ -2834,7 +2849,8 @@ void render_pca_fallback_pixels(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
                 fp.has_rt_ball_spp_table ? fp.rt_ball_spp_table : nullptr,
                 fp.edge_wake_mask ? fp.edge_wake_mask[i] : static_cast<std::uint8_t>(0u),
                 fp.ball_inee != 0u,
-                static_cast<int>(fp.ball_rr_start));
+                static_cast<int>(fp.ball_rr_start),
+                adj_g);
         }
         if (fp.led_owned && fp.led_owned[i] != 0u) {
             px_pc.skip_d0_edge_led = 1u;
@@ -3049,6 +3065,10 @@ struct CudaEventGuard {
     void create() {
         reset();
         CUDA_CHECK(cudaEventCreate(&ev));
+    }
+    void create_notiming() {
+        reset();
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
     }
     void reset() noexcept {
         if (ev) {
@@ -6143,6 +6163,14 @@ int main(int argc, char** argv) try {
     BallStampRect svgf_prev_ball_rects[16]{};
     bool svgf_have_prev_ball_rects=false;
     bool svgf_have_prev_penumbra=false;
+    std::uint8_t cached_ball_mat_class[16]{};
+    float cached_ball_micro_scale[16]{};
+    bool cached_ball_mat_valid=false;
+    int cached_ball_mat_stage=-1;
+    float cached_ball_mat_footprint=-1.f;
+    float cached_ball_mat_time=-1.f;
+    bool cached_ball_mat_from_snapshot=false;
+    int cached_ball_mat_micro_tight=-1;
     if(svgf_mode) {
 #ifdef __CUDACC__
         if(!cuda_svgf) svgf_linear.resize(count*3);
@@ -6299,7 +6327,9 @@ int main(int argc, char** argv) try {
     constexpr bool wf_refraction_ok = true;
 #endif
     const bool wavefront_active = wf_refraction_ok && (wavefront_mode > 0) && (poses == 1) && (stage == 2) &&
-        (w > 0 && h > 0 && w <= 65535 && h <= 65535 && count <= 10485760u && spp > 0 && spp <= 65535) &&
+        (w > 0 && h > 0 && w <= 65535 && h <= 65535 &&
+         static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) <= 10485760ull &&
+         spp > 0 && std::max({spp, rt_ball_spp, rt_glass_spp, rt_static_ball_spp, rt_wake_spp}) <= 65535) &&
         !pca_active && !wf_ball_spec_split && !wf_has_offline_region_spp &&
         anchor_spp == 0 && temporal_window <= 1 &&
         adaptive_mode == acg_adaptive::Mode::Off && !filter_preview &&
@@ -6486,36 +6516,54 @@ int main(int argc, char** argv) try {
     CudaEventGuard ev_upload_begin, ev_upload_end, ev_pilot_begin, ev_pilot_end;
     CudaEventGuard ev_dis_begin, ev_dis_end, ev_split_mid, ev_glass_done;
     CudaEventGuard ev_glass_begin, ev_hot_end, ev_pca_cls_begin, ev_pca_cls_end, ev_pca_solve_begin, ev_pca_solve_end, ev_pca_fb_end;
-    CudaEventGuard ev_caustic_begin, ev_caustic_end;
+    CudaEventGuard ev_caustic_begin, ev_caustic_end, ev_balls_uploaded, ev_caustic_done;
     CudaEventGuard ev_led_begin, ev_led_end, ev_led_merge_begin, ev_led_merge_end;
+    CudaEventGuard ev_led_ready, ev_led_done;
     CudaEventGuard ev_neyman_begin, ev_neyman_end;
     CudaEventGuard ev_kpcn_begin, ev_kpcn_end;
     CudaEventGuard ev_svgf_begin, ev_svgf_end, ev_d2h_begin, ev_d2h_end;
-    ev_d2h_begin.create();
-    ev_d2h_end.create();
-    if (caustics_enabled) {
-        ev_caustic_begin.create();
-        ev_caustic_end.create();
-    }
-    if (led_direct_mode > 0) {
-        ev_led_begin.create();
-        ev_led_end.create();
-        ev_led_merge_begin.create();
-        ev_led_merge_end.create();
-    }
-    if (neyman_active) {
-        ev_neyman_begin.create();
-        ev_neyman_end.create();
-    }
-    if (kpcn_enabled) {
-        ev_kpcn_begin.create();
-        ev_kpcn_end.create();
+    if (cuda_timing) {
+        ev_d2h_begin.create();
+        ev_d2h_end.create();
+        if (caustics_enabled) {
+            ev_caustic_begin.create();
+            ev_caustic_end.create();
+        }
+        if (led_direct_mode > 0) {
+            ev_led_begin.create();
+            ev_led_end.create();
+            if (!cuda_svgf) {
+                ev_led_merge_begin.create();
+                ev_led_merge_end.create();
+            }
+        }
+        if (neyman_active) {
+            ev_neyman_begin.create();
+            ev_neyman_end.create();
+        }
+        if (kpcn_enabled) {
+            ev_kpcn_begin.create();
+            ev_kpcn_end.create();
+        }
     }
     CudaStreamGuard stream_glass;
     if (cuda_sample_split || wavefront_active) {
-        ev_split_mid.create();
-        ev_glass_done.create();
+        if (cuda_timing && cuda_sample_split && !wavefront_active) {
+            ev_split_mid.create();
+            ev_glass_done.create();
+        } else {
+            ev_split_mid.create_notiming();
+            ev_glass_done.create_notiming();
+        }
         stream_glass.create_nonblocking();
+        if (caustics_enabled) {
+            ev_balls_uploaded.create_notiming();
+            ev_caustic_done.create_notiming();
+        }
+        if (wavefront_active && led_direct_mode == 1) {
+            ev_led_ready.create_notiming();
+            ev_led_done.create_notiming();
+        }
     }
     if (cuda_timing) {
         ev_upload_begin.create();
@@ -6794,32 +6842,34 @@ int main(int argc, char** argv) try {
         }
     }
     const double prepare_ms=elapsed_ms(total_start);
-    cerr_line.str("");
-    cerr_line.clear();
-    cerr_line << "balls=" << (query?query:"scan") << " prepare_ms=" << prepare_ms;
-    if(auto_bvh) {
-        bvh_overlap_after=acg_scene_detail::bvh_sibling_overlap(trees[poses-1]).overlap_ratio;
-        if(!frame && poses==1) bvh_overlap_before=bvh_overlap_after;
-        cerr_line << " bvh_decide_ms=" << bvh_decide_ms
-                  << " bvh_overlap_before=" << bvh_overlap_before
-                  << " bvh_overlap_after=" << bvh_overlap_after
-                  << " bvh_rebuilds=" << bvh_rebuilds;
-    }
-    if(log_penumbra_grid) {
-#ifdef __CUDACC__
-        if(use_gpu_penumbra) {
-            cerr_line << " penumbra_gpu=1";
-        } else
-#endif
-        {
-            cerr_line << " penumbra_ms=" << penumbra_ms
-                      << " penumbra_cells=" << penumbra_stats.penumbra_cells
-                      << " unoccluded_cells=" << penumbra_stats.unoccluded_cells
-                      << " fallback_cells=" << penumbra_stats.fallback_cells;
+    if (!live_pipe_mode || frame == 0) {
+        cerr_line.str("");
+        cerr_line.clear();
+        cerr_line << "balls=" << (query?query:"scan") << " prepare_ms=" << prepare_ms;
+        if(auto_bvh) {
+            bvh_overlap_after=acg_scene_detail::bvh_sibling_overlap(trees[poses-1]).overlap_ratio;
+            if(!frame && poses==1) bvh_overlap_before=bvh_overlap_after;
+            cerr_line << " bvh_decide_ms=" << bvh_decide_ms
+                      << " bvh_overlap_before=" << bvh_overlap_before
+                      << " bvh_overlap_after=" << bvh_overlap_after
+                      << " bvh_rebuilds=" << bvh_rebuilds;
         }
+        if(log_penumbra_grid) {
+#ifdef __CUDACC__
+            if(use_gpu_penumbra) {
+                cerr_line << " penumbra_gpu=1";
+            } else
+#endif
+            {
+                cerr_line << " penumbra_ms=" << penumbra_ms
+                          << " penumbra_cells=" << penumbra_stats.penumbra_cells
+                          << " unoccluded_cells=" << penumbra_stats.unoccluded_cells
+                          << " fallback_cells=" << penumbra_stats.fallback_cells;
+            }
+        }
+        cerr_line << '\n';
+        std::cerr << cerr_line.str();
     }
-    cerr_line << '\n';
-    if (!live_pipe_mode || frame == 0) std::cerr << cerr_line.str();
     const auto cache_start=Clock::now();
     if(const char* setting=std::getenv("ACG_INTERPOLATE"); setting && poses==1) {
         using namespace acg_scene_detail;
@@ -6860,33 +6910,52 @@ int main(int argc, char** argv) try {
     bool have_ball_mat_class=false;
     if(svgf_mode && ((rt_ball_adapt>=4 && svgf_have_prev) || (svgf_ball_temporal && (svgf_ball_reproj>=5 || svgf_ball_qreproj!=0)))) {
         const float bfp=acg_scene_detail::lo(.30f,footprint/acg_scene_detail::radius);
-        constexpr Vec kProbeNormals[6]={
-            {1.f,0.f,0.f},{-1.f,0.f,0.f},{0.f,1.f,0.f},{0.f,-1.f,0.f},{0.f,0.f,1.f},{0.f,0.f,-1.f}
-        };
-        for(int b=0;b<16;++b) {
-            if(stage==2 && acg_scene_detail::is_glass_ball(b)) {
-                svgf_ball_mat_class[b]=255u;
-                svgf_ball_micro_scale[b]=-1.f;
-                continue;
-            }
-            acg_scene_detail::Hit bh{};
-            bh.mat=acg_scene_detail::Ball;
-            bh.id=b;
-            float rough_sum=0.f;
-            bool is_cond=true;
-            for(int k=0;k<6;++k) {
-                bh.normal=kProbeNormals[k];
-                const acg_scene_detail::Material bm=acg_scene_detail::material_ball(bh,prepared[0],time,stage,bfp);
-                if(acg_scene_detail::dot(bm.diffuse,bm.diffuse)>=1.e-4f) is_cond=false;
-                rough_sum+=bm.rough;
-            }
-            const float mean_rough=rough_sum*(1.f/6.f);
-            // Smooth conductors (<=0.20): class 3, micro 0.25; rough conductors: class 2, micro 0.80;
-            // glossy dielectrics (<0.40): class 1, micro 1.0; matte dielectrics (>=0.40): class 0, micro 1.0.
-            svgf_ball_mat_class[b]=static_cast<std::uint8_t>(is_cond ? (mean_rough<0.20f?3u:2u) : (mean_rough>=0.40f?0u:1u));
+        // For stage==2 (ball_finishes.h), conductor flags and 6-probe antipodal mean roughness
+        // depend only on (slot, stage, bfp, time, from_snapshot, ball_micro_tight) with wide margin
+        // from the 0.20/0.40 thresholds. Bypass cache on stage!=2 or live_reset_history.
+        if(stage!=2 || live_reset_history ||
+           !cached_ball_mat_valid ||
+           cached_ball_mat_stage!=stage ||
+           cached_ball_mat_footprint!=bfp ||
+           cached_ball_mat_time!=time ||
+           cached_ball_mat_from_snapshot!=prepared[0].from_snapshot ||
+           cached_ball_mat_micro_tight!=ball_micro_tight) {
+            constexpr Vec kProbeNormals[6]={
+                {1.f,0.f,0.f},{-1.f,0.f,0.f},{0.f,1.f,0.f},{0.f,-1.f,0.f},{0.f,0.f,1.f},{0.f,0.f,-1.f}
+            };
             const float med_cond_scale = ball_micro_tight ? 0.40f : 0.80f;
-            svgf_ball_micro_scale[b]=is_cond?(mean_rough<0.20f?0.25f:med_cond_scale):1.f;
+            for(int b=0;b<16;++b) {
+                if(stage==2 && acg_scene_detail::is_glass_ball(b)) {
+                    cached_ball_mat_class[b]=255u;
+                    cached_ball_micro_scale[b]=-1.f;
+                    continue;
+                }
+                acg_scene_detail::Hit bh{};
+                bh.mat=acg_scene_detail::Ball;
+                bh.id=b;
+                float rough_sum=0.f;
+                bool is_cond=true;
+                for(int k=0;k<6;++k) {
+                    bh.normal=kProbeNormals[k];
+                    const acg_scene_detail::Material bm=acg_scene_detail::material_ball(bh,prepared[0],time,stage,bfp);
+                    if(acg_scene_detail::dot(bm.diffuse,bm.diffuse)>=1.e-4f) is_cond=false;
+                    rough_sum+=bm.rough;
+                }
+                const float mean_rough=rough_sum*(1.f/6.f);
+                // Smooth conductors (<=0.20): class 3, micro 0.25; rough conductors: class 2, micro 0.80;
+                // glossy dielectrics (<0.40): class 1, micro 1.0; matte dielectrics (>=0.40): class 0, micro 1.0.
+                cached_ball_mat_class[b]=static_cast<std::uint8_t>(is_cond ? (mean_rough<0.20f?3u:2u) : (mean_rough>=0.40f?0u:1u));
+                cached_ball_micro_scale[b]=is_cond?(mean_rough<0.20f?0.25f:med_cond_scale):1.f;
+            }
+            cached_ball_mat_valid=true;
+            cached_ball_mat_stage=stage;
+            cached_ball_mat_footprint=bfp;
+            cached_ball_mat_time=time;
+            cached_ball_mat_from_snapshot=prepared[0].from_snapshot;
+            cached_ball_mat_micro_tight=ball_micro_tight;
         }
+        std::memcpy(svgf_ball_mat_class, cached_ball_mat_class, sizeof(svgf_ball_mat_class));
+        std::memcpy(svgf_ball_micro_scale, cached_ball_micro_scale, sizeof(svgf_ball_micro_scale));
         have_ball_mat_class=true;
     }
 #ifdef __CUDACC__
@@ -7049,6 +7118,23 @@ int main(int argc, char** argv) try {
     }
     CUDA_CHECK(cudaMemcpyAsync(device_balls.get(), pinned_balls.get(),
                                poses * sizeof(Balls), cudaMemcpyHostToDevice, 0));
+    if (wavefront_active) {
+        cuda_wf_state.upload_pose_async(prepared[0], use_tree ? &trees[0] : nullptr, 0);
+    }
+    bool caustics_async_launched = false;
+    if (caustics_enabled && stream_glass && anchor_spp == 0) {
+        // Overlap caustic photon tracing + 5-tap separable blur (~0.47ms @ 1M) on stream_glass
+        // concurrently with penumbra/gbuf/static_safe/disocclude/led_direct/neyman (~0.9ms) on stream 0!
+        CUDA_CHECK(cudaEventRecord(ev_balls_uploaded, 0));
+        CUDA_CHECK(cudaStreamWaitEvent(stream_glass, ev_balls_uploaded, 0));
+        if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_caustic_begin, stream_glass));
+        cuda_caustic_state.trace_and_filter_async(
+            device_balls.get(), prepared[0], caustic_photons, 0x51a7c31du, stream_glass, caustic_secondary, time);
+        CUDA_CHECK(cudaGetLastError());
+        if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_caustic_end, stream_glass));
+        CUDA_CHECK(cudaEventRecord(ev_caustic_done, stream_glass));
+        caustics_async_launched = true;
+    }
     if(filter_preview)
         CUDA_CHECK(cudaMemcpy(device_preview_mask.get(),preview_mask.get(),count,cudaMemcpyHostToDevice));
     if(use_penumbra_grid) {
@@ -7286,6 +7372,8 @@ int main(int argc, char** argv) try {
     if(temporal_window>1 && temporal_state.store_frame)
         CUDA_CHECK(cudaMemset(device_temporal_vis.get(),0,count*temporal_pixel_stride));
     bool caustic_felt_shaded_async = false;
+    bool led_analytic_async_launched = false;
+    bool ran_separate_led_merge = false;
     if(anchor_spp) {
         const Grid fine_grid={fine.get(),nx,ny},coarse_grid={coarse.get(),cx,cy};
         const unsigned fine_blocks=(nx*ny+threads-1)/threads;
@@ -7335,39 +7423,59 @@ int main(int argc, char** argv) try {
             if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_cls_end, 0));
         }
         if (caustics_enabled) {
-            // Trace & blur caustic photon map BEFORE path tracing so secondary rays (ACG_CAUSTIC_SECONDARY=1|2)
-            // can query the current frame's fresh Felt caustic map with zero temporal lag.
-            CUDA_CHECK(cudaEventRecord(ev_caustic_begin, 0));
-            cuda_caustic_state.trace_and_filter_async(
-                device_balls.get(), prepared[0], caustic_photons, 0x51a7c31du, 0, caustic_secondary, time);
+            if (!caustics_async_launched) {
+                if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_caustic_begin, 0));
+                cuda_caustic_state.trace_and_filter_async(
+                    device_balls.get(), prepared[0], caustic_photons, 0x51a7c31du, 0, caustic_secondary, time);
+                CUDA_CHECK(cudaGetLastError());
+                if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_caustic_end, 0));
+            }
             acg_caustic::CudaCausticState::sync_secondary_view_async(
                 cuda_caustic_state.last_has_entries ? cuda_caustic_state.d_map : nullptr,
                 caustic_secondary, owen_sobol, 0);
-            CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaEventRecord(ev_caustic_end, 0));
         } else if (owen_sobol != 0 || frame == 0) {
             acg_caustic::CudaCausticState::sync_secondary_view_async(nullptr, 0, owen_sobol, 0);
         }
         if (led_direct_mode > 0) {
-            CUDA_CHECK(cudaEventRecord(ev_led_begin, 0));
             const std::uint8_t* const ld_halo = (use_gpu_rt_adaptive && active_ball_halo) ? device_ball_halo.get() : nullptr;
             const std::uint8_t* const ld_dis = (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.disocclude_data() : nullptr;
             const std::uint8_t* const ld_ewake = (cuda_svgf && rt_disocclude > 0 && has_prev_dis) ? cuda_svgf_state.edge_wake_mask_data() : nullptr;
-            if (led_direct_mode == 1) {
+            const bool overlap_led_analytic = wavefront_active && (led_direct_mode == 1) &&
+                stream_glass && ev_led_ready && ev_led_done &&
+                cuda_led_direct.is_static_baked(acg_led_direct::Mode::AnalyticRatio);
+            if (overlap_led_analytic) {
+                // Compute led_owned (~0.03 ms) on Stream 0 so neyman & wavefront proceed immediately,
+                // then overlap eval_led_analytic_kernel (~0.51 ms) on stream_glass concurrently with wavefront!
+                cuda_led_direct.compute_owned_async(
+                    device_gbuf.get(), ld_halo, 0, led_seam_relax != 0);
+                CUDA_CHECK(cudaEventRecord(ev_led_ready, 0));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_glass, ev_led_ready, 0));
+                if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_led_begin, stream_glass));
                 cuda_led_direct.run_analytic_async(
                     device_balls.get(), device_gbuf.get(), ld_halo, ld_dis, ld_ewake,
-                    static_cast<std::uint32_t>(frame), frame_seed, 0, led_seam_relax != 0);
+                    static_cast<std::uint32_t>(frame), frame_seed, stream_glass,
+                    led_seam_relax != 0, /*owned_precomputed=*/true);
+                if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_led_end, stream_glass));
+                CUDA_CHECK(cudaEventRecord(ev_led_done, stream_glass));
+                led_analytic_async_launched = true;
             } else {
-                cuda_led_direct.run_restir_async(
-                    device_balls.get(), device_gbuf.get(), ld_halo, ld_dis, ld_ewake,
-                    static_cast<std::uint32_t>(frame), frame_seed, 0, led_seam_relax != 0);
+                if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_led_begin, 0));
+                if (led_direct_mode == 1) {
+                    cuda_led_direct.run_analytic_async(
+                        device_balls.get(), device_gbuf.get(), ld_halo, ld_dis, ld_ewake,
+                        static_cast<std::uint32_t>(frame), frame_seed, 0, led_seam_relax != 0);
+                } else {
+                    cuda_led_direct.run_restir_async(
+                        device_balls.get(), device_gbuf.get(), ld_halo, ld_dis, ld_ewake,
+                        static_cast<std::uint32_t>(frame), frame_seed, 0, led_seam_relax != 0);
+                }
+                if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_led_end, 0));
             }
-            CUDA_CHECK(cudaEventRecord(ev_led_end, 0));
         }
         const int eff_rt_amortize = (cuda_svgf && rt_amortize && (has_prev_dis || cuda_svgf_state.has_prev())) ? rt_amortize : 0;
         acg_neyman::NeymanPlanView neyman_view{};
         if (neyman_active) {
-            CUDA_CHECK(cudaEventRecord(ev_neyman_begin, 0));
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_neyman_begin, 0));
             acg_neyman::NeymanParams np{};
             np.gbuf = device_gbuf.get();
             np.prev_hist = cuda_svgf_state.prev_history();
@@ -7391,7 +7499,7 @@ int main(int argc, char** argv) try {
                 np.kpcn_var_weight = neyman_kpcn_var;
             }
             neyman_view = cuda_neyman_state.plan_async(np, 0);
-            CUDA_CHECK(cudaEventRecord(ev_neyman_end, 0));
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_neyman_end, 0));
         }
         const bool use_ball_spec_split = (cuda_svgf != 0 && cuda_sample_split != 0 && svgf_ball_reproj == 8 && svgf_ball_temporal != 0 && svgf_direct_split > 0);
         char* const split_ctr_bytes = (cuda_sample_split && !wavefront_active)
@@ -7457,6 +7565,10 @@ int main(int argc, char** argv) try {
             use_ball_spec_split,
             (cuda_svgf && svgf_direct_split >= 7),
             ball_rr_start);
+        if (caustics_async_launched && !wavefront_active) {
+            // Ensure caustic photon map is ready before path tracing secondary queries (already done behind led+neyman).
+            CUDA_CHECK(cudaStreamWaitEvent(0, ev_caustic_done, 0));
+        }
         if (wavefront_active) {
             const dim3 wf_grid_dim = (frame_fp.rt_amortize_mode >= 3) ? amort_grid_dim : tile_grid_dim;
             if (caustics_enabled && cuda_svgf && !acg_scene_detail::glass_core_light_enabled &&
@@ -7481,7 +7593,8 @@ int main(int argc, char** argv) try {
             cuda_wf_state.ensure(w, h, prop.multiProcessorCount, frame_fp.spp);
             cuda_wf_state.trace_frame_async(
                 frame_fp, wf_grid_dim, tile_block,
-                wf_spp_hint, 0, static_cast<cudaStream_t>(stream_glass));
+                wf_spp_hint, 0,
+                caustics_async_launched ? static_cast<cudaEvent_t>(ev_caustic_done) : nullptr);
             CUDA_CHECK(cudaGetLastError());
         } else if (cuda_sample_split) {
             CUDA_CHECK(cudaMemsetAsync(device_split_counters.get(), 0, sizeof(SplitQueueCounters), 0));
@@ -7546,26 +7659,27 @@ int main(int argc, char** argv) try {
             if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_fb_end, 0));
         }
         if (wavefront_active) {
+            // ev_glass_done is recorded after ev_led_done on the same stream_glass, so waiting on it subsumes ev_led_done.
             if (caustic_felt_shaded_async) {
                 CUDA_CHECK(cudaStreamWaitEvent(0, ev_glass_done, 0));
+            } else if (led_analytic_async_launched) {
+                CUDA_CHECK(cudaStreamWaitEvent(0, ev_led_done, 0));
             }
         } else if (cuda_sample_split) {
             CUDA_CHECK(cudaStreamWaitEvent(0, ev_glass_done, 0));
         }
-        if (led_direct_mode > 0) {
-            CUDA_CHECK(cudaEventRecord(ev_led_merge_begin, 0));
+        const bool fuse_led_merge_in_svgf = (led_direct_mode > 0 && cuda_svgf != 0);
+        if (led_direct_mode > 0 && !fuse_led_merge_in_svgf) {
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_led_merge_begin, 0));
             merge_led_direct_kernel<<<tile_grid_dim, tile_block, 0, 0>>>(
                 w, h, device_gbuf.get(),
                 cuda_led_direct.device_led_owned(),
                 cuda_led_direct.device_led_direct(),
                 device_linear_hdr.get(),
-                (cuda_svgf && svgf_direct_split) ? device_direct_hdr.get() : nullptr,
-                (cuda_svgf && svgf_direct_split >= 3),
-                (cuda_svgf && svgf_direct_split >= 5),
-                (cuda_svgf && svgf_direct_split >= 6),
-                (cuda_svgf && svgf_direct_split >= 7));
+                nullptr, false, false, false, false);
             CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaEventRecord(ev_led_merge_end, 0));
+            if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_led_merge_end, 0));
+            ran_separate_led_merge = true;
         }
         if (caustics_enabled && !svgf_mode) {
             cuda_caustic_state.shade_felt_async(
@@ -7621,6 +7735,11 @@ int main(int argc, char** argv) try {
         gpu_ext.op_ball_ff = static_cast<std::uint8_t>(svgf_op_ff ? 1u : 0u);
         gpu_ext.ball_qreproj = static_cast<std::uint8_t>(svgf_ball_qreproj ? 1u : 0u);
         gpu_ext.short_hist_guard = static_cast<std::uint8_t>(svgf_short_hist_guard ? 1u : 0u);
+        if (led_direct_mode > 0 && cuda_svgf != 0) {
+            gpu_ext.led_owned = cuda_led_direct.device_led_owned();
+            gpu_ext.led_direct = cuda_led_direct.device_led_direct();
+        }
+        gpu_ext.skip_smooth_var = (kpcn_enabled == 2);
         if (have_ball_mat_class) {
             std::memcpy(gpu_ext.ball_mat_class, svgf_ball_mat_class, sizeof(gpu_ext.ball_mat_class));
         }
@@ -7785,7 +7904,7 @@ int main(int argc, char** argv) try {
                 }
                 if (kpcn_enabled == 2) {
                     const bool fuse_remod = (ball_ridge == 0) && !(want_kpcn_dump && !kpcn_dump_pre);
-                    CUDA_CHECK(cudaEventRecord(ev_kpcn_begin, st));
+                    if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_kpcn_begin, st));
                     const std::uint8_t is_s1_canon = acg_scene_detail::phys_edge_lights_enabled ? 0u : 1u;
                     const std::uint8_t eff_kpcn_guard = static_cast<std::uint8_t>(
                         kpcn_guard | ((neyman_kpcn_var > 0.f && neyman_active) ? acg_kpcn::kKpcn2WriteFinalVar : 0u));
@@ -7793,7 +7912,7 @@ int main(int argc, char** argv) try {
                         eff_kpcn_guard, is_s1_canon);
                     cuda_svgf_state.mark_prev_var_pong_valid(
                         !fuse_remod || ((eff_kpcn_guard & acg_kpcn::kKpcn2WriteFinalVar) != 0u));
-                    CUDA_CHECK(cudaEventRecord(ev_kpcn_end, st));
+                    if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_kpcn_end, st));
                     did_remod = fuse_remod;
                     return true;
                 }
@@ -7832,9 +7951,9 @@ int main(int argc, char** argv) try {
                     kin.direct_mid_mask = sp.direct_mid_mask;
                     kin.direct_timber_top_only = sp.direct_timber_top_only;
                     kin.use_fp16_albedo = is_fp16;
-                    CUDA_CHECK(cudaEventRecord(ev_kpcn_begin, st));
+                    if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_kpcn_begin, st));
                     cuda_kpcn_state.process(kin, st);
-                    CUDA_CHECK(cudaEventRecord(ev_kpcn_end, st));
+                    if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_kpcn_end, st));
                 }
                 if (ball_ridge != 0 && !did_remod) {
                     const acg_walr::WalrLiteParams wp = acg_walr::make_walr_lite_params_from_svgf(
@@ -7860,14 +7979,14 @@ int main(int argc, char** argv) try {
     }
     // Single-sync D2H pipeline: enqueue D2H copy on stream 0 before synchronizing once so the GPU
     // transitions directly from SVGF/tracing into copy without a host wakeup round-trip in between.
-    CUDA_CHECK(cudaEventRecord(ev_d2h_begin));
+    if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_d2h_begin));
     if(svgf_mode && !cuda_svgf)
         CUDA_CHECK(cudaMemcpyAsync(svgf_linear.data(), device_linear_hdr.get(), count*3*sizeof(float), cudaMemcpyDeviceToHost, 0));
     else if (direct_cuda_to_shm)
         CUDA_CHECK(cudaMemcpyAsync(live_shm.slot_ptr(live_shm_slot), device.get(), bytes, cudaMemcpyDeviceToHost, 0));
     else
         CUDA_CHECK(cudaMemcpyAsync(image.get(), device.get(), bytes, cudaMemcpyDeviceToHost, 0));
-    CUDA_CHECK(cudaEventRecord(ev_d2h_end));
+    if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_d2h_end));
     if (cuda_sample_split && !wavefront_active && pinned_split_counters) {
         CUDA_CHECK(cudaMemcpyAsync(pinned_split_counters.get(), device_split_counters.get(),
                                    sizeof(SplitQueueCounters), cudaMemcpyDeviceToHost, 0));
@@ -7922,7 +8041,7 @@ int main(int argc, char** argv) try {
         }
     }
     float gpu_d2h_ms = 0.f;
-    CUDA_CHECK(cudaEventElapsedTime(&gpu_d2h_ms, ev_d2h_begin, ev_d2h_end));
+    if (cuda_timing) CUDA_CHECK(cudaEventElapsedTime(&gpu_d2h_ms, ev_d2h_begin, ev_d2h_end));
     const double d2h_ms = static_cast<double>(gpu_d2h_ms);
     if (cuda_svgf) {
         CUDA_CHECK(cudaEventElapsedTime(&svgf_gpu_ms, ev_svgf_begin, ev_svgf_end));
@@ -7931,22 +8050,25 @@ int main(int argc, char** argv) try {
         }
     }
     float led_gpu_ms = 0.f, led_merge_gpu_ms = 0.f, neyman_gpu_ms = 0.f, kpcn_gpu_ms = 0.f;
-    if (caustics_enabled) {
-        CUDA_CHECK(cudaEventElapsedTime(&caustic_gpu_ms, ev_caustic_begin, ev_caustic_end));
-    }
-    if (led_direct_mode > 0) {
-        CUDA_CHECK(cudaEventElapsedTime(&led_gpu_ms, ev_led_begin, ev_led_end));
-        CUDA_CHECK(cudaEventElapsedTime(&led_merge_gpu_ms, ev_led_merge_begin, ev_led_merge_end));
-    }
-    if (neyman_active) {
-        CUDA_CHECK(cudaEventElapsedTime(&neyman_gpu_ms, ev_neyman_begin, ev_neyman_end));
-    }
-    if (kpcn_enabled && cuda_svgf) {
-        CUDA_CHECK(cudaEventElapsedTime(&kpcn_gpu_ms, ev_kpcn_begin, ev_kpcn_end));
+    if (cuda_timing) {
+        if (caustics_enabled) {
+            CUDA_CHECK(cudaEventElapsedTime(&caustic_gpu_ms, ev_caustic_begin, ev_caustic_end));
+        }
+        if (led_direct_mode > 0) {
+            CUDA_CHECK(cudaEventElapsedTime(&led_gpu_ms, ev_led_begin, ev_led_end));
+            if (ran_separate_led_merge && ev_led_merge_begin && ev_led_merge_end)
+                CUDA_CHECK(cudaEventElapsedTime(&led_merge_gpu_ms, ev_led_merge_begin, ev_led_merge_end));
+        }
+        if (neyman_active) {
+            CUDA_CHECK(cudaEventElapsedTime(&neyman_gpu_ms, ev_neyman_begin, ev_neyman_end));
+        }
+        if (kpcn_enabled && cuda_svgf) {
+            CUDA_CHECK(cudaEventElapsedTime(&kpcn_gpu_ms, ev_kpcn_begin, ev_kpcn_end));
+        }
     }
     float render_gpu_ms = 0.f;
     CUDA_CHECK(cudaEventElapsedTime(&render_gpu_ms, begin, end));
-    // Caustic trace & LED-Direct execute inside begin..end, so render_gpu_ms already includes them.
+    // Caustic & LED-Direct execute on stream_glass overlapped with upload/prep/depth-0, so do not double-add them to render_ms.
     const float caustic_extra_ms = 0.f;
     float render_ms = dis_gpu_ms + render_gpu_ms + caustic_extra_ms + svgf_gpu_ms + static_cast<float>(pilot_ms + alloc_ms);
     if(anchor_spp) {
@@ -9379,65 +9501,67 @@ int main(int argc, char** argv) try {
                 if(svgf_static_penumbra && !svgf_prev_blocker_mask.empty()) svgf_have_prev_blocker_mask=true;
 #endif
             }
-            cerr_line.str("");
-            cerr_line.clear();
-            cerr_line << "svgf=" << svgf_mode << " levels=" << sv_stats.a_trous_levels
-                      << " kernel=" << sv_stats.kernel_size;
-            if(svgf_fp16) cerr_line << " fp16=" << (sv_stats.used_fp16?1:0);
-            if(svgf_separable) cerr_line << " separable=1";
-            if(svgf_step_base!=2) cerr_line << " step_base=" << sv_stats.step_base;
-            cerr_line << " gbuffer_ms=" << std::fixed << std::setprecision(3) << gbuffer_ms
-                      << " svgf_ms=" << svgf_ms
-                      << " accept_rate=" << std::setprecision(4) << sv_stats.accept_rate
-                      << " clamp_rate=" << sv_stats.clamp_rate;
-            if(svgf_static_cap) {
-                cerr_line << " static_cap=1";
-                if(svgf_static_penumbra) cerr_line << " static_penumbra=" << svgf_static_penumbra;
-                if(svgf_static_alpha_min!=0.05f) cerr_line << " static_alpha_min=" << svgf_static_alpha_min;
-            }
-            if(svgf_adaptive_levels) cerr_line << " adaptive_levels=" << sv_stats.adaptive_levels;
-            if(svgf_direct_split) cerr_line << " direct_split=" << svgf_direct_split;
-            if(svgf_spec_demod) cerr_line << " spec_demod=" << svgf_spec_demod;
-            if(svgf_glass_temporal) cerr_line << " glass_temp=" << svgf_glass_cap[0] << ',' << svgf_glass_cap[1];
-            if(svgf_ball_temporal) {
-                int stat_balls=0;
-                for(int b=0;b<16;++b) {
-                    if(!acg_scene_detail::is_glass_ball(b) && svgf_ball_cap[b]>1)
-                        ++stat_balls;
+            if (!live_pipe_mode || frame == 0) {
+                cerr_line.str("");
+                cerr_line.clear();
+                cerr_line << "svgf=" << svgf_mode << " levels=" << sv_stats.a_trous_levels
+                          << " kernel=" << sv_stats.kernel_size;
+                if(svgf_fp16) cerr_line << " fp16=" << (sv_stats.used_fp16?1:0);
+                if(svgf_separable) cerr_line << " separable=1";
+                if(svgf_step_base!=2) cerr_line << " step_base=" << sv_stats.step_base;
+                cerr_line << " gbuffer_ms=" << std::fixed << std::setprecision(3) << gbuffer_ms
+                          << " svgf_ms=" << svgf_ms
+                          << " accept_rate=" << std::setprecision(4) << sv_stats.accept_rate
+                          << " clamp_rate=" << sv_stats.clamp_rate;
+                if(svgf_static_cap) {
+                    cerr_line << " static_cap=1";
+                    if(svgf_static_penumbra) cerr_line << " static_penumbra=" << svgf_static_penumbra;
+                    if(svgf_static_alpha_min!=0.05f) cerr_line << " static_alpha_min=" << svgf_static_alpha_min;
                 }
-                cerr_line << " ball_temp=" << stat_balls;
-            }
-            if(svgf_ball_reproj) cerr_line << " ball_reproj=" << svgf_ball_reproj;
+                if(svgf_adaptive_levels) cerr_line << " adaptive_levels=" << sv_stats.adaptive_levels;
+                if(svgf_direct_split) cerr_line << " direct_split=" << svgf_direct_split;
+                if(svgf_spec_demod) cerr_line << " spec_demod=" << svgf_spec_demod;
+                if(svgf_glass_temporal) cerr_line << " glass_temp=" << svgf_glass_cap[0] << ',' << svgf_glass_cap[1];
+                if(svgf_ball_temporal) {
+                    int stat_balls=0;
+                    for(int b=0;b<16;++b) {
+                        if(!acg_scene_detail::is_glass_ball(b) && svgf_ball_cap[b]>1)
+                            ++stat_balls;
+                    }
+                    cerr_line << " ball_temp=" << stat_balls;
+                }
+                if(svgf_ball_reproj) cerr_line << " ball_reproj=" << svgf_ball_reproj;
 #ifndef __CUDACC__
-            if(use_rt_adaptive && count>0) {
-                cerr_line << " rt_adaptive=" << rt_adaptive
-                          << " avg_spp=" << std::setprecision(3) << (double(rt_adapt_samples)/double(count))
-                          << " rt_glass_spp=" << rt_glass_spp
-                          << " rt_glass_halo=" << active_glass_halo;
-                if(rt_ball_spp) cerr_line << " rt_ball_spp=" << rt_ball_spp;
-                if(rt_static_ball_spp) cerr_line << " rt_static_ball_spp=" << rt_static_ball_spp;
-                if(rt_ball_adapt) cerr_line << " rt_ball_adapt=" << rt_ball_adapt;
-                if(active_ball_halo) cerr_line << " rt_ball_halo=" << active_ball_halo;
-                if(rt_amortize) cerr_line << " rt_amortize=" << rt_amortize;
-                if(rt_disocclude) {
-                    cerr_line << " rt_disocclude=" << rt_disocclude
-                              << " dis_uncover=" << dis_uncover_cnt
-                              << " dis_wake=" << dis_wake_cnt;
-                    if(rt_wake_spp) cerr_line << " rt_wake_spp=" << dis_budget.wake_spp;
+                if(use_rt_adaptive && count>0) {
+                    cerr_line << " rt_adaptive=" << rt_adaptive
+                              << " avg_spp=" << std::setprecision(3) << (double(rt_adapt_samples)/double(count))
+                              << " rt_glass_spp=" << rt_glass_spp
+                              << " rt_glass_halo=" << active_glass_halo;
+                    if(rt_ball_spp) cerr_line << " rt_ball_spp=" << rt_ball_spp;
+                    if(rt_static_ball_spp) cerr_line << " rt_static_ball_spp=" << rt_static_ball_spp;
+                    if(rt_ball_adapt) cerr_line << " rt_ball_adapt=" << rt_ball_adapt;
+                    if(active_ball_halo) cerr_line << " rt_ball_halo=" << active_ball_halo;
+                    if(rt_amortize) cerr_line << " rt_amortize=" << rt_amortize;
+                    if(rt_disocclude) {
+                        cerr_line << " rt_disocclude=" << rt_disocclude
+                                  << " dis_uncover=" << dis_uncover_cnt
+                                  << " dis_wake=" << dis_wake_cnt;
+                        if(rt_wake_spp) cerr_line << " rt_wake_spp=" << dis_budget.wake_spp;
+                    }
                 }
-            }
 #else
-            if(rt_adaptive) {
-                cerr_line << " rt_adaptive=" << rt_adaptive
-                          << " rt_glass_spp=" << rt_glass_spp
-                          << " rt_glass_halo=" << active_glass_halo;
-                if(rt_ball_spp) cerr_line << " rt_ball_spp=" << rt_ball_spp;
-                if(rt_static_ball_spp) cerr_line << " rt_static_ball_spp=" << rt_static_ball_spp;
-                if(active_ball_halo) cerr_line << " rt_ball_halo=" << active_ball_halo;
-            }
+                if(rt_adaptive) {
+                    cerr_line << " rt_adaptive=" << rt_adaptive
+                              << " rt_glass_spp=" << rt_glass_spp
+                              << " rt_glass_halo=" << active_glass_halo;
+                    if(rt_ball_spp) cerr_line << " rt_ball_spp=" << rt_ball_spp;
+                    if(rt_static_ball_spp) cerr_line << " rt_static_ball_spp=" << rt_static_ball_spp;
+                    if(active_ball_halo) cerr_line << " rt_ball_halo=" << active_ball_halo;
+                }
 #endif
-            cerr_line << '\n';
-            if (!live_pipe_mode || frame == 0) std::cerr << cerr_line.str();
+                cerr_line << '\n';
+                std::cerr << cerr_line.str();
+            }
         }
     }
     double io_ms=0;

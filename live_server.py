@@ -226,8 +226,8 @@ PT_PRESETS = {
     'fast': {
         'spp': 2,
         'env': {
-            'ACG_RT_GLASS_SPP': '16',
-            'ACG_RT_BALL_SPP': '12',
+            'ACG_RT_GLASS_SPP': '32',
+            'ACG_RT_BALL_SPP': '16',
             'ACG_RT_STATIC_BALL_SPP': '6',
             'ACG_RT_WAKE_SPP': '4',
             'ACG_RT_AMORTIZE': '4',
@@ -237,7 +237,7 @@ PT_PRESETS = {
     'balanced': {
         'spp': 4,
         'env': {
-            'ACG_RT_GLASS_SPP': '40',
+            'ACG_RT_GLASS_SPP': '56',
             'ACG_RT_BALL_SPP': '32',
             'ACG_RT_STATIC_BALL_SPP': '16',
             'ACG_RT_AMORTIZE': '3',
@@ -246,7 +246,7 @@ PT_PRESETS = {
     'hq': {
         'spp': 8,
         'env': {
-            'ACG_RT_GLASS_SPP': '64',
+            'ACG_RT_GLASS_SPP': '160',
             'ACG_RT_BALL_SPP': '48',
             'ACG_RT_STATIC_BALL_SPP': '16',
             'ACG_RT_WAKE_SPP': '12',

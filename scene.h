@@ -955,74 +955,6 @@ static constexpr auto packed_interior=pack_tree<wide_interior.size>(wide_interio
 static constexpr OrderedTree wide_table=promote_children(host_table_tree);
 static constexpr auto packed_table=pack_tree<wide_table.size>(wide_table.n);
 #if !defined(ACG_NO_FAST_HOTPATH)
-// Shape-grouped 4-wide NEON table filter (Slate -> 4 Rails -> 6 Cushions -> 6 Wells)
-// with compile-time shared-Y-interval certification and prim_idx tie-breaking.
-struct alignas(16) PackedTable4 {
-    int slate_idx = -1;
-    int rail_count = 0, cushion_count = 0, well_count = 0;
-    uint32_t rail_mask = 0, cushion_mask = 0, well_mask = 0;
-    bool valid = false;
-    float slate_by = 0.f;
-    float rail_ay = 0.f, rail_by = 0.f;
-    float cush_ay = 0.f, cush_by = 0.f;
-    float well_ay = 0.f, well_by = 0.f;
-    int rail_idx[4]{};
-    int cushion_idx[8]{};
-    int well_idx[8]{};
-    float rail_ax[4]{}, rail_az[4]{}, rail_bx[4]{}, rail_bz[4]{};
-    float cush_ax[8]{}, cush_az[8]{}, cush_bx[8]{}, cush_bz[8]{};
-    float well_ax[8]{}, well_az[8]{}, well_bx[8]{}, well_bz[8]{};
-};
-
-constexpr PackedTable4 make_packed_table4(const StaticScene& s) {
-    PackedTable4 t{};
-    for(int i=0;i<s.size;++i) {
-        const Prim& p=s.p[i];
-        if(p.shape==Screen || (p.shape==Block && outside_room(p.box))) continue;
-        if(p.side==2) return {};
-        const Box b=p.box;
-        if(p.shape==BoredBlock) {
-            if(t.slate_idx>=0 || !(b.a.y<b.b.y)) return {};
-            t.slate_idx=i;
-            t.slate_by=b.b.y;
-        } else if(p.shape==RailX || p.shape==RailZ) {
-            if(t.rail_count>=4) return {};
-            const int k=t.rail_count++;
-            if(k==0) { t.rail_ay=b.a.y; t.rail_by=b.b.y; }
-            else if(b.a.y!=t.rail_ay || b.b.y!=t.rail_by) return {};
-            t.rail_idx[k]=i;
-            t.rail_ax[k]=b.a.x; t.rail_az[k]=b.a.z;
-            t.rail_bx[k]=b.b.x; t.rail_bz[k]=b.b.z;
-        } else if(p.shape==CushionX || p.shape==CushionZ) {
-            if(t.cushion_count>=8) return {};
-            const int k=t.cushion_count++;
-            if(k==0) { t.cush_ay=b.a.y; t.cush_by=b.b.y; }
-            else if(b.a.y!=t.cush_ay || b.b.y!=t.cush_by) return {};
-            t.cushion_idx[k]=i;
-            t.cush_ax[k]=b.a.x; t.cush_az[k]=b.a.z;
-            t.cush_bx[k]=b.b.x; t.cush_bz[k]=b.b.z;
-        } else if(p.shape==Well) {
-            if(t.well_count>=8) return {};
-            const int k=t.well_count++;
-            if(k==0) { t.well_ay=b.a.y; t.well_by=b.b.y; }
-            else if(b.a.y!=t.well_ay || b.b.y!=t.well_by) return {};
-            t.well_idx[k]=i;
-            t.well_ax[k]=b.a.x; t.well_az[k]=b.a.z;
-            t.well_bx[k]=b.b.x; t.well_bz[k]=b.b.z;
-        } else {
-            return {};
-        }
-    }
-    if((t.cushion_count && t.cush_by!=t.rail_by) || (t.well_count && t.well_by!=t.rail_by)) return {};
-    t.rail_mask=t.rail_count?((1u<<t.rail_count)-1u):0u;
-    t.cushion_mask=t.cushion_count?((1u<<t.cushion_count)-1u):0u;
-    t.well_mask=t.well_count?((1u<<t.well_count)-1u):0u;
-    t.valid=(t.slate_idx>=0 && t.rail_count>0);
-    return t;
-}
-
-static constexpr PackedTable4 host_packed_table4=make_packed_table4(host_room);
-
 inline uint32x4_t slab_hit4_xz(const float* ax,const float* az,
                                const float* bx,const float* bz,
                                float32x4_t ox,float32x4_t oz,
@@ -1144,6 +1076,75 @@ struct PackedSlabs {
     }
 };
 #endif
+#endif
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+// Shape-grouped table filter (Slate -> 4 Rails -> 6 Cushions -> 6 Wells)
+// with compile-time shared-Y-interval certification and prim_idx tie-breaking (ARM64 NEON).
+struct alignas(16) PackedTable4 {
+    int slate_idx = -1;
+    int rail_count = 0, cushion_count = 0, well_count = 0;
+    uint32_t rail_mask = 0, cushion_mask = 0, well_mask = 0;
+    bool valid = false;
+    float slate_by = 0.f;
+    float rail_ay = 0.f, rail_by = 0.f;
+    float cush_ay = 0.f, cush_by = 0.f;
+    float well_ay = 0.f, well_by = 0.f;
+    int rail_idx[4]{};
+    int cushion_idx[8]{};
+    int well_idx[8]{};
+    float rail_ax[4]{}, rail_az[4]{}, rail_bx[4]{}, rail_bz[4]{};
+    float cush_ax[8]{}, cush_az[8]{}, cush_bx[8]{}, cush_bz[8]{};
+    float well_ax[8]{}, well_az[8]{}, well_bx[8]{}, well_bz[8]{};
+};
+
+constexpr PackedTable4 make_packed_table4(const StaticScene& s) {
+    PackedTable4 t{};
+    for(int i=0;i<s.size;++i) {
+        const Prim& p=s.p[i];
+        if(p.shape==Screen || (p.shape==Block && outside_room(p.box))) continue;
+        if(p.side==2) return {};
+        const Box b=p.box;
+        if(p.shape==BoredBlock) {
+            if(t.slate_idx>=0 || !(b.a.y<b.b.y)) return {};
+            t.slate_idx=i;
+            t.slate_by=b.b.y;
+        } else if(p.shape==RailX || p.shape==RailZ) {
+            if(t.rail_count>=4) return {};
+            const int k=t.rail_count++;
+            if(k==0) { t.rail_ay=b.a.y; t.rail_by=b.b.y; }
+            else if(b.a.y!=t.rail_ay || b.b.y!=t.rail_by) return {};
+            t.rail_idx[k]=i;
+            t.rail_ax[k]=b.a.x; t.rail_az[k]=b.a.z;
+            t.rail_bx[k]=b.b.x; t.rail_bz[k]=b.b.z;
+        } else if(p.shape==CushionX || p.shape==CushionZ) {
+            if(t.cushion_count>=8) return {};
+            const int k=t.cushion_count++;
+            if(k==0) { t.cush_ay=b.a.y; t.cush_by=b.b.y; }
+            else if(b.a.y!=t.cush_ay || b.b.y!=t.cush_by) return {};
+            t.cushion_idx[k]=i;
+            t.cush_ax[k]=b.a.x; t.cush_az[k]=b.a.z;
+            t.cush_bx[k]=b.b.x; t.cush_bz[k]=b.b.z;
+        } else if(p.shape==Well) {
+            if(t.well_count>=8) return {};
+            const int k=t.well_count++;
+            if(k==0) { t.well_ay=b.a.y; t.well_by=b.b.y; }
+            else if(b.a.y!=t.well_ay || b.b.y!=t.well_by) return {};
+            t.well_idx[k]=i;
+            t.well_ax[k]=b.a.x; t.well_az[k]=b.a.z;
+            t.well_bx[k]=b.b.x; t.well_bz[k]=b.b.z;
+        } else {
+            return {};
+        }
+    }
+    if((t.cushion_count && t.cush_by!=t.rail_by) || (t.well_count && t.well_by!=t.rail_by)) return {};
+    t.rail_mask=t.rail_count?((1u<<t.rail_count)-1u):0u;
+    t.cushion_mask=t.cushion_count?((1u<<t.cushion_count)-1u):0u;
+    t.well_mask=t.well_count?((1u<<t.well_count)-1u):0u;
+    t.valid=(t.slate_idx>=0 && t.rail_count>0);
+    return t;
+}
+
+static constexpr PackedTable4 host_packed_table4=make_packed_table4(host_room);
 #endif
 #if defined(__CUDACC__) || defined(__CUDA__)
 static __device__ __constant__ const StaticScene device_room=make_room();
@@ -3056,6 +3057,27 @@ ACG_HD inline void intersect_edge_lamps(Ray r,float t0,Hit& h) {
         constexpr float ey_min = edge_light_y - edge_lamp_r - eps;
         constexpr float ey_max = edge_light_y + edge_lamp_r + eps;
         if ((r.o.y > ey_max && r.d.y >= 0.f) || (r.o.y < ey_min && r.d.y <= 0.f)) return;
+        const float t_hi = h.t;
+        if (t_hi < far_t && isfinite(t_hi)) {
+            const float y_end = r.o.y + r.d.y * t_hi;
+            if ((r.o.y > ey_max && y_end > ey_max) || (r.o.y < ey_min && y_end < ey_min)) return;
+            if (fabsf(r.d.y) > 1e-6f) {
+                const float inv_dy = 1.f / r.d.y;
+                const float ta = (ey_min - r.o.y) * inv_dy;
+                const float tb = (ey_max - r.o.y) * inv_dy;
+                const float ty0 = hi(t0, lo(ta, tb));
+                const float ty1 = lo(t_hi, hi(ta, tb));
+                if (ty0 > ty1) return;
+                constexpr float cav_x = rail_x - edge_lamp_r - 2.f * eps;
+                constexpr float cav_z = rail_z - edge_lamp_r - 2.f * eps;
+                const float x0 = r.o.x + r.d.x * ty0;
+                const float x1 = r.o.x + r.d.x * ty1;
+                const float z0 = r.o.z + r.d.z * ty0;
+                const float z1 = r.o.z + r.d.z * ty1;
+                if (fabsf(x0) < cav_x && fabsf(x1) < cav_x &&
+                    fabsf(z0) < cav_z && fabsf(z1) < cav_z) return;
+            }
+        }
         intersect_edge_lamps_cold<NeedNormal>(r, t0, h);
     }
 }
@@ -3141,6 +3163,26 @@ ACG_HD inline bool any_hit_edge_lamps(Ray r,float t0,float limit,int skip_lamp=-
         constexpr float ey_min = edge_light_y - edge_lamp_r - eps;
         constexpr float ey_max = edge_light_y + edge_lamp_r + eps;
         if ((r.o.y > ey_max && r.d.y >= 0.f) || (r.o.y < ey_min && r.d.y <= 0.f)) return false;
+        if (isfinite(limit)) {
+            const float y_end = r.o.y + r.d.y * limit;
+            if ((r.o.y > ey_max && y_end > ey_max) || (r.o.y < ey_min && y_end < ey_min)) return false;
+            if (fabsf(r.d.y) > 1e-6f) {
+                const float inv_dy = 1.f / r.d.y;
+                const float ta = (ey_min - r.o.y) * inv_dy;
+                const float tb = (ey_max - r.o.y) * inv_dy;
+                const float ty0 = hi(t0, lo(ta, tb));
+                const float ty1 = lo(limit, hi(ta, tb));
+                if (ty0 > ty1) return false;
+                constexpr float cav_x = rail_x - edge_lamp_r - 2.f * eps;
+                constexpr float cav_z = rail_z - edge_lamp_r - 2.f * eps;
+                const float x0 = r.o.x + r.d.x * ty0;
+                const float x1 = r.o.x + r.d.x * ty1;
+                const float z0 = r.o.z + r.d.z * ty0;
+                const float z1 = r.o.z + r.d.z * ty1;
+                if (fabsf(x0) < cav_x && fabsf(x1) < cav_x &&
+                    fabsf(z0) < cav_z && fabsf(z1) < cav_z) return false;
+            }
+        }
         return any_hit_edge_lamps_cold(r, t0, limit, skip_lamp);
     }
 }
@@ -4856,6 +4898,31 @@ ACG_NOINLINE inline void eval_felt_slate4(float32x4_t px,float32x4_t py,float32x
 }
 #endif
 
+// Specialized zero-switch flat-Felt material (exact 0-ULP match to material() for hit.mat==Felt, n={0,1,0}, |p|<=16).
+ACG_HD inline Material material_flat_felt(Vec p, float footprint) {
+    const Relief weave = cloth_weave(p, false, footprint, {0.f, 1.f, 0.f});
+    const float nap_s = felt_micro_weave_enabled ? .022f : .035f;
+#if !defined(__CUDA_ARCH__) && !defined(ACG_NO_INLINE_TRIG)
+    const float nap = nap_s * fast_sin_rad_bounded(39.f * p.x + 17.f * p.z + .8f * fast_sin_rad_bounded(12.f * p.z));
+#else
+    const float nap = nap_s * fast_sin_rad(39.f * p.x + 17.f * p.z + .8f * fast_sin_rad(12.f * p.z));
+#endif
+    const Vec base = (felt_background_gain == 1.f)
+        ? Vec{.026f, .236f, .139f}
+        : (Vec{.026f, .236f, .139f} * felt_background_gain);
+    if constexpr (felt_micro_weave_enabled) {
+        // For n={0,1,0}: tw={495,0,188} (L1=683), tf={171,0,-540} (L1=711) -> constant L1 norms!
+        const float fp_w = 1.6f * footprint;
+        const float avg_band = .5f * (texture_band(683.f * fp_w) + texture_band(711.f * fp_w));
+        const float tone = .96f + nap + .040f * weave.height;
+        const float rough = clamp(.78f + .045f * (1.f - avg_band) + .025f * weave.height, .50f, .96f);
+        return {base * tone, felt_slate_f0(), rough, weave.gradient};
+    } else {
+        const float tone = .94f + nap + .16f * weave.height;
+        return {base * tone, felt_slate_f0(), .78f + .10f * weave.height, weave.gradient};
+    }
+}
+
 ACG_HD inline Material material(const Hit& h,Vec p,const Balls &balls,float t,int stage,float footprint=0,
                                 float ball_footprint=0) {
     if(stage==0) {
@@ -6019,7 +6086,7 @@ struct PathControl {
     int8_t rr_start=3;           // Depth where non-delta RR activates (0..3; default 3 = baseline).
     int8_t indirect_nee=0;       // 0=full, 1=1-area+1-pt on depth>=1, 2=stochastic 1-light MIS on depth>=1.
     int8_t primary_nee=0;        // 0=full (2 area + 1 pt), 1=1-area+1-pt on depth==0, 2=1-area + RR fill light (p=0.25).
-    int8_t glass_split=0;        // 0=stochastic Fresnel, 1=depth==0 split, 2=+depth==1 exit split, 3=+skip depth>=3 RR on delta glass, 4=depth==0 split only + delta RR at depth>=4 (q>=0.25).
+    int8_t glass_split=0;        // 0=stochastic Fresnel, 1=depth==0 split, 2=+depth==1 exit split, 3=+skip depth>=3 RR on delta glass (Wavefront also splits depth==2 single-ball internal exit for unbiased variance reduction; omitted in legacy 255r megakernel to preserve sm_90 spill caps), 4=depth==0 split only + delta RR at depth>=4 (q>=0.25).
     uint8_t unocc_area_spp:4;    // 0=baseline, 2=2x1 antithetic / 4=2x2 multi-jittered zero-shadow-ray area samples on certified unoccluded Felt.
     uint8_t caustic_suppress:1;  // 1=suppress Felt->Glass(refract)->Lamp/EdgeLamp direct emission when caustic photon map is active.
     uint8_t floor_led_umbra:1;   // 1=compile-time certified inner Floor LED umbra culling (0 bias, 0 stack).

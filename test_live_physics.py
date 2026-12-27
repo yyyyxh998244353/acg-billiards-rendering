@@ -845,7 +845,7 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertEqual(PT_COMMON_ENV['ACG_WAVEFRONT'], '1')
         self.assertEqual(PT_RAW_MC_ENV['ACG_WAVEFRONT'], '1')
         self.assertEqual(PT_PRESETS['balanced']['spp'], 4)
-        self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_GLASS_SPP'], '40')
+        self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_GLASS_SPP'], '56')
         self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_BALL_SPP'], '32')
         self.assertEqual(PT_PRESETS['balanced']['env']['ACG_RT_STATIC_BALL_SPP'], '16')
         self.assertEqual(set(PT_PRESETS['balanced']['env']) & set(PT_COMMON_ENV), set())
@@ -889,7 +889,7 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
                         self.assertEqual(cpu_env['ACG_SVGF_BALL_REPROJ'], '9')
                         self.assertEqual(cpu_env['ACG_BALL_RR_START'], '3')
             # Effective ACG_RT_STATIC_BALL_SPP & ACG_RT_BALL_SPP across all 3 presets (isolated env).
-            for preset_name, exp_ball, exp_static in (('fast', '12', '6'), ('balanced', '32', '16'), ('hq', '48', '16')):
+            for preset_name, exp_ball, exp_static in (('fast', '16', '6'), ('balanced', '32', '16'), ('hq', '48', '16')):
                 pw_pre = live_server.PathTraceWorker(
                     lambda: None, pt_bin='/bin/true', preset=preset_name, denoise=True,
                     build_info={'backend': 'cuda'},
@@ -915,7 +915,7 @@ class PathTraceWireAndEncoderTest(unittest.TestCase):
         self.assertEqual(cuda_env['ACG_BALL_RR_START'], '3')
         self.assertEqual(cuda_env['ACG_KPCN'], '2')
         self.assertEqual(cuda_env['ACG_KPCN_GUARD'], '59')
-        self.assertEqual(cuda_env['ACG_RT_GLASS_SPP'], '40')
+        self.assertEqual(cuda_env['ACG_RT_GLASS_SPP'], '56')
         self.assertEqual(cuda_env['ACG_RT_BALL_SPP'], '32')
         self.assertEqual(cuda_env['ACG_RT_STATIC_BALL_SPP'], '16')
         self.assertEqual(cuda_env['ACG_BALL_INEE'], '1')

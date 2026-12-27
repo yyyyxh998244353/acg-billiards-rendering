@@ -382,6 +382,7 @@ ACG_HD inline std::uint8_t is_led_owned_pixel(
             if (nx == x && ny == y) continue;
             const std::size_t ni = row + static_cast<std::size_t>(nx);
             const acg_svgf::GBufferPixel& nb = gbuf[ni];
+            if (!(nb.depth > 0.f && acg_svgf_cuda::gpu_isfinite(nb.depth))) return 0u;
             // Safe d=2 Timber ownership: when startup thin-lens DoF bake certified that all
             // sampled DoF rays hit co-planar Timber (zero EdgeLamp hits), ignore 1-px
             // EdgeLamp-dilation (mid==30) mesh-ID mismatch while preserving depth/normal
@@ -1494,6 +1495,10 @@ ACG_HD inline void bake_static_led_pixel(
 }
 
 // Mode 1 (AnalyticRatio) per-pixel evaluator (pure ACG_HD, ZERO BVH traversal).
+// When PrecomputedOwned=true, reads in_led_owned[idx] directly (skipping the 3x3 G-buffer
+// neighborhood scan and never writing out_led_owned) so eval_led_analytic_kernel can overlap
+// safely on stream_glass concurrently with neyman & wavefront reading d_led_owned_ on stream 0.
+template<bool PrecomputedOwned = false>
 ACG_HD inline void eval_led_analytic_pixel(
     int x, int y, int w, int h, float footprint, int stage,
     const Vec bc[16], const float br[16],
@@ -1508,7 +1513,8 @@ ACG_HD inline void eval_led_analytic_pixel(
     std::uint32_t seed,
     float* out_led_direct,
     std::uint8_t* out_led_owned,
-    bool relax_static_seams = false) {
+    bool relax_static_seams = false,
+    const std::uint8_t* in_led_owned = nullptr) {
     using namespace acg_scene_detail;
     if (x < 0 || x >= w || y < 0 || y >= h) return;
     const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
@@ -1518,7 +1524,12 @@ ACG_HD inline void eval_led_analytic_pixel(
         (void)footprint; (void)stage; (void)bc; (void)br; (void)gbuf; (void)ball_halo;
         (void)disocclude; (void)edge_wake_mask; (void)static_led; (void)static_vis_flag;
         (void)mat_cache; (void)frame_idx; (void)seed; (void)relax_static_seams;
-        if (out_led_owned) out_led_owned[idx] = 0u;
+        (void)in_led_owned;
+        if constexpr (!PrecomputedOwned) {
+            if (out_led_owned) out_led_owned[idx] = 0u;
+        } else {
+            (void)out_led_owned;
+        }
         if (out_led_direct) {
             out_led_direct[3u * idx + 0u] = 0.f;
             out_led_direct[3u * idx + 1u] = 0.f;
@@ -1526,19 +1537,40 @@ ACG_HD inline void eval_led_analytic_pixel(
         }
         return;
     } else {
-        const std::uint8_t vis_flag = (static_vis_flag != nullptr) ? static_vis_flag[idx] : 0u;
-        const bool pure_timber_dof = (vis_flag & kStaticVisPureTimber) != 0u;
-        const std::uint8_t owned = (stage == 2 && static_led && static_vis_flag)
-            ? is_led_owned_pixel(x, y, w, h, gbuf, ball_halo, relax_static_seams, pure_timber_dof)
-            : 0u;
-        if (out_led_owned) out_led_owned[idx] = owned;
-        if (!owned) {
-            if (out_led_direct) {
-                out_led_direct[3u * idx + 0u] = 0.f;
-                out_led_direct[3u * idx + 1u] = 0.f;
-                out_led_direct[3u * idx + 2u] = 0.f;
+        std::uint8_t vis_flag = 0u;
+        std::uint8_t owned = 0u;
+        if constexpr (PrecomputedOwned) {
+            (void)ball_halo;
+            (void)out_led_owned;
+            (void)relax_static_seams;
+            owned = (stage == 2 && static_led && static_vis_flag && in_led_owned)
+                ? in_led_owned[idx]
+                : 0u;
+            if (!owned) {
+                if (out_led_direct) {
+                    out_led_direct[3u * idx + 0u] = 0.f;
+                    out_led_direct[3u * idx + 1u] = 0.f;
+                    out_led_direct[3u * idx + 2u] = 0.f;
+                }
+                return;
             }
-            return;
+            vis_flag = static_vis_flag[idx];
+        } else {
+            (void)in_led_owned;
+            vis_flag = (static_vis_flag != nullptr) ? static_vis_flag[idx] : 0u;
+            const bool pure_timber_dof = (vis_flag & kStaticVisPureTimber) != 0u;
+            owned = (stage == 2 && static_led && static_vis_flag)
+                ? is_led_owned_pixel(x, y, w, h, gbuf, ball_halo, relax_static_seams, pure_timber_dof)
+                : 0u;
+            if (out_led_owned) out_led_owned[idx] = owned;
+            if (!owned) {
+                if (out_led_direct) {
+                    out_led_direct[3u * idx + 0u] = 0.f;
+                    out_led_direct[3u * idx + 1u] = 0.f;
+                    out_led_direct[3u * idx + 2u] = 0.f;
+                }
+                return;
+            }
         }
 
         if ((vis_flag & kStaticVisLedMask) == 0u) {
@@ -2229,6 +2261,20 @@ static_assert(std::is_trivially_copyable_v<BuildStaticMatParams> &&
               sizeof(BuildStaticMatParams) <= 4096,
               "BuildStaticMatParams must be trivially copyable and <= 4096 bytes");
 
+struct alignas(16) ComputeLedOwnedParams {
+    const acg_svgf::GBufferPixel* gbuf = nullptr;
+    const std::uint8_t* ball_halo = nullptr;
+    const std::uint8_t* static_vis_flag = nullptr;
+    std::uint8_t* out_led_owned = nullptr;
+    int w = 0;
+    int h = 0;
+    int stage = 2;
+    std::uint8_t relax_static_seams = 0u;
+};
+static_assert(std::is_trivially_copyable_v<ComputeLedOwnedParams> &&
+              sizeof(ComputeLedOwnedParams) <= 4096,
+              "ComputeLedOwnedParams must be trivially copyable and <= 4096 bytes");
+
 struct alignas(16) AnalyticLedParams {
     const acg_scene_detail::Balls* balls = nullptr;
     const acg_svgf::GBufferPixel* gbuf = nullptr;
@@ -2240,6 +2286,7 @@ struct alignas(16) AnalyticLedParams {
     const StaticMatCache* mat_cache = nullptr;
     float* out_led_direct = nullptr;
     std::uint8_t* out_led_owned = nullptr;
+    const std::uint8_t* in_led_owned = nullptr;
     int w = 0;
     int h = 0;
     int stage = 2;
@@ -2339,7 +2386,30 @@ void build_static_mat_cache_kernel(const ACG_GRID_CONSTANT BuildStaticMatParams 
     build_static_mat_cache_pixel(x, y, p.w, p.h, p.footprint, p.stage, *s_empty_balls, p.mat_cache);
 }
 
-__global__ __launch_bounds__(128, 4)
+__global__ ACG_LAUNCH_BOUNDS(128, 4)
+void compute_led_owned_kernel(const ACG_GRID_CONSTANT ComputeLedOwnedParams p) {
+    int x = 0, y = 0;
+    acg_launch::acg_tile_pixel(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                               static_cast<int>(threadIdx.x), x, y);
+    if (x >= p.w || y >= p.h || !p.out_led_owned) return;
+    const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(p.w) +
+                            static_cast<std::size_t>(x);
+    if constexpr (!acg_scene_detail::phys_edge_lights_enabled) {
+        p.out_led_owned[idx] = 0u;
+    } else {
+        std::uint8_t owned = 0u;
+        if (p.stage == 2 && p.static_vis_flag != nullptr) {
+            const bool pure_timber_dof = (p.static_vis_flag[idx] & kStaticVisPureTimber) != 0u;
+            owned = is_led_owned_pixel(
+                x, y, p.w, p.h, p.gbuf, p.ball_halo,
+                p.relax_static_seams != 0u, pure_timber_dof);
+        }
+        p.out_led_owned[idx] = owned;
+    }
+}
+
+template<bool PrecomputedOwned = false>
+__global__ ACG_LAUNCH_BOUNDS(128, 4)
 void eval_led_analytic_kernel(const ACG_GRID_CONSTANT AnalyticLedParams p) {
     __shared__ Vec s_bc[16];
     __shared__ float s_br[16];
@@ -2360,12 +2430,12 @@ void eval_led_analytic_kernel(const ACG_GRID_CONSTANT AnalyticLedParams p) {
                                static_cast<int>(threadIdx.x), x, y);
     if (x >= p.w || y >= p.h) return;
 
-    eval_led_analytic_pixel(
+    eval_led_analytic_pixel<PrecomputedOwned>(
         x, y, p.w, p.h, p.footprint, p.stage, s_bc, s_br,
         p.gbuf, p.ball_halo, p.disocclude, p.edge_wake_mask,
         p.static_led, p.static_vis_flag, p.mat_cache,
         p.frame_idx, p.seed, p.out_led_direct, p.out_led_owned,
-        p.relax_static_seams != 0u);
+        p.relax_static_seams != 0u, p.in_led_owned);
 }
 
 __global__ __launch_bounds__(128, 3)
@@ -2520,6 +2590,45 @@ public:
         ensure_static_baked_async(Mode::AnalyticRatio, stream, mis_supersample, dof_bake_spp);
     }
 
+    void compute_owned_async(
+        const acg_svgf::GBufferPixel* d_gbuf,
+        const std::uint8_t* d_ball_halo,
+        StreamHandle stream = nullptr,
+        bool relax_static_seams = false) {
+        if (n_ == 0u || !d_gbuf) return;
+        if (!static_analytic_baked_) {
+            ensure_static_baked_async(Mode::AnalyticRatio, stream, true);
+        }
+
+        ComputeLedOwnedParams p{};
+        p.gbuf = d_gbuf;
+        p.ball_halo = d_ball_halo;
+        p.static_vis_flag = (device_static_led() != nullptr) ? device_static_vis_flag() : nullptr;
+        p.out_led_owned = device_led_owned();
+        p.w = w_;
+        p.h = h_;
+        p.stage = stage_;
+        p.relax_static_seams = relax_static_seams ? 1u : 0u;
+
+#ifdef __CUDACC__
+        const acg_launch::TileGrid tg = acg_launch::acg_tile_grid(w_, h_);
+        const dim3 grid(static_cast<unsigned>(tg.gx), static_cast<unsigned>(tg.gy), 1u);
+        compute_led_owned_kernel<<<grid, 128u, 0, stream>>>(p);
+        cuda_check(cudaGetLastError(), "compute_led_owned_kernel");
+#else
+        (void)stream;
+        if constexpr (!acg_scene_detail::phys_edge_lights_enabled) {
+            if (p.out_led_owned) std::memset(p.out_led_owned, 0, n_ * sizeof(std::uint8_t));
+        } else if (p.stage == 2 && p.static_vis_flag != nullptr) {
+            compute_led_owned_mask(
+                p.out_led_owned, w_, h_, p.gbuf, p.ball_halo,
+                relax_static_seams, p.static_vis_flag);
+        } else if (p.out_led_owned) {
+            std::memset(p.out_led_owned, 0, n_ * sizeof(std::uint8_t));
+        }
+#endif
+    }
+
     void run_analytic_async(
         const acg_scene_detail::Balls* d_balls,
         const acg_svgf::GBufferPixel* d_gbuf,
@@ -2529,7 +2638,8 @@ public:
         std::uint32_t frame_idx,
         std::uint32_t seed = 0x63d83595u,
         StreamHandle stream = nullptr,
-        bool relax_static_seams = false) {
+        bool relax_static_seams = false,
+        bool owned_precomputed = false) {
         if (n_ == 0u || !d_gbuf) return;
         if (!static_analytic_baked_) {
             ensure_static_baked_async(Mode::AnalyticRatio, stream, true);
@@ -2545,7 +2655,8 @@ public:
         p.static_vis_flag = device_static_vis_flag();
         p.mat_cache = device_mat_cache();
         p.out_led_direct = device_led_direct();
-        p.out_led_owned = device_led_owned();
+        p.out_led_owned = owned_precomputed ? nullptr : device_led_owned();
+        p.in_led_owned = owned_precomputed ? device_led_owned() : nullptr;
         p.w = w_;
         p.h = h_;
         p.stage = stage_;
@@ -2557,7 +2668,11 @@ public:
 #ifdef __CUDACC__
         const acg_launch::TileGrid tg = acg_launch::acg_tile_grid(w_, h_);
         const dim3 grid(static_cast<unsigned>(tg.gx), static_cast<unsigned>(tg.gy), 1u);
-        eval_led_analytic_kernel<<<grid, 128u, 0, stream>>>(p);
+        if (owned_precomputed) {
+            eval_led_analytic_kernel<true><<<grid, 128u, 0, stream>>>(p);
+        } else {
+            eval_led_analytic_kernel<false><<<grid, 128u, 0, stream>>>(p);
+        }
         cuda_check(cudaGetLastError(), "eval_led_analytic_kernel");
 #else
         (void)stream;
@@ -2566,12 +2681,21 @@ public:
         fill_host_balls(d_balls, stage_, bc, br);
         for (int y = 0; y < h_; ++y) {
             for (int x = 0; x < w_; ++x) {
-                eval_led_analytic_pixel(
-                    x, y, w_, h_, footprint_, stage_, bc, br,
-                    p.gbuf, p.ball_halo, p.disocclude, p.edge_wake_mask,
-                    p.static_led, p.static_vis_flag, p.mat_cache,
-                    p.frame_idx, p.seed, p.out_led_direct, p.out_led_owned,
-                    relax_static_seams);
+                if (owned_precomputed) {
+                    eval_led_analytic_pixel<true>(
+                        x, y, w_, h_, footprint_, stage_, bc, br,
+                        p.gbuf, p.ball_halo, p.disocclude, p.edge_wake_mask,
+                        p.static_led, p.static_vis_flag, p.mat_cache,
+                        p.frame_idx, p.seed, p.out_led_direct, p.out_led_owned,
+                        relax_static_seams, p.in_led_owned);
+                } else {
+                    eval_led_analytic_pixel<false>(
+                        x, y, w_, h_, footprint_, stage_, bc, br,
+                        p.gbuf, p.ball_halo, p.disocclude, p.edge_wake_mask,
+                        p.static_led, p.static_vis_flag, p.mat_cache,
+                        p.frame_idx, p.seed, p.out_led_direct, p.out_led_owned,
+                        relax_static_seams, p.in_led_owned);
+                }
             }
         }
 #endif

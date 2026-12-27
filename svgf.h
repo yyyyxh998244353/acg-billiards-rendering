@@ -75,6 +75,26 @@ struct GBufferPixel {
     std::uint8_t is_glass = 0;   // 1 = refractive/glossy glass ball (bypass spatial/temporal filter)
 };
 
+// 8-neighbor check for 1-px anti-aliased glass-ball silhouette pixels on static table geometry.
+ACG_SVGF_HD inline bool is_adj_glass_ball(
+    const GBufferPixel* gbuf, int x, int y, int w, int h) noexcept {
+    if (!gbuf || w <= 0 || h <= 0) return false;
+    const int y0 = (y > 0) ? (y - 1) : 0;
+    const int y1 = (y + 1 < h) ? (y + 1) : (h - 1);
+    const int x0 = (x > 0) ? (x - 1) : 0;
+    const int x1 = (x + 1 < w) ? (x + 1) : (w - 1);
+    for (int ny = y0; ny <= y1; ++ny) {
+        const std::size_t row = static_cast<std::size_t>(ny) * static_cast<std::size_t>(w);
+        for (int nx = x0; nx <= x1; ++nx) {
+            if (nx == x && ny == y) continue;
+            if (is_glass_mesh_id(gbuf[row + static_cast<std::size_t>(nx)].mesh_id)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 struct HistoryPixel {
     float r = 0.f, g = 0.f, b = 0.f;
     float m1 = 0.f, m2 = 0.f;
@@ -3203,7 +3223,10 @@ private:
                 const int ox[4] = {0, 1, 0, 1}, oy[4] = {0, 0, 1, 1};
                 // Karis/Reinhard-compressed space T(c) = c / (1 + luma(c)) prevents HDR specular
                 // highlights on glossy/metallic/glass balls from smearing across bilinear taps.
+                const bool use_glass_edge_bilin = is_glass_ball_px && ball_v9;
                 float htr = 0.f, htg = 0.f, htb = 0.f, hn = 0.f, wsum = 0.f;
+                float min_tl = 1e9f, max_tl = -1.f;
+                std::uint8_t valid_mask = 0u;
                 for (int k = 0; k < 4; ++k) {
                     const int sx = x0 + ox[k], sy = y0 + oy[k];
                     if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
@@ -3224,14 +3247,42 @@ private:
                     const HistoryPixel& hp = read_prev_hist(si);
                     if (!(hp.history_len < 0.f)) continue;
                     if (!std::isfinite(hp.r) || !std::isfinite(hp.g) || !std::isfinite(hp.b) || !std::isfinite(hp.history_len)) continue;
+                    const float wk = ws[k];
+                    if (!(wk > 0.f)) continue;
                     const float hp_lum = std::max(0.f, luma(hp.r, hp.g, hp.b));
                     const float tr_scale = 1.f / (1.f + hp_lum);
-                    const float wk = ws[k];
+                    if (use_glass_edge_bilin) {
+                        const float tl = hp_lum * tr_scale;
+                        if (tl < min_tl) min_tl = tl;
+                        if (tl > max_tl) max_tl = tl;
+                        valid_mask = static_cast<std::uint8_t>(valid_mask | (1u << k));
+                    }
                     htr += wk * (hp.r * tr_scale);
                     htg += wk * (hp.g * tr_scale);
                     htb += wk * (hp.b * tr_scale);
                     hn += wk * std::max(1.f, -hp.history_len);
                     wsum += wk;
+                }
+                if (use_glass_edge_bilin && (max_tl - min_tl > 0.20f) &&
+                    std::isfinite(cr) && std::isfinite(cg) && std::isfinite(cb)) {
+                    const float cur_lum = std::max(0.f, luma(cr, cg, cb));
+                    const float cur_tlum = cur_lum / (1.f + cur_lum);
+                    htr = 0.f; htg = 0.f; htb = 0.f; hn = 0.f; wsum = 0.f;
+                    for (int k = 0; k < 4; ++k) {
+                        if (((valid_mask >> k) & 1u) == 0u) continue;
+                        const int sx = x0 + ox[k], sy = y0 + oy[k];
+                        const size_t si = static_cast<size_t>(sy) * w + static_cast<size_t>(sx);
+                        const HistoryPixel& hp = read_prev_hist(si);
+                        const float hp_lum = std::max(0.f, luma(hp.r, hp.g, hp.b));
+                        const float tr_scale = 1.f / (1.f + hp_lum);
+                        const float d = (hp_lum * tr_scale) - cur_tlum;
+                        const float wk = ws[k] * std::max(1.0e-4f, fast_exp_neg(d * d * 25.f));
+                        htr += wk * (hp.r * tr_scale);
+                        htg += wk * (hp.g * tr_scale);
+                        htb += wk * (hp.b * tr_scale);
+                        hn += wk * std::max(1.f, -hp.history_len);
+                        wsum += wk;
+                    }
                 }
                 if (!(wsum > 0.01f)) return false;
                 const float inv_w = 1.f / wsum;
@@ -4239,6 +4290,7 @@ private:
                         if (std::isfinite(clum) && clum > 1.5f) {
                             float t1 = 0.f, t2 = 0.f;
                             int nn = 0;
+                            bool adj_glass_ball = false;
                             const int y0_n = y > 0 ? y - 1 : 0;
                             const int y1_n = y + 1 < h ? y + 1 : h - 1;
                             const int x0_n = x > 0 ? x - 1 : 0;
@@ -4248,7 +4300,11 @@ private:
                                 for (int nx = x0_n; nx <= x1_n; ++nx) {
                                     if (nx == x && ny == y) continue;
                                     const size_t ni = n_row + static_cast<size_t>(nx);
-                                    if (mids_all[ni] != 0) continue;
+                                    const std::int16_t nmid = mids_all[ni];
+                                    if (nmid != 0) {
+                                        if (is_glass_mesh_id(nmid)) adj_glass_ball = true;
+                                        continue;
+                                    }
                                     const AtrousColor v = eval_irrad_pixel(ni, nx);
                                     if (!std::isfinite(v.lum)) continue;
                                     const float vl = std::max(0.f, v.lum);
@@ -4268,7 +4324,10 @@ private:
                                     }
                                 }
                                 const float sup = std::max(spatial_ref, hist_lum);
-                                const float ff_cap = std::max(6.0f * sup + 0.25f, 1.5f);
+                                float ff_cap = std::max(6.0f * sup + 0.25f, 1.5f);
+                                if (adj_glass_ball) {
+                                    ff_cap = std::max(ff_cap, 28.0f);
+                                }
                                 if (clum > ff_cap) {
                                     const float sc = ff_cap / clum;
                                     cr *= sc; cg *= sc; cb *= sc;
@@ -4412,19 +4471,54 @@ private:
                             }
                         }
                         if (!glass_halo_comov_ok) {
+                        auto cap_for_glass_mid = [&](std::int16_t gm) -> int {
+                            if (gm == 106) return glass_cap0;
+                            if (gm == 109) return glass_cap1;
+                            if constexpr (kHasExtraGlassBalls) {
+                                if (gm == 101) return glass_cap_ex0;
+                                if (gm == 114) return glass_cap_ex1;
+                            }
+                            return 1;
+                        };
                         int gcap = 1;
-                        if (mid == 106) gcap = glass_cap0;
-                        else if (mid == 109) gcap = glass_cap1;
-                        else if constexpr (kHasExtraGlassBalls) {
-                            if (mid == 101) gcap = glass_cap_ex0;
-                            else if (mid == 114) gcap = glass_cap_ex1;
-                            else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
-                            else if (ball_temporal && mid >= 100 && mid < 116)
-                                gcap = std::min(ball_cap[mid - 100], glass_halo_cap);
-                        }
-                        else if (mid >= 0 && mid < 100) gcap = glass_halo_cap;
-                        else if (ball_temporal && mid >= 100 && mid < 116)
+                        if (is_glass_mesh_id(mid)) {
+                            gcap = cap_for_glass_mid(mid);
+                        } else if (mid >= 0 && mid < 100) {
+                            gcap = glass_halo_cap;
+                            // 1-px AA glass silhouette on stationary Felt: accumulate up to the
+                            // adjacent stationary glass ball's cap when clear of wakes/moving balls,
+                            // while outer 2-px non-adjacent halo keeps conservative glass_halo_cap.
+                            const bool g_dis_blocked = (disocclude != nullptr &&
+                                (disocclude[i] & (kDisWakeMask | kDisGeoUncover)) != 0u);
+                            if (ball_rim_ff_guard != 0u && mid == 0 && !g_dis_blocked && rtag_raw == 0u) {
+                                bool has_adj_glass = false;
+                                bool adj_mov_opq = false;
+                                int adj_cap = 1000;
+                                const int y0_g = y > 0 ? y - 1 : 0;
+                                const int y1_g = y + 1 < h ? y + 1 : h - 1;
+                                const int x0_g = x > 0 ? x - 1 : 0;
+                                const int x1_g = x + 1 < w ? x + 1 : w - 1;
+                                for (int ny = y0_g; ny <= y1_g; ++ny) {
+                                    const size_t n_row = static_cast<size_t>(ny) * w;
+                                    for (int nx = x0_g; nx <= x1_g; ++nx) {
+                                        if (nx == x && ny == y) continue;
+                                        const std::int16_t nmid = mids_all[n_row + static_cast<size_t>(nx)];
+                                        if (is_glass_mesh_id(nmid)) {
+                                            has_adj_glass = true;
+                                            const int gc = cap_for_glass_mid(nmid);
+                                            if (gc < adj_cap) adj_cap = gc;
+                                        } else if (nmid >= 100 && nmid < 116 && (!ball_temporal || ball_cap[nmid - 100] <= 1)) {
+                                            adj_mov_opq = true;
+                                        }
+                                    }
+                                }
+                                if (has_adj_glass && !adj_mov_opq && adj_cap > gcap) {
+                                    gcap = adj_cap;
+                                }
+                            }
+                        } else if (ball_temporal && mid >= 100 && mid < 116) {
                             gcap = std::min(ball_cap[mid - 100], glass_halo_cap);
+                        }
                         glass_halo_gcap = gcap;
                         bool glass_ok = false;
                         bool try_glass_stationary = true;
