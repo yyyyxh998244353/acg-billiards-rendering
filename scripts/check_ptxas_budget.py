@@ -38,6 +38,8 @@ PROFILE_BUDGETS: dict[str, dict[str, tuple[str, int, int, int, int, int]]] = {
         "CausticBH": ("caustic_blur_h_kernel",                     48,    0,   0,   0,  4096),
         "CausticBV": ("caustic_blur_v_kernel",                     48,    0,   0,   0,  4096),
         "CausticSh": ("eval_caustic_felt_kernel",                  64,    0,   0,   0,  4096),
+        "SvgfDemod": ("cuda_svgf_demod_kernel",                    48,    0,   0,   0,  4096),
+        "SvgfTemp":  ("cuda_svgf_temporal_kernel",                128,    0,   0,   0,  4096),
     },
     "led_direct": {
         "LedBake":   ("bake_static_led_kernel",                   255,  320,   0,   0,  4096),
@@ -46,6 +48,7 @@ PROFILE_BUDGETS: dict[str, dict[str, tuple[str, int, int, int, int, int]]] = {
         "ReSTIR_R1": ("restir_di_init_temporal_kernel",           168,  256,   0,   0,  4096),
         "ReSTIR_R2": ("restir_di_spatial_shade_kernel",           168,  256,   0,   0,  4096),
         "LedMerge":  ("merge_led_direct_kernel",                   48,    0,   0,   0,  4096),
+        "LedOwned":  ("compute_led_owned_kernel",                  48,    0,   0,   0,  4096),
     },
     "walr": {
         "WalrLite":  ("cuda_walr_lite_kernel",                     96,  128,   0,   0,  8192),
@@ -65,16 +68,16 @@ PROFILE_BUDGETS: dict[str, dict[str, tuple[str, int, int, int, int, int]]] = {
         "WfReset":    ("wf_reset_frame_kernel",                    32,    0,   0,   0,  4096),
         "WfPrep":     ("wf_prep_bounce_kernel",                    32,    0,   0,   0,  4096),
         "WfClamp":    ("wf_finalize_clamp_kernel",                 32,    0,   0,   0,  4096),
-        "WfGen":      ("wf_generate_kernel",                       96,   64,   0,   0,  4096),
+        "WfGenIsD0":  ("wf_gen_isect_d0_kernel",                  168,  256,   0,   0,  4096),
         "WfGlass":    ("wf_shade_glass_kernel",                   128,   64,   0,   0,  4096),
-        "WfShEdge":   ("wf_shadow_edge_kernel",                   128,  128,   0,   0,  4096),
-        "WfShOvh":    ("wf_shadow_overhead_kernel",               128,  128,   0,   0,  4096),
-        "WfIsD0":     ("wf_intersect_kernelILb1",                 168,  160,   0,   0,  4096),
-        "WfIsBnc":    ("wf_intersect_kernelILb0",                 168,  128,   0,   0,  4096),
+        "WfShEdge":   ("wf_shadow_edge_kernel",                    96,  128,   0,   0,  4096),
+        "WfShOvh":    ("wf_shadow_overhead_kernel",                96,  128,   0,   0,  4096),
+        "WfIsBnc":    ("wf_intersect_bnc_kernel",                 168,  256,   0,   0,  4096),
+        "WfFastFelt": ("wf_shade_d0_fast_felt_kernel",            128,  128,   0,   0,  4096),
         "WfFastD0":   ("wf_shade_d0_fast_kernel",                 168,  384,   0,   0,  4096),
         "WfPenD0":    ("wf_shade_d0_penumbra_kernel",             168,  576,   0,   0,  4096),
         "WfOpqD0":    ("wf_shade_opaque_d0_kernel",               168,  576,   0,   0,  4096),
-        "WfOpqBnc":   ("wf_shade_opaque_bnc_kernel",              168,  320,   0,   0,  4096),
+        "WfOpqBnc":   ("wf_shade_opaque_bnc_kernel",              128,  320,   0,   0,  4096),
     },
 }
 
@@ -107,7 +110,7 @@ def parse_ptxas_entries(path: Path) -> list[tuple[str, int, int, int, int, int, 
             block,
         )
         if not (m_reg and m_stk):
-            continue
+            raise ValueError(f"{path}: incomplete sm_90 ptxas record for entry '{name}'")
         m_smem = re.search(r"(\d+)\s+bytes\s+smem", block)
         m_cmem = re.search(r"(\d+)\s+bytes\s+cmem\[0\]", block)
         entries.append((

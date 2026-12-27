@@ -74,8 +74,12 @@ struct WfFlagOps {
 } // namespace acg_wf
 
 #ifdef __CUDACC__
-// Wave-24 Multi-Stage Hopper sm_90 Wavefront Path Tracer (acg_wf)
-// Included from render.cu inside #ifdef __CUDACC__ after load_shared_pose_coop / row_seed / make_cuda_first_sample.
+// Wave-25 Coherent Multi-Stage Hopper sm_90 Wavefront Path Tracer (acg_wf)
+// - __constant__ Balls + BallBVH (0 B SMEM/CTA across all Wavefront kernels, zero cooperative CTA copy!)
+// - Fused wf_gen_isect_d0_kernel (coalesced warp-append writes, skips dead 36 B/ray D0 fields & miss/emitter traffic)
+// - Measured sm_90 0/0-spill register profile: WfGenIsD0=168r, WfIsBnc=151r, WfFastD0<=163r,
+//   WfOpqBnc<=128r, WfGlass=96r (128,5), WfFastFelt<=84r (128,5), WfShEdge/WfShOvh=96r (128,5)
+// - Compact lossless SoA queues (pix_ewm, pix_sf, 9 B PenHits, delta-ray skip, frame-uniform stbn skip)
 
 #include <cstdio>
 #include <stdexcept>
@@ -83,7 +87,16 @@ struct WfFlagOps {
 
 namespace acg_wf {
 
-// Overhead shadow ray kind encoding inside sflags:
+// Frame-constant pose & BVH (wavefront_active enforces poses == 1): 1,264 B total, 0 B SMEM/CTA!
+// Stored as aligned raw byte arrays so nvcc accepts trivially-copyable types with member initializers in __constant__.
+alignas(acg_scene_detail::Balls) static __device__ __constant__ unsigned char d_wf_balls_raw[sizeof(acg_scene_detail::Balls)];
+alignas(acg_scene_detail::BallBVH) static __device__ __constant__ unsigned char d_wf_bvh_raw[sizeof(acg_scene_detail::BallBVH)];
+
+__device__ __forceinline__ const acg_scene_detail::Balls& wf_const_balls() {
+    return *reinterpret_cast<const acg_scene_detail::Balls*>(d_wf_balls_raw);
+}
+
+// Overhead shadow ray kind encoding inside sflags (8 bits packed into upper byte of pix_sf):
 // [0]     is_direct (0=linear_hdr, 1=direct_hdr)
 // [1..2]  kind (0=Area, 1=Point, 2=EdgeLamp [used in EdgeShadowQueue], 3=GlassCore)
 // [3..7]  aux_id (EdgeLamp skip_idx 0..3 or GlassCore receiver_slot+1 0..16)
@@ -91,16 +104,18 @@ constexpr std::uint32_t kShadowKindArea = 0u;
 constexpr std::uint32_t kShadowKindPoint = 1u;
 constexpr std::uint32_t kShadowKindEdgeLamp = 2u;
 constexpr std::uint32_t kShadowKindGlassCore = 3u;
+constexpr std::uint32_t kMaxWfPixels = (1u << 24); // 16.7M pixels (> 4K UHD)
 
 struct alignas(128) WavefrontCounters {
     std::uint32_t ray_count[2];
     std::uint32_t glass_hit_count;
     std::uint32_t opaque_hit_count;
     std::uint32_t fast_d0_count;
+    std::uint32_t fast_felt_d0_count;
     std::uint32_t pen_d0_count;
     std::uint32_t ovh_shadow_count;
     std::uint32_t edge_shadow_count;
-    std::uint32_t overflow_mask; // bit0=ray, bit1=glass, bit2=opaque, bit3=ovh_shadow, bit4=edge_shadow, bit5=pen_d0, bit6=fast_d0
+    std::uint32_t overflow_mask; // bit0=ray, bit1=glass, bit2=opaque, bit3=ovh_shadow, bit4=edge_shadow, bit5=pen_d0, bit6=fast_d0, bit7=fast_felt_d0
 };
 
 struct WavefrontRayPool {
@@ -109,11 +124,10 @@ struct WavefrontRayPool {
     float *br, *bg, *bb, *eta;
     float *px, *py, *pz, *prev_pdf, *prev_area_scale;
     std::uint32_t *rng_s;
-    std::uint32_t *pixel_idx;
+    std::uint32_t *pix_ewm;     // [0..23]=pixel_idx, [24..31]=edge_wake_mask
     std::uint32_t *sample_pack; // (total_spp << 16) | sample_s
     std::uint32_t *flags;
     std::uint16_t *stbn_frame;
-    std::uint8_t  *edge_wake_mask;
 };
 
 struct WavefrontGlassHits {
@@ -129,12 +143,18 @@ struct WavefrontOpaqueHits {
     std::int8_t  *hit_id;
 };
 
+// Lean Felt-only Penumbra hits (normal is guaranteed {0,1,0}, mat is guaranteed Felt -> 9 B/hit!)
+struct WavefrontPenHits {
+    std::uint32_t *ray_idx;
+    float *t;
+    std::int8_t *hit_id;
+};
+
 struct WavefrontShadows {
     float *ox, *oy, *oz;
     float *qx, *qy, *qz;
     float *rr, *rg, *rb;
-    std::uint32_t *pixel_idx;
-    std::uint32_t *sflags;
+    std::uint32_t *pix_sf;      // [0..23]=pixel_idx, [24..31]=sflags
 };
 
 struct WavefrontDeviceView {
@@ -143,54 +163,21 @@ struct WavefrontDeviceView {
     WavefrontGlassHits glass_hits;
     WavefrontOpaqueHits opaque_hits; // heavy depth-0 hits AND all depth>=1 opaque hits
     WavefrontOpaqueHits fast_d0_hits;
-    WavefrontOpaqueHits pen_d0_hits;
+    WavefrontPenHits fast_felt_d0_hits;
+    WavefrontPenHits pen_d0_hits;
     WavefrontShadows ovh_shadows;    // Area / Point / GlassCore shadow queue
     WavefrontShadows edge_shadows;   // Pure physical EdgeLamp shadow queue (zero divergence!)
     std::uint32_t ray_cap;
     std::uint32_t glass_cap;
     std::uint32_t opaque_cap;
     std::uint32_t fast_d0_cap;
+    std::uint32_t fast_felt_d0_cap;
     std::uint32_t pen_d0_cap;
     std::uint32_t ovh_shadow_cap;
     std::uint32_t edge_shadow_cap;
-    std::uint16_t batch_s_start;     // starting sample index for batched raw MC (0 in RT)
+    std::uint16_t batch_s_start;     // starting sample index for batched raw MC / ultra-hi-res RT
     std::uint16_t batch_s_count;     // max samples per pixel in this batch (0 = all px_spp)
 };
-
-// Warp-aggregated uint32 queue reservation (1 atomicAdd per warp instead of 32).
-// Requires warp-uniform `counter` across participating lanes (satisfied by wf_generate_kernel).
-// Handles both full warps (fast 5-step Hillis-Steele) and arbitrary sparse masks (exact loop).
-__device__ __forceinline__ std::uint32_t wf_warp_reserve(std::uint32_t* counter, std::uint32_t need) {
-    const unsigned mask = __activemask();
-    const int lane = static_cast<int>(threadIdx.x & 31u);
-    std::uint32_t prefix = 0u;
-    std::uint32_t total = 0u;
-    int leader = 0;
-    if (mask == 0xffffffffu) {
-        std::uint32_t inc = need;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const std::uint32_t v = __shfl_up_sync(0xffffffffu, inc, off);
-            if (lane >= off) inc += v;
-        }
-        prefix = inc - need;
-        total = __shfl_sync(0xffffffffu, inc, 31);
-    } else {
-        leader = __ffs(static_cast<int>(mask)) - 1;
-        unsigned rem = mask;
-        while (rem) {
-            const int src = __ffs(static_cast<int>(rem)) - 1;
-            const std::uint32_t v = __shfl_sync(mask, need, src);
-            if (src < lane) prefix += v;
-            total += v;
-            rem &= rem - 1u;
-        }
-    }
-    std::uint32_t base = 0u;
-    if (lane == leader) base = atomicAdd(counter, total);
-    base = __shfl_sync(mask, base, leader);
-    return base + prefix;
-}
 
 // Warp-aggregated single-item queue append (exact for any active mask & convergent/divergent counters).
 __device__ __forceinline__ std::uint32_t wf_warp_reserve_one(std::uint32_t* counter) {
@@ -254,10 +241,15 @@ __device__ __forceinline__ void wf_enqueue_ovh_shadow(
         return;
     }
     wf.ovh_shadows.ox[slot] = org.x; wf.ovh_shadows.oy[slot] = org.y; wf.ovh_shadows.oz[slot] = org.z;
-    wf.ovh_shadows.qx[slot] = q.x;   wf.ovh_shadows.qy[slot] = q.y;   wf.ovh_shadows.qz[slot] = q.z;
+    if (kind == kShadowKindArea) {
+        wf.ovh_shadows.qx[slot] = q.x;
+        wf.ovh_shadows.qz[slot] = q.z;
+    } else if (kind != kShadowKindPoint) {
+        wf.ovh_shadows.qx[slot] = q.x; wf.ovh_shadows.qy[slot] = q.y; wf.ovh_shadows.qz[slot] = q.z;
+    }
     wf.ovh_shadows.rr[slot] = rad.x; wf.ovh_shadows.rg[slot] = rad.y; wf.ovh_shadows.rb[slot] = rad.z;
-    wf.ovh_shadows.pixel_idx[slot] = pixel_idx;
-    wf.ovh_shadows.sflags[slot] = (is_direct ? 1u : 0u) | ((kind & 3u) << 1) | ((aux_id & 0x1fu) << 3);
+    const std::uint32_t sf = (is_direct ? 1u : 0u) | ((kind & 3u) << 1) | ((aux_id & 0x1fu) << 3);
+    wf.ovh_shadows.pix_sf[slot] = (sf << 24) | (pixel_idx & 0xffffffu);
 }
 
 __device__ __forceinline__ void wf_enqueue_edge_shadow(
@@ -274,17 +266,18 @@ __device__ __forceinline__ void wf_enqueue_edge_shadow(
     wf.edge_shadows.ox[slot] = org.x; wf.edge_shadows.oy[slot] = org.y; wf.edge_shadows.oz[slot] = org.z;
     wf.edge_shadows.qx[slot] = q.x;   wf.edge_shadows.qy[slot] = q.y;   wf.edge_shadows.qz[slot] = q.z;
     wf.edge_shadows.rr[slot] = rad.x; wf.edge_shadows.rg[slot] = rad.y; wf.edge_shadows.rb[slot] = rad.z;
-    wf.edge_shadows.pixel_idx[slot] = pixel_idx;
-    wf.edge_shadows.sflags[slot] = (is_direct ? 1u : 0u) | (kShadowKindEdgeLamp << 1) | ((lamp_id & 0x1fu) << 3);
+    const std::uint32_t sf = (is_direct ? 1u : 0u) | (kShadowKindEdgeLamp << 1) | ((lamp_id & 0x1fu) << 3);
+    wf.edge_shadows.pix_sf[slot] = (sf << 24) | (pixel_idx & 0xffffffu);
 }
 
+template<bool IsDelta = false>
 __device__ __forceinline__ void wf_enqueue_ray(
     const WavefrontDeviceView& wf, int dst_buf,
     const Vec& org, const Vec& dir,
     const Vec& beta, float eta_scale,
     const Vec& prev, float prev_pdf, float prev_area_scale,
-    std::uint32_t rng_s, std::uint32_t pixel_idx, std::uint32_t sample_pack,
-    std::uint32_t flags, std::uint16_t stbn_frame, std::uint8_t ewm) {
+    std::uint32_t rng_s, std::uint32_t pix_ewm, std::uint32_t sample_pack,
+    std::uint32_t flags, std::uint16_t stbn_frame, bool write_stbn) {
     const std::uint32_t slot = wf_warp_reserve_one(&wf.counters->ray_count[dst_buf]);
     if (slot >= wf.ray_cap) {
         atomicOr(&wf.counters->overflow_mask, 1u);
@@ -294,14 +287,15 @@ __device__ __forceinline__ void wf_enqueue_ray(
     dst.ox[slot] = org.x; dst.oy[slot] = org.y; dst.oz[slot] = org.z;
     dst.dx[slot] = dir.x; dst.dy[slot] = dir.y; dst.dz[slot] = dir.z;
     dst.br[slot] = beta.x; dst.bg[slot] = beta.y; dst.bb[slot] = beta.z; dst.eta[slot] = eta_scale;
-    dst.px[slot] = prev.x; dst.py[slot] = prev.y; dst.pz[slot] = prev.z;
-    dst.prev_pdf[slot] = prev_pdf; dst.prev_area_scale[slot] = prev_area_scale;
+    if constexpr (!IsDelta) {
+        dst.px[slot] = prev.x; dst.py[slot] = prev.y; dst.pz[slot] = prev.z;
+        dst.prev_pdf[slot] = prev_pdf; dst.prev_area_scale[slot] = prev_area_scale;
+    }
     dst.rng_s[slot] = rng_s;
-    dst.pixel_idx[slot] = pixel_idx;
+    dst.pix_ewm[slot] = pix_ewm;
     dst.sample_pack[slot] = sample_pack;
     dst.flags[slot] = flags;
-    dst.stbn_frame[slot] = stbn_frame;
-    dst.edge_wake_mask[slot] = ewm;
+    if (write_stbn) dst.stbn_frame[slot] = stbn_frame;
 }
 
 __device__ __forceinline__ acg_scene_detail::FirstSample wf_reconstruct_first_sample(
@@ -319,6 +313,7 @@ __global__ void wf_reset_frame_kernel(WavefrontCounters* c, bool reset_overflow)
     c->glass_hit_count = 0u;
     c->opaque_hit_count = 0u;
     c->fast_d0_count = 0u;
+    c->fast_felt_d0_count = 0u;
     c->pen_d0_count = 0u;
     c->ovh_shadow_count = 0u;
     c->edge_shadow_count = 0u;
@@ -335,22 +330,26 @@ __global__ void wf_prep_bounce_kernel(WavefrontCounters* c, int next_buf, bool r
     }
 }
 
-// ---- Stage 0: Primary Ray Generation & Amortization Classification ----
-__global__ ACG_LAUNCH_BOUNDS(128, 4)
-void wf_generate_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf) {
-    using namespace acg_scene_detail;
-    int x = 0, y = 0;
-    if (fp.rt_amortize_mode >= 3) {
-        acg_launch::acg_tile_pixel_amort(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
-                                         static_cast<int>(threadIdx.x), x, y);
-    } else {
-        acg_launch::acg_tile_pixel(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
-                                   static_cast<int>(threadIdx.x), x, y);
-    }
-    if (x >= fp.w || y >= fp.h) return;
-    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(fp.w) + static_cast<size_t>(x);
-    if (!fp.linear_hdr) return;
+// ---- Inlined Pixel Setup for Fused Stage 0+1A (avoids &plan local-memory stack escape!) ----
+struct WfD0PixelPlan {
+    std::uint32_t base_flags;
+    std::uint32_t pix_ewm;
+    std::uint32_t first_k;
+    std::uint32_t path_key;
+    std::uint32_t light_key;
+    std::uint32_t pball_mask;
+    std::uint16_t stbn_frame;
+    std::uint16_t px_spp;
+    std::uint16_t s_begin;
+    std::uint16_t need_i;
+    bool px_sobol;
+    bool write_stbn;
+};
 
+__device__ __forceinline__ bool wf_d0_pixel_setup(
+    const acg_launch::CudaFrameParams& fp, const WavefrontDeviceView& wf,
+    int x, int y, size_t i, WfD0PixelPlan& out) {
+    using namespace acg_scene_detail;
     bool unocc_cell = false;
     if (fp.rt_adaptive > 0 && fp.penumbra.cells) {
         const PenumbraHint ph = lookup_penumbra_hint(fp.penumbra, x, y);
@@ -361,7 +360,7 @@ void wf_generate_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, 
 
     if (fp.rt_amortize_mode > 0 && fp.static_safe != nullptr && fp.prev_hist != nullptr) {
         if (wf.batch_s_start > 0u) {
-            if (fp.linear_hdr[3 * i + 0] < -0.5f) return;
+            if (fp.linear_hdr[3 * i + 0] < -0.5f) return false;
         } else {
             const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(fp.w);
             if (acg_svgf::rt_amortize_should_skip(
@@ -372,7 +371,7 @@ void wf_generate_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, 
                 fp.linear_hdr[3 * i + 0] = -1.f;
                 fp.linear_hdr[3 * i + 1] = 0.f;
                 fp.linear_hdr[3 * i + 2] = 0.f;
-                return;
+                return false;
             }
         }
     }
@@ -386,6 +385,8 @@ void wf_generate_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, 
                                fp.rt_static_ball_spp > 0 || fp.ball_inee != 0u || fp.ball_rr_start > 0u ||
                                fp.has_rt_ball_spp_table != 0u ||
                                (fp.disocclude != nullptr && (d_unc > 0 || d_wake > 0)))) {
+        const bool adj_glass = (fp.gbuf[i].is_glass != 0u && fp.gbuf[i].mesh_id < 100 && fp.rt_glass_spp > 32)
+            ? acg_svgf_cuda::gpu_is_adj_glass_ball(fp.gbuf, x, y, fp.w, fp.h) : false;
         acg_svgf_cuda::gpu_rt_adaptive_budget(
             fp.gbuf[i], is_ball_halo, unocc_cell,
             fp.spp, fp.rt_adaptive, fp.rt_glass_spp, fp.rt_ball_spp,
@@ -396,7 +397,8 @@ void wf_generate_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, 
             fp.has_rt_ball_spp_table ? fp.rt_ball_spp_table : nullptr,
             fp.edge_wake_mask ? fp.edge_wake_mask[i] : static_cast<std::uint8_t>(0u),
             fp.ball_inee != 0u,
-            static_cast<int>(fp.ball_rr_start));
+            static_cast<int>(fp.ball_rr_start),
+            adj_glass);
     }
     if (fp.led_owned && fp.led_owned[i] != 0u) {
         px_pc.skip_d0_edge_led = 1u;
@@ -450,22 +452,12 @@ void wf_generate_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, 
         ? ((s_begin + static_cast<int>(wf.batch_s_count) < px_spp) ? (s_begin + static_cast<int>(wf.batch_s_count)) : px_spp)
         : px_spp;
     const int need_i = s_end - s_begin;
-    if (need_i <= 0) return;
+    if (need_i <= 0) return false;
 
-    const std::uint32_t base = wf_warp_reserve(&wf.counters->ray_count[0], static_cast<std::uint32_t>(need_i));
-    int write_n = need_i;
-    if (base >= wf.ray_cap) {
-        atomicOr(&wf.counters->overflow_mask, 1u);
-        return;
-    }
-    if (static_cast<std::uint32_t>(write_n) > wf.ray_cap - base) {
-        atomicOr(&wf.counters->overflow_mask, 1u);
-        write_n = static_cast<int>(wf.ray_cap - base);
-    }
-
+    const bool write_stbn = (fp.rt_amortize_mode > 0) && (fp.amort_qmc_cnt != nullptr);
     std::uint16_t px_stbn_frame = fp.stbn_frame;
-    if (!is_glass && px_spp <= fp.split_spp_thresh &&
-        fp.rt_amortize_mode > 0 && fp.amort_qmc_cnt && fp.static_safe && fp.static_safe[i] == 1u) {
+    if (write_stbn && !is_glass && px_spp <= fp.split_spp_thresh &&
+        fp.static_safe && fp.static_safe[i] == 1u) {
         const std::uint16_t qcnt = fp.amort_qmc_cnt[i];
         if (wf.batch_s_start == 0u) {
             px_stbn_frame = qcnt;
@@ -477,96 +469,279 @@ void wf_generate_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, 
 
     const RowSeed row = row_seed(y, fp.sample_seed);
     const std::uint32_t column = static_cast<std::uint32_t>(x);
-    const std::uint32_t first_k = mix_bits(row.sample_key ^ column);
-    const std::uint32_t path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
-    const std::uint32_t light_key = mix_bits(first_k ^ 0x9e764389u);
-
-    const std::uint32_t base_flags = WfFlagOps::pack(
+    out.first_k = mix_bits(row.sample_key ^ column);
+    out.path_key = row.path_key ^ hash32(column + 0x9e3779b9u);
+    out.light_key = mix_bits(out.first_k ^ 0x9e764389u);
+    out.base_flags = WfFlagOps::pack(
         0, ACG_MAX_HITS, -1, true, 0u,
         false, false, false,
         has_direct, false, px_sobol, px_pc.skip_d0_edge_led != 0u,
         px_pc.rr_start, px_pc.edge_wake_strat, px_pc.indirect_nee,
         px_pc.flux_nee != 0u, px_pc.primary_nee >= 2, unocc_cell);
-    const std::uint32_t total_hi = (static_cast<std::uint32_t>(px_spp) & 0xffffu) << 16;
+    out.pix_ewm = (static_cast<std::uint32_t>(px_pc.edge_wake_mask) << 24) |
+                  (static_cast<std::uint32_t>(i) & 0xffffffu);
+    out.pball_mask = 0xffffu;
+    if (fp.primary_ball_tiles) {
+        const PrimaryBallTileGrid bt{fp.primary_ball_tiles, fp.primary_ball_gx, fp.primary_ball_gy};
+        out.pball_mask = lookup_primary_ball_mask(bt, x, y);
+    }
+    out.stbn_frame = px_stbn_frame;
+    out.px_spp = static_cast<std::uint16_t>(px_spp);
+    out.s_begin = static_cast<std::uint16_t>(s_begin);
+    out.need_i = static_cast<std::uint16_t>(need_i);
+    out.px_sobol = px_sobol;
+    out.write_stbn = write_stbn;
+    return true;
+}
+
+__device__ __noinline__ void wf_d0_emitter_hit_cold(
+    float* linear_hdr, float* direct_hdr, std::uint32_t pi,
+    bool is_edge_lamp, float inv_spp) {
+    using namespace acg_scene_detail;
+    const Vec c = (is_edge_lamp ? edge_lamp_radiance() : emission()) * inv_spp;
+    wf_accum_hdr(linear_hdr, direct_hdr, pi, false, c.x, c.y, c.z);
+}
+
+// Helper: store surviving D0 ray + route to Glass / PenD0 / FastFeltD0 / FastD0 / HeavyD0
+__device__ __forceinline__ void wf_commit_d0_hit(
+    const WavefrontDeviceView& wf, bool pen_enabled, bool pen_mode_all, bool fast_felt_ok, bool write_stbn,
+    const Vec& org, const Vec& dir, std::uint32_t rng_s,
+    std::uint32_t pix_ewm, std::uint32_t sample_pack, std::uint32_t flg, std::uint16_t stbn_frame,
+    float ht, float nx, float ny, float nz, std::uint8_t mat_u8, std::int8_t hit_id, bool front) {
+    using namespace acg_scene_detail;
+    const std::uint32_t slot = wf_warp_reserve_one(&wf.counters->ray_count[0]);
+    if (slot >= wf.ray_cap) {
+        atomicOr(&wf.counters->overflow_mask, 1u);
+        return;
+    }
     const WavefrontRayPool& dst = wf.pool[0];
+    // Write ONLY active D0 fields (skips 9 dead arrays br,bg,bb,eta,px,py,pz,prev_pdf,prev_area_scale = 36 B/ray!)
+    dst.ox[slot] = org.x; dst.oy[slot] = org.y; dst.oz[slot] = org.z;
+    dst.dx[slot] = dir.x; dst.dy[slot] = dir.y; dst.dz[slot] = dir.z;
+    dst.rng_s[slot] = rng_s;
+    dst.pix_ewm[slot] = pix_ewm;
+    dst.sample_pack[slot] = sample_pack;
+    dst.flags[slot] = flg;
+    if (write_stbn) dst.stbn_frame[slot] = stbn_frame;
 
-    for (int k = 0; k < write_n; ++k) {
-        const int s = s_begin + k;
-        const std::uint32_t seed = mix_bits(first_k + static_cast<std::uint32_t>(s));
-        Rng rng = {hash32((seed ? seed : base_seed) ^ path_key)};
-        const FirstSample light = make_cuda_first_sample(fp, s, light_key, px_sobol, x, y, px_stbn_frame);
-        const Ray ray = camera(x, y, fp.w, fp.h, kSplitStage, fp.footprint, rng, light);
-        const std::uint32_t slot = base + static_cast<std::uint32_t>(k);
-        dst.ox[slot] = ray.o.x; dst.oy[slot] = ray.o.y; dst.oz[slot] = ray.o.z;
-        dst.dx[slot] = ray.d.x; dst.dy[slot] = ray.d.y; dst.dz[slot] = ray.d.z;
-        dst.br[slot] = 1.f; dst.bg[slot] = 1.f; dst.bb[slot] = 1.f; dst.eta[slot] = 1.f;
-        dst.px[slot] = 0.f; dst.py[slot] = 0.f; dst.pz[slot] = 0.f;
-        dst.prev_pdf[slot] = 0.f; dst.prev_area_scale[slot] = float(area_samples);
-        dst.rng_s[slot] = rng.s;
-        dst.pixel_idx[slot] = static_cast<std::uint32_t>(i);
-        dst.sample_pack[slot] = total_hi | (static_cast<std::uint32_t>(s) & 0xffffu);
-        dst.flags[slot] = base_flags;
-        dst.stbn_frame[slot] = px_stbn_frame;
-        dst.edge_wake_mask[slot] = px_pc.edge_wake_mask;
+    const Surface mat = static_cast<Surface>(mat_u8);
+    if (mat == Ball && is_glass_ball(static_cast<int>(hit_id))) {
+        const std::uint32_t gslot = wf_warp_reserve_one(&wf.counters->glass_hit_count);
+        if (gslot < wf.glass_cap) {
+            wf.glass_hits.ray_idx[gslot] = slot;
+            wf.glass_hits.t[gslot] = ht;
+            wf.glass_hits.nx[gslot] = nx;
+            wf.glass_hits.ny[gslot] = ny;
+            wf.glass_hits.nz[gslot] = nz;
+            wf.glass_hits.hit_id[gslot] = hit_id;
+        } else {
+            atomicOr(&wf.counters->overflow_mask, 2u);
+        }
+        return;
     }
-}
-
-// Helper: store opaque hit into a target WavefrontOpaqueHits queue (outlined to save caller regs in isect<D0>)
-__device__ __noinline__ void wf_push_opaque_hit_cold(
-    WavefrontOpaqueHits dst, std::uint32_t* counter, std::uint32_t cap,
-    WavefrontCounters* ctrs, std::uint32_t ov_bit,
-    std::uint32_t ridx, float t, float nx, float ny, float nz,
-    std::uint8_t mat, std::int8_t hit_id) {
-    const std::uint32_t oslot = wf_warp_reserve_one(counter);
-    if (oslot < cap) {
-        dst.ray_idx[oslot] = ridx;
-        dst.t[oslot] = t;
-        dst.nx[oslot] = nx;
-        dst.ny[oslot] = ny;
-        dst.nz[oslot] = nz;
-        dst.mat[oslot] = mat;
-        dst.hit_id[oslot] = hit_id;
+    const bool no_d0_led = (!phys_edge_lights_enabled) || WfFlagOps::skip_d0_led(flg);
+    if (no_d0_led) {
+        const bool is_flat_felt = (mat == Felt && front && nx == 0.f && ny == 1.f && nz == 0.f && fabsf(org.y + dir.y * ht) <= .25f * eps);
+        const bool maybe_pen = is_flat_felt && pen_enabled && (pen_mode_all || !WfFlagOps::unocc_cell(flg));
+        if (maybe_pen) {
+            const std::uint32_t pslot = wf_warp_reserve_one(&wf.counters->pen_d0_count);
+            if (pslot < wf.pen_d0_cap) {
+                wf.pen_d0_hits.ray_idx[pslot] = slot;
+                wf.pen_d0_hits.t[pslot] = ht;
+                wf.pen_d0_hits.hit_id[pslot] = hit_id;
+            } else {
+                atomicOr(&wf.counters->overflow_mask, 32u);
+            }
+            return;
+        }
+        if (is_flat_felt && fast_felt_ok) {
+            const std::uint32_t ffslot = wf_warp_reserve_one(&wf.counters->fast_felt_d0_count);
+            if (ffslot < wf.fast_felt_d0_cap) {
+                wf.fast_felt_d0_hits.ray_idx[ffslot] = slot;
+                wf.fast_felt_d0_hits.t[ffslot] = ht;
+                wf.fast_felt_d0_hits.hit_id[ffslot] = hit_id;
+            } else {
+                atomicOr(&wf.counters->overflow_mask, 128u);
+            }
+            return;
+        }
+        if (mat != Ball) {
+            const std::uint32_t fslot = wf_warp_reserve_one(&wf.counters->fast_d0_count);
+            if (fslot < wf.fast_d0_cap) {
+                wf.fast_d0_hits.ray_idx[fslot] = slot;
+                wf.fast_d0_hits.t[fslot] = ht;
+                wf.fast_d0_hits.nx[fslot] = nx;
+                wf.fast_d0_hits.ny[fslot] = ny;
+                wf.fast_d0_hits.nz[fslot] = nz;
+                wf.fast_d0_hits.mat[fslot] = mat_u8;
+                wf.fast_d0_hits.hit_id[fslot] = hit_id;
+            } else {
+                atomicOr(&wf.counters->overflow_mask, 64u);
+            }
+            return;
+        }
+    }
+    const std::uint32_t oslot = wf_warp_reserve_one(&wf.counters->opaque_hit_count);
+    if (oslot < wf.opaque_cap) {
+        wf.opaque_hits.ray_idx[oslot] = slot;
+        wf.opaque_hits.t[oslot] = ht;
+        wf.opaque_hits.nx[oslot] = nx;
+        wf.opaque_hits.ny[oslot] = ny;
+        wf.opaque_hits.nz[oslot] = nz;
+        wf.opaque_hits.mat[oslot] = mat_u8;
+        wf.opaque_hits.hit_id[oslot] = hit_id;
     } else {
-        atomicOr(&ctrs->overflow_mask, ov_bit);
+        atomicOr(&wf.counters->overflow_mask, 4u);
     }
 }
 
-__device__ __forceinline__ void wf_push_opaque_hit(
-    const WavefrontOpaqueHits& dst, std::uint32_t* counter, std::uint32_t cap,
-    WavefrontCounters* ctrs, std::uint32_t ov_bit,
-    std::uint32_t ridx, const acg_scene_detail::Hit& hit) {
-    const std::uint32_t oslot = wf_warp_reserve_one(counter);
-    if (oslot < cap) {
-        dst.ray_idx[oslot] = ridx;
-        dst.t[oslot] = hit.t;
-        dst.nx[oslot] = hit.normal.x;
-        dst.ny[oslot] = hit.normal.y;
-        dst.nz[oslot] = hit.normal.z;
-        dst.mat[oslot] = static_cast<std::uint8_t>(hit.mat);
-        dst.hit_id[oslot] = static_cast<std::int8_t>(hit.id);
-    } else {
-        atomicOr(&ctrs->overflow_mask, ov_bit);
-    }
-}
-
-// ---- Stage 1: Compacted Ray Intersection, Emitter MIS & Coherent 4-Way Queue Routing ----
-template<bool DepthZero>
+// ---- Fused Stage 0 + 1A: Primary Ray Generation, Intersection & Coherent 5-Way Queue Routing ----
+// Spill-free (128, 3) <=168r; skips 36 B/ray dead D0 fields & miss/emitter DRAM traffic!
 __global__ ACG_LAUNCH_BOUNDS(128, 3)
-void wf_intersect_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf, int cur_buf) {
+void wf_gen_isect_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf) {
+    using namespace acg_scene_detail;
+    int x = 0, y = 0;
+    if (fp.rt_amortize_mode >= 3) {
+        acg_launch::acg_tile_pixel_amort(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                                         static_cast<int>(threadIdx.x), x, y);
+    } else {
+        acg_launch::acg_tile_pixel(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
+                                   static_cast<int>(threadIdx.x), x, y);
+    }
+    if (x >= fp.w || y >= fp.h) return;
+    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(fp.w) + static_cast<size_t>(x);
+    if (!fp.linear_hdr) return;
+
+    WfD0PixelPlan plan{};
+    if (!wf_d0_pixel_setup(fp, wf, x, y, i, plan)) return;
+
+    const std::uint32_t total_hi = static_cast<std::uint32_t>(plan.px_spp) << 16;
+    const float inv_spp = 1.f / static_cast<float>(plan.px_spp);
+    const bool pen_mode_all = (fp.penumbra.mode == AnalyticMode::All);
+    const bool pen_enabled = (fp.penumbra.mode != AnalyticMode::Off);
+    const bool fast_felt_ok = (fp.path_control.unocc_area_spp <= 2);
+    const std::uint32_t pi = static_cast<std::uint32_t>(i);
+    const int need_i = static_cast<int>(plan.need_i);
+    const int s_begin = static_cast<int>(plan.s_begin);
+
+    for (int k = 0; k < need_i; ++k) {
+        const int s = s_begin + k;
+        const std::uint32_t seed = mix_bits(plan.first_k + static_cast<std::uint32_t>(s));
+        Rng rng = {hash32((seed ? seed : base_seed) ^ plan.path_key)};
+        const FirstSample light = make_cuda_first_sample(fp, s, plan.light_key, plan.px_sobol, x, y, plan.stbn_frame);
+        const Ray ray = camera(x, y, fp.w, fp.h, kSplitStage, fp.footprint, rng, light);
+
+        Hit hit{};
+        bool found = false;
+        float t0 = eps;
+        for (;;) {
+            if (!intersect_primary_masked(ray, wf_const_balls(), 2, t0, far_t, hit, plan.pball_mask)) break;
+            if (hit.mat != Grille || rng.next() < coverage(ray.o + ray.d * hit.t)) { found = true; break; }
+            t0 = hit.t + eps;
+        }
+        if (!found) continue;
+
+        const bool front = dot(-ray.d, hit.normal) > 0.f;
+        if (hit.mat == Lamp) {
+            if (front) wf_d0_emitter_hit_cold(fp.linear_hdr, fp.direct_hdr, pi, false, inv_spp);
+            continue;
+        }
+        if constexpr (phys_edge_lights_enabled) {
+            if (hit.mat == EdgeLamp) {
+                if (front) wf_d0_emitter_hit_cold(fp.linear_hdr, fp.direct_hdr, pi, true, inv_spp);
+                continue;
+            }
+        }
+        const std::uint32_t spack = total_hi | (static_cast<std::uint32_t>(s) & 0xffffu);
+        wf_commit_d0_hit(
+            wf, pen_enabled, pen_mode_all, fast_felt_ok, plan.write_stbn,
+            ray.o, ray.d, rng.s, plan.pix_ewm, spack,
+            plan.base_flags, plan.stbn_frame,
+            hit.t, hit.normal.x, hit.normal.y, hit.normal.z,
+            static_cast<std::uint8_t>(hit.mat), static_cast<std::int8_t>(hit.id), front);
+    }
+}
+
+// ---- Outlined Cold Bounce Emitter MIS Helper (pass scalars/Vec by value -> ZERO &fp/&wf stack escape!) ----
+__device__ __noinline__ void wf_bnc_emitter_hit_cold(
+    float* linear_hdr, float* direct_hdr, acg_scene_detail::PathControl pc,
+    Vec prev, float prev_pdf, float prev_area_scale,
+    Vec ray_o, Vec ray_d, float ht, Vec hnorm, std::uint8_t hmat_u8, std::int8_t hid,
+    Vec beta, std::uint32_t flg, std::uint32_t pix_ewm, float inv_spp,
+    float normal_cosine, bool front, bool caustic_suppress) {
+    using namespace acg_scene_detail;
+    const Surface hmat = static_cast<Surface>(hmat_u8);
+    const std::uint32_t pi = pix_ewm & 0xffffffu;
+    const bool delta = WfFlagOps::delta(flg);
+    const std::uint32_t cs = WfFlagOps::caustic_state(flg);
+    const bool suppress_c = caustic_suppress && ((delta && cs == 2u) || (cs == 3u));
+    if (hmat == Lamp) {
+        if (front && !suppress_c) {
+            float w = 1.f;
+            if (!delta) {
+                const Vec p = ray_o + ray_d * ht;
+                const Vec d = p - prev;
+                const float d2 = dot(d, d);
+                if (prev_area_scale > 0.f && d.y > 0.f && d2 > 1e-8f) {
+                    const float lp = d2 * sqrtf(d2) / (light_area * d.y);
+                    w = power_weight(prev_pdf, prev_area_scale * lp);
+                }
+            }
+            const Vec c = beta * emission() * (w * inv_spp);
+            const bool to_dir = (WfFlagOps::depth(flg) == 1) && WfFlagOps::bnc_direct(flg);
+            wf_accum_hdr(linear_hdr, direct_hdr, pi, to_dir, c.x, c.y, c.z);
+        }
+        return;
+    }
+    if constexpr (phys_edge_lights_enabled) {
+        if (hmat == EdgeLamp) {
+            const int depth = WfFlagOps::depth(flg);
+            const bool skip_led = (depth == 1) && !delta && WfFlagOps::skip_d0_led(flg);
+            if (front && !skip_led && !suppress_c) {
+                float w = 1.f;
+                if (!delta) {
+                    const Vec p = ray_o + ray_d * ht;
+                    pc.edge_wake_strat = static_cast<std::uint8_t>(WfFlagOps::edge_wake_strat(flg));
+                    pc.edge_wake_mask = static_cast<std::uint8_t>(pix_ewm >> 24);
+                    w = edge_lamp_bsdf_mis_weight(prev, p, hnorm, normal_cosine,
+                                                  static_cast<int>(hid), prev_pdf, depth, pc);
+                }
+                const Vec c = beta * edge_lamp_radiance() * (w * inv_spp);
+                const bool to_dir = (depth == 1) && WfFlagOps::bnc_direct(flg);
+                wf_accum_hdr(linear_hdr, direct_hdr, pi, to_dir, c.x, c.y, c.z);
+            }
+        }
+    }
+}
+
+__device__ __noinline__ bool wf_bnc_glass_core_cold(
+    float* linear_hdr, float* direct_hdr, Vec ray_o, Vec ray_d, int medium,
+    float ht, Vec beta, std::uint32_t pi, float inv_spp) {
+    using namespace acg_scene_detail;
+    if constexpr (glass_core_light_enabled) {
+        const Ray ray{ray_o, ray_d};
+        Vec core_rad{};
+        if (glass_core_luminous_hit(ray, wf_const_balls(), 2, medium, ht, beta, core_rad)) {
+            wf_accum_hdr(linear_hdr, direct_hdr, pi, false,
+                         core_rad.x * inv_spp, core_rad.y * inv_spp, core_rad.z * inv_spp);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- Stage 1B: Lean Bounce Ray Intersection (depth >= 1 ONLY, 0 B SMEM, <= 168r 0/0 spill!) ----
+__global__ ACG_LAUNCH_BOUNDS(128, 3)
+void wf_intersect_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf, int cur_buf) {
     using namespace acg_scene_detail;
     const std::uint32_t raw_n = wf.counters->ray_count[cur_buf];
     const std::uint32_t n = (raw_n < wf.ray_cap) ? raw_n : wf.ray_cap;
     if (n == 0u) return;
 
-    __shared__ BallBVH block_tree;
-    alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
-    const Balls* const balls = load_shared_pose_coop(fp.balls, block_tree, pose_storage);
-
     const WavefrontRayPool& src = wf.pool[cur_buf];
     const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
     const bool caustic_suppress = (fp.path_control.caustic_suppress != 0u);
-    const bool pen_mode_all = (fp.penumbra.mode == AnalyticMode::All);
 
     for (std::uint32_t idx = tid; idx < n; idx += stride) {
         const Ray ray = {
@@ -574,115 +749,49 @@ void wf_intersect_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp,
             {src.dx[idx], src.dy[idx], src.dz[idx]}
         };
         const std::uint32_t flg = src.flags[idx];
-        const int medium = DepthZero ? -1 : WfFlagOps::medium(flg);
+        const int medium = WfFlagOps::medium(flg);
         Rng rng = {src.rng_s[idx]};
         const std::uint32_t orig_rng = rng.s;
 
         Hit hit{};
         bool found = false;
-        if constexpr (DepthZero) {
-            std::uint32_t pball_mask = 0xffffu;
-            if (fp.primary_ball_tiles) {
-                const std::uint32_t pi = src.pixel_idx[idx];
-                const int py = static_cast<int>(pi / static_cast<std::uint32_t>(fp.w));
-                const int px = static_cast<int>(pi - static_cast<std::uint32_t>(py * fp.w));
-                const PrimaryBallTileGrid bt{fp.primary_ball_tiles, fp.primary_ball_gx, fp.primary_ball_gy};
-                pball_mask = lookup_primary_ball_mask(bt, px, py);
-            }
-            float t0 = eps;
-            for (;;) {
-                if (!intersect_primary_masked(ray, *balls, 2, t0, far_t, hit, pball_mask)) break;
-                if (hit.mat != Grille || rng.next() < coverage(ray.o + ray.d * hit.t)) { found = true; break; }
-                t0 = hit.t + eps;
-            }
-        } else {
-            float t0 = eps;
-            for (;;) {
+        float t0 = eps;
+        for (;;) {
 #if defined(ACG_GLASS_EXIT) && !defined(ACG_NO_REFRACTION)
-                if (medium >= 0 && intersect_glass_exit(ray, *balls, medium, hit)) { found = true; break; }
+            if (medium >= 0 && intersect_glass_exit(ray, wf_const_balls(), medium, hit)) { found = true; break; }
 #endif
-                if (!intersect_bounce_stage2(ray, *balls, t0, hit)) break;
-                if (hit.mat != Grille || rng.next() < coverage(ray.o + ray.d * hit.t)) { found = true; break; }
-                t0 = hit.t + eps;
-            }
+            if (!intersect_bounce_stage2(ray, wf_const_balls(), t0, hit)) break;
+            if (hit.mat != Grille || rng.next() < coverage(ray.o + ray.d * hit.t)) { found = true; break; }
+            t0 = hit.t + eps;
         }
         if (!found) continue;
 
-        Vec beta = DepthZero ? Vec{1.f, 1.f, 1.f} : Vec{src.br[idx], src.bg[idx], src.bb[idx]};
-        const std::uint32_t pi = src.pixel_idx[idx];
-        const float inv_spp = 1.f / static_cast<float>(src.sample_pack[idx] >> 16);
-
-        if constexpr (!DepthZero) {
+        if (medium >= 0) {
+            Vec beta = {src.br[idx], src.bg[idx], src.bb[idx]};
             if constexpr (glass_core_light_enabled) {
-                if (medium >= 0) {
-                    Vec core_rad{};
-                    if (glass_core_luminous_hit(ray, *balls, 2, medium, hit.t, beta, core_rad)) {
-                        wf_accum_hdr(fp.linear_hdr, fp.direct_hdr, pi, false,
-                                     core_rad.x * inv_spp, core_rad.y * inv_spp, core_rad.z * inv_spp);
-                        continue;
-                    }
-                }
+                const std::uint32_t pi = src.pix_ewm[idx] & 0xffffffu;
+                const float inv_spp = 1.f / static_cast<float>(src.sample_pack[idx] >> 16);
+                if (wf_bnc_glass_core_cold(fp.linear_hdr, fp.direct_hdr, ray.o, ray.d, medium, hit.t, beta, pi, inv_spp)) continue;
             }
-            if (medium >= 0) {
-                beta = beta * glass_attenuation(medium, hit.t);
-                src.br[idx] = beta.x; src.bg[idx] = beta.y; src.bb[idx] = beta.z;
-            }
+            beta = beta * glass_attenuation(medium, hit.t);
+            src.br[idx] = beta.x; src.bg[idx] = beta.y; src.bb[idx] = beta.z;
         }
 
-        const float normal_cosine = dot(-ray.d, hit.normal);
-        const bool front = normal_cosine > 0.f;
-
-        if (hit.mat == Lamp) {
-            const bool delta = DepthZero || WfFlagOps::delta(flg);
-            const std::uint32_t cs = DepthZero ? 0u : WfFlagOps::caustic_state(flg);
-            const bool suppress_c = !DepthZero && caustic_suppress && ((delta && cs == 2u) || (cs == 3u));
-            if (front && !suppress_c) {
-                float w = 1.f;
-                if constexpr (!DepthZero) {
-                    if (!delta) {
-                        const Vec p = ray.o + ray.d * hit.t;
-                        const Vec prev = {src.px[idx], src.py[idx], src.pz[idx]};
-                        const Vec d = p - prev;
-                        const float d2 = dot(d, d);
-                        const float p_scale = src.prev_area_scale[idx];
-                        if (p_scale > 0.f && d.y > 0.f && d2 > 1e-8f) {
-                            const float lp = d2 * sqrtf(d2) / (light_area * d.y);
-                            w = power_weight(src.prev_pdf[idx], p_scale * lp);
-                        }
-                    }
-                }
-                const Vec c = beta * emission() * (w * inv_spp);
-                const bool to_dir = (!DepthZero) && (WfFlagOps::depth(flg) == 1) && WfFlagOps::bnc_direct(flg);
-                wf_accum_hdr(fp.linear_hdr, fp.direct_hdr, pi, to_dir, c.x, c.y, c.z);
-            }
+        if (hit.mat == Lamp || (phys_edge_lights_enabled && hit.mat == EdgeLamp)) {
+            const float normal_cosine = dot(-ray.d, hit.normal);
+            const Vec beta = {src.br[idx], src.bg[idx], src.bb[idx]};
+            const float inv_spp = 1.f / static_cast<float>(src.sample_pack[idx] >> 16);
+            const bool is_delta = WfFlagOps::delta(flg);
+            const Vec prev_p = is_delta ? Vec{0.f, 0.f, 0.f} : Vec{src.px[idx], src.py[idx], src.pz[idx]};
+            const float p_pdf = is_delta ? 0.f : src.prev_pdf[idx];
+            const float p_asc = is_delta ? 0.f : src.prev_area_scale[idx];
+            wf_bnc_emitter_hit_cold(fp.linear_hdr, fp.direct_hdr, fp.path_control,
+                                    prev_p, p_pdf, p_asc,
+                                    ray.o, ray.d, hit.t, hit.normal,
+                                    static_cast<std::uint8_t>(hit.mat), static_cast<std::int8_t>(hit.id),
+                                    beta, flg, src.pix_ewm[idx], inv_spp,
+                                    normal_cosine, normal_cosine > 0.f, caustic_suppress);
             continue;
-        }
-        if constexpr (phys_edge_lights_enabled) {
-            if (hit.mat == EdgeLamp) {
-                const bool delta = DepthZero || WfFlagOps::delta(flg);
-                const int depth = DepthZero ? 0 : WfFlagOps::depth(flg);
-                const bool skip_led = (!DepthZero) && (depth == 1) && !delta && WfFlagOps::skip_d0_led(flg);
-                const std::uint32_t cs = DepthZero ? 0u : WfFlagOps::caustic_state(flg);
-                const bool suppress_c = !DepthZero && caustic_suppress && ((delta && cs == 2u) || (cs == 3u));
-                if (front && !skip_led && !suppress_c) {
-                    float w = 1.f;
-                    if constexpr (!DepthZero) {
-                        if (!delta) {
-                            const Vec p = ray.o + ray.d * hit.t;
-                            const Vec prev = {src.px[idx], src.py[idx], src.pz[idx]};
-                            PathControl tmp_pc = fp.path_control;
-                            tmp_pc.edge_wake_strat = static_cast<std::uint8_t>(WfFlagOps::edge_wake_strat(flg));
-                            tmp_pc.edge_wake_mask = src.edge_wake_mask[idx];
-                            w = edge_lamp_bsdf_mis_weight(prev, p, hit.normal, normal_cosine,
-                                                          hit.id, src.prev_pdf[idx], depth, tmp_pc);
-                        }
-                    }
-                    const Vec c = beta * edge_lamp_radiance() * (w * inv_spp);
-                    const bool to_dir = (!DepthZero) && (depth == 1) && WfFlagOps::bnc_direct(flg);
-                    wf_accum_hdr(fp.linear_hdr, fp.direct_hdr, pi, to_dir, c.x, c.y, c.z);
-                }
-                continue;
-            }
         }
 
         if (rng.s != orig_rng) src.rng_s[idx] = rng.s;
@@ -699,44 +808,25 @@ void wf_intersect_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp,
             } else {
                 atomicOr(&wf.counters->overflow_mask, 2u);
             }
-        } else if constexpr (DepthZero) {
-            // Coherent 3-way depth-0 opaque split:
-            //   1) PenumbraD0: skip_d0_led (or S1) Felt hits needing analytic_area_sample (0 EdgeLamp!)
-            //   2) FastD0:     skip_d0_led (or S1) non-penumbra static hits (0 EdgeLamp, 0 analytic_area_sample!)
-            //   3) HeavyD0:    non-led_owned S2 hits (Balls, Wake, Walls, Raw MC)
-            const bool no_d0_led = (!phys_edge_lights_enabled) || WfFlagOps::skip_d0_led(flg);
-            if (no_d0_led) {
-                const bool is_flat_felt = (hit.mat == Felt && front && hit.normal.y == 1.f &&
-                                           fabsf(ray.o.y + ray.d.y * hit.t) <= .25f * eps);
-                const bool maybe_pen = is_flat_felt && (fp.penumbra.mode != AnalyticMode::Off) &&
-                                       (!WfFlagOps::unocc_cell(flg) || pen_mode_all);
-                if (maybe_pen) {
-                    wf_push_opaque_hit_cold(wf.pen_d0_hits, &wf.counters->pen_d0_count, wf.pen_d0_cap,
-                                            wf.counters, 32u, idx, hit.t, hit.normal.x, hit.normal.y, hit.normal.z,
-                                            static_cast<std::uint8_t>(hit.mat), static_cast<std::int8_t>(hit.id));
-                } else if (hit.mat != Ball) {
-                    wf_push_opaque_hit_cold(wf.fast_d0_hits, &wf.counters->fast_d0_count, wf.fast_d0_cap,
-                                            wf.counters, 64u, idx, hit.t, hit.normal.x, hit.normal.y, hit.normal.z,
-                                            static_cast<std::uint8_t>(hit.mat), static_cast<std::int8_t>(hit.id));
-                } else {
-                    wf_push_opaque_hit_cold(wf.opaque_hits, &wf.counters->opaque_hit_count, wf.opaque_cap,
-                                            wf.counters, 4u, idx, hit.t, hit.normal.x, hit.normal.y, hit.normal.z,
-                                            static_cast<std::uint8_t>(hit.mat), static_cast<std::int8_t>(hit.id));
-                }
-            } else {
-                wf_push_opaque_hit_cold(wf.opaque_hits, &wf.counters->opaque_hit_count, wf.opaque_cap,
-                                        wf.counters, 4u, idx, hit.t, hit.normal.x, hit.normal.y, hit.normal.z,
-                                        static_cast<std::uint8_t>(hit.mat), static_cast<std::int8_t>(hit.id));
-            }
         } else {
-            wf_push_opaque_hit(wf.opaque_hits, &wf.counters->opaque_hit_count, wf.opaque_cap,
-                               wf.counters, 4u, idx, hit);
+            const std::uint32_t oslot = wf_warp_reserve_one(&wf.counters->opaque_hit_count);
+            if (oslot < wf.opaque_cap) {
+                wf.opaque_hits.ray_idx[oslot] = idx;
+                wf.opaque_hits.t[oslot] = hit.t;
+                wf.opaque_hits.nx[oslot] = hit.normal.x;
+                wf.opaque_hits.ny[oslot] = hit.normal.y;
+                wf.opaque_hits.nz[oslot] = hit.normal.z;
+                wf.opaque_hits.mat[oslot] = static_cast<std::uint8_t>(hit.mat);
+                wf.opaque_hits.hit_id[oslot] = static_cast<std::int8_t>(hit.id);
+            } else {
+                atomicOr(&wf.counters->overflow_mask, 4u);
+            }
         }
     }
 }
 
-// ---- Stage 2A: Pure Dielectric Glass Optics & Zero-Recursion Fresnel Split ----
-__global__ ACG_LAUNCH_BOUNDS(128, 4)
+// ---- Stage 2A: Pure Dielectric Glass Optics & Zero-Recursion Fresnel Split (<=96r, 31.25% SM occ!) ----
+__global__ ACG_LAUNCH_BOUNDS(128, 5)
 void wf_shade_glass_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf, int cur_buf) {
     using namespace acg_scene_detail;
     const std::uint32_t raw_n = wf.counters->glass_hit_count;
@@ -747,6 +837,7 @@ void wf_shade_glass_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams f
     const int next_buf = cur_buf ^ 1;
     const SecondaryCausticView sec = active_sec_caustic();
     const int glass_split = fp.path_control.glass_split;
+    const bool use_stbn_arr = (fp.rt_amortize_mode > 0) && (fp.amort_qmc_cnt != nullptr);
     const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
 
@@ -782,20 +873,28 @@ void wf_shade_glass_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams f
 #endif
         if (depth + 1 >= max_hits && !extend_from_felt) continue;
 
-        Vec beta = {src.br[ridx], src.bg[ridx], src.bb[ridx]};
-        float eta_scale = src.eta[ridx];
+        Vec beta = (depth == 0) ? Vec{1.f, 1.f, 1.f} : Vec{src.br[ridx], src.bg[ridx], src.bb[ridx]};
+        float eta_scale = (depth == 0) ? 1.f : src.eta[ridx];
         Rng rng = {src.rng_s[ridx]};
-        const std::uint32_t pi = src.pixel_idx[ridx];
+        const std::uint32_t pix_ewm = src.pix_ewm[ridx];
+        const std::uint32_t pi = pix_ewm & 0xffffffu;
         const std::uint32_t spack = src.sample_pack[ridx];
-        const std::uint16_t stbn_f = src.stbn_frame[ridx];
-        const std::uint8_t ewm = src.edge_wake_mask[ridx];
+        const std::uint16_t stbn_f = use_stbn_arr ? src.stbn_frame[ridx] : fp.stbn_frame;
 
+        // Single-ball deterministic glass split:
+        //   depth==0 front: splits into exterior reflection (next_gf=false) + entry transmission (next_gf=true).
+        //   depth==1 !front (inside original glass ball): splits into 1st exit (next_gf=true for depth==2 Felt QMC,
+        //            medium=-1 so cannot re-split) + 1st internal reflection (next_gf=true, medium=hit_id).
+        //   depth==2 !front (glass_split==3, still inside original glass ball): splits once more into 2nd exit +
+        //            2nd internal reflection (both next_gf=false).
+        // Strict <=4 concurrent descendants per primary sample (R0, T0->T1, T0->R1->T2, T0->R1->R2).
         const bool do_det_split =
             (glass_split >= 1 && depth == 0 && front) ||
-            ((glass_split == 2 || glass_split == 3 || glass_split >= 5) && has_glass_first && depth == 1 && !front && medium == hit_id);
+            ((glass_split == 2 || glass_split == 3 || glass_split >= 5) && has_glass_first && depth == 1 && !front && medium == hit_id) ||
+            (glass_split == 3 && has_glass_first && depth == 2 && !front && medium == hit_id);
 
         auto push_glass_ray = [&](const Vec& wi, const Vec& b_out, float eta_out, int med_out,
-                                  std::uint32_t next_cs, Rng& r_out) {
+                                  std::uint32_t next_cs, bool next_gf, Rng& r_out) {
             Vec b_final = b_out;
             float q = 0.f;
             if (rr_depth3_eval(glass_split, depth, true, peak(b_final) * eta_out, q)) {
@@ -805,15 +904,15 @@ void wf_shade_glass_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams f
             const Vec next_org = p + geometric * (dot(wi, geometric) > 0.f ? eps : -eps);
             const std::uint32_t next_flg = WfFlagOps::pack(
                 depth + 1, max_hits, med_out, true, next_cs,
-                primary_felt, primary_ball_out, has_glass_first,
+                primary_felt, primary_ball_out, next_gf,
                 WfFlagOps::has_direct(flg), false, WfFlagOps::sobol(flg),
                 WfFlagOps::skip_d0_led(flg), WfFlagOps::rr_start(flg),
                 WfFlagOps::edge_wake_strat(flg), WfFlagOps::indirect_nee(flg),
                 WfFlagOps::flux_nee(flg), WfFlagOps::primary_nee_ge2(flg),
                 WfFlagOps::unocc_cell(flg));
-            wf_enqueue_ray(wf, next_buf, next_org, wi, b_final, eta_out,
-                           {0.f, 0.f, 0.f}, 0.f, float(area_samples),
-                           r_out.s, pi, spack, next_flg, stbn_f, ewm);
+            wf_enqueue_ray<true>(wf, next_buf, next_org, wi, b_final, eta_out,
+                                 {0.f, 0.f, 0.f}, 0.f, 0.f,
+                                 r_out.s, pix_ewm, spack, next_flg, stbn_f, use_stbn_arr);
         };
 
         if (do_det_split) {
@@ -822,7 +921,8 @@ void wf_shade_glass_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams f
             const float T = 1.f - R;
             const Vec wi_refl = unit(dir + geometric * (2.f * optics.incident_cosine));
             if (R > 0.f) {
-                Rng refl_rng = {hash32(rng.s ^ (depth == 0 ? 0x9e3779b9u : 0x85ebca6bu))};
+                const std::uint32_t r_salt = (depth == 0) ? 0x9e3779b9u : ((depth == 1) ? 0x85ebca6bu : 0xc2b2ae35u);
+                Rng refl_rng = {hash32(rng.s ^ r_salt)};
                 bool take_r = true;
                 float r_w = R;
                 if (glass_split >= 5 && R < 0.25f) {
@@ -831,14 +931,16 @@ void wf_shade_glass_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams f
                     else take_r = false;
                 }
                 if (take_r) {
-                    push_glass_ray(wi_refl, beta * r_w, eta_scale, medium, 0u, refl_rng);
+                    const bool refl_gf = (depth == 1) && has_glass_first && !front && (medium == hit_id);
+                    push_glass_ray(wi_refl, beta * r_w, eta_scale, medium, 0u, refl_gf, refl_rng);
                 }
             }
             if (T > 0.f && optics.transmitted_cosine > 0.f) {
                 const Vec wi_tr = glass_transmission_direction(dir, geometric, optics);
                 const float w_tr = optics.eta * optics.eta;
                 const int next_med = front ? hit_id : -1;
-                push_glass_ray(wi_tr, beta * (T * w_tr), eta_scale / w_tr, next_med, 0u, rng);
+                const bool tr_gf = (depth <= 1) && has_glass_first;
+                push_glass_ray(wi_tr, beta * (T * w_tr), eta_scale / w_tr, next_med, 0u, tr_gf, rng);
             }
         } else {
             Vec wi{};
@@ -891,12 +993,13 @@ void wf_shade_glass_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams f
             } else if (cs == 3u) {
                 next_cs = 0u;
             }
-            push_glass_ray(wi, beta, eta_scale, next_med, next_cs, rng);
+            const bool else_gf = (depth == 0) ? (front && transmit) : (has_glass_first && (depth <= 1));
+            push_glass_ray(wi, beta, eta_scale, next_med, next_cs, else_gf, rng);
         }
     }
 }
 
-// Helper: hoisted equiangular cylinder invariants (computes sqrtf + 2*atan2f ONCE per lamp!)
+// ---- Shared Opaque NEE & Bounce Helpers (zero shadow BVH traversal!) ----
 struct WfEdgeLampPrep {
     float ca, hl, h2, h, e1_a, e1_y, e2_a, e2_y, ps, t0, dt;
     bool along_z, valid;
@@ -928,12 +1031,13 @@ __device__ __forceinline__ WfEdgeLampPrep wf_prep_edge_lamp(int lamp_i, const Ve
     return ep;
 }
 
-__device__ __forceinline__ void wf_enqueue_edge_lamp_prepared(
-    const WavefrontDeviceView& wf, int lamp_i, const WfEdgeLampPrep& ep,
+// Evaluate one unshadowed physical cylindrical EdgeLamp candidate (exact MIS). Returns false if invalid/culled.
+__device__ __forceinline__ bool wf_eval_edge_lamp_cand(
+    int lamp_i, const WfEdgeLampPrep& ep,
     const acg_scene_detail::ShadePoint& sp, const acg_scene_detail::Material& m,
-    const acg_scene_detail::BrdfView& view, const Vec& beta_scale,
+    const acg_scene_detail::BrdfView& view,
     float u_s, float u_phi, float eff_scale, bool compete, float mis_scale,
-    std::uint32_t pixel_idx, bool is_direct) {
+    Vec& out_q, Vec& out_rad) {
     using namespace acg_scene_detail;
     const float theta = ep.t0 + u_s * ep.dt;
     const float s = clamp(ep.ps + ep.h * tanf(theta), -ep.hl, ep.hl);
@@ -941,7 +1045,7 @@ __device__ __forceinline__ void wf_enqueue_edge_lamp_prepared(
     const float p_s = ep.h / (ep.dt * (ep.h2 + ds * ds));
     const float sin_phi = 2.f * u_phi - 1.f;
     const float cos_phi = sqrtf(hi(0.f, 1.f - sin_phi * sin_phi));
-    if (!(cos_phi > 0.f)) return;
+    if (!(cos_phi > 0.f)) return false;
     const float n_a = ep.e1_a * cos_phi + ep.e2_a * sin_phi;
     const float n_y = ep.e1_y * cos_phi + ep.e2_y * sin_phi;
     const Vec n_l = ep.along_z ? Vec{n_a, n_y, 0.f} : Vec{0.f, n_y, n_a};
@@ -950,16 +1054,16 @@ __device__ __forceinline__ void wf_enqueue_edge_lamp_prepared(
         : Vec{s, edge_light_y + edge_lamp_r * n_y, ep.ca + edge_lamp_r * n_a};
     const Vec delta = q - sp.p;
     const float nd = dot(sp.n, delta);
-    if (nd <= 0.f || dot(sp.geometric, delta) < 0.f) return;
+    if (nd <= 0.f || dot(sp.geometric, delta) < 0.f) return false;
     const float nl_neg = -dot(n_l, delta);
-    if (!(nl_neg > 0.f)) return;
+    if (!(nl_neg > 0.f)) return false;
     const float d2 = dot(delta, delta);
-    if (!(d2 > 1e-8f)) return;
+    if (!(d2 > 1e-8f)) return false;
 #if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_COUNT_TRAVERSAL)
     if constexpr (phys_edge_lights_enabled && floor_table_slab_cert_valid) {
         if (sp.origin.y < -0.5f && floor_org_inside_room(sp.origin) &&
             floor_seg_hits_solid_table(sp.origin, q))
-            return;
+            return false;
     }
 #endif
     const float inv_dist = rsqrtf(d2);
@@ -975,8 +1079,25 @@ __device__ __forceinline__ void wf_enqueue_edge_lamp_prepared(
         const float u_m = ev.pdf * inv_lp_mis;
         w_mis = 1.f / (1.f + u_m * u_m);
     }
-    const Vec rad = beta_scale * ev.f * edge_lamp_radiance() * (cos_p * w_mis * inv_lp);
-    wf_enqueue_edge_shadow(wf, sp.origin, q, rad, pixel_idx, is_direct, static_cast<std::uint32_t>(lamp_i));
+    const Vec rad = ev.f * edge_lamp_radiance() * (cos_p * w_mis * inv_lp);
+    if (!(rad.x > 0.f || rad.y > 0.f || rad.z > 0.f) ||
+        !isfinite(rad.x) || !isfinite(rad.y) || !isfinite(rad.z)) return false;
+    out_q = q;
+    out_rad = rad;
+    return true;
+}
+
+__device__ __forceinline__ void wf_enqueue_edge_lamp_prepared(
+    const WavefrontDeviceView& wf, int lamp_i, const WfEdgeLampPrep& ep,
+    const acg_scene_detail::ShadePoint& sp, const acg_scene_detail::Material& m,
+    const acg_scene_detail::BrdfView& view, const Vec& beta_scale,
+    float u_s, float u_phi, float eff_scale, bool compete, float mis_scale,
+    std::uint32_t pixel_idx, bool is_direct) {
+    using namespace acg_scene_detail;
+    Vec q{}, rad{};
+    if (wf_eval_edge_lamp_cand(lamp_i, ep, sp, m, view, u_s, u_phi, eff_scale, compete, mis_scale, q, rad)) {
+        wf_enqueue_edge_shadow(wf, sp.origin, q, beta_scale * rad, pixel_idx, is_direct, static_cast<std::uint32_t>(lamp_i));
+    }
 }
 
 __device__ __forceinline__ void wf_enqueue_edge_lamp_one(
@@ -1032,6 +1153,71 @@ __device__ __forceinline__ void wf_enqueue_point_one(
     const BrdfEval ev = brdf_eval<false>(m, sp.n, sp.wo, wi, cos_p, view);
     const Vec rad = beta_scale * ev.f * pt_I * (cos_p / d2);
     wf_enqueue_ovh_shadow(wf, sp.origin, plp, rad, pixel_idx, is_direct, kShadowKindPoint, 0u);
+}
+
+// Inline CUDA 2-sample unoccluded overhead area fast-path (avoids ACG_NOINLINE eval_unocc_area_sp 304B stack spill!)
+__device__ __forceinline__ Vec wf_eval_unocc_area_2_inline(
+    const acg_scene_detail::ShadePoint& sp, const acg_scene_detail::Material& m,
+    const acg_scene_detail::BrdfView& view, acg_scene_detail::Rng& rng,
+    bool compete, const acg_scene_detail::FirstSample& first, int analytic_area_cv) {
+    using namespace acg_scene_detail;
+    const bool r2 = (first.sample != ~0u);
+    std::uint32_t u24, v24;
+    if (r2) {
+        rng.advance_pair();
+        if (first.sobol) {
+            u24 = static_cast<std::uint32_t>(primary_sobol(first, EmitterX) * 0x1p24f) & 0xffffffu;
+            v24 = static_cast<std::uint32_t>(primary_sobol(first, EmitterZ) * 0x1p24f) & 0xffffffu;
+        } else {
+            const std::uint32_t bu = first.stbn ? stbn_shift_u32(first, EmitterX) : hash32(first.key ^ 0xa4aba1c3u);
+            const std::uint32_t bv = first.stbn ? stbn_shift_u32(first, EmitterZ) : hash32(first.key ^ 0x392fe91bu);
+            u24 = (bu + 0xc13fa9a9u * first.sample) >> 8;
+            v24 = (bv + 0x91e10da5u * first.sample) >> 8;
+        }
+    } else {
+        u24 = static_cast<std::uint32_t>(rng.next() * 0x1p24f) & 0xffffffu;
+        v24 = static_cast<std::uint32_t>(rng.next() * 0x1p24f) & 0xffffffu;
+    }
+    const std::uint32_t j23 = u24 >> 1;
+    const float h_scale = .30f * (light_y - sp.p.y);
+    const bool anti_x = fabsf(sp.p.x + h_scale * sp.n.x) > .58f * light_hx;
+    const bool anti_z = fabsf((sp.p.z - light_z) + h_scale * sp.n.z) > .53f * light_hz;
+    const std::uint32_t u0 = j23;
+    const std::uint32_t u1 = (1u << 23) | (anti_x ? (0x7fffffu - j23) : j23);
+    const std::uint32_t v0 = v24;
+    const std::uint32_t v1 = anti_z ? (0xffffffu - v24) : (v24 ^ 0x800000u);
+    constexpr float area_over_2 = light_area * .5f;
+
+    auto eval_pt = [&](std::uint32_t uu, std::uint32_t vv, float& cil_out) -> Vec {
+        const Vec q = {
+            (2.f * (float(uu) * 0x1p-24f) - 1.f) * light_hx,
+            light_y,
+            light_z + (2.f * (float(vv) * 0x1p-24f) - 1.f) * light_hz
+        };
+        const Vec delta = q - sp.p;
+        const float nd = dot(sp.n, delta);
+        if (nd <= 0.f || dot(sp.geometric, delta) < 0.f || delta.y <= 0.f) { cil_out = 0.f; return {}; }
+        const float d2 = dot(delta, delta);
+        const float inv_d = rsqrtf(d2);
+        const Vec wi = delta * inv_d;
+        const float cos_p = nd * inv_d;
+        const float cos_l = delta.y * inv_d;
+        const BrdfEval ev = brdf_eval<true>(m, sp.n, sp.wo, wi, cos_p, view);
+        const float inv_lp = (area_over_2 * cos_l) / d2;
+        const float w = compete ? power_weight(1.f, ev.pdf * inv_lp) : 1.f;
+        cil_out = cos_p * inv_lp;
+        return ev.f * emission() * (cil_out * w);
+    };
+    float cil0 = 0.f, cil1 = 0.f;
+    const Vec s_sum = eval_pt(u0, v0, cil0) + eval_pt(u1, v1, cil1);
+    if (ACG_UNLIKELY(analytic_area_cv != 0)) {
+        Vec cv_cd_e{};
+        float cv_F = 0.f;
+        if (eval_unocc_area_cv_coeff(sp, m, view, cv_cd_e, cv_F)) {
+            return s_sum + cv_cd_e * fmaf(-(1.f / acg_scene_detail::pi), cil0 + cil1, cv_F);
+        }
+    }
+    return s_sum;
 }
 
 // Shared depth-0 helper: Point Light NEE (RR + enqueue)
@@ -1090,14 +1276,62 @@ __device__ __forceinline__ void wf_d0_point_nee(
     }
 }
 
-// Shared depth-0 helper: Depth-0 RR (exact rr_should_skip_d0 + rr_survival_d0 parity!) + BRDF bounce -> RayPool[1]
+// Inlined S3 Glass-Core direct light helpers (no &__noinline__ struct escape -> zero S3 stack blowup!)
+__device__ __forceinline__ void wf_d0_glass_core_inline(
+    const WavefrontDeviceView& wf,
+    const acg_scene_detail::ShadePoint& sp, const acg_scene_detail::Material& m,
+    const acg_scene_detail::BrdfView& view, float inv_spp, std::uint32_t pi, int rec_slot) {
+    using namespace acg_scene_detail;
+    if constexpr (glass_core_light_enabled) {
+        if (rec_slot != glass_core_light_slot && glass_core_ball_active(wf_const_balls())) {
+            const Vec center = wf_const_balls().c[glass_core_light_slot];
+            const Vec dc = center - sp.p;
+            const float nd = dot(sp.n, dc);
+            const float d2 = dot(dc, dc);
+            if (nd > 0.f && dot(sp.geometric, dc) > 0.f && d2 > radius * radius * 0.25f) {
+                const float inv_d = rsqrtf(d2);
+                const Vec wi = dc * inv_d;
+                const float cos_p = nd * inv_d;
+                const BrdfEval ev = brdf_eval<false>(m, sp.n, sp.wo, wi, cos_p, view);
+                const Vec rad = ev.f * (glass_core_light_color() * glass_core_light_gain) * (cos_p / d2 * inv_spp);
+                wf_enqueue_ovh_shadow(wf, sp.origin, center, rad, pi, false, kShadowKindGlassCore,
+                                      static_cast<std::uint32_t>(rec_slot + 1));
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void wf_bnc_glass_core_nee_inline(
+    const WavefrontDeviceView& wf,
+    const acg_scene_detail::ShadePoint& sp, const acg_scene_detail::Material& m,
+    const Vec& beta_inv, std::uint32_t pix, int rec_slot) {
+    using namespace acg_scene_detail;
+    if constexpr (glass_core_light_enabled) {
+        if (rec_slot != glass_core_light_slot && peak(m.diffuse) > 0.f &&
+            glass_core_ball_active(wf_const_balls()) && dot(sp.n, sp.wo) > 0.f) {
+            const Vec center = wf_const_balls().c[glass_core_light_slot];
+            const Vec dc = center - sp.p;
+            const float nd = dot(sp.n, dc);
+            const float d2 = dot(dc, dc);
+            if (nd > 0.f && dot(sp.geometric, dc) > 0.f && d2 > radius * radius * 0.25f) {
+                const float inv_d = rsqrtf(d2);
+                const float scale = (nd * inv_d) * (inv_d * inv_d) * ((1.f / acg_scene_detail::pi) * glass_core_light_gain);
+                const Vec rad = beta_inv * m.diffuse * (glass_core_light_color() * scale);
+                wf_enqueue_ovh_shadow(wf, sp.origin, center, rad, pix, false, kShadowKindGlassCore,
+                                      static_cast<std::uint32_t>(rec_slot + 1));
+            }
+        }
+    }
+}
+
+// Shared depth-0 helper: Depth-0 RR + BRDF bounce -> RayPool[1]
 __device__ __forceinline__ void wf_d0_bounce(
     const acg_launch::CudaFrameParams& fp, const WavefrontDeviceView& wf,
     const acg_scene_detail::Hit& hit, const acg_scene_detail::ShadePoint& sp,
     const acg_scene_detail::Material& m, const acg_scene_detail::BrdfView& view,
     const acg_scene_detail::FirstSample& first, acg_scene_detail::Rng& rng,
-    std::uint32_t flg, std::uint32_t pi, std::uint32_t spack,
-    std::uint16_t stbn_f, std::uint8_t ewm, bool is_flat_felt, bool unocc_felt_d0,
+    std::uint32_t flg, std::uint32_t pix_ewm, std::uint32_t spack,
+    std::uint16_t stbn_f, bool write_stbn, bool is_flat_felt, bool unocc_felt_d0,
     bool bnc_direct, float next_area_scale) {
     using namespace acg_scene_detail;
     const int max_hits = WfFlagOps::max_hits(flg);
@@ -1105,6 +1339,7 @@ __device__ __forceinline__ void wf_d0_bounce(
     Vec beta = {1.f, 1.f, 1.f};
     const int rr_start = WfFlagOps::rr_start(flg);
     const bool p_ball = (hit.mat == Ball);
+    const std::uint8_t ewm = static_cast<std::uint8_t>(pix_ewm >> 24);
     if (rr_start == 0) {
         if (!rr_should_skip_d0(fp.path_control.rr_mode, p_ball, hit.mat, unocc_felt_d0, ewm)) {
             const float fx = clamp(1.f - view.cosine, 0.f, 1.f), fx2 = fx * fx, f5 = fx2 * fx2 * fx;
@@ -1135,13 +1370,13 @@ __device__ __forceinline__ void wf_d0_bounce(
 
     const std::uint32_t next_flg = WfFlagOps::pack(
         1, max_hits, -1, false, is_flat_felt ? 1u : 0u,
-        is_flat_felt, hit.mat == Ball, false,
+        is_flat_felt, p_ball, false,
         WfFlagOps::has_direct(flg), bnc_direct, WfFlagOps::sobol(flg),
         WfFlagOps::skip_d0_led(flg), rr_start, WfFlagOps::edge_wake_strat(flg),
         WfFlagOps::indirect_nee(flg), WfFlagOps::flux_nee(flg),
         WfFlagOps::primary_nee_ge2(flg), WfFlagOps::unocc_cell(flg));
-    wf_enqueue_ray(wf, 1, sp.origin, wi, beta, 1.f, sp.p, ev.pdf, next_area_scale,
-                   rng.s, pi, spack, next_flg, stbn_f, ewm);
+    wf_enqueue_ray<false>(wf, 1, sp.origin, wi, beta, 1.f, sp.p, ev.pdf, next_area_scale,
+                          rng.s, pix_ewm, spack, next_flg, stbn_f, write_stbn);
 }
 
 // Shared depth-0 helper: sample stratified overhead area light uv
@@ -1178,7 +1413,104 @@ __device__ __forceinline__ void wf_sample_area_uv_d0(
     }
 }
 
-// ---- Stage 2B: Fast Depth-0 Static Shading (ZERO EdgeLamp, ZERO analytic_area_sample!) ----
+// ---- Stage 2B-1: Pure Flat-Felt Depth-0 Fast Shading (9 B hits, ZERO eval_unocc_area_sp -> <=96r 31.25% SM occ!) ----
+__global__ ACG_LAUNCH_BOUNDS(128, 5)
+void wf_shade_d0_fast_felt_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf) {
+    using namespace acg_scene_detail;
+    const std::uint32_t raw_n = wf.counters->fast_felt_d0_count;
+    const std::uint32_t n = (raw_n < wf.fast_felt_d0_cap) ? raw_n : wf.fast_felt_d0_cap;
+    if (n == 0u) return;
+
+    const WavefrontRayPool& src = wf.pool[0];
+    const bool use_stbn_arr = (fp.rt_amortize_mode > 0) && (fp.amort_qmc_cnt != nullptr);
+    const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
+
+    for (std::uint32_t oidx = tid; oidx < n; oidx += stride) {
+        const std::uint32_t ridx = wf.fast_felt_d0_hits.ray_idx[oidx];
+        const Vec org = {src.ox[ridx], src.oy[ridx], src.oz[ridx]};
+        const Vec dir = {src.dx[ridx], src.dy[ridx], src.dz[ridx]};
+        const float ht = wf.fast_felt_d0_hits.t[oidx];
+        Hit hit{};
+        hit.t = ht;
+        hit.normal = {0.f, 1.f, 0.f};
+        hit.mat = Felt;
+        hit.id = static_cast<int>(wf.fast_felt_d0_hits.hit_id[oidx]);
+
+        const std::uint32_t flg = src.flags[ridx];
+        const std::uint32_t pix_ewm = src.pix_ewm[ridx];
+        const std::uint32_t pi = pix_ewm & 0xffffffu;
+        const std::uint32_t spack = src.sample_pack[ridx];
+        const int s = static_cast<int>(spack & 0xffffu);
+        const float inv_spp = 1.f / static_cast<float>(spack >> 16);
+        const std::uint16_t stbn_f = use_stbn_arr ? src.stbn_frame[ridx] : fp.stbn_frame;
+        const int py = static_cast<int>(pi / static_cast<std::uint32_t>(fp.w));
+        const int px = static_cast<int>(pi - static_cast<std::uint32_t>(py * fp.w));
+        const FirstSample first = wf_reconstruct_first_sample(fp, px, py, s, WfFlagOps::sobol(flg), stbn_f);
+        Rng rng = {src.rng_s[ridx]};
+
+        const Vec p = org + dir * ht;
+        const Vec wo = -dir;
+        const Vec geometric = {0.f, 1.f, 0.f};
+        const float half_pixel = hi(.5f * fp.footprint, 0.f);
+        const float footprint = half_pixel / hi(.20f, fabsf(wo.y));
+        const Material m = material_flat_felt(p, footprint);
+        const Vec n_sh = surface_relief_enabled ? relief_normal(geometric, wo, m.gradient, true) : geometric;
+        const Vec next_origin = p + geometric * eps;
+        const BrdfView view = prepare_brdf_view(m, n_sh, wo);
+        const ShadePoint sp{p, n_sh, wo, geometric, next_origin};
+
+        const bool is_direct = WfFlagOps::has_direct(flg) && is_direct_split_static_hit(
+            Felt, true, geometric, p,
+            fp.direct_all_static != 0u, fp.direct_include_floor != 0u,
+            fp.direct_timber_bevel != 0u, fp.direct_pockets_and_vert != 0u);
+        const bool bnc_direct = is_direct && (fp.direct_include_floor != 0u);
+        const bool continue_path = (1 < WfFlagOps::max_hits(flg));
+        const Vec inv_v = {inv_spp, inv_spp, inv_spp};
+
+        wf_d0_point_nee(fp, wf, hit, sp, m, view, first, rng, flg, inv_v, pi, is_direct);
+
+        Vec direct_acc{};
+        float next_area_scale = float(area_samples);
+        bool unocc_felt_d0 = false;
+        {
+            bool certified_unoccluded = false;
+            PenumbraHint ph{};
+            if (fp.penumbra.cells) ph = lookup_penumbra_hint(fp.penumbra, px, py);
+            if (ph.certified_cell && p.x >= ph.rx0 && p.x <= ph.rx1 && p.z >= ph.rz0 && p.z <= ph.rz1 &&
+                ph.blocker_mask == 0 && ph.contact_mask == 0) {
+                unocc_felt_d0 = true;
+                if (fp.penumbra.mode != AnalyticMode::Penumbra) certified_unoccluded = true;
+            }
+            if (certified_unoccluded && fp.path_control.unocc_area_spp >= 2) {
+                next_area_scale = 2.f;
+                direct_acc = wf_eval_unocc_area_2_inline(sp, m, view, rng, continue_path, first, fp.path_control.analytic_area_cv);
+            } else {
+                float u, v;
+                wf_sample_area_uv_d0(fp, first, rng, p, n_sh, false, u, v);
+                const Vec q = {(2.f * u - 1.f) * light_hx, light_y, light_z + (2.f * v - 1.f) * light_hz};
+                next_area_scale = 1.f;
+                if (certified_unoccluded) {
+                    direct_acc = direct_sample_sp_area_vis1<FeltPass::Full>(sp, q, m, view, continue_path, 1.f);
+                } else {
+                    wf_enqueue_area_one(wf, sp, q, m, view, inv_v, continue_path, 1.f, pi, is_direct);
+                }
+            }
+        }
+        if (direct_acc.x != 0.f || direct_acc.y != 0.f || direct_acc.z != 0.f) {
+            wf_accum_hdr(fp.linear_hdr, fp.direct_hdr, pi, is_direct,
+                         direct_acc.x * inv_spp, direct_acc.y * inv_spp, direct_acc.z * inv_spp);
+        }
+        if constexpr (glass_core_light_enabled) {
+            if (!(is_direct && fp.direct_hdr != nullptr)) {
+                wf_d0_glass_core_inline(wf, sp, m, view, inv_spp, pi, -1);
+            }
+        }
+        wf_d0_bounce(fp, wf, hit, sp, m, view, first, rng, flg, pix_ewm, spack, stbn_f, use_stbn_arr, true, unocc_felt_d0, bnc_direct, next_area_scale);
+    }
+}
+
+// ---- Stage 2B-2: Fast Depth-0 Static Fallback Shading (Timber/Cushion/Floor/Wall/Ceiling & uas>2 Felt; <=168r 0/0 spill!) ----
 __global__ ACG_LAUNCH_BOUNDS(128, 3)
 void wf_shade_d0_fast_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf) {
     using namespace acg_scene_detail;
@@ -1186,11 +1518,8 @@ void wf_shade_d0_fast_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams
     const std::uint32_t n = (raw_n < wf.fast_d0_cap) ? raw_n : wf.fast_d0_cap;
     if (n == 0u) return;
 
-    __shared__ BallBVH block_tree;
-    alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
-    const Balls* const balls = load_shared_pose_coop(fp.balls, block_tree, pose_storage);
-
     const WavefrontRayPool& src = wf.pool[0];
+    const bool use_stbn_arr = (fp.rt_amortize_mode > 0) && (fp.amort_qmc_cnt != nullptr);
     const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
 
@@ -1206,12 +1535,12 @@ void wf_shade_d0_fast_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams
         hit.id = static_cast<int>(wf.fast_d0_hits.hit_id[oidx]);
 
         const std::uint32_t flg = src.flags[ridx];
-        const std::uint32_t pi = src.pixel_idx[ridx];
+        const std::uint32_t pix_ewm = src.pix_ewm[ridx];
+        const std::uint32_t pi = pix_ewm & 0xffffffu;
         const std::uint32_t spack = src.sample_pack[ridx];
         const int s = static_cast<int>(spack & 0xffffu);
         const float inv_spp = 1.f / static_cast<float>(spack >> 16);
-        const std::uint16_t stbn_f = src.stbn_frame[ridx];
-        const std::uint8_t ewm = src.edge_wake_mask[ridx];
+        const std::uint16_t stbn_f = use_stbn_arr ? src.stbn_frame[ridx] : fp.stbn_frame;
         const int py = static_cast<int>(pi / static_cast<std::uint32_t>(fp.w));
         const int px = static_cast<int>(pi - static_cast<std::uint32_t>(py * fp.w));
         const FirstSample first = wf_reconstruct_first_sample(fp, px, py, s, WfFlagOps::sobol(flg), stbn_f);
@@ -1224,7 +1553,7 @@ void wf_shade_d0_fast_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams
         const Vec geometric = front ? hit.normal : -hit.normal;
         const float half_pixel = hi(.5f * fp.footprint, 0.f);
         const float footprint = half_pixel / hi(.20f, fabsf(normal_cosine));
-        const Material m = material(hit, p, *balls, 0.f, 2, footprint, 0.f);
+        const Material m = material(hit, p, wf_const_balls(), 0.f, 2, footprint, 0.f);
         const Vec n_sh = surface_relief_enabled ? relief_normal(geometric, wo, m.gradient, front) : geometric;
         const Vec next_origin = p + geometric * eps;
         const BrdfView view = prepare_brdf_view(m, n_sh, wo);
@@ -1258,41 +1587,43 @@ void wf_shade_d0_fast_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams
                 }
             } else if (timber_top_cert_valid && hit.mat == Timber &&
                        hit.normal.y > 0.999f && geometric.y > 0.999f && fabsf(p.y - rail_top) < 1.e-4f) {
-                timber_status = timber_top_lamp_status(p, next_origin, *balls, 2);
+                timber_status = timber_top_lamp_status(p, next_origin, wf_const_balls(), 2);
             } else if (fp.path_control.unocc_cushion > 0 && cushion_lamp_cert_valid && hit.mat == CushionCloth) {
-                cushion_unocc = cushion_lamp_unoccluded(p, next_origin, geometric, hit, *balls, 2);
+                cushion_unocc = cushion_lamp_unoccluded(p, next_origin, geometric, hit, wf_const_balls(), 2);
             } else if (fp.path_control.unocc_floor > 0 && floor_table_slab_cert_valid &&
                        hit.mat == Floor && hit.normal.y > 0.999f && geometric.y > 0.999f) {
-                floor_status = floor_lamp_classify(next_origin, *balls, 2, floor_qz_edge);
+                floor_status = floor_lamp_classify(next_origin, wf_const_balls(), 2, floor_qz_edge);
             }
 
             bool area_done = false;
             const int uas = fp.path_control.unocc_area_spp;
             const int aacv = fp.path_control.analytic_area_cv;
+            auto run_unocc = [&](int want_n) {
+                if (want_n == 2) {
+                    next_area_scale = 2.f;
+                    direct_acc = direct_acc + wf_eval_unocc_area_2_inline(sp, m, view, rng, continue_path, first, aacv);
+                } else {
+                    direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, want_n, aacv);
+                }
+                area_done = true;
+            };
             if (certified_unoccluded && uas >= 2) {
-                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, uas, aacv);
-                area_done = true;
+                run_unocc(uas);
             } else if (timber_status == 1 && fp.path_control.unocc_timber > 0) {
-                const int tn = timber_unocc_area_samples(fp.path_control.unocc_timber, uas, p.z);
-                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, tn, aacv);
-                area_done = true;
+                run_unocc(timber_unocc_area_samples(fp.path_control.unocc_timber, uas, p.z));
             } else if (timber_status == 2 && fp.path_control.unocc_timber >= 3) {
                 const int sn = timber_screen_area_samples(fp.path_control.unocc_timber);
-                direct_acc = direct_acc + eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, sn, 0);
+                direct_acc = direct_acc + eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, sn, 0);
                 area_done = true;
             } else if (cushion_unocc) {
-                const int cn = (fp.path_control.unocc_cushion >= 2 || uas >= 4) ? 4 : 2;
-                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, cn, aacv);
-                area_done = true;
+                run_unocc((fp.path_control.unocc_cushion >= 2 || uas >= 4) ? 4 : 2);
             } else if (floor_status != 0) {
                 if (floor_status == 1) { next_area_scale = 0.f; area_done = true; }
                 else if (floor_status == 2) {
-                    const int fn = (uas >= 4) ? 4 : 2;
-                    direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, fn, aacv);
-                    area_done = true;
+                    run_unocc((uas >= 4) ? 4 : 2);
                 } else {
                     const int fn = (fp.path_control.unocc_floor >= 2) ? ((uas >= 4) ? 4 : 2) : 1;
-                    direct_acc = direct_acc + eval_floor_clipped_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, floor_qz_edge, fn);
+                    direct_acc = direct_acc + eval_floor_clipped_area_sp(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, floor_qz_edge, fn);
                     area_done = true;
                 }
             } else if (fp.path_control.unocc_floor >= 2 && hit.mat == Floor &&
@@ -1341,26 +1672,15 @@ void wf_shade_d0_fast_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams
                          direct_acc.x * inv_spp, direct_acc.y * inv_spp, direct_acc.z * inv_spp);
         }
         if constexpr (glass_core_light_enabled) {
-            if (!(is_direct && fp.direct_hdr != nullptr) && glass_core_ball_active(*balls)) {
-                const Vec center = balls->c[glass_core_light_slot];
-                const Vec dc = center - p;
-                const float nd = dot(n_sh, dc);
-                const float d2 = dot(dc, dc);
-                if (nd > 0.f && dot(geometric, dc) > 0.f && d2 > radius * radius * 0.25f) {
-                    const float inv_d = rsqrtf(d2);
-                    const Vec wi = dc * inv_d;
-                    const float cos_p = nd * inv_d;
-                    const BrdfEval ev = brdf_eval<false>(m, n_sh, wo, wi, cos_p, view);
-                    const Vec rad = ev.f * (glass_core_light_color() * glass_core_light_gain) * (cos_p / d2 * inv_spp);
-                    wf_enqueue_ovh_shadow(wf, next_origin, center, rad, pi, false, kShadowKindGlassCore, 0u);
-                }
+            if (!(is_direct && fp.direct_hdr != nullptr)) {
+                wf_d0_glass_core_inline(wf, sp, m, view, inv_spp, pi, -1);
             }
         }
-        wf_d0_bounce(fp, wf, hit, sp, m, view, first, rng, flg, pi, spack, stbn_f, ewm, is_flat_felt, unocc_felt_d0, bnc_direct, next_area_scale);
+        wf_d0_bounce(fp, wf, hit, sp, m, view, first, rng, flg, pix_ewm, spack, stbn_f, use_stbn_arr, is_flat_felt, unocc_felt_d0, bnc_direct, next_area_scale);
     }
 }
 
-// ---- Stage 2C: Coherent Depth-0 Felt Penumbra Shading (ONLY Felt + analytic_area_sample!) ----
+// ---- Stage 2C: Coherent Depth-0 Felt Penumbra Shading (9 B PenHits, 0 B SMEM!) ----
 __global__ ACG_LAUNCH_BOUNDS(128, 3)
 void wf_shade_d0_penumbra_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf) {
     using namespace acg_scene_detail;
@@ -1368,11 +1688,8 @@ void wf_shade_d0_penumbra_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePa
     const std::uint32_t n = (raw_n < wf.pen_d0_cap) ? raw_n : wf.pen_d0_cap;
     if (n == 0u) return;
 
-    __shared__ BallBVH block_tree;
-    alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
-    const Balls* const balls = load_shared_pose_coop(fp.balls, block_tree, pose_storage);
-
     const WavefrontRayPool& src = wf.pool[0];
+    const bool use_stbn_arr = (fp.rt_amortize_mode > 0) && (fp.amort_qmc_cnt != nullptr);
     const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
 
@@ -1388,12 +1705,12 @@ void wf_shade_d0_penumbra_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePa
         hit.id = static_cast<int>(wf.pen_d0_hits.hit_id[oidx]);
 
         const std::uint32_t flg = src.flags[ridx];
-        const std::uint32_t pi = src.pixel_idx[ridx];
+        const std::uint32_t pix_ewm = src.pix_ewm[ridx];
+        const std::uint32_t pi = pix_ewm & 0xffffffu;
         const std::uint32_t spack = src.sample_pack[ridx];
         const int s = static_cast<int>(spack & 0xffffu);
         const float inv_spp = 1.f / static_cast<float>(spack >> 16);
-        const std::uint16_t stbn_f = src.stbn_frame[ridx];
-        const std::uint8_t ewm = src.edge_wake_mask[ridx];
+        const std::uint16_t stbn_f = use_stbn_arr ? src.stbn_frame[ridx] : fp.stbn_frame;
         const int py = static_cast<int>(pi / static_cast<std::uint32_t>(fp.w));
         const int px = static_cast<int>(pi - static_cast<std::uint32_t>(py * fp.w));
         const FirstSample first = wf_reconstruct_first_sample(fp, px, py, s, WfFlagOps::sobol(flg), stbn_f);
@@ -1404,7 +1721,7 @@ void wf_shade_d0_penumbra_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePa
         const Vec geometric = {0.f, 1.f, 0.f};
         const float half_pixel = hi(.5f * fp.footprint, 0.f);
         const float footprint = half_pixel / hi(.20f, fabsf(wo.y));
-        const Material m = material(hit, p, *balls, 0.f, 2, footprint, 0.f);
+        const Material m = material_flat_felt(p, footprint);
         const Vec n_sh = surface_relief_enabled ? relief_normal(geometric, wo, m.gradient, true) : geometric;
         const Vec next_origin = p + geometric * eps;
         const BrdfView view = prepare_brdf_view(m, n_sh, wo);
@@ -1437,18 +1754,23 @@ void wf_shade_d0_penumbra_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePa
                     if (mode == AnalyticMode::All && n_sh.y >= 0.7f) { eligible = true; blocker_mask = 0u; }
                     else if (mode != AnalyticMode::Penumbra) certified_unoccluded = true;
                 } else if (mode != AnalyticMode::Off && n_sh.y >= 0.7f) {
-                    if (ph.contact_mask == 0 || soft_contact_clear(next_origin, balls->c, ph.contact_mask)) {
+                    if (ph.contact_mask == 0 || soft_contact_clear(next_origin, wf_const_balls().c, ph.contact_mask)) {
                         eligible = true; blocker_mask = ph.blocker_mask;
                     }
                 }
             } else if (mode == AnalyticMode::All && n_sh.y >= 0.7f) {
-                eligible = soft_eligible_relief(2, hit, p, geometric, n_sh, balls->c);
+                eligible = soft_eligible_relief(2, hit, p, geometric, n_sh, wf_const_balls().c);
             }
 
             bool area_done = false;
             const int uas = fp.path_control.unocc_area_spp;
             if (certified_unoccluded && uas >= 2) {
-                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, uas, fp.path_control.analytic_area_cv);
+                if (uas <= 2) {
+                    next_area_scale = 2.f;
+                    direct_acc = direct_acc + wf_eval_unocc_area_2_inline(sp, m, view, rng, continue_path, first, fp.path_control.analytic_area_cv);
+                } else {
+                    direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, uas, fp.path_control.analytic_area_cv);
+                }
                 area_done = true;
             }
             if (!area_done) {
@@ -1463,15 +1785,15 @@ void wf_shade_d0_penumbra_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePa
                         const float v1 = kMaxU - v;
                         const Vec q1 = {(2.f * u1 - 1.f) * light_hx, light_y, light_z + (2.f * v1 - 1.f) * light_hz};
                         Vec c0, c1;
-                        if (analytic_area_sample(p, n_sh, wo, q, m, view, *balls, c0, continue_path, blocker_mask, 2.f) &&
-                            analytic_area_sample(p, n_sh, wo, q1, m, view, *balls, c1, continue_path, blocker_mask, 2.f)) {
+                        if (analytic_area_sample(p, n_sh, wo, q, m, view, wf_const_balls(), c0, continue_path, blocker_mask, 2.f) &&
+                            analytic_area_sample(p, n_sh, wo, q1, m, view, wf_const_balls(), c1, continue_path, blocker_mask, 2.f)) {
                             next_area_scale = 2.f;
                             direct_acc = direct_acc + c0 + c1;
                             done_elig = true;
                         }
                     } else {
                         Vec contrib;
-                        if (analytic_area_sample(p, n_sh, wo, q, m, view, *balls, contrib, continue_path, blocker_mask, 1.f)) {
+                        if (analytic_area_sample(p, n_sh, wo, q, m, view, wf_const_balls(), contrib, continue_path, blocker_mask, 1.f)) {
                             next_area_scale = 1.f;
                             direct_acc = direct_acc + contrib;
                             done_elig = true;
@@ -1493,26 +1815,15 @@ void wf_shade_d0_penumbra_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePa
                          direct_acc.x * inv_spp, direct_acc.y * inv_spp, direct_acc.z * inv_spp);
         }
         if constexpr (glass_core_light_enabled) {
-            if (!(is_direct && fp.direct_hdr != nullptr) && glass_core_ball_active(*balls)) {
-                const Vec center = balls->c[glass_core_light_slot];
-                const Vec dc = center - p;
-                const float nd = dot(n_sh, dc);
-                const float d2 = dot(dc, dc);
-                if (nd > 0.f && dot(geometric, dc) > 0.f && d2 > radius * radius * 0.25f) {
-                    const float inv_d = rsqrtf(d2);
-                    const Vec wi = dc * inv_d;
-                    const float cos_p = nd * inv_d;
-                    const BrdfEval ev = brdf_eval<false>(m, n_sh, wo, wi, cos_p, view);
-                    const Vec rad = ev.f * (glass_core_light_color() * glass_core_light_gain) * (cos_p / d2 * inv_spp);
-                    wf_enqueue_ovh_shadow(wf, next_origin, center, rad, pi, false, kShadowKindGlassCore, 0u);
-                }
+            if (!(is_direct && fp.direct_hdr != nullptr)) {
+                wf_d0_glass_core_inline(wf, sp, m, view, inv_spp, pi, -1);
             }
         }
-        wf_d0_bounce(fp, wf, hit, sp, m, view, first, rng, flg, pi, spack, stbn_f, ewm, true, unocc_felt_d0, bnc_direct, next_area_scale);
+        wf_d0_bounce(fp, wf, hit, sp, m, view, first, rng, flg, pix_ewm, spack, stbn_f, use_stbn_arr, true, unocc_felt_d0, bnc_direct, next_area_scale);
     }
 }
 
-// ---- Stage 2D: Heavy Depth-0 Opaque Shading (Balls, Wake, Non-Owned Walls, Raw MC) ----
+// ---- Stage 2D: Heavy Depth-0 Opaque Shading (Balls, Wake, Non-Owned Walls, Raw MC; 0 B SMEM, <=168r 0/0 spill!) ----
 __global__ ACG_LAUNCH_BOUNDS(128, 3)
 void wf_shade_opaque_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf) {
     using namespace acg_scene_detail;
@@ -1520,12 +1831,9 @@ void wf_shade_opaque_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePara
     const std::uint32_t n = (raw_n < wf.opaque_cap) ? raw_n : wf.opaque_cap;
     if (n == 0u) return;
 
-    __shared__ BallBVH block_tree;
-    alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
-    const Balls* const balls = load_shared_pose_coop(fp.balls, block_tree, pose_storage);
-
     const WavefrontRayPool& src = wf.pool[0];
     const SecondaryCausticView sec = active_sec_caustic();
+    const bool use_stbn_arr = (fp.rt_amortize_mode > 0) && (fp.amort_qmc_cnt != nullptr);
     const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
 
@@ -1541,12 +1849,13 @@ void wf_shade_opaque_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePara
         hit.id = static_cast<int>(wf.opaque_hits.hit_id[oidx]);
 
         const std::uint32_t flg = src.flags[ridx];
-        const std::uint32_t pi = src.pixel_idx[ridx];
+        const std::uint32_t pix_ewm = src.pix_ewm[ridx];
+        const std::uint32_t pi = pix_ewm & 0xffffffu;
+        const std::uint8_t ewm = static_cast<std::uint8_t>(pix_ewm >> 24);
         const std::uint32_t spack = src.sample_pack[ridx];
         const int s = static_cast<int>(spack & 0xffffu);
         const float inv_spp = 1.f / static_cast<float>(spack >> 16);
-        const std::uint16_t stbn_f = src.stbn_frame[ridx];
-        const std::uint8_t ewm = src.edge_wake_mask[ridx];
+        const std::uint16_t stbn_f = use_stbn_arr ? src.stbn_frame[ridx] : fp.stbn_frame;
         const int py = static_cast<int>(pi / static_cast<std::uint32_t>(fp.w));
         const int px = static_cast<int>(pi - static_cast<std::uint32_t>(py * fp.w));
         const FirstSample first = wf_reconstruct_first_sample(fp, px, py, s, WfFlagOps::sobol(flg), stbn_f);
@@ -1560,7 +1869,7 @@ void wf_shade_opaque_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePara
         const float half_pixel = hi(.5f * fp.footprint, 0.f);
         const float footprint = half_pixel / hi(.20f, fabsf(normal_cosine));
         const float ball_footprint = (hit.mat == Ball) ? lo(.30f, footprint / radius) : 0.f;
-        const Material m = material(hit, p, *balls, 0.f, 2, footprint, ball_footprint);
+        const Material m = material(hit, p, wf_const_balls(), 0.f, 2, footprint, ball_footprint);
         const Vec n_sh = surface_relief_enabled ? relief_normal(geometric, wo, m.gradient, front) : geometric;
         const Vec next_origin = p + geometric * eps;
         const BrdfView view = prepare_brdf_view(m, n_sh, wo);
@@ -1598,50 +1907,50 @@ void wf_shade_opaque_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePara
                         if (mode == AnalyticMode::All && n_sh.y >= 0.7f) { eligible = true; blocker_mask = 0u; }
                         else if (mode != AnalyticMode::Penumbra) certified_unoccluded = true;
                     } else if (mode != AnalyticMode::Off && n_sh.y >= 0.7f) {
-                        if (ph.contact_mask == 0 || soft_contact_clear(next_origin, balls->c, ph.contact_mask)) {
+                        if (ph.contact_mask == 0 || soft_contact_clear(next_origin, wf_const_balls().c, ph.contact_mask)) {
                             eligible = true; blocker_mask = ph.blocker_mask;
                         }
                     }
                 } else if (mode == AnalyticMode::All && n_sh.y >= 0.7f) {
-                    eligible = soft_eligible_relief(2, hit, p, geometric, n_sh, balls->c);
+                    eligible = soft_eligible_relief(2, hit, p, geometric, n_sh, wf_const_balls().c);
                 }
             } else if (timber_top_cert_valid && hit.mat == Timber &&
                        hit.normal.y > 0.999f && geometric.y > 0.999f && fabsf(p.y - rail_top) < 1.e-4f) {
-                timber_status = timber_top_lamp_status(p, next_origin, *balls, 2);
+                timber_status = timber_top_lamp_status(p, next_origin, wf_const_balls(), 2);
             } else if (fp.path_control.unocc_cushion > 0 && cushion_lamp_cert_valid && hit.mat == CushionCloth) {
-                cushion_unocc = cushion_lamp_unoccluded(p, next_origin, geometric, hit, *balls, 2);
+                cushion_unocc = cushion_lamp_unoccluded(p, next_origin, geometric, hit, wf_const_balls(), 2);
             } else if (fp.path_control.unocc_floor > 0 && floor_table_slab_cert_valid &&
                        hit.mat == Floor && hit.normal.y > 0.999f && geometric.y > 0.999f) {
-                floor_status = floor_lamp_classify(next_origin, *balls, 2, floor_qz_edge);
+                floor_status = floor_lamp_classify(next_origin, wf_const_balls(), 2, floor_qz_edge);
             }
 
             bool area_done = false;
             const int uas = fp.path_control.unocc_area_spp;
             const int aacv = fp.path_control.analytic_area_cv;
             if (certified_unoccluded && uas >= 2) {
-                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, uas, aacv);
+                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, uas, aacv);
                 area_done = true;
             } else if (timber_status == 1 && fp.path_control.unocc_timber > 0) {
                 const int tn = timber_unocc_area_samples(fp.path_control.unocc_timber, uas, p.z);
-                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, tn, aacv);
+                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, tn, aacv);
                 area_done = true;
             } else if (timber_status == 2 && fp.path_control.unocc_timber >= 3) {
                 const int sn = timber_screen_area_samples(fp.path_control.unocc_timber);
-                direct_acc = direct_acc + eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, sn, 0);
+                direct_acc = direct_acc + eval_unocc_area_sp<FeltPass::Full, true>(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, sn, 0);
                 area_done = true;
             } else if (cushion_unocc) {
                 const int cn = (fp.path_control.unocc_cushion >= 2 || uas >= 4) ? 4 : 2;
-                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, cn, aacv);
+                direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, cn, aacv);
                 area_done = true;
             } else if (floor_status != 0) {
                 if (floor_status == 1) { next_area_scale = 0.f; area_done = true; }
                 else if (floor_status == 2) {
                     const int fn = (uas >= 4) ? 4 : 2;
-                    direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, fn, aacv);
+                    direct_acc = direct_acc + eval_unocc_area_sp(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, fn, aacv);
                     area_done = true;
                 } else {
                     const int fn = (fp.path_control.unocc_floor >= 2) ? ((uas >= 4) ? 4 : 2) : 1;
-                    direct_acc = direct_acc + eval_floor_clipped_area_sp(sp, m, view, *balls, 2, rng, continue_path, first, &next_area_scale, floor_qz_edge, fn);
+                    direct_acc = direct_acc + eval_floor_clipped_area_sp(sp, m, view, wf_const_balls(), 2, rng, continue_path, first, &next_area_scale, floor_qz_edge, fn);
                     area_done = true;
                 }
             } else if (fp.path_control.unocc_floor >= 2 && hit.mat == Floor &&
@@ -1673,7 +1982,6 @@ void wf_shade_opaque_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePara
                 wf_enqueue_area_one(wf, sp, q1, m, view, inv_v, continue_path, 2.f, pi, is_direct);
                 area_done = true;
             }
-
             if (!area_done) {
                 float u, v;
                 wf_sample_area_uv_d0(fp, first, rng, p, n_sh, eligible, u, v);
@@ -1686,15 +1994,15 @@ void wf_shade_opaque_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePara
                         const float v1 = kMaxU - v;
                         const Vec q1 = {(2.f * u1 - 1.f) * light_hx, light_y, light_z + (2.f * v1 - 1.f) * light_hz};
                         Vec c0, c1;
-                        if (analytic_area_sample(p, n_sh, wo, q, m, view, *balls, c0, continue_path, blocker_mask, 2.f) &&
-                            analytic_area_sample(p, n_sh, wo, q1, m, view, *balls, c1, continue_path, blocker_mask, 2.f)) {
+                        if (analytic_area_sample(p, n_sh, wo, q, m, view, wf_const_balls(), c0, continue_path, blocker_mask, 2.f) &&
+                            analytic_area_sample(p, n_sh, wo, q1, m, view, wf_const_balls(), c1, continue_path, blocker_mask, 2.f)) {
                             next_area_scale = 2.f;
                             direct_acc = direct_acc + c0 + c1;
                             done_elig = true;
                         }
                     } else {
                         Vec contrib;
-                        if (analytic_area_sample(p, n_sh, wo, q, m, view, *balls, contrib, continue_path, blocker_mask, 1.f)) {
+                        if (analytic_area_sample(p, n_sh, wo, q, m, view, wf_const_balls(), contrib, continue_path, blocker_mask, 1.f)) {
                             next_area_scale = 1.f;
                             direct_acc = direct_acc + contrib;
                             done_elig = true;
@@ -1716,7 +2024,7 @@ void wf_shade_opaque_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePara
                          direct_acc.x * inv_spp, direct_acc.y * inv_spp, direct_acc.z * inv_spp);
         }
 
-        // ---- 2. Physical 4-EdgeLamp Depth-0 NEE -> EdgeShadowQueue (hoisted per-lamp atan2f!) ----
+        // ---- 2. Physical 4-EdgeLamp Depth-0 NEE -> EdgeShadowQueue ----
         if constexpr (phys_edge_lights_enabled) {
             if (!WfFlagOps::skip_d0_led(flg)) {
                 const bool floor_umbra = (fp.path_control.floor_led_umbra != 0u) &&
@@ -1813,41 +2121,23 @@ void wf_shade_opaque_d0_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePara
 
         // ---- 3. S3 Glass-Core Direct Point Light ----
         if constexpr (glass_core_light_enabled) {
-            if (!(is_direct && fp.direct_hdr != nullptr) && glass_core_ball_active(*balls)) {
-                const int rec_slot = (hit.mat == Ball) ? hit.id : -1;
-                if (rec_slot != glass_core_light_slot) {
-                    const Vec center = balls->c[glass_core_light_slot];
-                    const Vec dc = center - p;
-                    const float nd = dot(n_sh, dc);
-                    const float d2 = dot(dc, dc);
-                    if (nd > 0.f && dot(geometric, dc) > 0.f && d2 > radius * radius * 0.25f) {
-                        const float inv_d = rsqrtf(d2);
-                        const Vec wi = dc * inv_d;
-                        const float cos_p = nd * inv_d;
-                        const BrdfEval ev = brdf_eval<false>(m, n_sh, wo, wi, cos_p, view);
-                        const Vec rad = ev.f * (glass_core_light_color() * glass_core_light_gain) * (cos_p / d2 * inv_spp);
-                        wf_enqueue_ovh_shadow(wf, next_origin, center, rad, pi, false, kShadowKindGlassCore,
-                                              static_cast<std::uint32_t>(rec_slot + 1));
-                    }
-                }
+            if (!(is_direct && fp.direct_hdr != nullptr)) {
+                wf_d0_glass_core_inline(wf, sp, m, view, inv_spp, pi, (hit.mat == Ball) ? hit.id : -1);
             }
         }
 
-        wf_d0_bounce(fp, wf, hit, sp, m, view, first, rng, flg, pi, spack, stbn_f, ewm, is_flat_felt, unocc_felt_d0, bnc_direct, next_area_scale);
+        wf_d0_bounce(fp, wf, hit, sp, m, view, first, rng, flg, pix_ewm, spack, stbn_f, use_stbn_arr,
+                     is_flat_felt, unocc_felt_d0, bnc_direct, next_area_scale);
     }
 }
 
-// ---- Stage 2E: Depth>=1 Opaque Bounce Shading (Ultra-lean, ZERO depth-0 code, ZERO shadow BVH!) ----
-__global__ ACG_LAUNCH_BOUNDS(128, 3)
+// ---- Stage 2E: Depth>=1 Opaque Bounce Shading (0 B SMEM, <=128r 0/0 spill -> 25% SM occupancy!) ----
+__global__ ACG_LAUNCH_BOUNDS(128, 4)
 void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf, int cur_buf) {
     using namespace acg_scene_detail;
     const std::uint32_t raw_n = wf.counters->opaque_hit_count;
     const std::uint32_t n = (raw_n < wf.opaque_cap) ? raw_n : wf.opaque_cap;
     if (n == 0u) return;
-
-    __shared__ BallBVH block_tree;
-    alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
-    const Balls* const balls = load_shared_pose_coop(fp.balls, block_tree, pose_storage);
 
     const WavefrontRayPool& src = wf.pool[cur_buf];
     const int next_buf = cur_buf ^ 1;
@@ -1855,7 +2145,8 @@ void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
     const bool caustic_suppress = (fp.path_control.caustic_suppress != 0u);
     const bool bounce_stbn_en = (fp.path_control.bounce_stbn != 0u);
     const bool edge_bounce_pn = (fp.path_control.edge_bounce_pn != 0u);
-    const float pt_vis1_min_y = hi(balls->box.b.y, room_interior_max_y) + .001f;
+    const bool use_stbn_arr = (fp.rt_amortize_mode > 0) && (fp.amort_qmc_cnt != nullptr);
+    const float pt_vis1_min_y = hi(wf_const_balls().box.b.y, room_interior_max_y) + .001f;
     const float half_pixel_bnc = hi(.5f * fp.footprint, .0015f);
     const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
@@ -1877,11 +2168,11 @@ void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         const std::uint32_t cs = WfFlagOps::caustic_state(flg);
         const bool has_glass_first = WfFlagOps::has_glass_first(flg);
         const bool primary_ball = WfFlagOps::primary_ball(flg);
-        const std::uint32_t pix = src.pixel_idx[ridx];
+        const std::uint32_t pix_ewm = src.pix_ewm[ridx];
+        const std::uint32_t pix = pix_ewm & 0xffffffu;
         const std::uint32_t spack = src.sample_pack[ridx];
         const float inv_spp = 1.f / static_cast<float>(spack >> 16);
-        const std::uint16_t stbn_f = src.stbn_frame[ridx];
-        const std::uint8_t ewm = src.edge_wake_mask[ridx];
+        const std::uint16_t stbn_f = use_stbn_arr ? src.stbn_frame[ridx] : fp.stbn_frame;
 
         Vec beta = {src.br[ridx], src.bg[ridx], src.bb[ridx]};
         const float eta_scale = src.eta[ridx];
@@ -1895,6 +2186,7 @@ void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         const float footprint = half_pixel_bnc / hi(.20f, fabsf(normal_cosine));
         const float ball_footprint = (hit.mat == Ball) ? lo(.30f, footprint / radius) : 0.f;
 
+        const bool is_flat_felt = (hit.mat == Felt && front && hit.normal.y == 1.f && fabsf(p.y) < 4.f * eps);
         Material m;
         Vec n_sh;
         if (hit.mat == Ceiling && 965.f * footprint >= acg_scene_detail::pi) {
@@ -1903,12 +2195,14 @@ void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         } else if (hit.mat == Wall && p.y > .142f && 1245.f * footprint >= acg_scene_detail::pi) {
             m = varnish(Vec{.32f, .364f, .351f} * .99f, .74f);
             n_sh = geometric;
+        } else if (is_flat_felt) {
+            m = material_flat_felt(p, footprint);
+            n_sh = surface_relief_enabled ? relief_normal(geometric, wo, m.gradient, true) : geometric;
         } else {
-            m = material(hit, p, *balls, 0.f, 2, footprint, ball_footprint);
+            m = material(hit, p, wf_const_balls(), 0.f, 2, footprint, ball_footprint);
             n_sh = surface_relief_enabled ? relief_normal(geometric, wo, m.gradient, front) : geometric;
         }
 
-        const bool is_flat_felt = (hit.mat == Felt && front && hit.normal.y == 1.f && fabsf(p.y) < 4.f * eps);
         const Vec beta_inv = beta * inv_spp;
         Vec direct_acc{};
 
@@ -1929,7 +2223,8 @@ void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         const bool use_bounce_stbn = bounce_stbn_en &&
             (depth == 1 || (has_glass_first && depth == 2 && prev_delta)) &&
             (fp.stbn != 0u) && (fp.random_light == 0u);
-        if (use_bounce_stbn || (sec.owen_sobol != 0 && has_glass_first && depth == 2 && fp.random_light == 0u)) {
+        const bool use_owen_d2 = (sec.owen_sobol != 0) && has_glass_first && (depth == 2) && (fp.random_light == 0u);
+        if (use_bounce_stbn || use_owen_d2) {
             const int py = static_cast<int>(pix / static_cast<std::uint32_t>(fp.w));
             const int px = static_cast<int>(pix - static_cast<std::uint32_t>(py * fp.w));
             bounce_fs = wf_reconstruct_first_sample(fp, px, py, static_cast<int>(spack & 0xffffu),
@@ -2029,7 +2324,20 @@ void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
                     floor_led_umbra_rect_valid && next_origin.y >= room_min_y && next_origin.y < -0.5f &&
                     fabsf(next_origin.x) <= kFloorLedUmbraX && fabsf(next_origin.z) <= kFloorLedUmbraZ;
                 if (!floor_umbra) {
-                    const float u_sel = rng.next(), u_s = rng.next(), u_phi = rng.next();
+                    float u_sel, u_s, u_phi;
+                    if ((use_bounce_stbn || use_owen_d2) && (sec.owen_sobol != 0) && (bounce_fs.sample != ~0u)) {
+                        rng.advance_triple();
+                        const std::uint32_t owen_led = hash32(bounce_fs.key ^
+                            (static_cast<std::uint32_t>(bounce_fs.px) * 0x27d4eb2du) ^
+                            (static_cast<std::uint32_t>(bounce_fs.py) * 0x165667b1u) ^
+                            (static_cast<std::uint32_t>(bounce_fs.frame) * 0x9e3779b9u) ^
+                            (static_cast<std::uint32_t>(depth) * 0x85ebca6bu) ^ 0x3c6ef372u);
+                        u_sel = primary_sobol_owen(bounce_fs.sample, Lobe, owen_led);
+                        u_s   = primary_sobol_owen(bounce_fs.sample, EmitterX, owen_led ^ 0x9e3779b9u);
+                        u_phi = primary_sobol_owen(bounce_fs.sample, EmitterZ, owen_led ^ 0xc2b2ae35u);
+                    } else {
+                        u_sel = rng.next(); u_s = rng.next(); u_phi = rng.next();
+                    }
                     const float wp0 = eval_edge_lamp_weight_p(p, 0), wp1 = eval_edge_lamp_weight_p(p, 1);
                     const float wp2 = eval_edge_lamp_weight_p(p, 2), wp3 = eval_edge_lamp_weight_p(p, 3);
                     const float sum_p = wp0 + wp1 + wp2 + wp3;
@@ -2062,21 +2370,7 @@ void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
         }
 
         if constexpr (glass_core_light_enabled) {
-            const int rec_slot = (hit.mat == Ball) ? hit.id : -1;
-            if (rec_slot != glass_core_light_slot && peak(m.diffuse) > 0.f &&
-                glass_core_ball_active(*balls) && dot(n_sh, wo) > 0.f) {
-                const Vec center = balls->c[glass_core_light_slot];
-                const Vec dc = center - p;
-                const float nd = dot(n_sh, dc);
-                const float d2 = dot(dc, dc);
-                if (nd > 0.f && dot(geometric, dc) > 0.f && d2 > radius * radius * 0.25f) {
-                    const float inv_d = rsqrtf(d2);
-                    const float scale = (nd * inv_d) * (inv_d * inv_d) * ((1.f / acg_scene_detail::pi) * glass_core_light_gain);
-                    const Vec rad = beta_inv * m.diffuse * (glass_core_light_color() * scale);
-                    wf_enqueue_ovh_shadow(wf, next_origin, center, rad, pix, false, kShadowKindGlassCore,
-                                          static_cast<std::uint32_t>(rec_slot + 1));
-                }
-            }
+            wf_bnc_glass_core_nee_inline(wf, sp, m, beta_inv, pix, (hit.mat == Ball) ? hit.id : -1);
         }
 
         if (direct_acc.x != 0.f || direct_acc.y != 0.f || direct_acc.z != 0.f) {
@@ -2107,7 +2401,7 @@ void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
             dir_c = bounce_stbn_sample(bounce_fs, StbnIndLobe);
             const Vec uv = bounce_dir_r2(bounce_fs);
             dir_u = uv.x; dir_v = uv.z;
-        } else if (sec.owen_sobol != 0 && has_glass_first && depth == 2 && fp.random_light == 0u) {
+        } else if (use_owen_d2) {
             rng.advance_triple();
             const std::uint32_t oseed = hash32(bounce_fs.key ^
                 (static_cast<std::uint32_t>(bounce_fs.px) * 0x27d4eb2du) ^
@@ -2143,22 +2437,18 @@ void wf_shade_opaque_bnc_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFramePar
             WfFlagOps::skip_d0_led(flg), rr_start, WfFlagOps::edge_wake_strat(flg),
             WfFlagOps::indirect_nee(flg), WfFlagOps::flux_nee(flg),
             WfFlagOps::primary_nee_ge2(flg), WfFlagOps::unocc_cell(flg));
-        wf_enqueue_ray(wf, next_buf, next_origin, wi, beta, eta_scale, p, ev.pdf, next_area_scale,
-                       rng.s, pix, spack, next_flg, stbn_f, ewm);
+        wf_enqueue_ray<false>(wf, next_buf, next_origin, wi, beta, eta_scale, p, ev.pdf, next_area_scale,
+                              rng.s, pix_ewm, spack, next_flg, stbn_f, use_stbn_arr);
     }
 }
 
-// ---- Stage 3A: Pure Physical EdgeLamp Shadow Kernel (ZERO divergence, 50-62.5% SM Occupancy!) ----
-__global__ ACG_LAUNCH_BOUNDS(128, 4)
+// ---- Stage 3A: Pure Physical EdgeLamp Shadow Kernel (0 B SMEM, <=96r -> 31.25% SM Occupancy!) ----
+__global__ ACG_LAUNCH_BOUNDS(128, 5)
 void wf_shadow_edge_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf) {
     using namespace acg_scene_detail;
     const std::uint32_t raw_n = wf.counters->edge_shadow_count;
     const std::uint32_t n = (raw_n < wf.edge_shadow_cap) ? raw_n : wf.edge_shadow_cap;
     if (n == 0u) return;
-
-    __shared__ BallBVH block_tree;
-    alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
-    const Balls* const balls = load_shared_pose_coop(fp.balls, block_tree, pose_storage);
 
     const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
@@ -2166,55 +2456,69 @@ void wf_shadow_edge_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams f
     for (std::uint32_t idx = tid; idx < n; idx += stride) {
         const Vec org = {wf.edge_shadows.ox[idx], wf.edge_shadows.oy[idx], wf.edge_shadows.oz[idx]};
         const Vec q   = {wf.edge_shadows.qx[idx], wf.edge_shadows.qy[idx], wf.edge_shadows.qz[idx]};
-        const std::uint32_t sf = wf.edge_shadows.sflags[idx];
+        const std::uint32_t psf = wf.edge_shadows.pix_sf[idx];
+        const std::uint32_t sf = psf >> 24;
         const int lamp_id = static_cast<int>((sf >> 3) & 0x1fu);
         if (lamp_id >= 4) continue;
-        const float vis = visibility_to_edge_lamp_inline(org, q, *balls, 2, lamp_id);
+        const float vis = visibility_to_edge_lamp_inline(org, q, wf_const_balls(), 2, lamp_id);
         if (vis > 0.f) {
             const float r = wf.edge_shadows.rr[idx] * vis;
             const float g = wf.edge_shadows.rg[idx] * vis;
             const float b = wf.edge_shadows.rb[idx] * vis;
-            wf_accum_hdr(fp.linear_hdr, fp.direct_hdr, wf.edge_shadows.pixel_idx[idx], (sf & 1u) != 0u, r, g, b);
+            wf_accum_hdr(fp.linear_hdr, fp.direct_hdr, psf & 0xffffffu, (sf & 1u) != 0u, r, g, b);
         }
     }
 }
 
-// ---- Stage 3B: Pure Overhead (Area / Point / GlassCore) Shadow Kernel ----
-__global__ ACG_LAUNCH_BOUNDS(128, 4)
+__device__ __noinline__ float wf_ovh_non_area_vis_cold(
+    Vec org, std::uint32_t kind, std::uint32_t sf, Vec q) {
+    using namespace acg_scene_detail;
+    if (kind == kShadowKindPoint) {
+        return visibility_to_light(org, point_light_position, wf_const_balls(), 2, -1);
+    }
+    if constexpr (glass_core_light_enabled) {
+        if (kind == kShadowKindGlassCore) {
+            const std::uint32_t aux = (sf >> 3) & 0x1fu;
+            return glass_core_point_visibility(org, wf_const_balls(), 2, q, static_cast<int>(aux) - 1);
+        }
+    }
+    return 0.f;
+}
+
+// ---- Stage 3B: Pure Overhead Shadow Kernel (0 B SMEM, outlined Point/Core -> <=96r, 31.25% SM occ!) ----
+__global__ ACG_LAUNCH_BOUNDS(128, 5)
 void wf_shadow_overhead_kernel(const ACG_GRID_CONSTANT acg_launch::CudaFrameParams fp, WavefrontDeviceView wf) {
     using namespace acg_scene_detail;
     const std::uint32_t raw_n = wf.counters->ovh_shadow_count;
     const std::uint32_t n = (raw_n < wf.ovh_shadow_cap) ? raw_n : wf.ovh_shadow_cap;
     if (n == 0u) return;
 
-    __shared__ BallBVH block_tree;
-    alignas(Balls) __shared__ unsigned char pose_storage[sizeof(Balls)];
-    const Balls* const balls = load_shared_pose_coop(fp.balls, block_tree, pose_storage);
-
     const std::uint32_t tid = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::uint32_t stride = static_cast<std::uint32_t>(gridDim.x) * blockDim.x;
 
     for (std::uint32_t idx = tid; idx < n; idx += stride) {
         const Vec org = {wf.ovh_shadows.ox[idx], wf.ovh_shadows.oy[idx], wf.ovh_shadows.oz[idx]};
-        const Vec q   = {wf.ovh_shadows.qx[idx], wf.ovh_shadows.qy[idx], wf.ovh_shadows.qz[idx]};
-        const std::uint32_t sf = wf.ovh_shadows.sflags[idx];
+        const std::uint32_t psf = wf.ovh_shadows.pix_sf[idx];
+        const std::uint32_t sf = psf >> 24;
         const std::uint32_t kind = (sf >> 1) & 3u;
         float vis = 0.f;
         if (kind == kShadowKindArea) {
-            vis = visibility_to_area_light(org, q, *balls);
-        } else if (kind == kShadowKindPoint) {
-            vis = visibility_to_light(org, q, *balls, 2, -1);
-        } else if constexpr (glass_core_light_enabled) {
-            if (kind == kShadowKindGlassCore) {
-                const std::uint32_t aux = (sf >> 3) & 0x1fu;
-                vis = glass_core_point_visibility(org, *balls, 2, q, static_cast<int>(aux) - 1);
+            const Vec q = {wf.ovh_shadows.qx[idx], light_y, wf.ovh_shadows.qz[idx]};
+            vis = visibility_to_area_light(org, q, wf_const_balls());
+        } else {
+            Vec q{};
+            if constexpr (glass_core_light_enabled) {
+                if (kind == kShadowKindGlassCore) {
+                    q = {wf.ovh_shadows.qx[idx], wf.ovh_shadows.qy[idx], wf.ovh_shadows.qz[idx]};
+                }
             }
+            vis = wf_ovh_non_area_vis_cold(org, kind, sf, q);
         }
         if (vis > 0.f) {
             const float r = wf.ovh_shadows.rr[idx] * vis;
             const float g = wf.ovh_shadows.rg[idx] * vis;
             const float b = wf.ovh_shadows.rb[idx] * vis;
-            wf_accum_hdr(fp.linear_hdr, fp.direct_hdr, wf.ovh_shadows.pixel_idx[idx], (sf & 1u) != 0u, r, g, b);
+            wf_accum_hdr(fp.linear_hdr, fp.direct_hdr, psf & 0xffffffu, (sf & 1u) != 0u, r, g, b);
         }
     }
 }
@@ -2267,88 +2571,137 @@ struct WavefrontStageTiming {
     float bnc_opaque_ms = 0.f;
     float bnc_shadow_ms = 0.f;
     float clamp_ms = 0.f;
+    float total_ms() const {
+        return gen_ms + isect_d0_ms + glass_d0_ms + fast_d0_ms + pen_d0_ms + opaque_d0_ms + shadow_d0_ms +
+               bnc_isect_ms + bnc_glass_ms + bnc_opaque_ms + bnc_shadow_ms + clamp_ms;
+    }
 };
 
-// ---- RAII GPU State & Zero-Host-Sync Host Dispatcher ----
+// Persistent single-slab GPU Wavefront allocator & zero-host-sync dispatcher (non-copyable).
 struct CudaWavefrontState {
-    static_assert(ACG_MAX_HITS >= 1 && ACG_MAX_HITS <= 15, "WfFlagOps depth/max_hits bitfields require ACG_MAX_HITS in [1, 15]");
+    static_assert(ACG_MAX_HITS >= 1 && ACG_MAX_HITS <= 15,
+                  "Wavefront flags pack depth/max_hits in 4-bit fields (1..15)");
 #if defined(ACG_PRIMARY_GLASS_HITS)
-    static_assert(ACG_PRIMARY_GLASS_HITS >= 1 && ACG_PRIMARY_GLASS_HITS <= 15, "WfFlagOps max_hits requires ACG_PRIMARY_GLASS_HITS <= 15");
+    static_assert(ACG_PRIMARY_GLASS_HITS >= 1 && ACG_PRIMARY_GLASS_HITS <= 15,
+                  "ACG_PRIMARY_GLASS_HITS must fit in 4-bit Wavefront max_hits field");
 #endif
 #if defined(ACG_FELT_GLASS_HITS)
-    static_assert(ACG_FELT_GLASS_HITS >= 1 && ACG_FELT_GLASS_HITS <= 15, "WfFlagOps max_hits requires ACG_FELT_GLASS_HITS <= 15");
+    static_assert(ACG_FELT_GLASS_HITS >= 1 && ACG_FELT_GLASS_HITS <= 15,
+                  "ACG_FELT_GLASS_HITS must fit in 4-bit Wavefront max_hits field");
 #endif
-    WavefrontDeviceView view{};
     void* slab = nullptr;
     size_t slab_bytes = 0;
-    std::uint32_t* h_overflow_mask = nullptr;
+    WavefrontDeviceView view{};
+    int sm_count = 0;
     bool initialized = false;
-    int sm_count = 114;
     bool timing_enabled = false;
-    static constexpr int kClampEventIdx = 8 + 4 * (ACG_MAX_HITS - 1) + 3;
-    static constexpr int kMaxStageEvents = kClampEventIdx + 4;
-    cudaEvent_t ev[kMaxStageEvents]{};
-    int ev_count = 0;
     bool ev_did_clamp = false;
-
-    cudaEvent_t ev_d0_split = nullptr;
-    cudaEvent_t ev_d0_aux_done = nullptr;
+    acg_scene_detail::BallBVH* d_bvh_sym_addr = nullptr;
+    acg_scene_detail::Balls* h_pinned_balls = nullptr;
+    acg_scene_detail::BallBVH* h_pinned_bvh = nullptr;
+    cudaEvent_t ev_pose_upload = nullptr;
+    bool pose_upload_pending = false;
+    // Timing events: depth-0 (7 events) + (ACG_MAX_HITS-1)*4 + 1 (depth=1 sh1) + 2 (shrem) + 2 (clamp)
+    static constexpr int kMaxEv = 128;
+    static constexpr int kClampEventIdx = kMaxEv - 2;
+    static_assert(7 + 4 * (ACG_MAX_HITS - 1) + 3 <= kClampEventIdx,
+                  "Wavefront timing events must fit before kClampEventIdx");
+    cudaEvent_t ev[kMaxEv]{};
+    int ev_count = 0;
+    std::uint32_t* h_overflow_mask = nullptr; // pinned host memory for async overflow readback
 
     CudaWavefrontState() = default;
     CudaWavefrontState(const CudaWavefrontState&) = delete;
     CudaWavefrontState& operator=(const CudaWavefrontState&) = delete;
+    CudaWavefrontState(CudaWavefrontState&&) = delete;
+    CudaWavefrontState& operator=(CudaWavefrontState&&) = delete;
 
     static void check_cuda(cudaError_t err, const char* what) {
         if (err != cudaSuccess) {
-            throw std::runtime_error(std::string("CudaWavefrontState: ") + what + ": " + cudaGetErrorString(err));
+            throw std::runtime_error(std::string("CudaWavefrontState ") + what + ": " + cudaGetErrorString(err));
         }
-    }
-
-    void release_events() {
-        for (int k = 0; k < ev_count; ++k) {
-            if (ev[k]) { (void)cudaEventDestroy(ev[k]); ev[k] = nullptr; }
-        }
-        ev_count = 0;
-        timing_enabled = false;
-        if (ev_d0_split) { (void)cudaEventDestroy(ev_d0_split); ev_d0_split = nullptr; }
-        if (ev_d0_aux_done) { (void)cudaEventDestroy(ev_d0_aux_done); ev_d0_aux_done = nullptr; }
-    }
-
-    void enable_timing() {
-        if (timing_enabled) return;
-        for (int k = 0; k < kMaxStageEvents; ++k) {
-            if (cudaEventCreate(&ev[k]) != cudaSuccess) {
-                for (int j = 0; j < k; ++j) {
-                    if (ev[j]) { (void)cudaEventDestroy(ev[j]); ev[j] = nullptr; }
-                }
-                ev_count = 0;
-                throw std::runtime_error("CudaWavefrontState: cudaEventCreate failed");
-            }
-            ev_count = k + 1;
-        }
-        timing_enabled = true;
     }
 
     void release_slab() {
-        if (slab) { (void)cudaFree(slab); slab = nullptr; }
+        if (slab) { cudaFree(slab); slab = nullptr; }
         slab_bytes = 0;
         view = {};
         initialized = false;
     }
 
     void release() {
-        release_events();
         release_slab();
-        if (h_overflow_mask) { (void)cudaFreeHost(h_overflow_mask); h_overflow_mask = nullptr; }
+        for (int i = 0; i < ev_count; ++i) {
+            if (ev[i]) { cudaEventDestroy(ev[i]); ev[i] = nullptr; }
+        }
+        ev_count = 0;
+        if (ev_pose_upload) { cudaEventDestroy(ev_pose_upload); ev_pose_upload = nullptr; }
+        pose_upload_pending = false;
+        if (h_overflow_mask) { cudaFreeHost(h_overflow_mask); h_overflow_mask = nullptr; }
+        if (h_pinned_balls) { cudaFreeHost(h_pinned_balls); h_pinned_balls = nullptr; }
+        if (h_pinned_bvh) { cudaFreeHost(h_pinned_bvh); h_pinned_bvh = nullptr; }
+        timing_enabled = false;
+        ev_did_clamp = false;
     }
+
     ~CudaWavefrontState() { release(); }
 
-    void ensure(int w, int h, int mp_count, int base_spp_hint) {
+    void enable_timing() {
+        if (timing_enabled) return;
+        for (; ev_count < kMaxEv; ++ev_count) {
+            check_cuda(cudaEventCreate(&ev[ev_count]), "cudaEventCreate(timing)");
+        }
+        timing_enabled = true;
+    }
+
+    void upload_pose_async(
+        const acg_scene_detail::Balls& h_balls,
+        const acg_scene_detail::BallBVH* h_tree,
+        cudaStream_t stream = 0) {
+        if (!d_bvh_sym_addr) {
+            check_cuda(cudaGetSymbolAddress(reinterpret_cast<void**>(&d_bvh_sym_addr), d_wf_bvh_raw),
+                       "cudaGetSymbolAddress(d_wf_bvh_raw)");
+        }
+        if (!h_pinned_balls) {
+            check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_pinned_balls), sizeof(acg_scene_detail::Balls), cudaHostAllocDefault),
+                       "cudaHostAlloc(h_pinned_balls)");
+        }
+        if (!h_pinned_bvh) {
+            check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_pinned_bvh), sizeof(acg_scene_detail::BallBVH), cudaHostAllocDefault),
+                       "cudaHostAlloc(h_pinned_bvh)");
+        }
+        if (!ev_pose_upload) {
+            check_cuda(cudaEventCreateWithFlags(&ev_pose_upload, cudaEventDisableTiming),
+                       "cudaEventCreateWithFlags(ev_pose_upload)");
+        }
+        if (pose_upload_pending) {
+            check_cuda(cudaEventSynchronize(ev_pose_upload), "cudaEventSynchronize(ev_pose_upload)");
+            pose_upload_pending = false;
+        }
+        if (h_tree != nullptr) {
+            *h_pinned_bvh = *h_tree;
+            check_cuda(cudaMemcpyToSymbolAsync(d_wf_bvh_raw, h_pinned_bvh, sizeof(acg_scene_detail::BallBVH),
+                                               0, cudaMemcpyHostToDevice, stream),
+                       "cudaMemcpyToSymbolAsync(d_wf_bvh_raw)");
+        }
+        *h_pinned_balls = h_balls;
+        h_pinned_balls->tree = (h_tree != nullptr) ? d_bvh_sym_addr : nullptr;
+        check_cuda(cudaMemcpyToSymbolAsync(d_wf_balls_raw, h_pinned_balls, sizeof(acg_scene_detail::Balls),
+                                           0, cudaMemcpyHostToDevice, stream),
+                   "cudaMemcpyToSymbolAsync(d_wf_balls_raw)");
+        check_cuda(cudaEventRecord(ev_pose_upload, stream), "cudaEventRecord(ev_pose_upload)");
+        pose_upload_pending = true;
+    }
+
+    void ensure(int w, int h, int mp_count, int base_spp_hint = 2) {
         if (w <= 0 || h <= 0) {
             throw std::runtime_error("CudaWavefrontState::ensure: invalid dimensions");
         }
         sm_count = (mp_count > 0) ? mp_count : 114;
         const size_t px = static_cast<size_t>(w) * static_cast<size_t>(h);
+        if (px >= kMaxWfPixels) {
+            throw std::runtime_error("CudaWavefrontState::ensure: image pixel count exceeds 24-bit Wavefront index limit");
+        }
         const int clamped_hint = std::min(std::max(base_spp_hint, 1), 32);
         const size_t est_mult = static_cast<size_t>(std::min(std::max(clamped_hint + 2, 4), 11));
         const std::uint32_t want_rays = static_cast<std::uint32_t>(
@@ -2359,6 +2712,7 @@ struct CudaWavefrontState {
         const std::uint32_t want_glass = static_cast<std::uint32_t>(std::min<size_t>(want_rays, 2621440u));
         const std::uint32_t want_opaque = want_rays;
         const std::uint32_t want_fast = want_rays;
+        const std::uint32_t want_fast_felt = want_rays;
         const std::uint32_t want_pen = static_cast<std::uint32_t>(std::min<size_t>(want_rays, 4194304u));
         const std::uint32_t want_ovh_sh = static_cast<std::uint32_t>(std::min<size_t>(static_cast<size_t>(want_rays) * 2u, 12582912u));
         const std::uint32_t want_edge_sh = static_cast<std::uint32_t>(std::min<size_t>(static_cast<size_t>(want_rays) * 3u, 16777216u));
@@ -2374,12 +2728,11 @@ struct CudaWavefrontState {
             return cur;
         };
         const size_t o_cnt = alloc_slot(sizeof(WavefrontCounters));
-        size_t o_pool[2][21]{};
+        size_t o_pool[2][20]{};
         for (int b = 0; b < 2; ++b) {
             for (int f = 0; f < 15; ++f) o_pool[b][f] = alloc_slot(want_rays * sizeof(float));
             for (int u = 15; u < 19; ++u) o_pool[b][u] = alloc_slot(want_rays * sizeof(std::uint32_t));
             o_pool[b][19] = alloc_slot(want_rays * sizeof(std::uint16_t));
-            o_pool[b][20] = alloc_slot(want_rays * sizeof(std::uint8_t));
         }
         auto alloc_gh = [&](std::uint32_t cap, size_t out_o[6]) {
             out_o[0] = alloc_slot(cap * sizeof(std::uint32_t));
@@ -2392,16 +2745,21 @@ struct CudaWavefrontState {
             out_o[5] = alloc_slot(cap * sizeof(std::uint8_t));
             out_o[6] = alloc_slot(cap * sizeof(std::int8_t));
         };
-        auto alloc_sh = [&](std::uint32_t cap, size_t out_o[11]) {
-            for (int k = 0; k < 9; ++k) out_o[k] = alloc_slot(cap * sizeof(float));
-            out_o[9]  = alloc_slot(cap * sizeof(std::uint32_t));
-            out_o[10] = alloc_slot(cap * sizeof(std::uint32_t));
+        auto alloc_ph = [&](std::uint32_t cap, size_t out_o[3]) {
+            out_o[0] = alloc_slot(cap * sizeof(std::uint32_t));
+            out_o[1] = alloc_slot(cap * sizeof(float));
+            out_o[2] = alloc_slot(cap * sizeof(std::int8_t));
         };
-        size_t o_gh[6]{}, o_oh[7]{}, o_fh[7]{}, o_ph[7]{}, o_osh[11]{}, o_esh[11]{};
+        auto alloc_sh = [&](std::uint32_t cap, size_t out_o[10]) {
+            for (int k = 0; k < 9; ++k) out_o[k] = alloc_slot(cap * sizeof(float));
+            out_o[9] = alloc_slot(cap * sizeof(std::uint32_t));
+        };
+        size_t o_gh[6]{}, o_oh[7]{}, o_fh[7]{}, o_ffh[3]{}, o_ph[3]{}, o_osh[10]{}, o_esh[10]{};
         alloc_gh(want_glass, o_gh);
         alloc_oh(want_opaque, o_oh);
         alloc_oh(want_fast, o_fh);
-        alloc_oh(want_pen, o_ph);
+        alloc_ph(want_fast_felt, o_ffh);
+        alloc_ph(want_pen, o_ph);
         alloc_sh(want_ovh_sh, o_osh);
         alloc_sh(want_edge_sh, o_esh);
 
@@ -2429,11 +2787,10 @@ struct CudaWavefrontState {
             p.prev_pdf = reinterpret_cast<float*>(base + o_pool[b][13]);
             p.prev_area_scale = reinterpret_cast<float*>(base + o_pool[b][14]);
             p.rng_s = reinterpret_cast<std::uint32_t*>(base + o_pool[b][15]);
-            p.pixel_idx = reinterpret_cast<std::uint32_t*>(base + o_pool[b][16]);
+            p.pix_ewm = reinterpret_cast<std::uint32_t*>(base + o_pool[b][16]);
             p.sample_pack = reinterpret_cast<std::uint32_t*>(base + o_pool[b][17]);
             p.flags = reinterpret_cast<std::uint32_t*>(base + o_pool[b][18]);
             p.stbn_frame = reinterpret_cast<std::uint16_t*>(base + o_pool[b][19]);
-            p.edge_wake_mask = reinterpret_cast<std::uint8_t*>(base + o_pool[b][20]);
         }
         auto bind_oh = [&](const size_t o[7]) -> WavefrontOpaqueHits {
             return {
@@ -2446,7 +2803,7 @@ struct CudaWavefrontState {
                 reinterpret_cast<std::int8_t*>(base + o[6])
             };
         };
-        auto bind_sh = [&](const size_t o[11]) -> WavefrontShadows {
+        auto bind_sh = [&](const size_t o[10]) -> WavefrontShadows {
             return {
                 reinterpret_cast<float*>(base + o[0]),
                 reinterpret_cast<float*>(base + o[1]),
@@ -2457,8 +2814,7 @@ struct CudaWavefrontState {
                 reinterpret_cast<float*>(base + o[6]),
                 reinterpret_cast<float*>(base + o[7]),
                 reinterpret_cast<float*>(base + o[8]),
-                reinterpret_cast<std::uint32_t*>(base + o[9]),
-                reinterpret_cast<std::uint32_t*>(base + o[10])
+                reinterpret_cast<std::uint32_t*>(base + o[9])
             };
         };
         view.glass_hits = {
@@ -2471,13 +2827,23 @@ struct CudaWavefrontState {
         };
         view.opaque_hits = bind_oh(o_oh);
         view.fast_d0_hits = bind_oh(o_fh);
-        view.pen_d0_hits = bind_oh(o_ph);
+        view.fast_felt_d0_hits = {
+            reinterpret_cast<std::uint32_t*>(base + o_ffh[0]),
+            reinterpret_cast<float*>(base + o_ffh[1]),
+            reinterpret_cast<std::int8_t*>(base + o_ffh[2])
+        };
+        view.pen_d0_hits = {
+            reinterpret_cast<std::uint32_t*>(base + o_ph[0]),
+            reinterpret_cast<float*>(base + o_ph[1]),
+            reinterpret_cast<std::int8_t*>(base + o_ph[2])
+        };
         view.ovh_shadows = bind_sh(o_osh);
         view.edge_shadows = bind_sh(o_esh);
         view.ray_cap = want_rays;
         view.glass_cap = want_glass;
         view.opaque_cap = want_opaque;
         view.fast_d0_cap = want_fast;
+        view.fast_felt_d0_cap = want_fast_felt;
         view.pen_d0_cap = want_pen;
         view.ovh_shadow_cap = want_ovh_sh;
         view.edge_shadow_cap = want_edge_sh;
@@ -2491,18 +2857,16 @@ struct CudaWavefrontState {
                 check_cuda(err, "cudaFuncSetAttribute(MaxL1)");
             }
         };
-        set_max_l1(reinterpret_cast<const void*>(wf_generate_kernel));
-        set_max_l1(reinterpret_cast<const void*>(wf_intersect_kernel<true>));
-        set_max_l1(reinterpret_cast<const void*>(wf_intersect_kernel<false>));
+        set_max_l1(reinterpret_cast<const void*>(wf_gen_isect_d0_kernel));
+        set_max_l1(reinterpret_cast<const void*>(wf_intersect_bnc_kernel));
         set_max_l1(reinterpret_cast<const void*>(wf_shade_glass_kernel));
+        set_max_l1(reinterpret_cast<const void*>(wf_shade_d0_fast_felt_kernel));
         set_max_l1(reinterpret_cast<const void*>(wf_shade_d0_fast_kernel));
         set_max_l1(reinterpret_cast<const void*>(wf_shade_d0_penumbra_kernel));
         set_max_l1(reinterpret_cast<const void*>(wf_shade_opaque_d0_kernel));
         set_max_l1(reinterpret_cast<const void*>(wf_shade_opaque_bnc_kernel));
         set_max_l1(reinterpret_cast<const void*>(wf_shadow_edge_kernel));
         set_max_l1(reinterpret_cast<const void*>(wf_shadow_overhead_kernel));
-        if (!ev_d0_split) check_cuda(cudaEventCreateWithFlags(&ev_d0_split, cudaEventDisableTiming), "cudaEventCreate(ev_d0_split)");
-        if (!ev_d0_aux_done) check_cuda(cudaEventCreateWithFlags(&ev_d0_aux_done, cudaEventDisableTiming), "cudaEventCreate(ev_d0_aux_done)");
         if (!h_overflow_mask) {
             check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&h_overflow_mask), sizeof(std::uint32_t), cudaHostAllocDefault),
                        "cudaHostAlloc(h_overflow_mask)");
@@ -2514,12 +2878,17 @@ struct CudaWavefrontState {
     void trace_frame_async(
         const acg_launch::CudaFrameParams& fp,
         dim3 gen_grid, dim3 gen_block,
-        int max_batch_spp, cudaStream_t stream = 0, cudaStream_t aux_stream = nullptr) {
+        int max_batch_spp, cudaStream_t stream = 0,
+        cudaEvent_t ev_caustic_ready = nullptr) {
         if (!initialized || fp.count == 0u) return;
-        const unsigned sm_isect  = static_cast<unsigned>(sm_count * 3);
-        const unsigned sm_glass  = static_cast<unsigned>(sm_count * 4);
-        const unsigned sm_opaque = static_cast<unsigned>(sm_count * 3);
-        const unsigned sm_shadow = static_cast<unsigned>(sm_count * 4);
+        const unsigned sm_isect     = static_cast<unsigned>(sm_count * 3);
+        const unsigned sm_glass     = static_cast<unsigned>(sm_count * 5);
+        const unsigned sm_fast_felt = static_cast<unsigned>(sm_count * 5);
+        const unsigned sm_fast      = static_cast<unsigned>(sm_count * 3);
+        const unsigned sm_opq_d0    = static_cast<unsigned>(sm_count * 3);
+        const unsigned sm_opq_bn    = static_cast<unsigned>(sm_count * 4);
+        const unsigned sm_pen       = static_cast<unsigned>(sm_count * 3);
+        const unsigned sm_shadow    = static_cast<unsigned>(sm_count * 5);
         const int total_max_spp = std::min(std::max((max_batch_spp > 0) ? max_batch_spp : fp.spp, 1), 65535);
         const size_t px_cnt = static_cast<size_t>(fp.count);
         const size_t cap_spp = std::max<size_t>(1u, static_cast<size_t>(view.ray_cap) / px_cnt);
@@ -2528,8 +2897,6 @@ struct CudaWavefrontState {
             const int raw_cap_chunk = static_cast<int>(std::min<size_t>(cap_spp, 2u));
             if (total_max_spp > raw_cap_chunk) chunk = raw_cap_chunk;
         } else if (static_cast<size_t>(std::max(fp.spp, 1)) * px_cnt > (static_cast<size_t>(view.ray_cap) * 85u) / 100u) {
-            // Auto-batch ultra-high resolution (e.g. 1080p HQ / 4K RT) or high live-pipe spp_override to prevent ray_cap overflow,
-            // while keeping 720p HQ (spp=8 -> 80% base ratio, ~78% actual rays with rt_adaptive) single-batch for peak FPS.
             chunk = static_cast<int>(std::max<size_t>(1u, std::min<size_t>(cap_spp / 2u, 4u)));
         }
         const int n_batches = (chunk > 0) ? ((total_max_spp + chunk - 1) / chunk) : 1;
@@ -2541,42 +2908,34 @@ struct CudaWavefrontState {
             v.batch_s_start = static_cast<std::uint16_t>(b_start);
             v.batch_s_count = static_cast<std::uint16_t>(b_cnt);
             const bool rec = timing_enabled && (b == 0);
-            const bool use_overlap = (!timing_enabled) && (aux_stream != nullptr) && (ev_d0_split != nullptr) && (ev_d0_aux_done != nullptr);
             int ei = 0;
 
             wf_reset_frame_kernel<<<1, 1, 0, stream>>>(v.counters, b == 0);
             if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(gen_begin)");
-            wf_generate_kernel<<<gen_grid, gen_block, 0, stream>>>(fp, v);
-            if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(gen_end)");
+            // Fused Depth-0 Generate + Intersect + 4-Way Queue Routing!
+            wf_gen_isect_d0_kernel<<<gen_grid, gen_block, 0, stream>>>(fp, v);
+            if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(gen_isect0_end)");
 
-            // Depth 0: Primary Intersect -> Glass + FastD0 + PenumbraD0 + HeavyD0 -> Dual Shadow Drain!
-            wf_intersect_kernel<true><<<sm_isect, 128, 0, stream>>>(fp, v, 0);
-            if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(isect0_end)");
-            if (use_overlap) {
-                // Co-schedule disjoint FastD0 + PenumbraD0 + GlassD0 on aux_stream concurrently with HeavyD0 on stream!
-                check_cuda(cudaEventRecord(ev_d0_split, stream), "eventRecord(ev_d0_split)");
-                check_cuda(cudaStreamWaitEvent(aux_stream, ev_d0_split, 0), "streamWaitEvent(aux, ev_d0_split)");
-                wf_shade_glass_kernel<<<sm_glass, 128, 0, aux_stream>>>(fp, v, 0);
-                wf_shade_d0_fast_kernel<<<sm_opaque, 128, 0, aux_stream>>>(fp, v);
-                wf_shade_d0_penumbra_kernel<<<sm_opaque, 128, 0, aux_stream>>>(fp, v);
-                check_cuda(cudaEventRecord(ev_d0_aux_done, aux_stream), "eventRecord(ev_d0_aux_done)");
-                wf_shade_opaque_d0_kernel<<<sm_opaque, 128, 0, stream>>>(fp, v);
-                check_cuda(cudaStreamWaitEvent(stream, ev_d0_aux_done, 0), "streamWaitEvent(main, ev_d0_aux_done)");
-            } else {
-                wf_shade_glass_kernel<<<sm_glass, 128, 0, stream>>>(fp, v, 0);
-                if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(glass0_end)");
-                wf_shade_d0_fast_kernel<<<sm_opaque, 128, 0, stream>>>(fp, v);
-                if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(fast0_end)");
-                wf_shade_d0_penumbra_kernel<<<sm_opaque, 128, 0, stream>>>(fp, v);
-                if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(pen0_end)");
-                wf_shade_opaque_d0_kernel<<<sm_opaque, 128, 0, stream>>>(fp, v);
-                if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(opq0_end)");
-            }
+            wf_shade_glass_kernel<<<sm_glass, 128, 0, stream>>>(fp, v, 0);
+            if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(glass0_end)");
+            wf_shade_d0_fast_felt_kernel<<<sm_fast_felt, 128, 0, stream>>>(fp, v);
+            wf_shade_d0_fast_kernel<<<sm_fast, 128, 0, stream>>>(fp, v);
+            if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(fast0_end)");
+            wf_shade_d0_penumbra_kernel<<<sm_pen, 128, 0, stream>>>(fp, v);
+            if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(pen0_end)");
+            wf_shade_opaque_d0_kernel<<<sm_opq_d0, 128, 0, stream>>>(fp, v);
+            if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(opq0_end)");
             if constexpr (acg_scene_detail::phys_edge_lights_enabled) {
                 wf_shadow_edge_kernel<<<sm_shadow, 128, 0, stream>>>(fp, v);
             }
             wf_shadow_overhead_kernel<<<sm_shadow, 128, 0, stream>>>(fp, v);
             if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(sh0_end)");
+
+            // Secondary caustic map is only dereferenced by depth>=1 bounce shading (wf_shade_opaque_bnc_kernel);
+            // waiting here hides caustic photon trace + blur completely behind depth-0 generation & shading.
+            if (b == 0 && ev_caustic_ready != nullptr) {
+                check_cuda(cudaStreamWaitEvent(stream, ev_caustic_ready, 0), "streamWaitEvent(caustic_ready)");
+            }
 
             // Depth 1..ACG_MAX_HITS-1: Zero-host-sync compacted Wavefront bounce loop!
             int cur = 1;
@@ -2585,11 +2944,11 @@ struct CudaWavefrontState {
                 const bool reset_sh = (depth == 1 || depth == 2);
                 wf_prep_bounce_kernel<<<1, 1, 0, stream>>>(v.counters, nxt, reset_sh);
                 if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(bnc_prep)");
-                wf_intersect_kernel<false><<<sm_isect, 128, 0, stream>>>(fp, v, cur);
+                wf_intersect_bnc_kernel<<<sm_isect, 128, 0, stream>>>(fp, v, cur);
                 if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(bnc_isect)");
                 wf_shade_glass_kernel<<<sm_glass, 128, 0, stream>>>(fp, v, cur);
                 if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(bnc_glass)");
-                wf_shade_opaque_bnc_kernel<<<sm_opaque, 128, 0, stream>>>(fp, v, cur);
+                wf_shade_opaque_bnc_kernel<<<sm_opq_bn, 128, 0, stream>>>(fp, v, cur);
                 if (rec) check_cuda(cudaEventRecord(ev[ei++], stream), "eventRecord(bnc_opq)");
                 if (depth == 1) {
                     if constexpr (acg_scene_detail::phys_edge_lights_enabled) {
@@ -2631,8 +2990,8 @@ struct CudaWavefrontState {
         WavefrontStageTiming t{};
         if (!timing_enabled) return t;
         int ei = 0;
-        check_cuda(cudaEventElapsedTime(&t.gen_ms, ev[ei], ev[ei + 1]), "elapsed(gen)"); ei += 1;
-        check_cuda(cudaEventElapsedTime(&t.isect_d0_ms, ev[ei], ev[ei + 1]), "elapsed(isect0)"); ei += 1;
+        check_cuda(cudaEventElapsedTime(&t.gen_ms, ev[ei], ev[ei + 1]), "elapsed(gen_isect0)"); ei += 1;
+        t.isect_d0_ms = 0.f; // fused into gen_ms (wf_gen_isect_d0_kernel)
         check_cuda(cudaEventElapsedTime(&t.glass_d0_ms, ev[ei], ev[ei + 1]), "elapsed(glass0)"); ei += 1;
         check_cuda(cudaEventElapsedTime(&t.fast_d0_ms, ev[ei], ev[ei + 1]), "elapsed(fast0)"); ei += 1;
         check_cuda(cudaEventElapsedTime(&t.pen_d0_ms, ev[ei], ev[ei + 1]), "elapsed(pen0)"); ei += 1;

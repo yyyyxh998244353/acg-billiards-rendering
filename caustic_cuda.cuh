@@ -219,15 +219,16 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
         (static_cast<std::uint32_t>(ent.glass_slot + 1) * 0x9e3779b9u) ^
         (static_cast<std::uint32_t>(ent.light_id + 1) * 0x85ebca6bu) ^
         (static_cast<std::uint32_t>(ent.entry_kind) * 0xc2b2ae35u));
-    Rng rng{hash32(p.seed ^ (static_cast<uint32_t>(photon_idx) * 0x9e3779b9u + 0x85ebca6bu))};
 
     const int gslot = ent.glass_slot;
     if (gslot < 0 || gslot >= 16) return dep;
     const Vec gc = balls.c[gslot];
     const float gr = ball_surface_radius(gslot, 2);
 
-    // 4D Owen-scrambled Sobol sequence on p_in_entry: dims (0, 1) stratify emitter (u, v),
-    // dims (2, 3) stratify subtended sphere cone (u_c, u_p).
+    // 7D Owen-scrambled Sobol sequence on p_in_entry (native Joe-Kuo dims 0..6):
+    // dims (0, 1) stratify emitter (u, v), dims (2, 3) stratify subtended sphere cone (u_c, u_p),
+    // dims (4, 5) stratify conductor GGX VNDF, dims (4, 5, 6) stratify glass internal RR seg 0..2.
+    static_assert(PrimaryDimensions >= 7, "Caustic QMC requires at least 7 native Sobol dimensions (0..6)");
     const float u_em = primary_sobol_owen(p_in_entry, 0, qmc_seed);
     const float v_em = primary_sobol_owen(p_in_entry, 1, qmc_seed);
 
@@ -326,7 +327,10 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
         const Vec n_s = surface_relief_enabled ? relief_normal(n_in, wi_light, m.gradient, true) : n_in;
         const BrdfView view_in = prepare_brdf_view(m, n_s, wi_light);
         if (!(view_in.cosine > 1e-5f)) return dep;
-        exit_dir = sample_direction(n_s, wi_light, m.rough, 1.f, rng, FirstSample{});
+        exit_dir = sample_direction_uv(
+            n_s, wi_light, m.rough, 1.f, 0.f,
+            primary_sobol_owen(p_in_entry, 4, qmc_seed),
+            primary_sobol_owen(p_in_entry, 5, qmc_seed));
         const float c_out = dot(n_s, exit_dir);
         const float c_out_g = dot(n_in, exit_dir);
         if (!(c_out > 1e-5f && c_out_g > 1e-5f && exit_dir.y < -1e-4f)) return dep;
@@ -410,8 +414,9 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
             const Vec n_geom = -n_out; // inward-facing normal for exiting ray
             const GlassInterface gi_ex = glass_interface(dir, n_geom, false, ior);
             const float t_prob_ex = 1.f - gi_ex.reflectance;
-            if (t_prob_ex > 1e-4f && (seg == 3 || rng.next() < t_prob_ex)) {
-                // Deterministic on final segment (scale by t_prob_ex), unbiased RR on seg 0..2.
+            if (t_prob_ex > 1e-4f &&
+                (seg == 3 || primary_sobol_owen(p_in_entry, 4 + seg, qmc_seed) < t_prob_ex)) {
+                // Deterministic on final segment (scale by t_prob_ex), Owen-Sobol QMC RR on seg 0..2 (dims 4..6).
                 if (seg == 3) flux = flux * t_prob_ex;
                 exit_dir = glass_transmission_direction(dir, n_geom, gi_ex);
                 exit_org = p_ex + n_out * (2.f * eps);
@@ -436,7 +441,7 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
     if (fabsf(pf.x) >= table_nose_x || fabsf(pf.z) >= table_nose_z) return dep;
     if (pocket_cutout({pf.x, 0.f, pf.z})) return dep;
 
-    // Check occlusion by other balls along exit ray -> felt.
+    // Check occlusion by other balls and static table geometry (cushions/rails/pockets) along exit ray -> felt.
     const Ray eray{exit_org, exit_dir};
     const float lim_f = t_felt - 3.f * eps;
     if (lim_f > eps) {
@@ -445,6 +450,9 @@ ACG_HD inline PhotonDeposit trace_caustic_photon(
             float tb = 0.f;
             if (sphere_t(eray, balls.c[s], ball_surface_radius(s, 2), eps, lim_f, tb)) return dep;
         }
+        if (!segment_in_open_play_cavity(eray.o + eray.d * eps, eray.o + eray.d * lim_f) &&
+            any_hit_table_dispatch(room(), eray, invdir(eray.d), lim_f, false))
+            return dep;
     }
 
     dep.valid = true;

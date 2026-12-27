@@ -27299,6 +27299,402 @@ int main() {
                                                 }
                                                 std::printf("Wave-24 Multi-Stage Wavefront & 4-LED Unbiased Fast-Path (W24-1..W24-4, pbr=%d) passed.\n",
                                                             pbr_final_enabled ? 1 : 0);
+                                                // W25-1: Glass 1-px AA Silhouette Clamping Guard (svgf.h + svgf_cuda.cuh)
+                                                {
+                                                    constexpr int W25 = 16, H25 = 16, N25 = W25 * H25;
+                                                    const std::int16_t gmid = static_cast<std::int16_t>(100 + glass_ball_slot);
+                                                    std::vector<acg_svgf::GBufferPixel> gb(N25);
+                                                    std::vector<float> lin(N25 * 3, 0.f), dir(N25 * 3, 0.02f);
+                                                    for (int y = 0; y < H25; ++y) {
+                                                        for (int x = 0; x < W25; ++x) {
+                                                            const std::size_t i = static_cast<std::size_t>(y) * W25 + x;
+                                                            gb[i] = {}; gb[i].mesh_id = 0; gb[i].ny = 1.f; gb[i].depth = 2.5f;
+                                                            gb[i].ar = 0.08f; gb[i].ag = 0.36f; gb[i].ab = 0.18f;
+                                                            gb[i].demodulate = 1u; gb[i].is_glass = 0u;
+                                                            lin[3 * i + 0] = 0.04f; lin[3 * i + 1] = 0.18f; lin[3 * i + 2] = 0.09f;
+                                                        }
+                                                    }
+                                                    const std::size_t gb_i = 5u * W25 + 5u;
+                                                    gb[gb_i].mesh_id = gmid; gb[gb_i].is_glass = 1u; gb[gb_i].demodulate = 0u;
+                                                    lin[3 * gb_i + 0] = 5.0f; lin[3 * gb_i + 1] = 5.0f; lin[3 * gb_i + 2] = 5.0f;
+                                                    const std::size_t rim_i = 5u * W25 + 6u;
+                                                    gb[rim_i].mesh_id = 0; gb[rim_i].is_glass = 1u; gb[rim_i].demodulate = 1u;
+                                                    lin[3 * rim_i + 0] = 1.2f; lin[3 * rim_i + 1] = 3.0f; lin[3 * rim_i + 2] = 1.5f;
+                                                    const std::size_t ff_i = 12u * W25 + 12u;
+                                                    gb[ff_i].mesh_id = 0; gb[ff_i].is_glass = 1u; gb[ff_i].demodulate = 1u;
+                                                    lin[3 * ff_i + 0] = 3.0f; lin[3 * ff_i + 1] = 10.0f; lin[3 * ff_i + 2] = 5.0f;
+                                                    float z16[16]{};
+                                                    acg_svgf::Options co{};
+                                                    co.use_fp16 = false; co.separable = true; co.step_base = 2;
+                                                    co.glass_temporal = true; co.ball_temporal = true; co.ball_reproj = 9;
+                                                    co.direct_split_mode = 7; co.direct_split_mask = acg_svgf_cuda::kGpuDirectSplitMaskFull;
+                                                    co.ball_rim_ff_guard = 1u; co.direct_rgb = dir.data();
+                                                    acg_svgf::FilterState cf; cf.reset(W25, H25);
+                                                    std::vector<float> c_out = lin;
+                                                    cf.process(c_out.data(), gb.data(), z16, z16, 2, 1, 3, co);
+                                                    if (!(c_out[3 * rim_i + 1] > 2.9f) || !(c_out[3 * ff_i + 1] < 2.0f)) {
+                                                        std::fprintf(stderr, "W25-1 CPU rim guard failed: rim_g=%.4f ff_g=%.4f\n",
+                                                                     c_out[3 * rim_i + 1], c_out[3 * ff_i + 1]);
+                                                        return 1;
+                                                    }
+#ifdef ACG_CUDA_EMU
+                                                    acg_svgf_cuda::GpuSvgfExtOptions go{};
+                                                    go.glass_temporal = 1; go.ball_temporal = 1; go.ball_reproj = 9;
+                                                    go.direct_split_mode = 7; go.direct_split_mask = acg_svgf_cuda::kGpuDirectSplitMaskFull;
+                                                    go.ball_rim_ff_guard = 1u; go.direct_rgb = dir.data();
+                                                    acg_svgf_cuda::EmuSvgfState gf; gf.reset(W25, H25, false);
+                                                    std::vector<float> g_out = lin;
+                                                    gf.process(g_out.data(), gb.data(), z16, z16, 2, 1, 3, false, 2, nullptr, 0.f, nullptr, go);
+                                                    float max_d = 0.f;
+                                                    for (std::size_t k = 0; k < c_out.size(); ++k)
+                                                        max_d = std::max(max_d, std::fabs(c_out[k] - g_out[k]));
+                                                    if (!(max_d < 1e-5f)) {
+                                                        std::fprintf(stderr, "W25-1 CPU/GPU parity failed: diff=%.3e\n", max_d);
+                                                        return 1;
+                                                    }
+#endif
+                                                }
+                                                // W25-2: Moving-Glass Edge-Aware Bilinear (non-smear + smooth 0-ULP invariance + parity)
+                                                {
+                                                    constexpr int W25 = 32, H25 = 32, N25 = W25 * H25;
+                                                    const int gslot = glass_ball_slot;
+                                                    const std::int16_t gmid = static_cast<std::int16_t>(100 + gslot);
+                                                    std::vector<acg_svgf::GBufferPixel> gb0(N25), gb1(N25);
+                                                    std::vector<float> lin0(N25 * 3, 0.1f), lin1(N25 * 3, 0.1f);
+                                                    auto stamp = [&](float cx, float cy, bool sharp,
+                                                                     std::vector<acg_svgf::GBufferPixel>& gb, std::vector<float>& lin) {
+                                                        for (int y = 0; y < H25; ++y) {
+                                                            for (int x = 0; x < W25; ++x) {
+                                                                const std::size_t i = static_cast<std::size_t>(y) * W25 + x;
+                                                                gb[i] = {}; gb[i].mesh_id = 0; gb[i].ny = 1.f; gb[i].depth = 2.5f;
+                                                                gb[i].ar = 1.f; gb[i].ag = 1.f; gb[i].ab = 1.f; gb[i].demodulate = 1u;
+                                                                if (std::hypotf(float(x) - cx, float(y) - cy) <= 6.0f) {
+                                                                    gb[i].mesh_id = gmid; gb[i].is_glass = 1u; gb[i].depth = 2.0f; gb[i].demodulate = 0u;
+                                                                    const float v = sharp ? ((float(x) >= cx) ? 8.0f : 0.08f)
+                                                                                          : (0.40f + 0.02f * (float(x) - cx));
+                                                                    lin[3 * i + 0] = lin[3 * i + 1] = lin[3 * i + 2] = v;
+                                                                }
+                                                            }
+                                                        }
+                                                    };
+                                                    float dx0[16]{}, dy0[16]{}, dx1[16]{}, dy1[16]{};
+                                                    dx1[gslot] = 2.5f;
+                                                    auto run_cpu = [&](int br, std::vector<float>& out) {
+                                                        acg_svgf::FilterState cf; cf.reset(W25, H25);
+                                                        acg_svgf::Options co{};
+                                                        co.use_fp16 = false; co.separable = true; co.step_base = 2;
+                                                        co.glass_temporal = true; co.glass_temporal_cap[0] = 6; co.glass_temporal_cap[1] = 6;
+                                                        co.ball_reproj = br;
+                                                        std::vector<float> tmp = lin0;
+                                                        cf.process(tmp.data(), gb0.data(), dx0, dy0, 2, 0, 3, co);
+                                                        out = lin1;
+                                                        cf.process(out.data(), gb1.data(), dx1, dy1, 2, 0, 3, co);
+                                                    };
+                                                    stamp(10.0f, 16.0f, true, gb0, lin0);
+                                                    stamp(12.5f, 16.0f, true, gb1, lin1);
+                                                    std::vector<float> c6, c9;
+                                                    run_cpu(6, c6);
+                                                    run_cpu(9, c9);
+                                                    const std::size_t edge_i = 16u * W25 + 12u;
+                                                    if (!(c6[3 * edge_i] > 0.25f) || !(c9[3 * edge_i] < 0.10f)) {
+                                                        std::fprintf(stderr, "W25-2 sharp moving-glass bilinear failed: c6=%.4f c9=%.4f\n",
+                                                                     c6[3 * edge_i], c9[3 * edge_i]);
+                                                        return 1;
+                                                    }
+#ifdef ACG_CUDA_EMU
+                                                    {
+                                                        acg_svgf_cuda::EmuSvgfState gf; gf.reset(W25, H25, false);
+                                                        acg_svgf_cuda::GpuSvgfExtOptions go{};
+                                                        go.glass_temporal = 1; go.glass_temporal_cap[0] = 6; go.glass_temporal_cap[1] = 6;
+                                                        go.ball_reproj = 9;
+                                                        std::vector<float> g0 = lin0, g9 = lin1;
+                                                        gf.process(g0.data(), gb0.data(), dx0, dy0, 2, 0, 3, false, 2, nullptr, 0.f, nullptr, go);
+                                                        gf.process(g9.data(), gb1.data(), dx1, dy1, 2, 0, 3, false, 2, nullptr, 0.f, nullptr, go);
+                                                        float par9 = 0.f;
+                                                        for (std::size_t k = 0; k < c9.size(); ++k)
+                                                            par9 = std::max(par9, std::fabs(c9[k] - g9[k]));
+                                                        if (!(par9 < 1e-5f)) {
+                                                            std::fprintf(stderr, "W25-2 CPU/GPU parity failed: %.3e\n", par9);
+                                                            return 1;
+                                                        }
+                                                    }
+#endif
+                                                    stamp(10.0f, 16.0f, false, gb0, lin0);
+                                                    stamp(12.5f, 16.0f, false, gb1, lin1);
+                                                    run_cpu(6, c6);
+                                                    run_cpu(9, c9);
+                                                    if (std::memcmp(c6.data(), c9.data(), c6.size() * sizeof(float)) != 0) {
+                                                        std::fprintf(stderr, "W25-2 smooth moving-glass changed under br=9\n");
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W25-3: Decoupled glass_halo Felt SPP cap at 32 vs true glass ball SPP
+                                                {
+                                                    PathControl base_pc{}, out_pc{};
+                                                    acg_svgf::GBufferPixel gb_halo{}, gb_glass{};
+                                                    gb_halo.mesh_id = 0; gb_halo.is_glass = 1u;
+                                                    gb_glass.mesh_id = static_cast<std::int16_t>(100 + glass_ball_slot);
+                                                    gb_glass.is_glass = 1u;
+                                                    std::uint16_t tbl[16]{};
+                                                    tbl[glass_ball_slot] = 192u;
+                                                    int sh96 = 0, sh96_adj = 0, sh24 = 0, sg96 = 0, sgt = 0;
+                                                    bool sob = false;
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(gb_halo, false, false, 2, 3, 96, 16, false, true, base_pc, sh96, sob, out_pc);
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(gb_halo, false, false, 2, 3, 96, 16, false, true, base_pc, sh96_adj, sob, out_pc, 0u, 0, 0, 0, 0u, nullptr, 0u, false, 0, true);
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(gb_halo, false, false, 2, 3, 24, 16, false, true, base_pc, sh24, sob, out_pc);
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(gb_glass, false, false, 2, 3, 96, 16, false, true, base_pc, sg96, sob, out_pc);
+                                                    acg_svgf_cuda::gpu_rt_adaptive_budget(gb_glass, false, false, 2, 3, 96, 16, false, true, base_pc, sgt, sob, out_pc, 0u, 0, 0, 0, 0u, tbl);
+                                                    if (sh96 != 32 || sh96_adj != 96 || sh24 != 24 || sg96 != 96 || sgt != 192) {
+                                                        std::fprintf(stderr, "W25-3 glass_halo SPP cap failed: h96=%d h96_adj=%d h24=%d g96=%d gtbl=%d\n",
+                                                                     sh96, sh96_adj, sh24, sg96, sgt);
+                                                        return 1;
+                                                    }
+                                                    // Verify is_adj_glass_ball 8-neighbor detector directly.
+                                                    acg_svgf::GBufferPixel gadj[9]{};
+                                                    for (int k = 0; k < 9; ++k) gadj[k].mesh_id = 0;
+                                                    gadj[0].mesh_id = static_cast<std::int16_t>(100 + glass_ball_slot);
+                                                    if (!acg_svgf::is_adj_glass_ball(gadj, 1, 1, 3, 3) ||
+                                                        acg_svgf::is_adj_glass_ball(gadj, 2, 2, 3, 3) ||
+                                                        !acg_svgf_cuda::gpu_is_adj_glass_ball(gadj, 1, 1, 3, 3)) {
+                                                        std::fprintf(stderr, "W25-3 is_adj_glass_ball failed\n");
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W25-4: KPCN2 9-Plane Per-Scale SoA vs AoS 0-ULP Bit-Exact Parity (Step=1,2,4)
+                                                {
+                                                    static_assert(sizeof(acg_kpcn::Kpcn2Params) == 256 && (sizeof(acg_kpcn::Kpcn2Params) % 16) == 0,
+                                                                  "Kpcn2Params alignment");
+                                                    constexpr int KW = 19, KH = 13, KN = KW * KH;
+                                                    std::vector<acg_svgf::GBufferPixel> gb(KN);
+                                                    std::vector<acg_svgf::AtrousGeom> gm(KN);
+                                                    std::vector<std::int16_t> mid(KN, 0);
+                                                    std::vector<std::uint8_t> flg(KN, 1u);
+                                                    std::vector<acg_svgf::AtrousColor> sc(KN);
+                                                    std::vector<float> sv(KN, 0.08f);
+                                                    std::vector<acg_kpcn::Kpcn2Logits> aos(KN);
+                                                    std::vector<std::uint32_t> soa(static_cast<std::size_t>(acg_kpcn::kV2LogitSoaPlanes) * KN, 0u);
+                                                    for (int i = 0; i < KN; ++i) {
+                                                        gb[i] = {}; gb[i].mesh_id = 0; gb[i].ny = 1.f; gb[i].depth = 2.5f + 0.01f * (i % 7);
+                                                        gb[i].ar = 0.2f; gb[i].ag = 0.6f; gb[i].ab = 0.3f; gb[i].demodulate = 1u;
+                                                        gm[i] = {0.f, 1.f, 0.f, gb[i].depth};
+                                                        sc[i] = {0.3f + 0.03f * (i % 11), 0.5f + 0.02f * (i % 13), 0.2f + 0.01f * (i % 9), 0.4f};
+                                                        for (int c = 0; c < 32; ++c)
+                                                            aos[i].v[c] = static_cast<std::int8_t>(((i * 37 + c * 19) % 256) - 128);
+                                                        acg_kpcn::store_kpcn2_logits_soa_pixel(soa.data(), KN, static_cast<std::size_t>(i), aos[i].v);
+                                                        acg_kpcn::Kpcn2Logits rt{};
+                                                        acg_kpcn::unpack_kpcn2_logits_soa_pixel(soa.data(), KN, static_cast<std::size_t>(i), rt);
+                                                        if (std::memcmp(rt.v, aos[i].v, 32) != 0) {
+                                                            std::fprintf(stderr, "W25-4 KPCN2 SoA unpack mismatch at i=%d\n", i);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                    auto check_soa_step = [&](auto step_tag) -> bool {
+                                                        constexpr int Step = decltype(step_tag)::value;
+                                                        std::vector<acg_svgf::AtrousColor> da(KN), ds(KN), dso(KN);
+                                                        std::vector<float> va(KN), vs(KN), vso(KN);
+                                                        acg_svgf_cuda::CudaSvgfParams sp{};
+                                                        sp.w = KW; sp.h = KH; sp.src_col = sc.data(); sp.src_var = sv.data();
+                                                        sp.gbuf = gb.data(); sp.geom = gm.data(); sp.mesh_id = mid.data(); sp.flags = flg.data();
+                                                        auto pa = acg_kpcn::make_kpcn2_params(sp, aos.data(), nullptr, 59u, 0u, nullptr);
+                                                        pa.dst_col = da.data(); pa.dst_var = va.data();
+                                                        auto ps = acg_kpcn::make_kpcn2_params(sp, nullptr, nullptr, 59u, 0u, soa.data());
+                                                        ps.dst_col = ds.data(); ps.dst_var = vs.data();
+                                                        auto pso = acg_kpcn::make_kpcn2_params(sp, nullptr, nullptr, 59u, 0u, soa.data());
+                                                        pso.dst_col = dso.data(); pso.dst_var = vso.data();
+                                                        for (int y = 0; y < KH; ++y) {
+                                                            for (int x = 0; x < KW; ++x) {
+                                                                acg_kpcn::kpcn2_apply_pixel<false, Step, false, false, false>(x, y, pa);
+                                                                acg_kpcn::kpcn2_apply_pixel<false, Step, false, false, false>(x, y, ps);
+                                                                acg_kpcn::kpcn2_apply_pixel<false, Step, false, false, true>(x, y, pso);
+                                                            }
+                                                        }
+                                                        return std::memcmp(da.data(), ds.data(), KN * sizeof(acg_svgf::AtrousColor)) == 0 &&
+                                                               std::memcmp(da.data(), dso.data(), KN * sizeof(acg_svgf::AtrousColor)) == 0 &&
+                                                               std::memcmp(va.data(), vs.data(), KN * sizeof(float)) == 0 &&
+                                                               std::memcmp(va.data(), vso.data(), KN * sizeof(float)) == 0;
+                                                    };
+                                                    if (!check_soa_step(std::integral_constant<int, 1>{}) ||
+                                                        !check_soa_step(std::integral_constant<int, 2>{}) ||
+                                                        !check_soa_step(std::integral_constant<int, 4>{})) {
+                                                        std::fprintf(stderr, "W25-4 KPCN2 SoA vs AoS 0-ULP parity failed\n");
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W25-5: material_flat_felt parity vs material() + LED owned-precomputed parity
+                                                {
+#if defined(ACG_PACKED_ROOM) && !defined(ACG_NO_FAST_HOTPATH)
+                                                    static_assert(host_packed_table4.valid, "host_packed_table4 must be valid");
+#endif
+                                                    Balls bf{};
+                                                    place_balls(bf, 0.35f, nullptr);
+                                                    Rng rf = {0x2505cafeu};
+                                                    Hit hf{}; hf.mat = Felt; hf.normal = {0.f, 1.f, 0.f}; hf.id = 0;
+                                                    for (int k = 0; k < 256; ++k) {
+                                                        const Vec pf{(rf.next() * 2.f - 1.f) * table_nose_x, 0.f, (rf.next() * 2.f - 1.f) * table_nose_z};
+                                                        const float fp_k = 0.0002f + 0.004f * rf.next();
+                                                        const Material m_ref = material(hf, pf, bf, 0.f, 2, fp_k, 0.f);
+                                                        const Material m_fast = material_flat_felt(pf, fp_k);
+                                                        const float md = std::max({
+                                                            std::fabs(m_ref.diffuse.x - m_fast.diffuse.x),
+                                                            std::fabs(m_ref.diffuse.y - m_fast.diffuse.y),
+                                                            std::fabs(m_ref.diffuse.z - m_fast.diffuse.z),
+                                                            std::fabs(m_ref.f0.x - m_fast.f0.x),
+                                                            std::fabs(m_ref.rough - m_fast.rough),
+                                                            std::fabs(m_ref.gradient.x - m_fast.gradient.x),
+                                                            std::fabs(m_ref.gradient.y - m_fast.gradient.y),
+                                                            std::fabs(m_ref.gradient.z - m_fast.gradient.z)});
+                                                        if (!(md <= 1e-6f)) {
+                                                            std::fprintf(stderr, "W25-5 material_flat_felt mismatch k=%d md=%.3e\n", k, md);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                    // Verify compute_owned_async + run_analytic_async(owned_precomputed=true) == run_analytic_async(false)
+                                                    constexpr int LW = 24, LH = 16, LN = LW * LH;
+                                                    acg_led_direct::LedDirectState l_ref, l_pre;
+                                                    const float lfp = camera_pixel_width(LW, LH);
+                                                    l_ref.init(LW, LH, 2, lfp);
+                                                    l_pre.init(LW, LH, 2, lfp);
+                                                    l_ref.ensure_static_baked_async(acg_led_direct::Mode::AnalyticRatio, nullptr, true, 0);
+                                                    l_pre.ensure_static_baked_async(acg_led_direct::Mode::AnalyticRatio, nullptr, true, 0);
+                                                    std::vector<acg_svgf::GBufferPixel> lgb(LN);
+                                                    std::vector<std::uint8_t> lhalo(LN, 0u), ldis(LN, 0u), lewm(LN, 0u);
+                                                    for (int y = 0; y < LH; ++y) {
+                                                        for (int x = 0; x < LW; ++x) {
+                                                            const std::size_t i = static_cast<std::size_t>(y) * LW + x;
+                                                            lgb[i] = {}; lgb[i].mesh_id = 0; lgb[i].ny = 1.f; lgb[i].depth = 2.6f;
+                                                            lgb[i].ar = 0.05f; lgb[i].ag = 0.25f; lgb[i].ab = 0.14f; lgb[i].demodulate = 1u;
+                                                            if (x == 10 && y == 8) { lgb[i].mesh_id = 100; lgb[i].demodulate = 0u; }
+                                                            if (x == 11 && y == 8) lhalo[i] = 1u;
+                                                            if (x == 12 && y == 8) ldis[i] = acg_svgf::kDisWakeEdgePen;
+                                                        }
+                                                    }
+                                                    l_ref.run_analytic_async(&bf, lgb.data(), lhalo.data(), ldis.data(), lewm.data(),
+                                                                             1u, 0x2505u, nullptr, true, false);
+                                                    l_pre.compute_owned_async(lgb.data(), lhalo.data(), nullptr, true);
+                                                    l_pre.run_analytic_async(&bf, lgb.data(), lhalo.data(), ldis.data(), lewm.data(),
+                                                                             1u, 0x2505u, nullptr, true, true);
+                                                    if (std::memcmp(l_ref.device_led_owned(), l_pre.device_led_owned(), LN) != 0 ||
+                                                        std::memcmp(l_ref.device_led_direct(), l_pre.device_led_direct(), LN * 3 * sizeof(float)) != 0) {
+                                                        std::fprintf(stderr, "W25-5 compute_owned + precomputed LED analytic parity failed\n");
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W25-6: Caustic 7D Owen-Sobol QMC determinism & non-negative finite flux conservation
+                                                {
+                                                    static_assert(PrimaryDimensions >= 7, "Caustic QMC requires >= 7 PrimaryDimensions");
+                                                    Balls bc{};
+                                                    place_balls(bc, 0.35f, nullptr);
+                                                    const auto cp = acg_caustic::build_caustic_params(
+                                                        nullptr, nullptr, &bc, bc, 2048, 0x2506u, 3, 0.f);
+                                                    double sum_flux = 0.0;
+                                                    int valid_deps = 0;
+                                                    for (int k = 0; k < 2048; ++k) {
+                                                        acg_caustic::PhotonDeposit refl_d{};
+                                                        const auto d = acg_caustic::trace_caustic_photon(k, cp, bc, -1.f, false, &refl_d);
+                                                        for (const auto& dep : {d, refl_d}) {
+                                                            if (!dep.valid) continue;
+                                                            if (!(std::isfinite(dep.x) && std::isfinite(dep.z) &&
+                                                                  std::isfinite(dep.flux.x) && std::isfinite(dep.flux.y) && std::isfinite(dep.flux.z) &&
+                                                                  dep.flux.x >= 0.f && dep.flux.y >= 0.f && dep.flux.z >= 0.f)) {
+                                                                std::fprintf(stderr, "W25-6 caustic deposit invalid at k=%d\n", k);
+                                                                return 1;
+                                                            }
+                                                            ++valid_deps;
+                                                            sum_flux += dep.flux.x + dep.flux.y + dep.flux.z;
+                                                        }
+                                                    }
+                                                    if (valid_deps <= 0 || !(sum_flux > 0.0)) {
+                                                        std::fprintf(stderr, "W25-6 caustic 7D QMC produced zero deposits/flux (n=%d sum=%.4g)\n",
+                                                                     valid_deps, sum_flux);
+                                                        return 1;
+                                                    }
+                                                    // 2-pass bit-exact determinism replay on first 128 photons.
+                                                    for (int k = 0; k < 128; ++k) {
+                                                        acg_caustic::PhotonDeposit r1{}, r2{};
+                                                        const auto d1 = acg_caustic::trace_caustic_photon(k, cp, bc, -1.f, false, &r1);
+                                                        const auto d2 = acg_caustic::trace_caustic_photon(k, cp, bc, -1.f, false, &r2);
+                                                        if (d1.valid != d2.valid || r1.valid != r2.valid ||
+                                                            (d1.valid && (d1.x != d2.x || d1.z != d2.z || d1.flux.x != d2.flux.x)) ||
+                                                            (r1.valid && (r1.x != r2.x || r1.z != r2.z || r1.flux.x != r2.flux.x))) {
+                                                            std::fprintf(stderr, "W25-6 caustic QMC determinism failed at k=%d\n", k);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                                // W25-7: Per-adjacent stationary 1-px glass silhouette temporal cap + ball_temporal==0 veto + CPU/GPU parity
+                                                {
+                                                    constexpr int W25 = 16, H25 = 16, N25 = W25 * H25;
+                                                    std::vector<acg_svgf::GBufferPixel> gb(N25);
+                                                    for (int y = 0; y < H25; ++y) {
+                                                        for (int x = 0; x < W25; ++x) {
+                                                            const std::size_t idx = static_cast<std::size_t>(y) * W25 + x;
+                                                            gb[idx] = {}; gb[idx].mesh_id = 0; gb[idx].ny = 1.f; gb[idx].depth = 2.6f;
+                                                            gb[idx].ar = 0.25f; gb[idx].ag = 0.5f; gb[idx].ab = 0.3f; gb[idx].demodulate = 1u;
+                                                        }
+                                                    }
+                                                    // Stationary glass ball #6 at (4,8), moving glass ball #9 at (11,8), opaque ball #0 at (4,10)
+                                                    gb[8 * W25 + 4].mesh_id = 106; gb[8 * W25 + 4].is_glass = 1u; gb[8 * W25 + 4].demodulate = 0u;
+                                                    gb[8 * W25 + 11].mesh_id = 109; gb[8 * W25 + 11].is_glass = 1u; gb[8 * W25 + 11].demodulate = 0u;
+                                                    gb[10 * W25 + 4].mesh_id = 100; gb[10 * W25 + 4].is_glass = 0u; gb[10 * W25 + 4].demodulate = 0u;
+                                                    const std::size_t px_stat_sil = 8 * W25 + 5;  // 1-px adj to stationary #6
+                                                    const std::size_t px_mov_sil  = 8 * W25 + 10; // 1-px adj to moving #9
+                                                    const std::size_t px_outer    = 8 * W25 + 2;  // 2-px away (outer halo)
+                                                    const std::size_t px_wake_sil = 7 * W25 + 4;  // 1-px adj to #6 but in wake
+                                                    const std::size_t px_opq_sil  = 9 * W25 + 4;  // 1-px adj to both #6 and opaque #0
+                                                    for (std::size_t idx : {px_stat_sil, px_mov_sil, px_outer, px_wake_sil, px_opq_sil})
+                                                        gb[idx].is_glass = 1u;
+                                                    std::vector<std::uint8_t> dis(N25, 0u);
+                                                    dis[px_wake_sil] = acg_svgf::kDisWakeMask;
+                                                    float z16[16]{};
+                                                    acg_svgf::Options co{};
+                                                    co.use_fp16 = false; co.separable = true; co.step_base = 2;
+                                                    co.glass_temporal = true; co.ball_temporal = false; co.ball_rim_ff_guard = 1u;
+                                                    co.glass_temporal_cap[0] = 8; co.glass_temporal_cap[1] = 1;
+                                                    co.glass_temporal_cap_extra[0] = 8; co.glass_temporal_cap_extra[1] = 8;
+                                                    co.disocclude = dis.data(); co.disocclude_has_wake = true;
+                                                    acg_svgf::FilterState cf; cf.reset(W25, H25);
+                                                    std::vector<float> f0(N25 * 3, 0.2f), f1(N25 * 3, 0.2f);
+                                                    for (std::size_t idx : {px_stat_sil, px_mov_sil, px_outer, px_wake_sil, px_opq_sil}) {
+                                                        f0[3 * idx + 0] = 1.0f; f0[3 * idx + 1] = 1.0f; f0[3 * idx + 2] = 1.0f;
+                                                        f1[3 * idx + 0] = 0.0f; f1[3 * idx + 1] = 0.0f; f1[3 * idx + 2] = 0.0f;
+                                                    }
+                                                    std::vector<float> c0 = f0, c1 = f1;
+                                                    cf.process(c0.data(), gb.data(), z16, z16, 2, 1, 3, co);
+                                                    cf.process(c1.data(), gb.data(), z16, z16, 2, 1, 3, co);
+                                                    // Stationary 1-px silhouette accumulates (0.5), while moving/outer/wake/opaque-adj(ball_temporal=0) stay 0.0!
+                                                    if (!(std::fabs(c1[3 * px_stat_sil] - 0.5f) < 1e-4f) ||
+                                                        !(std::fabs(c1[3 * px_mov_sil]) < 1e-4f) ||
+                                                        !(std::fabs(c1[3 * px_outer]) < 1e-4f) ||
+                                                        !(std::fabs(c1[3 * px_wake_sil]) < 1e-4f) ||
+                                                        !(std::fabs(c1[3 * px_opq_sil]) < 1e-4f)) {
+                                                        std::fprintf(stderr, "W25-7 stationary glass silhouette gcap failed: stat=%.4f mov=%.4f out=%.4f wake=%.4f opq=%.4f\n",
+                                                                     c1[3 * px_stat_sil], c1[3 * px_mov_sil], c1[3 * px_outer], c1[3 * px_wake_sil], c1[3 * px_opq_sil]);
+                                                        return 1;
+                                                    }
+#ifdef ACG_CUDA_EMU
+                                                    acg_svgf_cuda::GpuSvgfExtOptions go{};
+                                                    go.glass_temporal = true; go.ball_temporal = false; go.ball_rim_ff_guard = 1u;
+                                                    go.glass_temporal_cap[0] = 8; go.glass_temporal_cap[1] = 1;
+                                                    go.glass_temporal_cap_extra[0] = 8; go.glass_temporal_cap_extra[1] = 8;
+                                                    go.rt_disocclude = 2; go.disocclude = dis.data(); go.disocclude_has_wake = true;
+                                                    acg_svgf_cuda::EmuSvgfState gf; gf.reset(W25, H25, false);
+                                                    std::vector<float> g0 = f0, g1 = f1;
+                                                    gf.process(g0.data(), gb.data(), z16, z16, 2, 1, 3, false, 2, nullptr, 0.05f, nullptr, go);
+                                                    gf.process(g1.data(), gb.data(), z16, z16, 2, 1, 3, false, 2, nullptr, 0.05f, nullptr, go);
+                                                    float max_glass_d = 0.f, max_all_d = 0.f;
+                                                    for (std::size_t idx : {px_stat_sil, px_mov_sil, px_outer, px_wake_sil, px_opq_sil})
+                                                        for (int ch = 0; ch < 3; ++ch)
+                                                            max_glass_d = std::max(max_glass_d, std::fabs(c1[3 * idx + ch] - g1[3 * idx + ch]));
+                                                    for (std::size_t k = 0; k < c1.size(); ++k)
+                                                        max_all_d = std::max(max_all_d, std::fabs(c1[k] - g1[k]));
+                                                    if (!(max_glass_d < 1e-6f) || !(max_all_d < 1e-4f)) {
+                                                        std::fprintf(stderr, "W25-7 CPU/GPU parity failed: glass=%.3e all=%.3e\n", max_glass_d, max_all_d);
+                                                        return 1;
+                                                    }
+#endif
+                                                }
+                                                std::printf("Wave-25 Stage-2 Glass SVGF, KPCN2 SoA, LED/Caustic Overlap & Caustic QMC (W25-1..W25-7, pbr=%d) passed.\n",
+                                                            pbr_final_enabled ? 1 : 0);
                                             }
                                         }
                                     }

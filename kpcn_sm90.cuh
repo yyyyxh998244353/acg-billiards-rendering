@@ -1955,6 +1955,76 @@ struct alignas(16) Kpcn2Logits {
 static_assert(sizeof(Kpcn2Logits) == 32 && std::is_trivially_copyable_v<Kpcn2Logits>,
               "Kpcn2Logits must be 32-byte trivially copyable");
 
+// Per-scale coalesced SoA logit layout: 9 uint32_t planes (3 planes/scale, 36 B/px total).
+// Each KPCN2 apply pass (Step=1,2,4) reads strictly its 3 contiguous planes (12 B/px, -62.5% BW):
+//   Plane s*3+0: q[10*s + 0..3]
+//   Plane s*3+1: q[10*s + 4..7]
+//   Plane s*3+2: q[10*s + 8], q[10*s + 9] (beta_l), q[30] (beta_n), q[31] (beta_z)
+inline constexpr int kV2LogitPlanesPerScale = 3;
+inline constexpr int kV2LogitSoaPlanes      = kV2NumScales * kV2LogitPlanesPerScale; // 9
+
+ACG_HD ACG_ALWAYS_INLINE std::uint32_t pack_i8x4(
+    std::int8_t b0, std::int8_t b1, std::int8_t b2, std::int8_t b3) noexcept {
+    return static_cast<std::uint32_t>(static_cast<std::uint8_t>(b0)) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(b1)) << 8) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(b2)) << 16) |
+           (static_cast<std::uint32_t>(static_cast<std::uint8_t>(b3)) << 24);
+}
+
+ACG_HD ACG_ALWAYS_INLINE std::int8_t unpack_i8_lane(std::uint32_t w, int lane) noexcept {
+    const std::uint8_t u = static_cast<std::uint8_t>((w >> (lane * 8)) & 0xffu);
+    std::int8_t s = 0;
+    std::memcpy(&s, &u, sizeof(s));
+    return s;
+}
+
+ACG_HD ACG_ALWAYS_INLINE std::int8_t extract_kpcn2_spatial_q(
+    std::uint32_t w0, std::uint32_t w1, std::uint32_t w2, int k) noexcept {
+    const std::uint32_t word = (k < 4) ? w0 : ((k < 8) ? w1 : w2);
+    return unpack_i8_lane(word, k & 3);
+}
+
+ACG_HD ACG_ALWAYS_INLINE void store_kpcn2_logits_soa_pixel(
+    std::uint32_t* logits_soa, std::size_t np, std::size_t idx,
+    const std::int8_t q[kV2OutChannels]) noexcept {
+    const std::int8_t q30 = q[30];
+    const std::int8_t q31 = q[31];
+    std::uint32_t* dst = logits_soa + idx;
+    #pragma unroll
+    for (int s = 0; s < kV2NumScales; ++s) {
+        const int b = s * 10;
+        *dst = pack_i8x4(q[b + 0], q[b + 1], q[b + 2], q[b + 3]); dst += np;
+        *dst = pack_i8x4(q[b + 4], q[b + 5], q[b + 6], q[b + 7]); dst += np;
+        *dst = pack_i8x4(q[b + 8], q[b + 9], q30, q31);
+        if (s + 1 < kV2NumScales) dst += np;
+    }
+}
+
+inline void unpack_kpcn2_logits_soa_pixel(
+    const std::uint32_t* logits_soa, std::size_t np, std::size_t idx,
+    Kpcn2Logits& out) noexcept {
+    for (int s = 0; s < kV2NumScales; ++s) {
+        const int b = s * 10;
+        const std::uint32_t w0 = logits_soa[static_cast<std::size_t>(s * 3 + 0) * np + idx];
+        const std::uint32_t w1 = logits_soa[static_cast<std::size_t>(s * 3 + 1) * np + idx];
+        const std::uint32_t w2 = logits_soa[static_cast<std::size_t>(s * 3 + 2) * np + idx];
+        out.v[b + 0] = unpack_i8_lane(w0, 0);
+        out.v[b + 1] = unpack_i8_lane(w0, 1);
+        out.v[b + 2] = unpack_i8_lane(w0, 2);
+        out.v[b + 3] = unpack_i8_lane(w0, 3);
+        out.v[b + 4] = unpack_i8_lane(w1, 0);
+        out.v[b + 5] = unpack_i8_lane(w1, 1);
+        out.v[b + 6] = unpack_i8_lane(w1, 2);
+        out.v[b + 7] = unpack_i8_lane(w1, 3);
+        out.v[b + 8] = unpack_i8_lane(w2, 0);
+        out.v[b + 9] = unpack_i8_lane(w2, 1);
+        if (s == 0) {
+            out.v[30] = unpack_i8_lane(w2, 2);
+            out.v[31] = unpack_i8_lane(w2, 3);
+        }
+    }
+}
+
 struct alignas(16) KpcnV2DeviceWeights {
     float dw1_w[kDw1Count];                         // 576 B:  [16][9]
     float dw2_w[kDw2Count];                         // 1152 B: [32][9]
@@ -2267,6 +2337,7 @@ struct alignas(16) Kpcn2Params {
     float* linear_rgb = nullptr;
     unsigned char* out_rgb8 = nullptr;
     Kpcn2Logits* logits = nullptr;
+    std::uint32_t* logits_soa = nullptr;
     const KpcnV2DeviceWeights* weights = nullptr;
 
     int w = 0;
@@ -2280,6 +2351,7 @@ struct alignas(16) Kpcn2Params {
     std::uint8_t use_ring_no_l0_wb = 0u;
     std::uint8_t guard_flags = 0u;
     std::uint8_t is_s1_canon = 0u;
+    std::uint8_t flags_has_ball_adj = 0u;
 };
 static_assert(std::is_trivially_copyable_v<Kpcn2Params> &&
               sizeof(Kpcn2Params) % 16 == 0 &&
@@ -2291,7 +2363,8 @@ inline Kpcn2Params make_kpcn2_params(
     Kpcn2Logits* logits = nullptr,
     const KpcnV2DeviceWeights* weights = nullptr,
     std::uint8_t guard_flags = 0u,
-    std::uint8_t is_s1_canon = 0u) noexcept {
+    std::uint8_t is_s1_canon = 0u,
+    std::uint32_t* logits_soa = nullptr) noexcept {
     Kpcn2Params p{};
     p.src_col = sp.src_col;
     p.dst_col = sp.dst_col;
@@ -2311,6 +2384,7 @@ inline Kpcn2Params make_kpcn2_params(
     p.linear_rgb = sp.linear_rgb;
     p.out_rgb8 = sp.out_rgb8;
     p.logits = logits;
+    p.logits_soa = logits_soa;
     p.weights = weights;
     p.w = sp.w;
     p.h = sp.h;
@@ -2323,6 +2397,7 @@ inline Kpcn2Params make_kpcn2_params(
     p.use_ring_no_l0_wb = sp.use_ring_no_l0_wb;
     p.guard_flags = guard_flags;
     p.is_s1_canon = is_s1_canon;
+    p.flags_has_ball_adj = sp.flags_has_ball_adj;
     return p;
 }
 
@@ -2515,11 +2590,10 @@ ACG_HD ACG_ALWAYS_INLINE void store_kpcn2_remod(
 
 // Pure ACG_HD per-pixel KPCN2 bilateral apply (shared by CUDA __global__ and host/EMU for 0-LSB parity).
 // Uses single-pass online flash-softmax (0 local arrays, 0 spill, <= 56r on sm_90).
-template<bool UseFp16 = false, int Step = 1, bool WriteHist = false, bool FuseRemod = false>
+template<bool UseFp16 = false, int Step = 1, bool WriteHist = false, bool FuseRemod = false, bool SoaOnly = false>
 ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcept {
     static_assert(Step == 1 || Step == 2 || Step == 4, "KPCN2 Step must be 1, 2, or 4");
     constexpr int kScaleIdx = (Step == 1) ? 0 : ((Step == 2) ? 1 : 2);
-    constexpr int kLogitOff = kScaleIdx * 10;
 
     if (x < 0 || x >= p.w || y < 0 || y >= p.h) return;
 
@@ -2640,6 +2714,7 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
     bool skip_scale =
         ((rtag & 0x20u) != 0u) ||
         ((Step >= 2) && (((flg & 0x10u) != 0u) || ((rtag & 0x1Fu) != 0u)));
+    const bool use_precomp_ball_adj = use_compact_geom && (p.flags_has_ball_adj != 0u);
     auto nb_is_ball = [&](std::size_t k) noexcept -> bool {
         return (p.mesh_id != nullptr ? p.mesh_id[k] : p.gbuf[k].mesh_id) >= 100;
     };
@@ -2651,8 +2726,13 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
     };
     const bool guard_rim_felt = ((gflags & kKpcn2GuardRimBidir) != 0u) && (mid == 0);
     if (!skip_scale && ((guard_geom && mid == 0) || guard_rim_felt)) {
-        bool adj_ball = nb4_has_ball(x, y, idx);
-        if (!adj_ball && guard_rim_felt) {
+        // When SVGF Pass 2 populated p.flags (flags_has_ball_adj != 0):
+        //   - bit 0x40u is exact 4-cardinal ball adjacency for mid==0
+        //   - bit 0x08u (uniform_3x3) implies all 8 neighbors have mesh_id==0 (zero diagonal ball neighbors)
+        bool adj_ball = use_precomp_ball_adj
+            ? ((flg & 0x40u) != 0u)
+            : nb4_has_ball(x, y, idx);
+        if (!adj_ball && guard_rim_felt && (!use_precomp_ball_adj || (flg & 0x08u) == 0u)) {
             adj_ball =
                 (y > 0 && x > 0 && nb_is_ball(idx - sw - 1u)) ||
                 (y > 0 && x + 1 < p.w && nb_is_ball(idx - sw + 1u)) ||
@@ -2679,7 +2759,8 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
 
     float out_r = cr, out_g = cg, out_b = cb, out_var = cvar;
 
-    if (p.logits != nullptr) {
+    const bool has_logits = SoaOnly ? (p.logits_soa != nullptr) : (p.logits_soa != nullptr || p.logits != nullptr);
+    if (has_logits) {
         if (use_compact_geom) {
             const acg_svgf::AtrousGeom cg0 = p.geom[idx];
             cnx_raw = cg0.nx; cny_raw = cg0.ny; cnz_raw = cg0.nz; cdep_raw = cg0.depth;
@@ -2690,31 +2771,56 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
         const float cdep = kpcn_isfinite(cdep_raw) ? kpcn_clamp(cdep_raw, 0.f, 1.0e4f) : 0.f;
         const float gz = kpcn_min(compute_kpcn2_grad_z(p.gbuf, p.grad_z, p.w, p.h, x, y, mid, cdep), 1.0e4f);
 
-        const std::int8_t* const qrow = p.logits[idx].v;
+        std::uint32_t w0 = 0u, w1 = 0u, w2 = 0u;
+        if constexpr (SoaOnly) {
+            const std::size_t np = sw * static_cast<std::size_t>(p.h);
+            const std::uint32_t* const base =
+                p.logits_soa + static_cast<std::size_t>(kScaleIdx * kV2LogitPlanesPerScale) * np + idx;
+            w0 = base[0];
+            w1 = base[np];
+            w2 = base[2u * np];
+        } else if (p.logits_soa != nullptr) {
+            const std::size_t np = sw * static_cast<std::size_t>(p.h);
+            const std::uint32_t* const base =
+                p.logits_soa + static_cast<std::size_t>(kScaleIdx * kV2LogitPlanesPerScale) * np + idx;
+            w0 = base[0];
+            w1 = base[np];
+            w2 = base[2u * np];
+        } else {
+            constexpr int kLogitOff = kScaleIdx * 10;
+            const std::int8_t* const qrow = p.logits[idx].v;
+            w0 = pack_i8x4(qrow[kLogitOff + 0], qrow[kLogitOff + 1], qrow[kLogitOff + 2], qrow[kLogitOff + 3]);
+            w1 = pack_i8x4(qrow[kLogitOff + 4], qrow[kLogitOff + 5], qrow[kLogitOff + 6], qrow[kLogitOff + 7]);
+            w2 = pack_i8x4(qrow[kLogitOff + 8], qrow[kLogitOff + 9], qrow[30], qrow[31]);
+        }
+
         const bool guard_cross = ((gflags & kKpcn2GuardCrossScene) != 0u) &&
             ((p.is_s1_canon != 0u) ||
              !acg_svgf_cuda::gpu_is_direct_px(
                  mid, cny, p.direct_hist, p.direct_mid_mask, p.direct_timber_top_only));
 
-        float beta_l = kpcn_softplus(dequantize_kpcn2_logit(qrow[kLogitOff + 9]));
+        float beta_l = kpcn_softplus(dequantize_kpcn2_logit(unpack_i8_lane(w2, 1)));
         if (guard_cross) {
             beta_l = kpcn_max(beta_l, 0.22f);
         }
-        const float beta_n = kV2BetaNScale * kpcn_softplus(dequantize_kpcn2_logit(qrow[30]));
-        const float beta_z = kV2BetaZScale * kpcn_softplus(dequantize_kpcn2_logit(qrow[31]));
+        const float beta_n = kV2BetaNScale * kpcn_softplus(dequantize_kpcn2_logit(unpack_i8_lane(w2, 2)));
+        const float beta_z = kV2BetaZScale * kpcn_softplus(dequantize_kpcn2_logit(unpack_i8_lane(w2, 3)));
 
         const float inv_sig_l = beta_l / (sqrtf(cvar) + 1.0e-4f);
         const float inv_sig_z = beta_z / (gz * static_cast<float>(Step) + 1.0e-4f);
         const bool track_var = (!FuseRemod) || (write_final_var && p.dst_var != nullptr);
 
         // Single-pass online flash-softmax anchored at center tap k=4 (dx=0, dy=0).
-        const float center_logit = dequantize_kpcn2_logit(qrow[kLogitOff + 4]);
+        const float center_logit = dequantize_kpcn2_logit(unpack_i8_lane(w1, 0));
         float m_max = center_logit;
         float sum_w = 1.0f;
         float sum_r = cr;
         float sum_g = cg;
         float sum_b = cb;
         float sum_v = cvar;
+
+        const bool fast_rim_nb4 = guard_rim_felt && use_precomp_ball_adj;
+        const bool fallback_rim_nb4 = guard_rim_felt && !use_precomp_ball_adj;
 
         #pragma unroll 1
         for (int dy = -1; dy <= 1; ++dy) {
@@ -2731,7 +2837,8 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
 
                 float nnx = 0.f, nny = 0.f, nnz = 0.f, ndep_raw = 0.f;
                 if (use_compact_geom) {
-                    if (p.mesh_id[ni] != mid || (p.flags[ni] & 2u) != 0u) continue;
+                    const std::uint8_t nflg = p.flags[ni];
+                    if (p.mesh_id[ni] != mid || (nflg & 2u) != 0u || (fast_rim_nb4 && (nflg & 0x40u) != 0u)) continue;
                     const acg_svgf::AtrousGeom ng = p.geom[ni];
                     nnx = ng.nx; nny = ng.ny; nnz = ng.nz; ndep_raw = ng.depth;
                 } else {
@@ -2740,7 +2847,7 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
                     nnx = ngb.nx; nny = ngb.ny; nnz = ngb.nz; ndep_raw = ngb.depth;
                 }
 
-                if (guard_rim_felt && nb4_has_ball(nx, ny, ni)) continue;
+                if (fallback_rim_nb4 && nb4_has_ball(nx, ny, ni)) continue;
 
                 const float ndot = kpcn_clamp(cnx * nnx + cny * nny + cnz * nnz, 0.f, 1.f);
                 if (guard_geom && ndot < 0.80f) continue;
@@ -2769,7 +2876,7 @@ ACG_HD inline void kpcn2_apply_pixel(int x, int y, const Kpcn2Params& p) noexcep
                 }
 
                 const int k = ky_off + (dx + 1);
-                float q_k = dequantize_kpcn2_logit(qrow[kLogitOff + k]);
+                float q_k = dequantize_kpcn2_logit(extract_kpcn2_spatial_q(w0, w1, w2, k));
                 if constexpr (Step >= 2) {
                     const float nb_q_cap = center_logit + 0.5f;
                     if (guard_cross && q_k > nb_q_cap) {
@@ -3151,15 +3258,26 @@ void cuda_kpcn2_pred_kernel(const ACG_GRID_CONSTANT Kpcn2Params p) {
     }
     __syncthreads();
 
-    // ---- Phase 5: Coalesced 2x128-bit store of 32 int8 logits for active pixels ----
-    if (out_active && p.logits != nullptr) {
-        const std::size_t out_idx = static_cast<std::size_t>(out_y) * static_cast<std::size_t>(p.w) +
+    // ---- Phase 5: Coalesced 9-plane SoA uint32 stores (3 planes/scale = 12 B/px/scale) ----
+    if (out_active && p.logits_soa != nullptr) {
+        const std::size_t sw = static_cast<std::size_t>(p.w);
+        const std::size_t np = sw * static_cast<std::size_t>(p.h);
+        const std::size_t out_idx = static_cast<std::size_t>(out_y) * sw +
                                     static_cast<std::size_t>(out_x);
         uint4 v0, v1;
         std::memcpy(&v0, &s_b.qlogits[tid][0], sizeof(uint4));
         std::memcpy(&v1, &s_b.qlogits[tid][16], sizeof(uint4));
-        std::memcpy(&p.logits[out_idx].v[0], &v0, sizeof(uint4));
-        std::memcpy(&p.logits[out_idx].v[16], &v1, sizeof(uint4));
+        const std::uint32_t beta_nz = v1.w & 0xffff0000u;
+        std::uint32_t* dst = p.logits_soa + out_idx;
+        *dst = v0.x;                            dst += np;
+        *dst = v0.y;                            dst += np;
+        *dst = (v0.z & 0x0000ffffu) | beta_nz;  dst += np;
+        *dst = (v0.z >> 16) | (v0.w << 16);     dst += np;
+        *dst = (v0.w >> 16) | (v1.x << 16);     dst += np;
+        *dst = (v1.x >> 16) | beta_nz;          dst += np;
+        *dst = v1.y;                            dst += np;
+        *dst = v1.z;                            dst += np;
+        *dst = v1.w;
     }
 }
 
@@ -3172,7 +3290,7 @@ void cuda_kpcn2_apply_kernel(const ACG_GRID_CONSTANT Kpcn2Params p) {
         static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y),
         static_cast<int>(threadIdx.x), x, y);
     if (x < p.w && y < p.h) {
-        kpcn2_apply_pixel<UseFp16, Step, WriteHist, FuseRemod>(x, y, p);
+        kpcn2_apply_pixel<UseFp16, Step, WriteHist, FuseRemod, true>(x, y, p);
     }
 }
 
@@ -3185,7 +3303,7 @@ inline void kpcn2_pred_cpu_ref(
     const Kpcn2Params& p,
     const KpcnV2Weights& weights,
     bool simulate_fp16 = false) {
-    if (p.w <= 0 || p.h <= 0 || !p.gbuf || !p.logits) return;
+    if (p.w <= 0 || p.h <= 0 || !p.gbuf || (!p.logits_soa && !p.logits)) return;
     const int w = p.w, h = p.h;
     const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
 
@@ -3253,10 +3371,17 @@ inline void kpcn2_pred_cpu_ref(
                 h2[o] = q16(acc > 0.f ? acc : 0.f);
             }
 
+            std::int8_t qpix[kV2OutChannels];
             for (int o = 0; o < kV2OutChannels; ++o) {
                 float acc = weights.pw3_b[o];
                 for (int c = 0; c < kHidChannels; ++c) acc += h2[c] * q16(weights.pw3_w[o * kHidChannels + c]);
-                p.logits[idx].v[o] = quantize_kpcn2_logit(acc);
+                qpix[o] = quantize_kpcn2_logit(acc);
+            }
+            if (p.logits_soa != nullptr) {
+                store_kpcn2_logits_soa_pixel(p.logits_soa, n, idx, qpix);
+            }
+            if (p.logits != nullptr) {
+                std::memcpy(p.logits[idx].v, qpix, sizeof(qpix));
             }
         }
     }
@@ -3266,8 +3391,9 @@ template<bool UseFp16 = false>
 inline void kpcn2_pred_tile_mma_emu(
     const Kpcn2Params& p,
     const KpcnV2Weights& weights) {
-    if (p.w <= 0 || p.h <= 0 || !p.gbuf || !p.logits) return;
+    if (p.w <= 0 || p.h <= 0 || !p.gbuf || (!p.logits_soa && !p.logits)) return;
     const int w = p.w, h = p.h;
+    const std::size_t n = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
     const KpcnV2DeviceWeights dw = weights.to_device_weights();
     const int gx_tiles = (w + kTileW - 1) / kTileW;
     const int gy_tiles = (h + kTileH - 1) / kTileH;
@@ -3492,7 +3618,12 @@ inline void kpcn2_pred_tile_mma_emu(
                 if (ox >= w || oy >= h) continue;
                 const std::size_t out_idx = static_cast<std::size_t>(oy) * w + ox;
                 if (!is_kpcn_active(p.gbuf[out_idx])) continue;
-                std::memcpy(p.logits[out_idx].v, s_qlogits[tid], sizeof(Kpcn2Logits));
+                if (p.logits_soa != nullptr) {
+                    store_kpcn2_logits_soa_pixel(p.logits_soa, n, out_idx, s_qlogits[tid]);
+                }
+                if (p.logits != nullptr) {
+                    std::memcpy(p.logits[out_idx].v, s_qlogits[tid], sizeof(Kpcn2Logits));
+                }
             }
         }
     }
@@ -3512,12 +3643,7 @@ inline void apply_kpcn2_cpu_impl(
     if (sp.w <= 0 || sp.h <= 0 || !sp.gbuf || !sp.src_col) return;
     const std::size_t n = static_cast<std::size_t>(sp.w) * static_cast<std::size_t>(sp.h);
 
-    std::vector<Kpcn2Logits> local_logits;
-    Kpcn2Logits* logits_ptr = out_logits;
-    if (logits_ptr == nullptr) {
-        local_logits.assign(n, Kpcn2Logits{});
-        logits_ptr = local_logits.data();
-    }
+    std::vector<std::uint32_t> local_logits_soa(static_cast<std::size_t>(kV2LogitSoaPlanes) * n, 0u);
 
     std::vector<acg_svgf_cuda::GpuWorkingColor<UseFp16>> local_pong_col;
     void* pong_col = sp.dst_col;
@@ -3533,15 +3659,23 @@ inline void apply_kpcn2_cpu_impl(
         pong_var = local_pong_var.data();
     }
 
-    Kpcn2Params p1 = make_kpcn2_params(sp, logits_ptr, nullptr, guard_flags, is_s1_canon);
+    Kpcn2Params p1 = make_kpcn2_params(
+        sp, nullptr, nullptr, guard_flags, is_s1_canon, local_logits_soa.data());
     p1.dst_col = pong_col;
     p1.dst_var = pong_var;
 
-    // 1. Predict 32 int8 logits per active pixel.
+    // 1. Predict 32 int8 logits per active pixel into 9-plane SoA layout.
     if (use_mma_emu) {
         kpcn2_pred_tile_mma_emu<UseFp16>(p1, weights);
     } else {
         kpcn2_pred_cpu_ref<UseFp16>(p1, weights, true);
+    }
+    if (out_logits != nullptr) {
+        for (std::size_t idx = 0; idx < n; ++idx) {
+            if (is_kpcn_active(sp.gbuf[idx])) {
+                unpack_kpcn2_logits_soa_pixel(local_logits_soa.data(), n, idx, out_logits[idx]);
+            }
+        }
     }
 
     // 2. Scale 0 (step=1, WriteHist=true): ping -> pong + L0 next_hist writeback.
@@ -3637,6 +3771,7 @@ public:
         has_prev_ = false;
         weights_uploaded_ = false;
         v2_weights_uploaded_ = false;
+        v2_l1_configured_ = false;
     }
 
     void reset(int w, int h, cudaStream_t stream = 0) {
@@ -3801,7 +3936,31 @@ private:
         }
     }
 
+    void configure_v2_l1_carveout() {
+        if (v2_l1_configured_) return;
+        auto set_l1 = [](const void* fn) {
+            const cudaError_t err = cudaFuncSetAttribute(
+                fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                cudaSharedmemCarveoutMaxL1);
+            if (err == cudaErrorInvalidValue || err == cudaErrorNotSupported) {
+                (void)cudaGetLastError();
+            } else if (err != cudaSuccess) {
+                cuda_check(err, "cudaFuncSetAttribute(MaxL1)");
+            }
+        };
+        set_l1(reinterpret_cast<const void*>(cuda_kpcn2_apply_kernel<false, 1, true, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_kpcn2_apply_kernel<false, 2, false, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_kpcn2_apply_kernel<false, 4, false, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_kpcn2_apply_kernel<false, 4, false, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_kpcn2_apply_kernel<true, 1, true, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_kpcn2_apply_kernel<true, 2, false, false>));
+        set_l1(reinterpret_cast<const void*>(cuda_kpcn2_apply_kernel<true, 4, false, true>));
+        set_l1(reinterpret_cast<const void*>(cuda_kpcn2_apply_kernel<true, 4, false, false>));
+        v2_l1_configured_ = true;
+    }
+
     void ensure_v2_logits(int w, int h) {
+        configure_v2_l1_carveout();
         const std::size_t need = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
         if (d_kpcn2_logits_ && v2_n_ >= need) {
             return;
@@ -3811,7 +3970,7 @@ private:
             throw std::length_error("CudaKpcnState KPCN2 height exceeds CUDA 2D grid limit");
         }
         free_ptr(d_kpcn2_logits_);
-        alloc_buf(d_kpcn2_logits_, need);
+        alloc_buf(d_kpcn2_logits_, static_cast<std::size_t>(kV2LogitSoaPlanes) * need);
         v2_n_ = need;
     }
 
@@ -3822,7 +3981,8 @@ private:
         const dim3 grid(static_cast<unsigned>((sp.w + kTileW - 1) / kTileW),
                         static_cast<unsigned>((sp.h + kTileH - 1) / kTileH), 1u);
 
-        Kpcn2Params p1 = make_kpcn2_params(sp, d_kpcn2_logits_, d_v2_weights_, guard_flags, is_s1_canon);
+        Kpcn2Params p1 = make_kpcn2_params(
+            sp, nullptr, d_v2_weights_, guard_flags, is_s1_canon, d_kpcn2_logits_);
 
         // Pass 1: Hopper sm_90 Tensor Core encoder -> 32 int8 logits/px in L2-resident buffer.
         cuda_kpcn2_pred_kernel<UseFp16><<<grid, block, 0, stream>>>(p1);
@@ -3869,6 +4029,7 @@ private:
     bool loaded_from_file_ = false;
     bool v2_weights_uploaded_ = false;
     bool v2_loaded_from_file_ = false;
+    bool v2_l1_configured_ = false;
     KpcnWeights h_weights_{};
     KpcnV2Weights h_v2_weights_{};
     acg_svgf::AtrousColor* d_prev_kpcn_ = nullptr;
@@ -3878,7 +4039,7 @@ private:
     KpcnTmpH* d_tmp_h_ = nullptr;
     KpcnVertWeights* d_vert_weights_ = nullptr;
     KpcnDeviceWeights* d_weights_ = nullptr;
-    Kpcn2Logits* d_kpcn2_logits_ = nullptr;
+    std::uint32_t* d_kpcn2_logits_ = nullptr;
     KpcnV2DeviceWeights* d_v2_weights_ = nullptr;
 };
 
