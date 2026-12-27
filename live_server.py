@@ -66,7 +66,7 @@ PT_REMOVED_BALL_XYZ = (0.0, -0.35, 0.0)
 PT_DEFAULT_STAGE = 2
 PT_DEFAULT_WIDTH = 960
 PT_DEFAULT_HEIGHT = 540
-PT_DEFAULT_SPP = 2
+PT_DEFAULT_SPP = 4
 PT_MAX_DIMENSION = 8192
 PT_MAX_SPP = 256
 PT_STREAM_BOUNDARY = b'acgframe'
@@ -126,6 +126,7 @@ PT_RAW_MC_ENV = {
     'ACG_TEMPORAL_SEED_ROTATE': '1',
     'ACG_RR_START': '0',
     'ACG_RR_MODE': '4',
+    'ACG_WAVEFRONT': '1',
 }
 
 PT_COMMON_ENV = {
@@ -153,7 +154,7 @@ PT_COMMON_ENV = {
     'ACG_RT_GLASS_HALO': '2',
     'ACG_RT_BALL_ADAPT': '4',
     'ACG_RT_DISOCCLUDE': '2',
-    'ACG_RT_WAKE_SPP': '4',
+    'ACG_RT_WAKE_SPP': '8',
     'ACG_PRIMARY_NEE': '2',
     'ACG_INDIRECT_NEE': '2',
     'ACG_ANALYTIC_MODE': 'hybrid',
@@ -177,16 +178,18 @@ PT_COMMON_ENV = {
     'ACG_BALL_INEE': '1',
     'ACG_BALL_RR_START': '3',
     'ACG_CAUSTICS': '1',
-    'ACG_CAUSTIC_PHOTONS': '524288',
+    'ACG_CAUSTIC_PHOTONS': '1048576',
     'ACG_CAUSTIC_SECONDARY': '3',
     'ACG_LED_DIRECT_MODE': '1',
     'ACG_LED_BAKE_MIS': '1',
     'ACG_LED_DOF_BAKE': '32',
+    'ACG_LED_SEAM_RELAX': '1',
     'ACG_NEYMAN': '1',
     'ACG_NEYMAN_AMORT_ALIGN': '1',
     'ACG_NEYMAN_KPCN_VAR': '0.25',
     'ACG_KPCN': '2',
     'ACG_KPCN_GUARD': '59',
+    'ACG_WAVEFRONT': '1',
     # Frozen cross-platform reference traversal default (H100 + M5 Pro CPU).
     # Pass --pt-bvh sah (default in scripts/run_live_pt.sh h100) for ACG_BVH=auto ACG_BVH_SAH=1.
     'ACG_BVH': 'scan',
@@ -215,38 +218,39 @@ PT_CUDA_ONLY_ENV_KEYS = frozenset({
     'ACG_KPCN_WEIGHTS',
     'ACG_KPCN_DUMP_DIR',
     'ACG_KPCN_DUMP_STAGE',
+    'ACG_WAVEFRONT',
+    'ACG_WF_TIMING',
 })
 
 PT_PRESETS = {
     'fast': {
-        'spp': 1,
+        'spp': 2,
         'env': {
-            'ACG_RT_ADAPTIVE': '2',
-            'ACG_RT_GLASS_SPP': '8',
-            'ACG_RT_BALL_SPP': '6',
-            'ACG_RT_STATIC_BALL_SPP': '4',
-            'ACG_RT_AMORTIZE': '5',
-            'ACG_CAUSTIC_PHOTONS': '262144',
+            'ACG_RT_GLASS_SPP': '16',
+            'ACG_RT_BALL_SPP': '12',
+            'ACG_RT_STATIC_BALL_SPP': '6',
+            'ACG_RT_WAKE_SPP': '4',
+            'ACG_RT_AMORTIZE': '4',
+            'ACG_CAUSTIC_PHOTONS': '524288',
         },
     },
     'balanced': {
-        'spp': 2,
+        'spp': 4,
         'env': {
-            'ACG_RT_GLASS_SPP': '20',
-            'ACG_RT_BALL_SPP': '16',
-            'ACG_RT_STATIC_BALL_SPP': '8',
+            'ACG_RT_GLASS_SPP': '40',
+            'ACG_RT_BALL_SPP': '32',
+            'ACG_RT_STATIC_BALL_SPP': '16',
             'ACG_RT_AMORTIZE': '3',
         },
     },
     'hq': {
-        'spp': 3,
+        'spp': 8,
         'env': {
-            'ACG_RT_GLASS_SPP': '24',
-            'ACG_RT_BALL_SPP': '16',
-            'ACG_RT_STATIC_BALL_SPP': '8',
-            'ACG_RT_WAKE_SPP': '6',
+            'ACG_RT_GLASS_SPP': '64',
+            'ACG_RT_BALL_SPP': '48',
+            'ACG_RT_STATIC_BALL_SPP': '16',
+            'ACG_RT_WAKE_SPP': '12',
             'ACG_RT_AMORTIZE': '0',
-            'ACG_CAUSTIC_PHOTONS': '1048576',
         },
     },
 }
@@ -842,12 +846,12 @@ class PathTraceWorker:
         if self._denoise:
             env.update(PT_COMMON_ENV)
             env.update(PT_PRESETS[self._preset]['env'])
-            backend = str(self._build_info.get('backend') or '').strip().lower()
-            if self._build_info and backend != 'cuda':
-                for cuda_key in PT_CUDA_ONLY_ENV_KEYS:
-                    env.pop(cuda_key, None)
         else:
             env.update(PT_RAW_MC_ENV)
+        backend = str(self._build_info.get('backend') or '').strip().lower()
+        if self._build_info and backend != 'cuda':
+            for cuda_key in PT_CUDA_ONLY_ENV_KEYS:
+                env.pop(cuda_key, None)
         if self._bvh == 'sah':
             env['ACG_BVH'] = 'auto'
             env['ACG_BVH_SAH'] = '1'
@@ -860,6 +864,10 @@ class PathTraceWorker:
             not self._extra_env or 'ACG_NEYMAN' not in self._extra_env
         ):
             env['ACG_NEYMAN'] = '0'
+        if env.get('ACG_LED_DIRECT_MODE', '0') in ('', '0') and (
+            not self._extra_env or 'ACG_LED_SEAM_RELAX' not in self._extra_env
+        ):
+            env.pop('ACG_LED_SEAM_RELAX', None)
         if shm_ring is not None:
             env['ACG_LIVE_SHM_NAME'] = shm_ring.name
             env['ACG_LIVE_SHM_SLOTS'] = str(shm_ring.slots)

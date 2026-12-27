@@ -5765,8 +5765,9 @@ ACG_HD inline float visibility_to_light(Vec origin,Vec source,const Balls &balls
     return visibility_with_inverse(ray,inv,limit,balls,stage,skip_static,test_emitter,known_interior,skip_balls,skip_edge_lamp);
 }
 
-// Outlined visibility helper specialized for physical cylindrical EdgeLamp shadow rays (0 stack bloat in main kernels).
-ACG_HD ACG_NOINLINE inline float visibility_to_edge_lamp_cold(
+// Inline fast visibility helper specialized for physical cylindrical EdgeLamp shadow rays.
+// Used both by outlined visibility_to_edge_lamp_cold (megakernels) and inline by Wavefront shadow kernel.
+ACG_HD inline float visibility_to_edge_lamp_inline(
     Vec origin, Vec source, const Balls& balls, int stage, int skip_edge_lamp) {
 #if !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
     if constexpr (room_decomp_valid && phys_edge_lights_enabled) {
@@ -5822,11 +5823,65 @@ ACG_HD ACG_NOINLINE inline float visibility_to_edge_lamp_cold(
 #endif
                     }
                 }
+                // Fast-path C: Table/Felt/Lower-Ball -> EdgeLamp strictly below Screen & Lamp (skips emitter_hit,
+                // visibility_room_screen, and outer room walls; tests only edge lamps + balls + table).
+                if (origin.y <= edge_band_hi && source.y <= edge_band_hi) {
+                    const Vec delta = source - origin;
+                    const float distance = sqrtf(dot(delta, delta));
+                    const float limit = distance - 3.f * eps;
+                    if (isfinite(distance) && distance > 0.f && isfinite(limit) && limit >= eps) {
+                        const Ray ray = {origin, delta * (1.f / distance)};
+                        if (any_hit_edge_lamps(ray, eps, limit, skip_edge_lamp)) return 0.f;
+                        const Vec inv = invdir(ray.d);
+                        bool test_balls = !((origin.y > balls.box.b.y && ray.d.y >= 0.f) ||
+                                            (origin.y < balls.box.a.y && ray.d.y <= 0.f));
+                        bool packed_ray = false;
+#ifdef ACG_PACKED_ROOM
+                        bool checked_packed = false;
+#endif
+                        if (test_balls) {
+#ifdef ACG_PACKED_ROOM
+                            packed_ray = packed_full_ray(origin, inv);
+                            checked_packed = true;
+                            test_balls = (packed_ray && balls.inside_room)
+                                ? overlaps_finite(balls.box, origin, inv, eps, limit)
+                                : overlaps(balls.box, ray, inv, eps, limit);
+#else
+                            test_balls = overlaps(balls.box, ray, inv, eps, limit);
+#endif
+                        }
+                        bool test_table = false;
+                        if constexpr (room_has_table) {
+                            const RoomDecomposition& d = room_decomposition();
+                            if (!(inv.y > 0.f && (origin.y >= pocket_top || (origin.y >= 0.f && clears_table_cross(origin, inv, limit))))) {
+#ifdef ACG_PACKED_ROOM
+                                if (!checked_packed) packed_ray = packed_full_ray(origin, inv);
+                                test_table = packed_ray ? overlaps_finite(d.table_box, origin, inv, eps, limit)
+                                                        : overlaps(d.table_box, ray, inv, eps, limit);
+#else
+                                test_table = overlaps(d.table_box, ray, inv, eps, limit);
+#endif
+                            }
+                        }
+                        if (!test_balls && !test_table) return 1.f;
+                        if (test_balls && !test_table)
+                            return visibility_balls_only(ray, inv, limit, balls, 2, 1.f, packed_ray);
+                        if (!test_balls && test_table)
+                            return visibility_table_dispatch(room(), ray, inv, limit, 1.f, packed_ray);
+                        return visibility_interior_objects(ray, inv, limit, balls, 2, 1.f, true, true, packed_ray);
+                    }
+                }
             }
         }
     }
 #endif
     return visibility_to_light(origin, source, balls, stage, skip_edge_lamp);
+}
+
+// Outlined visibility helper specialized for physical cylindrical EdgeLamp shadow rays (0 stack bloat in main kernels).
+ACG_HD ACG_NOINLINE inline float visibility_to_edge_lamp_cold(
+    Vec origin, Vec source, const Balls& balls, int stage, int skip_edge_lamp) {
+    return visibility_to_edge_lamp_inline(origin, source, balls, stage, skip_edge_lamp);
 }
 
 #if !defined(ACG_NO_ANY_HIT_SHADOW) && !defined(ACG_NO_FAST_ROOM) && !defined(ACG_NO_FAST_HOTPATH) && !defined(ACG_COUNT_TRAVERSAL)
@@ -6337,8 +6392,9 @@ ACG_HD constexpr int edge_lamp_d0_samples(const PathControl& control, int i) {
     return (control.edge_wake_strat > 0) ? (1 << control.edge_wake_strat) : 1;
 }
 
-// Deterministic shading-point-only importance weight for physical cylinder i in {0..3}
-// (zero normal dependence -> 0 extra registers needed to recompute exact 1-of-4 PMF on BSDF hit!).
+// Deterministic shading-point-only algebraic importance weight for physical cylinder i in {0..3}
+// (0 atan2f, 1 reciprocal sqrt [fast-math rsqrtf]; exact 1/(h*hl) near-field and 1/r^2 far-field scaling;
+//  strictly positive everywhere with h2 > min_h^2 -> 100% unbiased MIS parity with eval_edge_lamp_pmf).
 ACG_HD inline float eval_edge_lamp_weight_p(Vec p, int i) {
     const bool along_z = (i < 2);
     const float hl = along_z ? edge_line_half_z : edge_line_half_x;
@@ -6349,11 +6405,13 @@ ACG_HD inline float eval_edge_lamp_weight_p(Vec p, int i) {
     const float h2 = va * va + vy * vy;
     constexpr float min_h = edge_lamp_r + 1e-4f;
     if (!(h2 > min_h * min_h)) return 0.f;
-    const float h = sqrtf(h2);
     const float ps = along_z ? p.z : p.x;
-    const float dt = atan2f(hl - ps, h) - atan2f(-hl - ps, h);
-    if (!(dt > 1e-6f)) return 0.f;
-    const float w = dt / (2.f * hl * h);
+    const float abs_ps = fabsf(ps);
+    const float ex = (abs_ps > hl) ? (abs_ps - hl) : 0.f;
+    const float d_near2 = h2 + ex * ex;
+    const float d_far2 = h2 + ps * ps + hl * hl;
+    const float prod = d_near2 * d_far2;
+    const float w = (prod > 1e-24f) ? (1.f / sqrtf(prod)) : 0.f;
     return (isfinite(w) && w > 0.f) ? w : 0.f;
 }
 
@@ -6631,7 +6689,7 @@ ACG_HD inline Vec edge_lamp_direct_d0(
     FirstSample first = {}) {
     if (control.edge_wake_strat == 3u)
         return edge_lamp_direct_bounce(p, n, wo, geometric, m, view, balls, stage, rng, compete,
-                                       control.floor_led_umbra != 0);
+                                       control.floor_led_umbra != 0, control.edge_bounce_pn != 0);
     const Vec origin = p + geometric * eps;
     if constexpr (phys_edge_lights_enabled && floor_led_umbra_rect_valid) {
         if (control.floor_led_umbra && stage == 2 &&

@@ -2754,6 +2754,8 @@ __global__ void finalize_hot_samples_cv(const ACG_GRID_CONSTANT acg_launch::Cuda
     }
 }
 
+#include "wavefront_cuda.cuh"
+
 // Persistent zero-host-sync Pass-3 fallback kernel for Online Local-Light PCA (ACG_PCA_ONLINE=1).
 // Traces ONLY non-anchor interior pixels belonging to tiles rejected by Pass-2 residual gating.
 // All fallback tiles are strictly pure interior Felt tiles (zero ball/glass overlap), so
@@ -5649,6 +5651,23 @@ int main(int argc, char** argv) try {
         sampling.path_control.edge_bounce_pn = static_cast<std::uint8_t>(
             integer(ebpn, 0, 1, "all-bounce normal-weighted physical LED NEE") & 1);
     }
+    int wavefront_mode = 0;
+    int wf_timing = 0;
+    if (const char* wfm = std::getenv("ACG_WAVEFRONT")) {
+        wavefront_mode = integer(wfm, 0, 1, "CUDA multi-stage wavefront path tracer");
+        if (wavefront_mode) {
+#ifndef __CUDACC__
+            throw std::runtime_error("ACG_WAVEFRONT requires CUDA");
+#endif
+        }
+    }
+    if (const char* wft = std::getenv("ACG_WF_TIMING")) {
+        wf_timing = integer(wft, 0, 1, "wavefront per-stage CUDA event timing");
+    }
+#ifndef __CUDACC__
+    (void)wavefront_mode;
+    (void)wf_timing;
+#endif
     int led_direct_mode = 0;
     if (const char* ldm = std::getenv("ACG_LED_DIRECT_MODE")) {
         led_direct_mode = integer(ldm, 0, 2, "decoupled depth-0 4-LED direct engine");
@@ -6268,7 +6287,24 @@ int main(int argc, char** argv) try {
         device_amort_qmc_cnt.alloc(count);
         CUDA_CHECK(cudaMemset(device_amort_qmc_cnt.get(), 0, count * sizeof(std::uint16_t)));
     }
-    if(cuda_sample_split) {
+    const bool wf_ball_spec_split = (cuda_svgf != 0 && cuda_sample_split != 0 && svgf_ball_reproj == 8 && svgf_ball_temporal != 0 && svgf_direct_split > 0);
+    const bool wf_has_offline_region_spp =
+        (sampling.local_spp != 0 || sampling.local_core_spp != 0 || sampling.local_sobol ||
+         sampling.background_spp != 0 || sampling.rail_sobol || sampling.glass_spp != 0 ||
+         sampling.glass_halo_spp != 0 || sampling.bed_spp != 0 || sampling.rail_spp != 0 ||
+         sampling.far_rail_spp != 0 || sampling.far_rail_filter);
+#if defined(ACG_NO_REFRACTION)
+    constexpr bool wf_refraction_ok = false;
+#else
+    constexpr bool wf_refraction_ok = true;
+#endif
+    const bool wavefront_active = wf_refraction_ok && (wavefront_mode > 0) && (poses == 1) && (stage == 2) &&
+        (w > 0 && h > 0 && w <= 65535 && h <= 65535 && count <= 10485760u && spp > 0 && spp <= 65535) &&
+        !pca_active && !wf_ball_spec_split && !wf_has_offline_region_spp &&
+        anchor_spp == 0 && temporal_window <= 1 &&
+        adaptive_mode == acg_adaptive::Mode::Off && !filter_preview &&
+        sampling.path_control.rr_start <= 3 && ball_rr_start <= 3;
+    if(cuda_sample_split && !wavefront_active) {
         // Compute a strict geometric upper bound on per-frame glass samples so Pass 1 can never
         // overflow glass_samples and silently degrade a glass pixel to the opaque Pass-1 tracer.
         // If extreme resolution*SPP exceeds kMaxSplitSamples (or 16-bit CudaHotSample::total_spp),
@@ -6344,8 +6380,13 @@ int main(int argc, char** argv) try {
         set_max_l1(reinterpret_cast<const void*>(acg_pca_cuda::gpu_pca_classify_tiles_kernel));
         set_max_l1(reinterpret_cast<const void*>(acg_caustic::caustic_photon_trace_kernel));
     }
-    if(svgf_mode || pca_active || caustics_enabled || led_direct_mode > 0)
+    if(svgf_mode || pca_active || caustics_enabled || led_direct_mode > 0 || wavefront_active)
         device_linear_hdr.alloc(count*3);
+    acg_wf::CudaWavefrontState cuda_wf_state;
+    if (wavefront_active) {
+        cuda_wf_state.ensure(w, h, prop.multiProcessorCount, spp);
+        if (wf_timing) cuda_wf_state.enable_timing();
+    }
     acg_pca_cuda::CudaPcaState cuda_pca_state;
     if(pca_active) cuda_pca_state.upload(pca_basis, pca_opt.pca_plus >= 1);
     acg_led_direct::LedDirectState cuda_led_direct;
@@ -6360,7 +6401,7 @@ int main(int argc, char** argv) try {
         const int h_neyman_amort_align = (neyman_amort_align != 0 && rt_amortize >= 3) ? 1 : 0;
         CUDA_CHECK(cudaMemcpyToSymbol(d_neyman_amort_align, &h_neyman_amort_align, sizeof(h_neyman_amort_align)));
     }
-    const bool neyman_active = (neyman_enabled != 0) && (cuda_svgf != 0) && (cuda_sample_split != 0) && !pca_active && (spp <= 4);
+    const bool neyman_active = (neyman_enabled != 0) && (cuda_svgf != 0) && (cuda_sample_split != 0 || wavefront_active) && !pca_active && (spp <= 4);
     acg_neyman::CudaNeymanState cuda_neyman_state;
     if (neyman_active) {
         cuda_neyman_state.ensure(w, h);
@@ -6471,7 +6512,7 @@ int main(int argc, char** argv) try {
         ev_kpcn_end.create();
     }
     CudaStreamGuard stream_glass;
-    if (cuda_sample_split) {
+    if (cuda_sample_split || wavefront_active) {
         ev_split_mid.create();
         ev_glass_done.create();
         stream_glass.create_nonblocking();
@@ -6479,7 +6520,7 @@ int main(int argc, char** argv) try {
     if (cuda_timing) {
         ev_upload_begin.create();
         ev_upload_end.create();
-        if (cuda_sample_split) {
+        if (cuda_sample_split && !wavefront_active) {
             ev_glass_begin.create();
             ev_hot_end.create();
         }
@@ -7353,7 +7394,7 @@ int main(int argc, char** argv) try {
             CUDA_CHECK(cudaEventRecord(ev_neyman_end, 0));
         }
         const bool use_ball_spec_split = (cuda_svgf != 0 && cuda_sample_split != 0 && svgf_ball_reproj == 8 && svgf_ball_temporal != 0 && svgf_direct_split > 0);
-        char* const split_ctr_bytes = cuda_sample_split
+        char* const split_ctr_bytes = (cuda_sample_split && !wavefront_active)
             ? reinterpret_cast<char*>(device_split_counters.get()) : nullptr;
         const bool use_pca_decay = pca_active && (pca_opt.pca_plus >= 1) && (pca_decay != 0) &&
             (cuda_pca_state.d_tile_converged != nullptr) && (cuda_pca_state.d_grid_tile_id != nullptr);
@@ -7386,7 +7427,7 @@ int main(int argc, char** argv) try {
             split_ctr_bytes ? reinterpret_cast<unsigned long long*>(split_ctr_bytes + offsetof(SplitQueueCounters, hot_count)) : nullptr,
             split_ctr_bytes ? reinterpret_cast<unsigned int*>(split_ctr_bytes + offsetof(SplitQueueCounters, hot_cursor)) : nullptr,
             cuda_sample_split ? hot_sample_capacity : 0u,
-            cuda_sample_split ? split_thresh : 0,
+            (cuda_sample_split || wavefront_active) ? split_thresh : 0,
             cuda_sample_split ? device_glass_samples.get() : nullptr,
             split_ctr_bytes ? reinterpret_cast<unsigned long long*>(split_ctr_bytes + offsetof(SplitQueueCounters, glass_count)) : nullptr,
             split_ctr_bytes ? reinterpret_cast<unsigned int*>(split_ctr_bytes + offsetof(SplitQueueCounters, glass_cursor)) : nullptr,
@@ -7416,7 +7457,33 @@ int main(int argc, char** argv) try {
             use_ball_spec_split,
             (cuda_svgf && svgf_direct_split >= 7),
             ball_rr_start);
-        if (cuda_sample_split) {
+        if (wavefront_active) {
+            const dim3 wf_grid_dim = (frame_fp.rt_amortize_mode >= 3) ? amort_grid_dim : tile_grid_dim;
+            if (caustics_enabled && cuda_svgf && !acg_scene_detail::glass_core_light_enabled &&
+                device_caustic_hdr.get() != nullptr) {
+                CUDA_CHECK(cudaEventRecord(ev_split_mid, 0));
+                CUDA_CHECK(cudaStreamWaitEvent(stream_glass, ev_split_mid, 0));
+                cuda_caustic_state.shade_felt_async(
+                    w, h, footprint, device_gbuf.get(), device_caustic_hdr.get(), false, svgf_spec_demod > 0, stream_glass);
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaEventRecord(ev_glass_done, stream_glass));
+                caustic_felt_shaded_async = true;
+            }
+            int wf_spp_hint = std::max({spp, rt_ball_spp, rt_glass_spp, rt_static_ball_spp, rt_wake_spp, 4});
+            if (use_gpu_rt_adaptive && cuda_rt_ball_spp_table_ptr) {
+                for (int b = 0; b < 16; ++b) {
+                    wf_spp_hint = std::max(wf_spp_hint, static_cast<int>(cuda_rt_ball_spp_table_ptr[b]));
+                }
+            }
+            if (neyman_active) {
+                wf_spp_hint = std::max({wf_spp_hint, neyman_max_tile_spp, (spp >= 3) ? 8 : 6});
+            }
+            cuda_wf_state.ensure(w, h, prop.multiProcessorCount, frame_fp.spp);
+            cuda_wf_state.trace_frame_async(
+                frame_fp, wf_grid_dim, tile_block,
+                wf_spp_hint, 0, static_cast<cudaStream_t>(stream_glass));
+            CUDA_CHECK(cudaGetLastError());
+        } else if (cuda_sample_split) {
             CUDA_CHECK(cudaMemsetAsync(device_split_counters.get(), 0, sizeof(SplitQueueCounters), 0));
             constexpr unsigned hot_block_threads = static_cast<unsigned>(ACG_CUDA_HOT_BLOCK_THREADS);
             const dim3 hot_block(hot_block_threads);
@@ -7478,7 +7545,11 @@ int main(int argc, char** argv) try {
             CUDA_CHECK(cudaGetLastError());
             if (cuda_timing) CUDA_CHECK(cudaEventRecord(ev_pca_fb_end, 0));
         }
-        if (cuda_sample_split) {
+        if (wavefront_active) {
+            if (caustic_felt_shaded_async) {
+                CUDA_CHECK(cudaStreamWaitEvent(0, ev_glass_done, 0));
+            }
+        } else if (cuda_sample_split) {
             CUDA_CHECK(cudaStreamWaitEvent(0, ev_glass_done, 0));
         }
         if (led_direct_mode > 0) {
@@ -7501,7 +7572,7 @@ int main(int argc, char** argv) try {
                 w, h, footprint, device_gbuf.get(), device_linear_hdr.get(), true, svgf_spec_demod > 0, 0);
             CUDA_CHECK(cudaGetLastError());
         }
-        if ((pca_active || caustics_enabled || led_direct_mode > 0) && !svgf_mode) {
+        if ((wavefront_active || pca_active || caustics_enabled || led_direct_mode > 0) && !svgf_mode) {
             const unsigned tm_blocks = static_cast<unsigned>((count + 255u) / 256u);
             acg_pca_cuda::gpu_tonemap_linear_to_rgb8_kernel<<<tm_blocks, 256u, 0, 0>>>(
                 device_linear_hdr.get(), reinterpret_cast<unsigned char*>(device.get()), count);
@@ -7797,12 +7868,40 @@ int main(int argc, char** argv) try {
     else
         CUDA_CHECK(cudaMemcpyAsync(image.get(), device.get(), bytes, cudaMemcpyDeviceToHost, 0));
     CUDA_CHECK(cudaEventRecord(ev_d2h_end));
-    if (cuda_sample_split && pinned_split_counters) {
+    if (cuda_sample_split && !wavefront_active && pinned_split_counters) {
         CUDA_CHECK(cudaMemcpyAsync(pinned_split_counters.get(), device_split_counters.get(),
                                    sizeof(SplitQueueCounters), cudaMemcpyDeviceToHost, 0));
     }
     CUDA_CHECK(cudaStreamSynchronize(0));
-    if (cuda_sample_split && pinned_split_counters) {
+    if (wavefront_active) {
+        const std::uint32_t wf_ov = cuda_wf_state.readback_overflow_mask();
+        if (wf_ov != 0u) {
+            std::cerr << "WARNING: wavefront queue overflow on frame=" << frame
+                      << " mask=0x" << std::hex << wf_ov << std::dec << '\n';
+        }
+        if (wf_timing) {
+            const acg_wf::WavefrontStageTiming wt = cuda_wf_state.collect_timing();
+            std::cerr << "wf_timing=1 frame=" << frame
+                      << std::fixed << std::setprecision(3)
+                      << " gen=" << wt.gen_ms
+                      << " isect0=" << wt.isect_d0_ms
+                      << " glass0=" << wt.glass_d0_ms
+                      << " fast0=" << wt.fast_d0_ms
+                      << " pen0=" << wt.pen_d0_ms
+                      << " opq0=" << wt.opaque_d0_ms
+                      << " sh0=" << wt.shadow_d0_ms
+                      << " b_isect=" << wt.bnc_isect_ms
+                      << " b_glass=" << wt.bnc_glass_ms
+                      << " b_opq=" << wt.bnc_opaque_ms
+                      << " b_sh=" << wt.bnc_shadow_ms
+                      << " clamp=" << wt.clamp_ms
+                      << " sum=" << (wt.gen_ms + wt.isect_d0_ms + wt.glass_d0_ms + wt.fast_d0_ms + wt.pen_d0_ms +
+                                     wt.opaque_d0_ms + wt.shadow_d0_ms +
+                                     wt.bnc_isect_ms + wt.bnc_glass_ms + wt.bnc_opaque_ms + wt.bnc_shadow_ms + wt.clamp_ms)
+                      << '\n';
+        }
+    }
+    if (cuda_sample_split && !wavefront_active && pinned_split_counters) {
         const SplitQueueCounters& sc = *pinned_split_counters.get();
         const unsigned int ov_glass = sc.overflow_count[0];
         const unsigned int ov_hot = sc.overflow_count[1];
@@ -7882,7 +7981,7 @@ int main(int argc, char** argv) try {
         float p2_glass_ms = 0.f, p2_hot_ms = 0.f;
         float pca_cls_ms = 0.f, pca_solve_ms = 0.f, pca_fb_ms = 0.f;
         CUDA_CHECK(cudaEventElapsedTime(&gpu_upload_ms, ev_upload_begin, ev_upload_end));
-        if (cuda_sample_split) {
+        if (cuda_sample_split && !wavefront_active) {
             CUDA_CHECK(cudaEventElapsedTime(&pass1_ms, begin, ev_split_mid));
             CUDA_CHECK(cudaEventElapsedTime(&pass2_ms, ev_split_mid, end));
             CUDA_CHECK(cudaEventElapsedTime(&p2_glass_ms, ev_glass_begin, ev_glass_done));
@@ -7899,7 +7998,7 @@ int main(int argc, char** argv) try {
                   << " pilot_ms=" << pilot_gpu_ms
                   << " disocclude_ms=" << dis_gpu_ms
                   << " kernel_ms=" << render_gpu_ms;
-        if (cuda_sample_split) {
+        if (cuda_sample_split && !wavefront_active) {
             std::cerr << " pass1_ms=" << pass1_ms << " pass2_ms=" << pass2_ms
                       << " p2_glass_ms=" << p2_glass_ms << " p2_hot_ms=" << p2_hot_ms;
         }

@@ -12,6 +12,7 @@
 #include "walr_cuda.cuh"
 #include "kpcn_sm90.cuh"
 #include "neyman_cuda.cuh"
+#include "wavefront_cuda.cuh"
 #include "topic1_extras.h"
 #include <array>
 #include <cstdio>
@@ -27092,6 +27093,211 @@ int main() {
                                                     }
                                                 }
                                                 std::printf("Wave-23 Apex Quality & Hopper Infra (W23-1..W23-4, pbr=%d) passed.\n",
+                                                            pbr_final_enabled ? 1 : 0);
+                                                // W24-1: Fast 0-atan2f algebraic eval_edge_lamp_weight_p positivity, symmetry, far-field & PMF sum-to-1
+                                                {
+                                                    Rng rng_w24 = {0x2417a9cdu};
+                                                    for (int k = 0; k < 64; ++k) {
+                                                        const float px = (rng_w24.next() * 2.f - 1.f) * (rail_x + 0.5f);
+                                                        const float py = (k < 16) ? 0.f : (k < 32 ? radius : (k < 48 ? rail_top : (room_min_y + 0.05f)));
+                                                        const float pz = (rng_w24.next() * 2.f - 1.f) * (rail_z + 0.5f);
+                                                        const Vec qp{px, py, pz};
+                                                        float pmf_sum = 0.f;
+                                                        for (int li = 0; li < 4; ++li) {
+                                                            const float wp = eval_edge_lamp_weight_p(qp, li);
+                                                            const float pmf = eval_edge_lamp_pmf(qp, li);
+                                                            if (!(std::isfinite(wp) && wp > 0.f && std::isfinite(pmf) && pmf > 0.f && pmf < 1.f)) {
+                                                                std::fprintf(stderr, "W24-1 invalid weight/pmf k=%d li=%d wp=%.6g pmf=%.6g\n", k, li, wp, pmf);
+                                                                return 1;
+                                                            }
+                                                            pmf_sum += pmf;
+                                                        }
+                                                        if (std::fabs(pmf_sum - 1.f) > 1e-5f) {
+                                                            std::fprintf(stderr, "W24-1 PMF sum mismatch k=%d sum=%.8f\n", k, pmf_sum);
+                                                            return 1;
+                                                        }
+                                                        const float w0 = eval_edge_lamp_weight_p(qp, 0);
+                                                        const float w1_mir = eval_edge_lamp_weight_p({-px, py, pz}, 1);
+                                                        const float w2 = eval_edge_lamp_weight_p(qp, 2);
+                                                        const float w3_mir = eval_edge_lamp_weight_p({px, py, -pz}, 3);
+                                                        if (std::fabs(w0 - w1_mir) > 1e-5f * std::max(1.f, w0) ||
+                                                            std::fabs(w2 - w3_mir) > 1e-5f * std::max(1.f, w2)) {
+                                                            std::fprintf(stderr, "W24-1 mirror symmetry failed k=%d w0=%.6g w1m=%.6g w2=%.6g w3m=%.6g\n",
+                                                                         k, w0, w1_mir, w2, w3_mir);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                    // Far-field 1/r^2 scaling check along +x from lamp 0 (centered at x=rail_x, y=edge_light_y, z=0)
+                                                    const float w_d2 = eval_edge_lamp_weight_p({rail_x - 2.0f, edge_light_y, 0.f}, 0);
+                                                    const float w_d4 = eval_edge_lamp_weight_p({rail_x - 4.0f, edge_light_y, 0.f}, 0);
+                                                    const float ratio = w_d2 / std::max(w_d4, 1e-12f);
+                                                    if (!(std::isfinite(ratio) && ratio > 3.2f && ratio < 4.5f)) {
+                                                        std::fprintf(stderr, "W24-1 far-field scaling failed: ratio=%.4f\n", ratio);
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W24-2: visibility_to_edge_lamp_inline Fast-Path C exact parity against visibility_to_light
+                                                {
+                                                    Balls b24{};
+                                                    place_balls(b24, 0.35f, nullptr);
+                                                    Rng rng_v = {0x9240beefu};
+                                                    int fp_c_hits = 0;
+                                                    for (int k = 0; k < 2000; ++k) {
+                                                        const int li = k & 3;
+                                                        const float s = rng_v.next();
+                                                        const float phi = rng_v.next() * 6.2831853f;
+                                                        const Vec e0 = (li==0)?Vec{rail_x,edge_light_y,-edge_line_half_z}:
+                                                                       (li==1)?Vec{-rail_x,edge_light_y,-edge_line_half_z}:
+                                                                       (li==2)?Vec{-edge_line_half_x,edge_light_y,rail_z}:
+                                                                               Vec{-edge_line_half_x,edge_light_y,-rail_z};
+                                                        const Vec e1 = (li==0)?Vec{rail_x,edge_light_y,edge_line_half_z}:
+                                                                       (li==1)?Vec{-rail_x,edge_light_y,edge_line_half_z}:
+                                                                       (li==2)?Vec{edge_line_half_x,edge_light_y,rail_z}:
+                                                                               Vec{edge_line_half_x,edge_light_y,-rail_z};
+                                                        const Vec u_dir = (li < 2) ? Vec{1.f, 0.f, 0.f} : Vec{0.f, 0.f, 1.f};
+                                                        const Vec n_cyl = u_dir * std::cos(phi) + Vec{0.f, 1.f, 0.f} * std::sin(phi);
+                                                        const Vec src = e0 + (e1 - e0) * s + n_cyl * (edge_lamp_r + 2.f * eps);
+                                                        Vec org{};
+                                                        const int band = k % 5;
+                                                        if (band == 0) {
+                                                            org = {(rng_v.next() * 2.f - 1.f) * (rail_x - 0.05f), eps, (rng_v.next() * 2.f - 1.f) * (rail_z - 0.05f)};
+                                                        } else if (band == 1) {
+                                                            const int bi = k % 16;
+                                                            const float theta = rng_v.next() * 3.1415926f;
+                                                            const float az = rng_v.next() * 6.2831853f;
+                                                            const Vec dn{std::sin(theta) * std::cos(az), std::cos(theta), std::sin(theta) * std::sin(az)};
+                                                            org = b24.c[bi] + dn * (ball_surface_radius(bi, 2) + 2.f * eps);
+                                                        } else if (band == 2) {
+                                                            org = {(rng_v.next() * 2.f - 1.f) * (rail_x + 0.08f), rail_top + eps, (rng_v.next() * 2.f - 1.f) * (rail_z + 0.08f)};
+                                                        } else if (band == 3) {
+                                                            org = {(rng_v.next() * 2.f - 1.f) * (room_max_x - 0.05f), room_min_y + 0.02f, (rng_v.next() * 2.f - 1.f) * (room_max_z - 0.05f)};
+                                                        } else {
+                                                            org = {(rng_v.next() * 2.f - 1.f) * (rail_x + 0.04f), edge_light_y + 0.25f, (rng_v.next() * 2.f - 1.f) * (rail_z + 0.04f)};
+                                                        }
+                                                        if (org.y <= edge_light_y + edge_lamp_r + 1.e-4f && src.y <= edge_light_y + edge_lamp_r + 1.e-4f) {
+                                                            ++fp_c_hits;
+                                                        }
+                                                        const float v_fast = visibility_to_edge_lamp_inline(org, src, b24, 2, li);
+                                                        const float v_ref = visibility_to_light(org, src, b24, 2, li);
+                                                        if (v_fast != v_ref) {
+                                                            std::fprintf(stderr, "W24-2 visibility parity mismatch k=%d band=%d li=%d org=(%.4f,%.4f,%.4f) src=(%.4f,%.4f,%.4f) fast=%.2f ref=%.2f\n",
+                                                                         k, band, li, org.x, org.y, org.z, src.x, src.y, src.z, v_fast, v_ref);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                    if (fp_c_hits < 500) {
+                                                        std::fprintf(stderr, "W24-2 insufficient Fast-Path C coverage: %d\n", fp_c_hits);
+                                                        return 1;
+                                                    }
+                                                }
+                                                // W24-3: acg_wf::WfFlagOps bit-packed 32-bit ray flag exhaustive round-trip & isolation
+                                                {
+                                                    auto verify_flags = [](int d, int mh, int med, bool del, std::uint32_t cs,
+                                                                           bool pf, bool pb, bool hgf, bool hd, bool bd,
+                                                                           bool sob, bool skl, int rrs, int ews, int inee,
+                                                                           bool fnee, bool pn2, bool unc) -> bool {
+                                                        const std::uint32_t f = acg_wf::WfFlagOps::pack(
+                                                            d, mh, med, del, cs, pf, pb, hgf, hd, bd,
+                                                            sob, skl, rrs, ews, inee, fnee, pn2, unc);
+                                                        const int exp_rrs = (rrs < 0) ? 0 : (rrs > 3 ? 3 : rrs);
+                                                        return acg_wf::WfFlagOps::depth(f) == d &&
+                                                               acg_wf::WfFlagOps::max_hits(f) == mh &&
+                                                               acg_wf::WfFlagOps::medium(f) == med &&
+                                                               acg_wf::WfFlagOps::delta(f) == del &&
+                                                               acg_wf::WfFlagOps::caustic_state(f) == cs &&
+                                                               acg_wf::WfFlagOps::primary_felt(f) == pf &&
+                                                               acg_wf::WfFlagOps::primary_ball(f) == pb &&
+                                                               acg_wf::WfFlagOps::has_glass_first(f) == hgf &&
+                                                               acg_wf::WfFlagOps::has_direct(f) == hd &&
+                                                               acg_wf::WfFlagOps::bnc_direct(f) == bd &&
+                                                               acg_wf::WfFlagOps::sobol(f) == sob &&
+                                                               acg_wf::WfFlagOps::skip_d0_led(f) == skl &&
+                                                               acg_wf::WfFlagOps::rr_start(f) == exp_rrs &&
+                                                               acg_wf::WfFlagOps::edge_wake_strat(f) == ews &&
+                                                               acg_wf::WfFlagOps::indirect_nee(f) == inee &&
+                                                               acg_wf::WfFlagOps::flux_nee(f) == fnee &&
+                                                               acg_wf::WfFlagOps::primary_nee_ge2(f) == pn2 &&
+                                                               acg_wf::WfFlagOps::unocc_cell(f) == unc;
+                                                    };
+                                                    // All-zero / all-max + clamping boundaries
+                                                    if (!verify_flags(0, 1, -1, false, 0u, false, false, false, false, false, false, false, 0, 0, 0, false, false, false) ||
+                                                        !verify_flags(15, 15, 15, true, 3u, true, true, true, true, true, true, true, 3, 3, 3, true, true, true) ||
+                                                        !verify_flags(14, 14, -1, false, 2u, true, false, true, false, true, false, true, -1, 2, 1, true, false, true) ||
+                                                        !verify_flags(7, 12, 8, true, 1u, false, true, false, true, false, true, false, 5, 3, 2, false, true, false)) {
+                                                        std::fprintf(stderr, "W24-3 WfFlagOps boundary round-trip failed\n");
+                                                        return 1;
+                                                    }
+                                                    // Randomized 512-pattern isolation sweep
+                                                    Rng rf = {0xf1a92403u};
+                                                    for (int k = 0; k < 512; ++k) {
+                                                        rf.advance(); const std::uint32_t r1 = hash32(rf.s);
+                                                        rf.advance(); const std::uint32_t r2 = hash32(rf.s);
+                                                        if (!verify_flags(
+                                                                int(r1 & 15u), int(1u + ((r1 >> 4) % 15u)), int((r1 >> 8) % 17u) - 1,
+                                                                ((r1 >> 13) & 1u) != 0u, (r1 >> 14) & 3u,
+                                                                ((r1 >> 16) & 1u) != 0u, ((r1 >> 17) & 1u) != 0u, ((r1 >> 18) & 1u) != 0u,
+                                                                ((r1 >> 19) & 1u) != 0u, ((r1 >> 20) & 1u) != 0u, ((r1 >> 21) & 1u) != 0u,
+                                                                ((r1 >> 22) & 1u) != 0u, int((r2) & 3u), int((r2 >> 2) & 3u), int((r2 >> 4) & 3u),
+                                                                ((r2 >> 6) & 1u) != 0u, ((r2 >> 7) & 1u) != 0u, ((r2 >> 8) & 1u) != 0u)) {
+                                                            std::fprintf(stderr, "W24-3 WfFlagOps random pattern %d failed\n", k);
+                                                            return 1;
+                                                        }
+                                                    }
+                                                }
+                                                // W24-4: edge_lamp_direct_d0 (ews=3, edge_bounce_pn=1) normal-weighted 1-of-4 MIS unbiasedness vs 4-lamp ews=0
+                                                if constexpr (phys_edge_lights_enabled) {
+                                                    Balls b_mc{};
+                                                    place_balls(b_mc, 0.35f, nullptr);
+                                                    const Vec p_mc{0.35f, radius * 1.15f, -0.20f};
+                                                    const Vec n_mc = unit(Vec{0.65f, 0.60f, -0.47f});
+                                                    const Vec wo_mc = unit(Vec{-0.30f, 0.80f, 0.52f});
+                                                    const Material m_mc = varnish({0.72f, 0.28f, 0.16f}, 0.18f);
+                                                    const BrdfView v_mc = prepare_brdf_view(m_mc, n_mc, wo_mc);
+                                                    constexpr int kN = 65536;
+                                                    PathControl pc0{}, pc3_p{}, pc3_pn{};
+                                                    pc0.edge_wake_strat = 0u;
+                                                    pc3_p.edge_wake_strat = 3u;  pc3_p.edge_bounce_pn = 0u;
+                                                    pc3_pn.edge_wake_strat = 3u; pc3_pn.edge_bounce_pn = 1u;
+                                                    Rng r0 = {0x24040001u}, r3p = {0x24040002u}, r3pn = {0x24040003u};
+                                                    double sum0 = 0.0, sum3p = 0.0, sum3pn = 0.0;
+                                                    for (int k = 0; k < kN; ++k) {
+                                                        const Vec c0 = edge_lamp_direct_d0(p_mc, n_mc, wo_mc, n_mc, m_mc, v_mc, b_mc, 2, r0, pc0, true);
+                                                        const Vec c3p = edge_lamp_direct_d0(p_mc, n_mc, wo_mc, n_mc, m_mc, v_mc, b_mc, 2, r3p, pc3_p, true);
+                                                        const Vec c3pn = edge_lamp_direct_d0(p_mc, n_mc, wo_mc, n_mc, m_mc, v_mc, b_mc, 2, r3pn, pc3_pn, true);
+                                                        sum0 += 0.2126 * c0.x + 0.7152 * c0.y + 0.0722 * c0.z;
+                                                        sum3p += 0.2126 * c3p.x + 0.7152 * c3p.y + 0.0722 * c3p.z;
+                                                        sum3pn += 0.2126 * c3pn.x + 0.7152 * c3pn.y + 0.0722 * c3pn.z;
+                                                    }
+                                                    const double m0 = sum0 / kN, m3p = sum3p / kN, m3pn = sum3pn / kN;
+                                                    const double err_p = std::fabs(m3p - m0) / std::max(m0, 1e-9);
+                                                    const double err_pn = std::fabs(m3pn - m0) / std::max(m0, 1e-9);
+                                                    if (!(std::isfinite(m0) && m0 > 1e-4 && err_p < 0.02 && err_pn < 0.02)) {
+                                                        std::fprintf(stderr, "W24-4 edge_lamp_direct_d0 unbiasedness failed: m0=%.6f m3p=%.6f(%.2f%%) m3pn=%.6f(%.2f%%)\n",
+                                                                     m0, m3p, 100.0 * err_p, m3pn, 100.0 * err_pn);
+                                                        return 1;
+                                                    }
+                                                    // Grazing/back-facing normal inside table near +x nose so lamp 0 lies behind n_g (0.05 floor active)
+                                                    const Vec p_g{table_nose_x - 0.08f, radius * 1.15f, 0.0f};
+                                                    const Vec n_g = unit(Vec{-0.92f, 0.39f, 0.0f});
+                                                    const Vec wo_g = unit(Vec{-0.55f, 0.83f, 0.0f});
+                                                    const BrdfView v_g = prepare_brdf_view(m_mc, n_g, wo_g);
+                                                    Rng rg0 = {0x24041001u}, rgpn = {0x24041002u};
+                                                    double sg0 = 0.0, sgpn = 0.0;
+                                                    for (int k = 0; k < kN; ++k) {
+                                                        const Vec c0 = edge_lamp_direct_d0(p_g, n_g, wo_g, n_g, m_mc, v_g, b_mc, 2, rg0, pc0, true);
+                                                        const Vec cpn = edge_lamp_direct_d0(p_g, n_g, wo_g, n_g, m_mc, v_g, b_mc, 2, rgpn, pc3_pn, true);
+                                                        sg0 += 0.2126 * c0.x + 0.7152 * c0.y + 0.0722 * c0.z;
+                                                        sgpn += 0.2126 * cpn.x + 0.7152 * cpn.y + 0.0722 * cpn.z;
+                                                    }
+                                                    const double mg0 = sg0 / kN, mgpn = sgpn / kN;
+                                                    const double err_g = std::fabs(mgpn - mg0) / std::max(mg0, 1e-9);
+                                                    if (!(std::isfinite(mg0) && mg0 > 1e-4 && err_g < 0.025)) {
+                                                        std::fprintf(stderr, "W24-4 grazing back-facing unbiasedness failed: mg0=%.6f mgpn=%.6f(%.2f%%)\n",
+                                                                     mg0, mgpn, 100.0 * err_g);
+                                                        return 1;
+                                                    }
+                                                }
+                                                std::printf("Wave-24 Multi-Stage Wavefront & 4-LED Unbiased Fast-Path (W24-1..W24-4, pbr=%d) passed.\n",
                                                             pbr_final_enabled ? 1 : 0);
                                             }
                                         }
