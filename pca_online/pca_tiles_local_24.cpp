@@ -162,9 +162,10 @@ int main(int argc, char** argv) {
         std::vector<unsigned char> valid(ROP, 1);
         for (int yy = 0; yy < ROI; ++yy) {
             for (int xx = 0; xx < ROI; ++xx) {
-                const int gx = (x0 + xx) / CORE;
-                const int gy = (y0 + yy) / CORE;
-                valid[yy * ROI + xx] = tile_set.count({gx, gy}) ? 1 : 0;
+                const int px = x0 + xx;
+                const int py = y0 + yy;
+                const bool in_bounds = (px >= 0 && px < W && py >= 0 && py < H);
+                valid[yy * ROI + xx] = (in_bounds && tile_set.count({px / CORE, py / CORE})) ? 1 : 0;
             }
         }
 

@@ -3,21 +3,21 @@
 Tsinghua Advanced Computer Graphics (ACG 2026), Topic 1 (Image Rendering).
 Authors: Xinhe Yang (`yyyyxh329@outlook.com`) and Haifeng Liu (`lhf25@mails.tsinghua.edu.cn`).
 
-- Project page (embedded 62.5 FPS real-time H100 video and interactive WebGL 2 preview): https://yyyyxh998244353.github.io/acg-billiards-rendering/
-- Direct H100 real-time capture (720p, 4-glass + 4-LED scene, 62.5 FPS): https://yyyyxh998244353.github.io/acg-billiards-rendering/media/realtime_h100_62fps.mp4
+- Project page (embedded H100 real-time capture and interactive WebGL 2 preview): https://yyyyxh998244353.github.io/acg-billiards-rendering/
+- Direct MP4 capture (NVIDIA H100, 720p, 4-glass + 4-LED, 62.5 FPS median render, 240 frames at 30 FPS / 8 s): https://yyyyxh998244353.github.io/acg-billiards-rendering/media/realtime_h100_62fps.mp4
 
 This repository is a C++17 and CUDA (`sm_90`) analytical path tracer for a 9-foot billiards table with no external meshes or image textures. Table geometry, rail profiles, felt weave, wood grain, and ball markings are evaluated analytically or procedurally in code. The project includes deterministic rigid-body break physics (`physics.py`, `live_physics.py`), a 13-kernel zero-spill CUDA wavefront path tracer with a 1.12 ms SVGF and neural denoiser, a live HTTP MJPEG path-tracing server (`live_server.py`), and an offline-trained, online-reconstructed 24x24 local-light PCA pipeline (`pca_online/`).
 
 ## Measured results
 
-All GPU timings were recorded on one NVIDIA H100 PCIe (`sm_90`, no hardware RT cores) using deterministic `--seed 42` break trajectories. Quality numbers compare against unbiased high-spp path-traced references; online PCA numbers are measured separately on the 32-spp 46-frame dynamic break benchmark (`pca_online/`).
+All GPU timings were recorded on one NVIDIA H100 PCIe (`sm_90`, no hardware RT cores) with online PCA disabled (`ACG_PCA=0`) using deterministic `--seed 42` break trajectories. Quality numbers are PSNR against unbiased high-spp path-traced references; online PCA numbers are measured separately on the 32-spp 46-frame CPU dynamic break benchmark (`pca_online/`).
 
 | Workload / Mode | Hardware | Resolution and setting | Measured speed | Quality and baseline comparison |
 | --- | --- | --- | ---: | --- |
-| 4-glass + 4-LED real-time (`balanced`, default) | NVIDIA H100 PCIe | 1280x720, 13-kernel wavefront + 1.12 ms SVGF/neural denoiser | 62.5 FPS (16.01 ms, 240-frame break); 61.3 FPS (16.31 ms, frame 60) | 47.20 dB vs 4096-spp reference on frame 60; 67x over unoptimized 32-spp GPU (0.90 FPS), 3.3x over unoptimized 2-spp GPU (18.9 FPS) |
-| 4-glass + 4-LED real-time (`fast`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront | 92.2 FPS (10.84 ms) | 46.59 dB vs 4096-spp reference; 4.9x over unoptimized 2-spp GPU |
-| 4-glass + 4-LED real-time (`hq`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront | 34.2 FPS (29.23 ms) | 47.56 dB vs 4096-spp reference |
-| Classic overhead-lit real-time (`balanced` / `fast`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront | 111.6 to 152.0 FPS (8.96 to 6.58 ms) | 52.21 / 51.31 dB vs 2048-spp reference; at 152.0 FPS, 179x to 207x over initial 8-core CPU 2-spp baseline (1180 to 1362 ms) and 3.3x to 4.4x over initial 2-spp GPU (34.2 FPS) |
+| 4-glass + 4-LED real-time (`balanced`, default) | NVIDIA H100 PCIe | 1280x720, 13-kernel wavefront + 1.12 ms SVGF/neural denoiser (`ACG_PCA=0`) | 62.5 FPS median (16.01 ms, 240-frame break); 61.3 FPS (16.31 ms, frame 60) | 47.20 dB PSNR vs 4096-spp reference on frame 60; 67x over unoptimized 32-spp GPU (0.93 FPS / 1080 ms), 3.3x over unoptimized 2-spp GPU (18.9 FPS) |
+| 4-glass + 4-LED real-time (`fast`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront (`ACG_PCA=0`) | 92.2 FPS (10.84 ms) | 46.59 dB PSNR vs 4096-spp reference; 4.9x over unoptimized 2-spp GPU |
+| 4-glass + 4-LED real-time (`hq`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront (`ACG_PCA=0`) | 34.2 FPS (29.23 ms) | 47.56 dB PSNR vs 4096-spp reference |
+| Classic overhead-lit real-time (`balanced` / `fast`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront (`ACG_PCA=0`) | 111.6 to 152.0 FPS (8.96 to 6.58 ms) | 52.21 / 51.31 dB PSNR vs 2048-spp reference; at 152.0 FPS, 179x to 207x over initial 8-core CPU 2-spp baseline (1180 to 1362 ms) and 3.3x to 4.4x over initial 2-spp GPU (34.2 FPS) |
 | Live MJPEG stream (`--live-pipe`, H100) | NVIDIA H100 PCIe (8 host CPUs) | 1280x720 / 1920x1080, `fast`, `bvh=sah`, 2-stage async 4:4:4 JPEG | 83.35 FPS (720p, p50 17.93 ms) / 46.41 FPS (1080p) overhead-lit; 43.83 FPS (`fast`) / 43.11 FPS (`balanced`) 4-glass + 4-LED at 720p | End-to-end single-client HTTP MJPEG delivery |
 | Live MJPEG stream (`--live-pipe`, CPU) | Apple M5 Pro (15-core OpenMP) | 960x540, `fast`, ARM64 NEON + 2-stage async 4:4:4 JPEG | 106.2 FPS (overhead-lit) / 53.7 FPS (4-glass + 4-LED) | End-to-end local HTTP MJPEG stream (~74 KB/frame) |
 | Strict online 24x24 feathered PCA (`pca_online/`) | 46-frame dynamic break | 640x360, 32 spp, `k=28`, `new90_24` (90 px/tile), Trim-3, `Ridge=2e-4`, 2-px feather | 2.67x felt ray speedup (1.29x full-frame) | 80.70% interior accept, 2.671% display relL2, AA seam grad 0.611 / 255 |
@@ -106,7 +106,7 @@ python3 pca_online/fit_overlap.py --source outputs/pca24-s28/source_main \
   --out outputs/pca24-s28/main --tag main --frames 30
 ```
 
-Pass `--frames 0,1,...,45` to `fit_overlap.py` for full 46-frame statistics, or run `python3 pca_online/compare_layouts.py --frames 15,30,35,42` to compare all 7 sampling layouts in `pca_online/sampling.py`. To evaluate the moving glowing glass ball with the same untouched bases, recompile `render_live` with `-DACG_GLASS_CORE_SLOT=1 -DACG_GLASS_CORE_GAIN=0.22f` and re-run step 3.
+Pass `--frames 0,1,...,45` to `fit_overlap.py` for full 46-frame statistics, or run `python3 pca_online/compare_layouts.py --frames 15,30,35,42` to compare all 7 sampling layouts in `pca_online/sampling.py`. To evaluate the moving glowing glass ball with the same untouched bases, recompile `render_live` with `-DACG_GLASS_CORE_SLOT=1 -DACG_GLASS_CORE_GAIN=0.22f` and re-run step 3. Historical 46-frame source clips in `pca_online/results/` were rendered from commits `4c49504` (main scene) and `a0fd7ef` (glowing ball); `pca_tiles_local_24.cpp` excludes the active emitting edge lamp during static shadow checks so all 413 training lights stay active with current physical LED geometry.
 
 ## Verification
 
