@@ -17,7 +17,7 @@ All GPU timings were recorded on one NVIDIA H100 PCIe (`sm_90`, no hardware RT c
 | 4-glass + 4-LED real-time (`balanced`, default) | NVIDIA H100 PCIe | 1280x720, 13-kernel wavefront + 1.12 ms SVGF/neural denoiser (`ACG_PCA=0`) | 62.5 FPS median (16.01 ms, 240-frame break); 61.3 FPS (16.31 ms, frame 60) | 47.20 dB PSNR vs 4096-spp reference on frame 60; 67x over unoptimized 32-spp GPU (0.93 FPS / 1080 ms), 3.3x over unoptimized 2-spp GPU (18.9 FPS) |
 | 4-glass + 4-LED real-time (`fast`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront (`ACG_PCA=0`) | 92.2 FPS (10.84 ms) | 46.59 dB PSNR vs 4096-spp reference; 4.9x over unoptimized 2-spp GPU |
 | 4-glass + 4-LED real-time (`hq`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront (`ACG_PCA=0`) | 34.2 FPS (29.23 ms) | 47.56 dB PSNR vs 4096-spp reference |
-| Classic overhead-lit real-time (`balanced` / `fast`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront (`ACG_PCA=0`) | 111.6 to 152.0 FPS (8.96 to 6.58 ms) | 52.21 / 51.31 dB PSNR vs 2048-spp reference; at 152.0 FPS, 179x to 207x over initial 8-core CPU 2-spp baseline (1180 to 1362 ms) and 3.3x to 4.4x over initial 2-spp GPU (34.2 FPS) |
+| Classic overhead-lit real-time (`balanced` / `fast`) | NVIDIA H100 PCIe | 1280x720, real-time wavefront (`ACG_PCA=0`) | 111.6 to 152.0 FPS (8.96 to 6.58 ms) | 52.21 / 51.31 dB PSNR vs 2048-spp reference; 3.3x to 4.4x over initial 2-spp GPU (34.2 FPS), and up to 179x to 207x at 152.0 FPS over initial 8-core CPU 2-spp baseline (1180 to 1362 ms) |
 | Live MJPEG stream (`--live-pipe`, H100) | NVIDIA H100 PCIe (8 host CPUs) | 1280x720 / 1920x1080, `fast`, `bvh=sah`, 2-stage async 4:4:4 JPEG | 83.35 FPS (720p, p50 17.93 ms) / 46.41 FPS (1080p) overhead-lit; 43.83 FPS (`fast`) / 43.11 FPS (`balanced`) 4-glass + 4-LED at 720p | End-to-end single-client HTTP MJPEG delivery |
 | Live MJPEG stream (`--live-pipe`, CPU) | Apple M5 Pro (15-core OpenMP) | 960x540, `fast`, ARM64 NEON + 2-stage async 4:4:4 JPEG | 106.2 FPS (overhead-lit) / 53.7 FPS (4-glass + 4-LED) | End-to-end local HTTP MJPEG stream (~74 KB/frame) |
 | Strict online 24x24 feathered PCA (`pca_online/`) | 46-frame dynamic break | 640x360, 32 spp, `k=28`, `new90_24` (90 px/tile), Trim-3, `Ridge=2e-4`, 2-px feather | 2.67x felt ray speedup (1.29x full-frame) | 80.70% interior accept, 2.671% display relL2, AA seam grad 0.611 / 255 |
@@ -66,7 +66,7 @@ Allocate at least 8 host CPU cores so the 2-stage async JPEG encoder does not co
 ./scripts/run_live_pt.sh h100 --scene lhf --res 1280x720 --bvh sah
 
 # Forward to a local machine and open http://127.0.0.1:8766/
-ssh -N -J i1 -L 8766:127.0.0.1:8765 i5
+ssh -N -L 8766:127.0.0.1:8765 <h100-host>
 ```
 
 Useful runtime endpoints on `live_server.py`: `GET /pt/stats`, `GET /pt/stream` (MJPEG), `GET /pt/frame`, and `POST /control`. Passing `?engine=webgl` opens the WebGL 2 free-camera preview.
@@ -91,10 +91,10 @@ nvcc -O3 -std=c++17 -arch=sm_90 --use_fast_math -Xcompiler -fopenmp \
 `pca_online/` is self-contained (`tiles.txt`, C++ tile samplers, Python SVD trainer and evaluator, and saved summary artifacts under `pca_online/results/`). Three steps reproduce the 24x24 overlapping-halo `k=28` pipeline:
 
 ```sh
-# 1. Compile the 24x24 halo tile sampler and the 4-glass + 4-LED renderer
-clang++ -O3 -std=c++17 -I . -DACG_SCENE_LHF=1 -DACG_EDGE_LIGHT_GAIN=1.50f \
+# 1. Compile the 24x24 halo tile sampler and the 1.5x-ball 4-glass + 4-LED renderer (-DACG_PBR_FINAL=0 matches R=0.0428625 m in fit_overlap.py)
+clang++ -O3 -std=c++17 -I . -DACG_SCENE_LHF=1 -DACG_PBR_FINAL=0 -DACG_EDGE_LIGHT_GAIN=1.50f \
   pca_online/pca_tiles_local_24.cpp -o pca_online/pca_tiles_local_24
-clang++ -O3 -std=c++17 -I . -DACG_SCENE_LHF=1 -DACG_EDGE_LIGHT_GAIN=1.50f \
+clang++ -O3 -std=c++17 -I . -DACG_SCENE_LHF=1 -DACG_PBR_FINAL=0 -DACG_EDGE_LIGHT_GAIN=1.50f \
   -DACG_MAIN_LIGHT_GAIN=0.21f -DACG_GLASS_CORE_GAIN=0.0f -x c++ render.cu -o render_live
 
 # 2. Sample 413 local lights per tile (2x2 box AA + static occlusion) and train k=28 bases
