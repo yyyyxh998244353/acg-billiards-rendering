@@ -370,7 +370,7 @@
     <section class="view" aria-label="实时三维球台">
       <canvas id="table" aria-label="三维台球实时渲染画布，支持拖拽旋转与滚轮缩放"></canvas>
       <div class="webgl-honest-banner">WebGL 2 光栅混合预览（非全路径追踪）· 真路径追踪请运行 ./scripts/run_live_pt.sh mac 或 h100</div>
-      <video id="webgl-fallback" hidden controls muted playsinline loop preload="none" poster="assets/media/poster_rt.jpg" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#0c1412;"><source src="assets/media/billiards_rt_720p60_2spp_h100.mp4" type="video/mp4"></video>
+      <video id="webgl-fallback" hidden controls muted playsinline loop preload="none" poster="media/realtime_poster.jpg" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#0c1412;"><source src="media/realtime_h100_62fps.mp4" type="video/mp4"></video>
       <img id="pt-stream" alt="Wave-10 C++/CUDA 实时路径追踪画面" hidden>
       <div id="pt-telemetry" class="pt-telemetry" role="status" hidden>Wave-10 路径追踪 | 启动渲染管线…</div>
       <p id="notice" class="notice" role="status">加载球台中</p>
