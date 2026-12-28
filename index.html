@@ -10,7 +10,8 @@
       --ink: #111827;
       --muted: #6b7280;
       --pine: #166534;
-      --rule: rgba(17, 24, 39, 0.08);
+      --rule: rgba(17, 24, 39, 0.09);
+      --frame: #e5e7eb;
     }
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
@@ -20,7 +21,7 @@
       color: var(--ink);
       font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
       font-size: 15.5px;
-      line-height: 1.74;
+      line-height: 1.76;
       -webkit-font-smoothing: antialiased;
     }
 
@@ -47,7 +48,7 @@
     .wrap {
       max-width: 1080px;
       margin: 0 auto;
-      padding: 36px 28px 92px;
+      padding: 36px 28px 96px;
     }
 
     .topbar {
@@ -128,25 +129,25 @@
       background: var(--bg);
     }
     .colophon {
-      margin: 10px 0 0;
+      margin: 9px 0 0;
       font-size: 12.5px;
       color: var(--muted);
       font-variant-numeric: tabular-nums;
       line-height: 1.55;
     }
     .abstract {
-      max-width: 820px;
+      max-width: 840px;
       margin: 28px auto 0;
       font-size: 15.5px;
       color: var(--ink);
-      line-height: 1.8;
+      line-height: 1.82;
     }
 
     section {
-      margin-bottom: 88px;
+      margin-bottom: 92px;
     }
     .sec-head {
-      margin-bottom: 34px;
+      margin-bottom: 36px;
       padding-top: 28px;
       border-top: 1px solid var(--rule);
     }
@@ -180,31 +181,25 @@
       font-variant-numeric: tabular-nums;
     }
 
-    .stories {
+    .method-list {
       display: flex;
       flex-direction: column;
-      gap: 68px;
+      gap: 72px;
     }
-    .story, .bonus-card {
-      display: grid;
-      grid-template-columns: 1.15fr 1fr;
-      gap: 44px;
-      align-items: start;
+    .method-block {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
     }
-    .story.rev .story-media,
-    .bonus-card.rev .story-media { order: 2; }
-    .story-media img {
-      width: 100%;
-      aspect-ratio: 16 / 9;
-      object-fit: cover;
-      display: block;
+    .method-text {
+      max-width: 860px;
     }
     .story-idx {
       font-size: 12px;
       font-weight: 600;
       color: var(--pine);
       letter-spacing: 0.06em;
-      margin-bottom: 6px;
+      margin-bottom: 5px;
       font-variant-numeric: tabular-nums;
     }
     .bonus-tag {
@@ -213,47 +208,59 @@
       color: var(--muted);
       letter-spacing: 0.06em;
       text-transform: uppercase;
-      margin-bottom: 6px;
+      margin-bottom: 5px;
     }
-    .story h3, .bonus-card h3 {
-      margin: 0 0 12px;
-      font-size: 19px;
+    .method-block h3 {
+      margin: 0 0 10px;
+      font-size: 19.5px;
       font-weight: 600;
       line-height: 1.32;
     }
-    .story p.desc, .bonus-card p.desc {
-      margin: 0 0 12px;
+    .method-block p.desc {
+      margin: 0 0 10px;
       font-size: 15px;
       color: var(--ink);
-      line-height: 1.78;
+      line-height: 1.8;
     }
-    .story p.desc:last-child, .bonus-card p.desc:last-child { margin-bottom: 0; }
+    .method-block p.desc:last-child { margin-bottom: 0; }
 
-    .pair-head {
+    .paired-plates {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 10px;
-      margin-bottom: 6px;
-      font-size: 12px;
-      color: var(--muted);
-      font-variant-numeric: tabular-nums;
+      gap: 20px;
+      align-items: start;
     }
-
-    .chart-box {
-      margin-top: 20px;
-      padding-top: 16px;
-      border-top: 1px solid var(--rule);
+    .plate-card {
+      margin: 0;
     }
-    .chart-title {
-      font-size: 12px;
-      color: var(--muted);
-      margin-bottom: 10px;
-      font-variant-numeric: tabular-nums;
-    }
-    .chart-svg {
+    .diagram-frame {
       width: 100%;
-      height: auto;
+      aspect-ratio: 16 / 9;
+      border: 1px solid var(--frame);
+      background: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .diagram-frame svg {
+      width: 100%;
+      height: 100%;
       display: block;
+    }
+    .render-frame img {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+      display: block;
+      border: 1px solid var(--frame);
+    }
+    .plate-card figcaption {
+      margin-top: 8px;
+      font-size: 12.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.5;
     }
 
     .ablation-fig {
@@ -263,10 +270,10 @@
       margin-bottom: 20px;
     }
     .bench-notes {
-      max-width: 840px;
+      max-width: 860px;
       font-size: 14.5px;
       color: var(--ink);
-      line-height: 1.78;
+      line-height: 1.8;
     }
     .bench-notes p { margin: 0 0 12px; }
     .bench-notes p:last-child { margin-bottom: 0; }
@@ -278,7 +285,7 @@
     .triptych {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
-      gap: 14px;
+      gap: 16px;
     }
     .triptych figure { margin: 0; }
     .triptych img {
@@ -293,9 +300,11 @@
       color: var(--muted);
     }
     .opt-note {
-      margin: 18px 0 0;
-      font-size: 13.5px;
+      margin: 20px 0 0;
+      max-width: 880px;
+      font-size: 14px;
       color: var(--muted);
+      line-height: 1.75;
     }
 
     footer {
@@ -320,14 +329,29 @@
     @media (max-width: 820px) {
       .wrap { padding: 24px 20px 72px; }
       .masthead h1 { font-size: 28px; }
-      .story, .bonus-card { grid-template-columns: 1fr; gap: 18px; }
-      .story.rev .story-media, .bonus-card.rev .story-media { order: 0; }
+      .paired-plates { grid-template-columns: 1fr; gap: 18px; }
       .triptych { grid-template-columns: 1fr; gap: 24px; }
       section { margin-bottom: 64px; }
     }
   </style>
 </head>
 <body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <marker id="arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#111827"/>
+      </marker>
+      <marker id="arr-pine" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#166534"/>
+      </marker>
+      <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#b91c1c"/>
+      </marker>
+      <marker id="arr-amb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 1 1 L 9 5 L 1 9 z" fill="#d97706"/>
+      </marker>
+    </defs>
+  </svg>
   <div class="wrap">
     <div class="topbar">
       <div class="lang-switch" role="group" aria-label="Language switch">
@@ -351,10 +375,10 @@
       </p>
       <nav class="nav-links" aria-label="Page navigation">
         <a href="#video"><span class="l-en">Real-Time Video</span><span class="l-zh">实时视频</span></a>
-        <a href="#algorithms"><span class="l-en">Algorithms</span><span class="l-zh">核心算法</span></a>
+        <a href="#algorithms"><span class="l-en">Algorithms</span><span class="l-zh">算法解析</span></a>
         <a href="#ablation"><span class="l-en">Ablation</span><span class="l-zh">消融实验</span></a>
-        <a href="#gpu"><span class="l-en">GPU Pipeline &amp; Bonus</span><span class="l-zh">GPU 管线与附加项</span></a>
-        <a href="#optics"><span class="l-en">Optical Bonus</span><span class="l-zh">光学拓展</span></a>
+        <a href="#gpu"><span class="l-en">GPU Pipeline &amp; Bonus</span><span class="l-zh">GPU 架构与附加项</span></a>
+        <a href="#optics"><span class="l-en">Optical Bonus</span><span class="l-zh">光学与物理拓展</span></a>
         <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener"><span class="l-en">MP4 Video</span><span class="l-zh">MP4 原文件</span></a>
         <a href="media/representative_image_siggraph.png" target="_blank" rel="noopener"><span class="l-en">Representative Image</span><span class="l-zh">代表图</span></a>
         <a href="https://github.com/yyyyxh998244353/acg-billiards-rendering" target="_blank" rel="noopener"><span class="l-en">GitHub Code</span><span class="l-zh">GitHub 仓库</span></a>
@@ -366,14 +390,14 @@
         <img class="plate" src="media/representative_image_web.jpg" width="2000" height="577" alt="Representative SIGGRAPH diptych: full 9-foot billiards table with refractive glass balls on the left, uncut spectral dispersion and glass caustic macro on the right">
       </a>
       <p class="colophon">
-        <span class="l-en">Full 9-foot table with refractive glass balls and edge lighting (left) &middot; Uncut spectral dispersion and caustic macro (right) &middot; Click for full 3908&times;1128 PNG</span>
+        <span class="l-en">Full 9-foot billiards table with refractive glass balls (left) &middot; Uncut spectral dispersion and glass caustic macro (right) &middot; Click for full 3908&times;1128 PNG</span>
         <span class="l-zh">含折射玻璃球的 9 英尺台球桌全览（左）&middot; 未裁切光谱色散与玻璃焦散微距（右）&middot; 点击查看 3908&times;1128 原图</span>
       </p>
       <p class="abstract l-en">
-        Our C++/CUDA billiards path tracer with refractive glass balls runs live at <span class="pine num">63.6 FPS</span> median (<span class="num">15.7 ms</span>/frame, 720p, adaptive <span class="num">4-56 spp</span>) on one NVIDIA H100: <span class="pine num">102&times;</span> faster than an 8-core CPU 4-spp baseline, and <span class="pine num">76&times;</span> faster with <span class="num">3.2&times;</span> lower image error than naive 32-spp GPU rendering. Even with zero denoising, our algorithmic and wavefront optimizations speed up equal-sample raw path tracing by <span class="num">4.93&times;</span> at 4 spp and <span class="num">6.25&times;</span> at 32 spp. To achieve this, we combine Arvo area-light control variates, geometric visibility skipping, variance-guided sampling, deterministic glass-path splitting, SAH BVH refitting, online cloth PCA, a 13-kernel zero-spill wavefront GPU scheduler, and shadow-wake temporal filtering.
+        Our C++/CUDA billiards path tracer with refractive glass balls runs live at <span class="pine num">63.6 FPS</span> median (<span class="num">15.7 ms</span>/frame, 720p, adaptive <span class="num">4-56 spp</span>) on one NVIDIA H100: <span class="pine num">102&times;</span> faster than an 8-core CPU 4-spp baseline, and <span class="pine num">76&times;</span> faster with <span class="num">3.2&times;</span> lower image error than naive 32-spp GPU rendering. Even with denoising completely disabled, our algorithmic and wavefront optimizations speed up equal-sample raw path tracing by <span class="num">4.93&times;</span> at 4 spp and <span class="num">6.25&times;</span> at 32 spp. Below we walk through each algorithmic idea, its visual diagram, and its measured ablation impact.
       </p>
       <p class="abstract l-zh">
-        我们实现的含折射玻璃球 C++/CUDA 台球路径追踪器，在单张 NVIDIA H100 上以 720p（自适应 <span class="num">4-56 spp</span>）实时稳定运行在 <span class="pine num">63.6 FPS</span>（每帧中位 <span class="num">15.7 ms</span>）：相比 8 核 CPU 4-spp 基线提速 <span class="pine num">102&times;</span>，相比未优化的 32-spp GPU 渲染提速 <span class="pine num">76&times;</span> 且图像误差更低 <span class="num">3.2&times;</span>。即使完全关闭降噪，在严格相同采样数下也能分别实现 <span class="num">4.93&times;</span>（4 spp）与 <span class="num">6.25&times;</span>（32 spp）的纯无偏加速。核心由 Arvo 面光源控制变量、几何可见性免测、方差引导采样、玻璃确定性光路拆分、SAH BVH 原地更新、在线台布 PCA、13 核零溢出 Wavefront 调度以及球影尾迹抗拖影滤波协同驱动。
+        我们开发的含折射玻璃球 C++/CUDA 台球路径追踪器，在单张 NVIDIA H100 上以 720p（自适应 <span class="num">4-56 spp</span>）实时稳定运行在 <span class="pine num">63.6 FPS</span>（每帧中位 <span class="num">15.7 ms</span>）：相比 8 核 CPU 4-spp 基线提速 <span class="pine num">102&times;</span>，相比未优化的 32-spp GPU 渲染提速 <span class="pine num">76&times;</span> 且图像误差更低 <span class="num">3.2&times;</span>。即使完全关闭降噪，在严格相同采样数下也能实现 <span class="num">4.93&times;</span>（4 spp）与 <span class="num">6.25&times;</span>（32 spp）的无偏加速。下文逐项结合原理图与渲染图，梳理各项算法优化与硬件设计的因果逻辑。
       </p>
     </div>
 
@@ -405,113 +429,506 @@
       <div class="sec-head">
         <h2>
           <span class="l-en">Core Algorithmic Optimizations</span>
-          <span class="l-zh">核心算法与数学优化</span>
+          <span class="l-zh">核心算法解析</span>
         </h2>
         <p class="sec-sub">
-          <span class="l-en">Mathematical and light-transport improvements that cut ray variance and wasted intersection tests before GPU scheduling begins.</span>
-          <span class="l-zh">在进入硬件调度之前，先从光照积分、可见性判定、采样分配与光路方差根源解决问题。</span>
+          <span class="l-en">Each optimization pairs a minimal geometric diagram with its rendered output, ordered from light transport to spatial acceleration.</span>
+          <span class="l-zh">每项优化均以极简原理图与实机效果图并列呈现，先从光照传输与采样根源降低噪声，再压缩求交与高采样开销。</span>
         </p>
       </div>
 
-      <div class="stories">
-        <article class="story">
-          <div class="story-media">
-            <img src="media/story04_rail_penumbra.jpg" width="1280" height="720" loading="lazy" alt="Close-up of analytical walnut rail, pocket bevel, and soft penumbra on woven cloth">
-            <p class="colophon">
-              <span class="l-en">Walnut rail, pocket bevel, and soft shadow border &middot; 51.4% of overhead shadow rays skipped by geometric certification</span>
-              <span class="l-zh">胡桃木轨、袋口倒角与柔和半影边界 &middot; 51.4% 顶光阴影射线通过几何认证直接跳过</span>
-            </p>
-          </div>
-          <div>
+      <div class="method-list">
+        <!-- 01: Arvo Area-Light Control Variates -->
+        <article class="method-block">
+          <div class="method-text">
             <div class="story-idx">01</div>
             <h3>
-              <span class="l-en">Arvo area-light control variates, visibility proofs, and variance-guided sampling</span>
-              <span class="l-zh">Arvo 面光源解析控制变量、可见性认证与方差引导采样</span>
+              <span class="l-en">Arvo Area-Light Control Variates</span>
+              <span class="l-zh">Arvo 矩形面光源解析控制变量</span>
             </h3>
             <div class="l-en">
-              <p class="desc">Because surface reflectance depends on the incoming light angle, direct illumination from a large rectangular overhead lamp has no exact closed-form integral. To reduce Monte Carlo variance without introducing bias, we split the integral into an angle-independent baseline evaluated analytically via Arvo's polygon irradiance formula, plus a small angular residual estimated with random rays. Since the analytic term absorbs most of the lighting energy, raw felt variance on the overhead-lit table drops by more than half.</p>
-              <p class="desc">To avoid tracing redundant shadow rays, conservative geometric bounds certify which walnut rails and open felt tiles have an unobstructed path to the lamp, skipping 51.4% of overhead shadow tests and restricting analytic soft-shadow evaluation to the narrow 4.3% penumbra border. For sample placement, two pilot rays per pixel measure local sample disagreement so extra samples go to high-variance shadow boundaries instead of flat bright cloth. At equal render time, variance-guided allocation reduces shadow-edge error by 29.1%, whereas allocating more rays to brighter regions increases error by 29.2%.</p>
+              <p class="desc">When a large rectangular lamp lights the woven cloth, surface reflection varies with incoming angle, so the exact direct-lighting integral has no closed-form formula and standard random sampling becomes noisy. To remove most of that noise without introducing bias, we approximate surface reflection as angle-independent first, integrate that main portion analytically with Arvo's polygon formula, and use random rays only to estimate the small leftover angular difference. Because the exact formula captures most of the lamp's energy, raw cloth error at 1 sample per pixel drops by 8&times; on the overhead-lit table.</p>
             </div>
             <div class="l-zh">
-              <p class="desc">矩形大面光源因表面反射率随入射角变化，无法直接写出闭式积分公式。为了在不引入任何偏差的前提下压低蒙特卡洛方差，我们将光照积分拆成两部分：先假设反射率与入射角无关，用 Arvo 多边形辐照度公式精确积出主体能量作为控制变量，再用随机光线仅估计剩余的角度残差。由于解析项吸收了绝大部分光照能量，顶光场景下台布的原始均方误差直接减半。</p>
-              <p class="desc">在阴影测试上，通过保守几何包络提前证明哪些胡桃木轨与开阔台布区域对顶灯必然无遮挡，直接跳过 51.4% 的阴影射线，仅在占比 4.3% 的半影带内做解析软阴影求值。在采样预算分配上，每像素先发 2 条探针射线估计局部波动方差，将多余样本投向高方差暗影边界而不是平坦明亮的台布；等耗时下暗边误差降低 29.1%，同时证伪了“越亮分越多采样”的直觉（该策略反而使误差恶化 29.2%）。</p>
+              <p class="desc">当矩形顶灯照亮台布时，由于表面反射强度随光线入射角变化，直接光照积分不存在解析闭式解，常规随机采样容易产生颗粒噪声。为了在不引入偏差的前提下大幅降噪，我们先将反射率近似为与角度无关的常数，用 Arvo 多边形公式精确求得主体光照，再仅对实际反射与该解析基准之间的微小角差进行随机估计。因为解析项承担了绝大部分光照能量，在顶光场景单采样下，台布原始误差下降 8 倍，木轨误差下降 2.6 倍。</p>
             </div>
-            <div class="chart-box">
-              <div class="chart-title">
-                <span class="l-en">Shadow-edge relative error at equal render time (shorter is cleaner)</span>
-                <span class="l-zh">等渲染耗时下的暗影边缘相对误差（越短越干净）</span>
+          </div>
+          <div class="paired-plates">
+            <figure class="plate-card">
+              <div class="diagram-frame">
+                <svg viewBox="0 0 640 360" role="img" aria-label="Arvo polygon irradiance projection and residual variance reduction">
+                  <!-- Left: Rectangular lamp projecting spherical wedge to surface p -->
+                  <polygon points="75,54 230,54 252,96 97,96" fill="#fef3c7" stroke="#d97706" stroke-width="2.2"/>
+                  <polygon points="97,96 252,96 155,274" fill="#dcfce7" fill-opacity="0.45"/>
+                  <line x1="75" y1="54" x2="155" y2="274" stroke="#6b7280" stroke-width="1.4" stroke-dasharray="4 4"/>
+                  <line x1="230" y1="54" x2="155" y2="274" stroke="#6b7280" stroke-width="1.4" stroke-dasharray="4 4"/>
+                  <line x1="97" y1="96" x2="155" y2="274" stroke="#166534" stroke-width="1.8"/>
+                  <line x1="252" y1="96" x2="155" y2="274" stroke="#166534" stroke-width="1.8"/>
+                  <!-- Spherical arc -->
+                  <path d="M 119 190 Q 160 172 203 190" fill="none" stroke="#166534" stroke-width="2.4"/>
+                  <!-- Surface plane & normal -->
+                  <polygon points="48,296 244,296 276,254 80,254" fill="#f9fafb" stroke="#d1d5db" stroke-width="1.5"/>
+                  <circle cx="155" cy="274" r="4.5" fill="#111827"/>
+                  <line x1="155" y1="274" x2="155" y2="210" stroke="#111827" stroke-width="2" marker-end="url(#arr-ink)"/>
+                  <text x="163" y="42" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-en">Area Lamp</text>
+                  <text x="163" y="42" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-zh">矩形面光源</text>
+                  <text x="168" y="218" font-size="13" font-weight="600" fill="#111827">n</text>
+                  <text x="155" y="320" text-anchor="middle" font-size="12.5" fill="#166534" font-weight="600" class="l-en">Exact Integral G</text>
+                  <text x="155" y="320" text-anchor="middle" font-size="12.5" fill="#166534" font-weight="600" class="l-zh">解析主项 G</text>
+
+                  <!-- Divider arrow -->
+                  <line x1="286" y1="180" x2="322" y2="180" stroke="#9ca3af" stroke-width="2" marker-end="url(#arr-ink)"/>
+
+                  <!-- Right top: Oscillating f around analytic G -->
+                  <line x1="350" y1="168" x2="604" y2="168" stroke="#e5e7eb" stroke-width="1.5"/>
+                  <line x1="350" y1="108" x2="604" y2="108" stroke="#166534" stroke-width="2.2" stroke-dasharray="6 4"/>
+                  <path d="M 352 128 C 385 58, 415 58, 446 112 C 476 160, 505 152, 534 94 C 560 52, 582 70, 602 106" fill="none" stroke="#b91c1c" stroke-width="2.6"/>
+                  <text x="588" y="84" text-anchor="end" font-size="12.5" font-weight="600" fill="#b91c1c" class="l-en">Actual f</text>
+                  <text x="588" y="84" text-anchor="end" font-size="12.5" font-weight="600" fill="#b91c1c" class="l-zh">真实光照 f</text>
+                  <text x="598" y="124" text-anchor="end" font-size="12.5" font-weight="600" fill="#166534">G</text>
+
+                  <!-- Right bottom: Small residual f - G around 0 -->
+                  <line x1="477" y1="182" x2="477" y2="218" stroke="#9ca3af" stroke-width="1.8" marker-end="url(#arr-ink)"/>
+                  <line x1="350" y1="274" x2="604" y2="274" stroke="#9ca3af" stroke-width="1.4" stroke-dasharray="4 4"/>
+                  <path d="M 352 278 C 385 256, 415 258, 446 274 C 476 290, 505 288, 534 268 C 560 258, 582 266, 602 274" fill="none" stroke="#166534" stroke-width="2.6"/>
+                  <text x="477" y="320" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-en">Residual (f - G)</text>
+                  <text x="477" y="320" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-zh">微小残差 (f - G)</text>
+                </svg>
               </div>
-              <svg class="chart-svg" viewBox="0 0 460 112" role="img" aria-label="Brightness allocation 1.29x error, uniform baseline 1.00x, variance allocation 0.71x error">
-                <text x="0" y="18" font-size="12" fill="#6b7280" class="l-en">Brightness-based (falsified)</text>
-                <text x="0" y="18" font-size="12" fill="#6b7280" class="l-zh">按亮度分配（已证伪）</text>
-                <rect x="168" y="6" width="186" height="16" fill="rgba(17,24,39,0.16)"/>
-                <text x="362" y="18" font-size="12" fill="#6b7280" class="num">1.29&times; (+29.2%)</text>
-
-                <text x="0" y="54" font-size="12" fill="#6b7280" class="l-en">Uniform sampling (base)</text>
-                <text x="0" y="54" font-size="12" fill="#6b7280" class="l-zh">均匀采样（基准）</text>
-                <rect x="168" y="42" width="144" height="16" fill="rgba(17,24,39,0.34)"/>
-                <text x="320" y="54" font-size="12" fill="#6b7280" class="num">1.00&times;</text>
-
-                <text x="0" y="90" font-size="12" font-weight="600" fill="#111827" class="l-en">Variance-guided</text>
-                <text x="0" y="90" font-size="12" font-weight="600" fill="#111827" class="l-zh">方差引导分配</text>
-                <rect x="168" y="78" width="102" height="16" fill="#166534"/>
-                <text x="278" y="90" font-size="12" font-weight="600" fill="#166534" class="num">0.71&times; (-29.1%)</text>
-              </svg>
-            </div>
+              <figcaption>
+                <span class="l-en">Diagram: Subtracting the analytic baseline G leaves a tiny residual around zero.</span>
+                <span class="l-zh">原理图：剥离解析主项 G 后，随机采样只需估计贴近零线的微小残差。</span>
+              </figcaption>
+            </figure>
+            <figure class="plate-card render-frame">
+              <img src="media/story_arvo_cloth.jpg" width="1280" height="720" loading="lazy" alt="Clean woven billiard cloth and walnut rail rendered with Arvo control variates">
+              <figcaption>
+                <span class="l-en">Render: Smooth diagonal cloth shading and clean wood rails with zero bias.</span>
+                <span class="l-zh">效果图：台布斜纹与胡桃木轨光滑收敛，同时严格保持无偏。</span>
+              </figcaption>
+            </figure>
           </div>
         </article>
 
-        <article class="story rev">
-          <div class="story-media">
-            <img src="media/opt_dispersion.jpg" width="1280" height="720" loading="lazy" alt="Close-up macro of a clear glass billiard ball showing stable surface reflection, clean refraction, and prism caustic without white fireflies">
-            <p class="colophon">
-              <span class="l-en">Crystal glass sphere close-up &middot; Deterministic splitting cuts error across glass regions by 2.65&times;</span>
-              <span class="l-zh">透明玻璃球微距 &middot; 确定性光路拆分使玻璃区域误差降低 2.65&times;</span>
-            </p>
-          </div>
-          <div>
+        <!-- 02: Certified Visibility & Penumbra Grid -->
+        <article class="method-block">
+          <div class="method-text">
             <div class="story-idx">02</div>
             <h3>
-              <span class="l-en">Deterministic glass-ball light-path splitting to eliminate flicker</span>
-              <span class="l-zh">玻璃球确定性光路拆分：从根源消除白点闪烁</span>
+              <span class="l-en">Certified Visibility &amp; Penumbra Gating</span>
+              <span class="l-zh">编译期可见性认证与半影网格门控</span>
             </h3>
             <div class="l-en">
-              <p class="desc">At near-normal incidence on clear glass (refractive index 1.45), Fresnel physics reflects only 3% to 4% of incoming light while transmitting the remaining 96%. In standard Monte Carlo path tracing, each ray randomly selects only one of the two branches in proportion to those weights. When an infrequent 3.4% reflection sample happens to strike a bright edge LED, importance weighting divides its radiance by the 0.034 selection probability, amplifying that single sample by roughly 30&times; and producing isolated white speckles (fireflies) that flash unpredictably between frames.</p>
-              <p class="desc">To eliminate this variance spike at its source, our renderer replaces stochastic branch selection at dielectric interfaces with deterministic splitting: every primary ray entering or exiting a glass sphere evaluates both its reflected and refracted paths simultaneously, capped at four concurrent branches per ray to bound traversal cost. As a result, every pixel consistently integrates both the low-weight lamp highlight and the clean refracted transmission on every frame. In our H100 leave-one-out ablation, disabling deterministic splitting increases image error across the glass ball regions by 2.65&times;.</p>
+              <p class="desc">Tracing shadow rays across every wood rail, floor tile, and open felt region wastes computation where occlusion is geometrically impossible or guaranteed. Using conservative spatial envelopes and an 8&times;8 top-down table grid, our renderer proves beforehand which cells have an unobstructed line of sight to the lamp and which floor zones lie entirely in shadow. This skips 51.4% of overhead shadow checks outright, restricts analytic soft-shadow integration to the narrow 4.3% penumbra border around balls, and lowers raw error by 3.2&times; on far rails and 5.7&times; along floor shadow edges with zero light leaks.</p>
             </div>
             <div class="l-zh">
-              <p class="desc">透明玻璃（折射率 1.45）在近正入射时，按菲涅耳公式仅有约 3% 到 4% 的光线发生表面反射，其余 96% 折射进入球体。标准蒙特卡洛路径追踪按该概率随机只选一条分支：一旦极少数被抽中的 3.4% 反射光线恰好击中明亮的边灯，重要性采样权重需要除以 0.034 的抽样概率，将该像素单次贡献瞬间放大约 30 倍，在画面上形成帧间随机跳动的刺眼白点（fireflies）。</p>
-              <p class="desc">为了从源头消除这种方差尖峰，我们在玻璃球界面取消随机抽选，改为确定性光路拆分：光线进入或离开玻璃表面时同时追踪反射与折射两条路径，并将每条主光线的并发分支数上限锁定在 4 路以控制开销。由此每帧每像素都能稳定积分到低权重的灯面高光与通透的内部折射；在 H100 留一法消融中，关闭该机制会使玻璃球区域误差放大 2.65 倍。</p>
+              <p class="desc">在必然可见的木轨、开阔台布或必然被桌体遮挡的桌底地板上盲目发射阴影射线，既浪费算力又引入不必要的方差。我们结合几何包络与桌面 8&times;8 网格，在采样前先证明哪些区域对顶灯绝对无遮挡、哪些桌底区域处于死影区。由此直接省去 51.4% 的顶光阴影测试，将解析软阴影计算收敛在球体周围仅占 4.3% 的半影带内；远侧木轨误差降低 3.2 倍、桌外地板影边误差降低 5.7 倍，且 1,100 万次抽检零漏光。</p>
             </div>
+          </div>
+          <div class="paired-plates">
+            <figure class="plate-card">
+              <div class="diagram-frame">
+                <svg viewBox="0 0 640 360" role="img" aria-label="Geometric visibility cone and 8x8 penumbra grid">
+                  <!-- Left: Side-view table & visibility cone -->
+                  <rect x="76" y="46" width="164" height="14" rx="3" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+                  <!-- Green clear cone to left rail -->
+                  <polygon points="76,60 240,60 66,226" fill="#dcfce7" fill-opacity="0.72"/>
+                  <line x1="76" y1="60" x2="66" y2="226" stroke="#166534" stroke-width="1.8"/>
+                  <line x1="240" y1="60" x2="66" y2="226" stroke="#166534" stroke-width="1.6" stroke-dasharray="4 3"/>
+                  <!-- Table rails + bed + balls box -->
+                  <rect x="44" y="226" width="46" height="24" fill="#e5e7eb" stroke="#6b7280" stroke-width="1.6"/>
+                  <rect x="226" y="226" width="46" height="24" fill="#e5e7eb" stroke="#6b7280" stroke-width="1.6"/>
+                  <rect x="90" y="236" width="136" height="14" fill="#dcfce7" stroke="#166534" stroke-width="1.4"/>
+                  <rect x="108" y="196" width="100" height="40" fill="none" stroke="#d97706" stroke-width="1.5" stroke-dasharray="4 3"/>
+                  <circle cx="132" cy="222" r="10" fill="#111827"/>
+                  <circle cx="160" cy="222" r="10" fill="#111827"/>
+                  <circle cx="188" cy="222" r="10" fill="#111827"/>
+                  <!-- Under-table umbra -->
+                  <polygon points="90,250 226,250 158,308" fill="#f3f4f6" stroke="#9ca3af" stroke-width="1.4"/>
+                  <line x1="36" y1="308" x2="280" y2="308" stroke="#6b7280" stroke-width="1.6"/>
+                  <text x="158" y="36" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111827" class="l-en">Lamp</text>
+                  <text x="158" y="36" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111827" class="l-zh">顶灯</text>
+                  <text x="72" y="274" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-en">Clear (skip)</text>
+                  <text x="72" y="274" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-zh">无遮挡免测</text>
+                  <text x="158" y="330" text-anchor="middle" font-size="12" fill="#6b7280" class="l-en">Umbra (vis = 0)</text>
+                  <text x="158" y="330" text-anchor="middle" font-size="12" fill="#6b7280" class="l-zh">桌底死影</text>
+
+                  <!-- Right: Top-down 8x5 table grid -->
+                  <g transform="translate(338,76)">
+                    <rect x="0" y="0" width="256" height="160" fill="#dcfce7" stroke="#111827" stroke-width="2"/>
+                    <!-- Amber penumbra cells -->
+                    <rect x="64" y="32" width="32" height="64" fill="#fde68a"/>
+                    <rect x="32" y="64" width="96" height="32" fill="#fde68a"/>
+                    <rect x="160" y="64" width="64" height="64" fill="#fde68a"/>
+                    <rect x="128" y="96" width="96" height="32" fill="#fde68a"/>
+                    <!-- Grid lines -->
+                    <path d="M32 0V160 M64 0V160 M96 0V160 M128 0V160 M160 0V160 M192 0V160 M224 0V160 M0 32H256 M0 64H256 M0 96H256 M0 128H256" stroke="#9ca3af" stroke-width="0.9"/>
+                    <!-- Balls -->
+                    <circle cx="80" cy="80" r="6" fill="#111827"/>
+                    <circle cx="176" cy="96" r="6" fill="#111827"/>
+                    <circle cx="198" cy="108" r="6" fill="#111827"/>
+                    <circle cx="152" cy="112" r="6" fill="#111827"/>
+                  </g>
+                  <!-- Legend -->
+                  <rect x="348" y="264" width="14" height="14" fill="#dcfce7" stroke="#166534" stroke-width="1.4"/>
+                  <text x="370" y="276" font-size="12.5" font-weight="600" fill="#166534" class="l-en">51.4% Clear</text>
+                  <text x="370" y="276" font-size="12.5" font-weight="600" fill="#166534" class="l-zh">51.4% 免测区</text>
+                  <rect x="484" y="264" width="14" height="14" fill="#fde68a" stroke="#d97706" stroke-width="1.4"/>
+                  <text x="506" y="276" font-size="12.5" font-weight="600" fill="#b45309" class="l-en">4.3% Penumbra</text>
+                  <text x="506" y="276" font-size="12.5" font-weight="600" fill="#b45309" class="l-zh">4.3% 半影带</text>
+                </svg>
+              </div>
+              <figcaption>
+                <span class="l-en">Diagram: Certified clear cells bypass shadow rays; only penumbra cells evaluate soft shadows.</span>
+                <span class="l-zh">原理图：认证无遮挡区域直接跳过阴影射线，仅球周半影带执行解析软阴影。</span>
+              </figcaption>
+            </figure>
+            <figure class="plate-card render-frame">
+              <img src="media/story04_rail_penumbra.jpg" width="1280" height="720" loading="lazy" alt="Analytical walnut rail, pocket bevel, and smooth penumbra shadow border">
+              <figcaption>
+                <span class="l-en">Render: Crisp walnut rail grain and smooth pocket penumbra with zero shadow leaks.</span>
+                <span class="l-zh">效果图：胡桃木轨纹理锐利，袋口与球周半影柔和过渡且零漏光。</span>
+              </figcaption>
+            </figure>
           </div>
         </article>
 
-        <article class="story">
-          <div class="story-media">
-            <div class="pair-head">
-              <span><span class="l-en">Direct 32-spp path tracing (400 px / tile)</span><span class="l-zh">32-spp 直接路径追踪（400 像素/格）</span></span>
-              <span><span class="l-en">Online 24&times;24 feathered PCA (90 px / tile)</span><span class="l-zh">在线 24&times;24 重叠羽化 PCA（90 像素/格）</span></span>
-            </div>
-            <img src="media/story03_pca_before_after.jpg" width="1600" height="900" loading="lazy" alt="Side-by-side comparison of direct 32-spp path tracing and online 24x24 feathered PCA with 4x cloth zoom">
-            <p class="colophon">
-              <span class="l-en">High-sample 32-spp felt comparison &middot; 4&times; cloth zoom shows woven texture preserved with zero visible tile seams</span>
-              <span class="l-zh">高采样 32-spp 台布对照及 4&times; 局部放大 &middot; 保留台布斜纹且无可见瓦片拼缝</span>
-            </p>
-          </div>
-          <div>
+        <!-- 03: Variance-Guided Adaptive Sampling & Multiple Importance Sampling (MIS) -->
+        <article class="method-block">
+          <div class="method-text">
             <div class="story-idx">03</div>
             <h3>
-              <span class="l-en">Dynamic SAH bounding tree, selective path termination, and online cloth PCA</span>
-              <span class="l-zh">动态 SAH 包围树、选择性路径终止与在线台布 PCA</span>
+              <span class="l-en">Variance-Guided Adaptive Sampling &amp; Multiple Importance Sampling (MIS)</span>
+              <span class="l-zh">方差引导自适应采样与多重重要性采样（MIS）</span>
             </h3>
             <div class="l-en">
-              <p class="desc">Testing every ray linearly against all 16 moving spheres creates unnecessary intersection overhead. Organizing the spheres in a surface-area-heuristic bounding volume hierarchy (SAH BVH) and refitting node bounds in place on 94.4% of frames, while rebuilding only when sibling box overlap exceeds a threshold, removes 99.3% of scalar sphere intersection tests with bit-exact results. Combined with selective Russian roulette (which terminates low-contribution indirect bounces early and saves 43.3% frame time in leave-one-out testing) and spatiotemporal blue noise (which pushes remaining error into high frequencies that filter cleanly), each ray budget produces lower variance.</p>
-              <p class="desc">For high-sample offline sequences where shading the broad green cloth dominates render time, we also implemented a 24&times;24 overlapping local-light PCA solver. Because cloth illumination across a small tile lies in a low-dimensional subspace, each tile learns a local basis offline, reconstructs live frames from sparse probe rays using outlier trimming and ridge regularization, and feathers 2-pixel overlapping borders so tile boundaries vanish while diagonal cloth normals stay intact.</p>
+              <p class="desc">Uniform sampling wastes rays on smooth open felt while leaving shadow boundaries and glossy reflections noisy. Using two quick probe rays per pixel, our adaptive budget directs extra samples toward pixels whose probes disagree most rather than simply brighter regions. At equal frame time, variance-guided allocation cuts shadow-edge error by 29.1%, whereas allocating more rays by brightness worsens error by 29.2%.</p>
+              <p class="desc">Similarly, sampling only light sources works well on matte cloth but struggles on polished metal highlights, while sampling only surface reflection directions has the opposite weakness. Combining both strategies through Veach's power-heuristic Multiple Importance Sampling unifies rough felt and mirror-like chrome in one unbiased estimator, reducing 16-spp error by 89.5% over surface-only sampling and 11.1% over light-only sampling.</p>
             </div>
             <div class="l-zh">
-              <p class="desc">对每条光线逐一遍历 16 颗运动球体会产生大量无效求交。我们采用表面积启发式包围树（SAH BVH）组织球体：94.4% 的帧只需原地更新包围盒（refit），仅当兄弟包围盒重叠率超阈值时触发重建，零误差省去 99.3% 的球面求交测试。同时结合选择性 Russian Roulette 提前终止低贡献间接反弹（留一法显示可省 43.3% 帧耗时），并用时空蓝噪声（STBN）把残余误差推向更易滤除的高频频段。</p>
-              <p class="desc">针对高采样离线渲染中大面积绿台布耗时的瓶颈，我们还实现了严格在线 24&times;24 重叠局部光 PCA：利用小块台布光照分布的低维结构离线学习局部基底，渲染时仅追踪稀疏探针点、经离群裁剪与岭回归拟合系数重建整块，并通过 2 像素重叠边界渐隐消除拼缝，同时完整保留斜纹法线细节。</p>
+              <p class="desc">均匀分配采样数会把大量光线浪费在平滑台布上，而真正波动剧烈的暗影边界却采样不足。我们通过每像素 2 条探针射线估计局部方差，将额外样本集中投向波动最大的阴影过渡带而非平坦亮区：在相同耗时下，方差引导使暗边误差降低 29.1%，同时证伪了按亮度分配的直觉（该策略使误差恶化 29.2%）。</p>
+              <p class="desc">在材质与光源的配合上，仅采样光源适合粗糙台布却会在光滑金属球高光处产生剧烈噪声，而仅按表面反射方向采样在粗糙面上同样难以命中光源。采用 Veach 幂启发式多重重要性采样（MIS）对两条采样路径加权融合后，粗糙台布与镜面金属可在同一无偏框架下稳定收敛，16-spp 误差相比纯材质采样降低 89.5%，相比纯光源采样降低 11.1%。</p>
             </div>
+          </div>
+          <div class="paired-plates">
+            <figure class="plate-card">
+              <div class="diagram-frame">
+                <svg viewBox="0 0 640 360" role="img" aria-label="Variance-guided sample allocation and complementary MIS lobes">
+                  <!-- Left: Variance allocation vs Brightness falsification -->
+                  <text x="155" y="42" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-en">Sample Allocation</text>
+                  <text x="155" y="42" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-zh">采样预算分配</text>
+                  <!-- Shadow band visual -->
+                  <rect x="34" y="64" width="242" height="36" fill="#dcfce7" stroke="#d1d5db"/>
+                  <rect x="132" y="64" width="44" height="36" fill="#9ca3af" fill-opacity="0.55"/>
+                  <rect x="176" y="64" width="100" height="36" fill="#374151" fill-opacity="0.28"/>
+                  <!-- Sparse rays on flat, dense rays on shadow edge -->
+                  <line x1="64" y1="100" x2="64" y2="128" stroke="#9ca3af" stroke-width="1.6"/>
+                  <line x1="102" y1="100" x2="102" y2="128" stroke="#9ca3af" stroke-width="1.6"/>
+                  <line x1="140" y1="100" x2="140" y2="136" stroke="#166534" stroke-width="2.2"/>
+                  <line x1="148" y1="100" x2="148" y2="136" stroke="#166534" stroke-width="2.2"/>
+                  <line x1="156" y1="100" x2="156" y2="136" stroke="#166534" stroke-width="2.2"/>
+                  <line x1="164" y1="100" x2="164" y2="136" stroke="#166534" stroke-width="2.2"/>
+                  <line x1="172" y1="100" x2="172" y2="136" stroke="#166534" stroke-width="2.2"/>
+                  <line x1="214" y1="100" x2="214" y2="128" stroke="#9ca3af" stroke-width="1.6"/>
+                  <line x1="252" y1="100" x2="252" y2="128" stroke="#9ca3af" stroke-width="1.6"/>
+                  <!-- Clean 3-bar relative error chart -->
+                  <text x="34" y="182" font-size="11.5" fill="#6b7280" class="l-en">Brightness</text>
+                  <text x="34" y="182" font-size="11.5" fill="#6b7280" class="l-zh">按亮度</text>
+                  <rect x="108" y="170" width="136" height="15" fill="#d1d5db"/>
+                  <text x="250" y="182" font-size="11.5" fill="#6b7280">1.29x</text>
+
+                  <text x="34" y="218" font-size="11.5" fill="#6b7280" class="l-en">Uniform</text>
+                  <text x="34" y="218" font-size="11.5" fill="#6b7280" class="l-zh">均匀采样</text>
+                  <rect x="108" y="206" width="106" height="15" fill="#9ca3af"/>
+                  <text x="220" y="218" font-size="11.5" fill="#6b7280">1.00x</text>
+
+                  <text x="34" y="254" font-size="11.5" font-weight="600" fill="#166534" class="l-en">Variance</text>
+                  <text x="34" y="254" font-size="11.5" font-weight="600" fill="#166534" class="l-zh">按方差</text>
+                  <rect x="108" y="242" width="75" height="15" fill="#166534"/>
+                  <text x="190" y="254" font-size="11.5" font-weight="600" fill="#166534">0.71x</text>
+
+                  <!-- Divider -->
+                  <line x1="318" y1="36" x2="318" y2="324" stroke="#e5e7eb" stroke-width="1.2"/>
+
+                  <!-- Right: Complementary MIS lobes -->
+                  <text x="480" y="42" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-en">Veach MIS</text>
+                  <text x="480" y="42" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-zh">多重重要性采样</text>
+                  <!-- Two curves: Light sampling (wide) & Surface BSDF (narrow glossy) -> combined pine -->
+                  <line x1="354" y1="264" x2="604" y2="264" stroke="#9ca3af" stroke-width="1.5"/>
+                  <!-- Light PDF (orange dashed) -->
+                  <path d="M 358 262 Q 418 118 476 262" fill="#fef3c7" fill-opacity="0.45" stroke="#d97706" stroke-width="2" stroke-dasharray="5 4"/>
+                  <!-- BSDF PDF (slate dashed) -->
+                  <path d="M 484 262 Q 540 84 596 262" fill="#e5e7eb" fill-opacity="0.45" stroke="#4b5563" stroke-width="2" stroke-dasharray="5 4"/>
+                  <!-- MIS combined envelope (solid pine) -->
+                  <path d="M 358 262 Q 418 110 478 214 Q 538 78 596 262" fill="none" stroke="#166534" stroke-width="3"/>
+                  <text x="415" y="138" text-anchor="middle" font-size="11.5" font-weight="600" fill="#b45309" class="l-en">Light</text>
+                  <text x="415" y="138" text-anchor="middle" font-size="11.5" font-weight="600" fill="#b45309" class="l-zh">光源采样</text>
+                  <text x="546" y="100" text-anchor="middle" font-size="11.5" font-weight="600" fill="#374151" class="l-en">Glossy BSDF</text>
+                  <text x="546" y="100" text-anchor="middle" font-size="11.5" font-weight="600" fill="#374151" class="l-zh">高光材质</text>
+                  <text x="480" y="302" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-en">MIS (-89.5% err)</text>
+                  <text x="480" y="302" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-zh">MIS 融合 (-89.5% 误差)</text>
+                </svg>
+              </div>
+              <figcaption>
+                <span class="l-en">Diagram: Variance directs samples to shadow edges; MIS blends light and glossy reflection strategies.</span>
+                <span class="l-zh">原理图：左图按方差集中布样至影边，右图以 MIS 融合粗糙面光源采样与镜面材质采样。</span>
+              </figcaption>
+            </figure>
+            <figure class="plate-card render-frame">
+              <img src="media/story_mis_metal.jpg" width="1280" height="720" loading="lazy" alt="Brushed metal, glossy brass, and rough woven cloth rendered cleanly together under MIS">
+              <figcaption>
+                <span class="l-en">Render: Polished brass, brushed chrome, and rough cloth converge cleanly in the same frame.</span>
+                <span class="l-zh">效果图：抛光黄铜、拉丝铬金属高光与粗糙绿台布在同一画面中稳定收敛。</span>
+              </figcaption>
+            </figure>
+          </div>
+        </article>
+
+        <!-- 04: Deterministic Glass-Ball Light-Path Splitting -->
+        <article class="method-block">
+          <div class="method-text">
+            <div class="story-idx">04</div>
+            <h3>
+              <span class="l-en">Deterministic Glass-Ball Light-Path Splitting</span>
+              <span class="l-zh">玻璃球确定性光路拆分</span>
+            </h3>
+            <div class="l-en">
+              <p class="desc">When light strikes clear glass near normal incidence (refractive index 1.45), Fresnel reflection sends only 3% to 4% of the energy back from the surface while 96% refracts inside. Standard Monte Carlo tracing chooses just one branch at random with those probabilities. Whenever an infrequent 3.4% reflection sample hits a bright edge lamp, importance weighting divides by 0.034 and amplifies that single pixel roughly 30&times;, producing isolated bright speckles that flicker from frame to frame.</p>
+              <p class="desc">To remove this instability at its source, we replace random branch selection at glass surfaces with deterministic splitting: every primary ray entering or leaving a glass sphere evaluates both reflection and refraction together, bounded to at most four concurrent branches per ray. Each pixel therefore integrates both the subtle lamp highlight and the clean refracted view on every frame. In our H100 leave-one-out ablation, disabling deterministic splitting increases error across glass regions by 2.65&times;.</p>
+            </div>
+            <div class="l-zh">
+              <p class="desc">光线近垂直射入透明玻璃球（折射率 1.45）时，菲涅耳定律决定了仅有约 3% 至 4% 的能量在表面反射，其余 96% 折射进入球体。标准蒙特卡洛路径追踪按该概率随机选取单一分支：一旦极少数被选中的反射光线击中明亮边灯，重要性加权需除以约 0.034 的抽样概率，将该像素亮度瞬间放大近 30 倍，从而在连续帧中形成剧烈闪烁的孤立亮点。</p>
+              <p class="desc">为从根本上消除此类方差尖峰，我们在玻璃界面取消随机分支选择，改为确定性光路拆分：主光线进入或离开玻璃表面时同时追踪反射与折射路径，并将并发分支上限约束为 4 路以控制遍历开销。由此每帧每像素均能稳定积分表面高光与通透折射；在 H100 留一法消融中，关闭该机制会导致玻璃球区域误差增至原来的 2.65 倍。</p>
+            </div>
+          </div>
+          <div class="paired-plates">
+            <figure class="plate-card">
+              <div class="diagram-frame">
+                <svg viewBox="0 0 640 360" role="img" aria-label="Stochastic single-branch glass fireflies vs deterministic 4-branch reflection and refraction splitting">
+                  <!-- Left: Stochastic -->
+                  <text x="155" y="40" text-anchor="middle" font-size="13" font-weight="600" fill="#b91c1c" class="l-en">Stochastic (1 branch)</text>
+                  <text x="155" y="40" text-anchor="middle" font-size="13" font-weight="600" fill="#b91c1c" class="l-zh">随机单路（易爆闪）</text>
+                  <circle cx="165" cy="196" r="68" fill="#f9fafb" stroke="#6b7280" stroke-width="2"/>
+                  <!-- Incoming ray -->
+                  <line x1="48" y1="112" x2="108" y2="156" stroke="#111827" stroke-width="2.6" marker-end="url(#arr-ink)"/>
+                  <!-- Rare 4% reflection spike -->
+                  <line x1="108" y1="156" x2="176" y2="76" stroke="#b91c1c" stroke-width="2.4" stroke-dasharray="6 4" marker-end="url(#arr-red)"/>
+                  <circle cx="182" cy="70" r="7" fill="#fee2e2" stroke="#b91c1c" stroke-width="2"/>
+                  <!-- 96% refraction -->
+                  <line x1="108" y1="156" x2="246" y2="294" stroke="#9ca3af" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr-ink)"/>
+                  <text x="200" y="92" font-size="12" font-weight="600" fill="#b91c1c" class="l-en">4% &rarr; 30x spike</text>
+                  <text x="200" y="92" font-size="12" font-weight="600" fill="#b91c1c" class="l-zh">4% 命中放大 30x</text>
+                  <text x="254" y="302" font-size="12" fill="#6b7280">96%</text>
+
+                  <!-- Divider -->
+                  <line x1="318" y1="36" x2="318" y2="324" stroke="#e5e7eb" stroke-width="1.2"/>
+
+                  <!-- Right: Deterministic split -->
+                  <text x="480" y="40" text-anchor="middle" font-size="13" font-weight="600" fill="#166534" class="l-en">Deterministic Split (&le; 4)</text>
+                  <text x="480" y="40" text-anchor="middle" font-size="13" font-weight="600" fill="#166534" class="l-zh">确定性拆分（&le; 4 路）</text>
+                  <circle cx="478" cy="196" r="68" fill="#dcfce7" fill-opacity="0.35" stroke="#166534" stroke-width="2.2"/>
+                  <!-- Incoming ray -->
+                  <line x1="360" y1="112" x2="420" y2="156" stroke="#111827" stroke-width="2.6" marker-end="url(#arr-ink)"/>
+                  <!-- Deterministic reflection -->
+                  <line x1="420" y1="156" x2="486" y2="76" stroke="#166534" stroke-width="2.4" marker-end="url(#arr-pine)"/>
+                  <!-- Deterministic refraction through ball -->
+                  <line x1="420" y1="156" x2="522" y2="246" stroke="#166534" stroke-width="2.4" marker-end="url(#arr-pine)"/>
+                  <!-- Exit refraction -->
+                  <line x1="522" y1="246" x2="578" y2="306" stroke="#166534" stroke-width="2.4" marker-end="url(#arr-pine)"/>
+                  <!-- Internal exit reflection -->
+                  <line x1="522" y1="246" x2="544" y2="162" stroke="#d97706" stroke-width="2" marker-end="url(#arr-amb)"/>
+                  <line x1="544" y1="162" x2="594" y2="144" stroke="#d97706" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arr-amb)"/>
+                  <text x="502" y="88" font-size="12" font-weight="600" fill="#166534" class="l-en">Reflect</text>
+                  <text x="502" y="88" font-size="12" font-weight="600" fill="#166534" class="l-zh">表面反射</text>
+                  <text x="582" y="324" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-en">Refract</text>
+                  <text x="582" y="324" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-zh">穿透折射</text>
+                  <text x="598" y="138" text-anchor="end" font-size="11.5" fill="#b45309" class="l-en">Internal</text>
+                  <text x="598" y="138" text-anchor="end" font-size="11.5" fill="#b45309" class="l-zh">内部反射</text>
+                </svg>
+              </div>
+              <figcaption>
+                <span class="l-en">Diagram: Evaluating reflection and refraction together eliminates 30x probabilistic spikes.</span>
+                <span class="l-zh">原理图：同时追踪反射与折射分支，消除低概率事件放大 30 倍导致的闪烁。</span>
+              </figcaption>
+            </figure>
+            <figure class="plate-card render-frame">
+              <img src="media/opt_dispersion.jpg" width="1280" height="720" loading="lazy" alt="Clear glass sphere macro with stable surface reflection, refraction, and rainbow dispersion">
+              <figcaption>
+                <span class="l-en">Render: Stable lamp reflection, crisp internal refraction, and bright caustic without fireflies.</span>
+                <span class="l-zh">效果图：玻璃球表面高光、内部折射与底部焦散均平滑稳定，无白点闪烁。</span>
+              </figcaption>
+            </figure>
+          </div>
+        </article>
+
+        <!-- 05: Dynamic SAH BVH, Selective RR, Blue Noise & Precision Guards -->
+        <article class="method-block">
+          <div class="method-text">
+            <div class="story-idx">05</div>
+            <h3>
+              <span class="l-en">Dynamic SAH BVH, Selective Termination &amp; Blue-Noise Precision</span>
+              <span class="l-zh">动态 SAH 包围树、选择性路径终止与蓝噪声精度防线</span>
+            </h3>
+            <div class="l-en">
+              <p class="desc">After the break shot, balls scatter asymmetrically into sparse stragglers and tight clusters. Naive linear tests check all 16 spheres per ray, and midpoint splits wrap empty cloth in oversized overlapping boxes. Our exact-sweep surface-area bounding tree (SAH BVH) isolates tight clusters in a flat 31-node stackless array, refitting node bounds in place on 94.4% of frames and rebuilding only when sibling box overlap exceeds a threshold. That removes 99.3% of sphere intersection tests and 17.7% of scatter-phase box tests with bit-exact results.</p>
+              <p class="desc">Along each path, selective Russian roulette ends low-contribution indirect bounces early while protecting ball surfaces (saving 43.3% frame time), flux-weighted light selection sends one shadow ray per bounce to the strongest lamp, spatiotemporal blue noise spreads error into high frequencies that filter cleanly (-15% error), and ray origins offset along the geometric normal to prevent grazing self-intersection.</p>
+            </div>
+            <div class="l-zh">
+              <p class="desc">开球后球体呈高度不对称分布，逐一遍历 16 颗球会产生大量无效求交，而简单的中位数切分又会包进大片空旷台面。我们采用三轴精确扫描表面积启发式包围树（SAH BVH）并压平为 31 节点无栈数组：94.4% 的帧仅做原地包围盒更新（refit），仅当兄弟包围盒重叠率超阈值时触发重建，零误差减少 99.3% 的球面求交与 17.7% 的散开期盒测。</p>
+              <p class="desc">在单条光线内部，选择性路径终止在保护球体首跳的前提下提前截断低能量反弹（省去 43.3% 帧耗时）；按光通量加权选灯使每跳仅需 1 条阴影射线；时空蓝噪声（STBN）把误差分散为易滤除的高频图案（全图误差降 15%）；同时沿几何法线而非扰动法线偏移射线起点，杜绝掠射角自相交黑点。</p>
+            </div>
+          </div>
+          <div class="paired-plates">
+            <figure class="plate-card">
+              <div class="diagram-frame">
+                <svg viewBox="0 0 640 360" role="img" aria-label="Tight SAH BVH split vs overlapping median split, refit ratio, and white vs blue noise">
+                  <!-- Top-Left: Tight SAH boxes -->
+                  <text x="160" y="34" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-en">SAH vs Median Split</text>
+                  <text x="160" y="34" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-zh">SAH 紧致切分</text>
+                  <rect x="34" y="48" width="256" height="114" fill="#f9fafb" stroke="#e5e7eb"/>
+                  <!-- Overlapping median hint (faint red dashed) -->
+                  <rect x="46" y="64" width="166" height="84" fill="none" stroke="#b91c1c" stroke-width="1.3" stroke-dasharray="5 4" opacity="0.6"/>
+                  <!-- Tight SAH boxes (solid pine) -->
+                  <rect x="46" y="64" width="66" height="84" fill="#dcfce7" fill-opacity="0.45" stroke="#166534" stroke-width="2.2"/>
+                  <rect x="174" y="72" width="102" height="72" fill="#dcfce7" fill-opacity="0.45" stroke="#166534" stroke-width="2.2"/>
+                  <!-- Balls -->
+                  <circle cx="64" cy="92" r="5" fill="#111827"/><circle cx="94" cy="128" r="5" fill="#111827"/>
+                  <circle cx="196" cy="96" r="5" fill="#111827"/><circle cx="212" cy="108" r="5" fill="#111827"/>
+                  <circle cx="228" cy="94" r="5" fill="#111827"/><circle cx="244" cy="112" r="5" fill="#111827"/>
+                  <circle cx="218" cy="126" r="5" fill="#111827"/><circle cx="256" cy="96" r="5" fill="#111827"/>
+
+                  <!-- Bottom-Left: 94.4% Refit curve -->
+                  <line x1="34" y1="306" x2="290" y2="306" stroke="#9ca3af" stroke-width="1.4"/>
+                  <line x1="34" y1="244" x2="290" y2="244" stroke="#b91c1c" stroke-width="1.4" stroke-dasharray="5 4"/>
+                  <path d="M 36 296 Q 68 192 94 282 Q 124 218 148 286 Q 214 274 288 292" fill="#dcfce7" fill-opacity="0.55" stroke="#166534" stroke-width="2.2"/>
+                  <text x="166" y="228" font-size="11.5" font-weight="600" fill="#b91c1c" class="l-en">5.6% Rebuild</text>
+                  <text x="166" y="228" font-size="11.5" font-weight="600" fill="#b91c1c" class="l-zh">5.6% 重建</text>
+                  <text x="162" y="330" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-en">94.4% In-Place Refit</text>
+                  <text x="162" y="330" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-zh">94.4% 原地更新</text>
+
+                  <!-- Divider -->
+                  <line x1="322" y1="32" x2="322" y2="332" stroke="#e5e7eb" stroke-width="1.2"/>
+
+                  <!-- Top-Right: White vs Blue Noise -->
+                  <rect x="352" y="50" width="112" height="106" fill="#ffffff" stroke="#d1d5db" stroke-width="1.6"/>
+                  <!-- Clumped white noise dots -->
+                  <g fill="#b91c1c">
+                    <circle cx="372" cy="70" r="3"/><circle cx="378" cy="74" r="3"/><circle cx="375" cy="82" r="3"/>
+                    <circle cx="436" cy="76" r="3"/><circle cx="442" cy="82" r="3"/><circle cx="404" cy="118" r="3"/>
+                    <circle cx="411" cy="122" r="3"/><circle cx="402" cy="128" r="3"/><circle cx="448" cy="136" r="3"/>
+                    <circle cx="368" cy="138" r="3"/><circle cx="394" cy="84" r="3"/><circle cx="444" cy="128" r="3"/>
+                  </g>
+                  <text x="408" y="176" text-anchor="middle" font-size="11.5" fill="#6b7280" class="l-en">White Noise</text>
+                  <text x="408" y="176" text-anchor="middle" font-size="11.5" fill="#6b7280" class="l-zh">白噪声（成团）</text>
+
+                  <rect x="492" y="50" width="112" height="106" fill="#ffffff" stroke="#166534" stroke-width="1.8"/>
+                  <!-- Evenly spaced blue noise dots -->
+                  <g fill="#166534">
+                    <circle cx="512" cy="68" r="3"/><circle cx="546" cy="66" r="3"/><circle cx="582" cy="72" r="3"/>
+                    <circle cx="526" cy="96" r="3"/><circle cx="564" cy="94" r="3"/><circle cx="592" cy="106" r="3"/>
+                    <circle cx="508" cy="122" r="3"/><circle cx="544" cy="124" r="3"/><circle cx="578" cy="132" r="3"/>
+                    <circle cx="524" cy="144" r="3"/><circle cx="560" cy="144" r="3"/><circle cx="590" cy="142" r="3"/>
+                  </g>
+                  <text x="548" y="176" text-anchor="middle" font-size="11.5" font-weight="600" fill="#166534" class="l-en">Blue Noise</text>
+                  <text x="548" y="176" text-anchor="middle" font-size="11.5" font-weight="600" fill="#166534" class="l-zh">蓝噪声（均匀）</text>
+
+                  <!-- Bottom-Right: Geometric normal offset -->
+                  <rect x="352" y="286" width="252" height="30" fill="#f3f4f6"/>
+                  <line x1="352" y1="286" x2="604" y2="286" stroke="#111827" stroke-width="2"/>
+                  <circle cx="472" cy="286" r="4" fill="#111827"/>
+                  <line x1="472" y1="286" x2="472" y2="216" stroke="#166534" stroke-width="2.2" marker-end="url(#arr-pine)"/>
+                  <circle cx="472" cy="264" r="4.5" fill="#166534"/>
+                  <line x1="472" y1="286" x2="554" y2="254" stroke="#b91c1c" stroke-width="1.8" stroke-dasharray="5 3"/>
+                  <line x1="472" y1="286" x2="562" y2="306" stroke="#b91c1c" stroke-width="1.8" stroke-dasharray="3 3"/>
+                  <text x="484" y="232" font-size="12" font-weight="600" fill="#166534" class="l-en">Safe Offset</text>
+                  <text x="484" y="232" font-size="12" font-weight="600" fill="#166534" class="l-zh">几何法线安全偏移</text>
+                </svg>
+              </div>
+              <figcaption>
+                <span class="l-en">Diagram: Tight SAH boxes with 94.4% refit, evenly spaced blue noise, and geometric-normal ray offsets.</span>
+                <span class="l-zh">原理图：SAH 紧致包围与 94.4% 原地更新、均匀蓝噪声以及防自相交的几何法线偏移。</span>
+              </figcaption>
+            </figure>
+            <figure class="plate-card render-frame">
+              <img src="media/story_bvh_scatter.jpg" width="1280" height="720" loading="lazy" alt="Unbiased 4K break-shot scatter with isolated balls and dense cluster">
+              <figcaption>
+                <span class="l-en">Render: Asymmetric break scatter with clean grazing reflections and bit-exact traversal.</span>
+                <span class="l-zh">效果图：非对称开球散开期求交零偏差，掠射表面无自相交噪点。</span>
+              </figcaption>
+            </figure>
+          </div>
+        </article>
+
+        <!-- 06: Online 24x24 Feathered Local-Light PCA -->
+        <article class="method-block">
+          <div class="method-text">
+            <div class="story-idx">06</div>
+            <h3>
+              <span class="l-en">Online 24&times;24 Feathered Cloth PCA (High-Sample Offline Path)</span>
+              <span class="l-zh">在线 24&times;24 重叠羽化台布 PCA（高采样路径）</span>
+            </h3>
+            <div class="l-en">
+              <p class="desc">In high-sample offline sequences (32 spp), shading the expansive green cloth accounts for most of the ray budget, even though illumination within each small tile lies in a low-dimensional subspace. We train 28 local lighting bases per 24&times;24 tile offline across 413 local light positions. During rendering, each tile traces only 90 sparse pixels (48 border + 42 interior), trims the 3 strongest outliers, solves a regularized ridge fit, and blends a 2-pixel overlapping border so tile boundaries disappear. Across 46 dynamic break frames, this achieves a 2.67&times; felt ray speedup (and 2.41&times; on a moving glowing glass ball with zero retraining) while keeping the woven cloth normals sharp.</p>
+            </div>
+            <div class="l-zh">
+              <p class="desc">在 32-spp 等高采样离线序列中，大面积绿台布占据了绝大部分光线开销，而单个小块台布内的光照变化具有显著的低维结构。我们在 24&times;24 重叠窗口上利用 413 个局部虚拟光源离线学习 28 组基底；渲染时每格仅追踪 90 个稀疏像素（48 边界 + 42 内部），剔除 3 个最大离群点后用岭回归在线拟合系数，并通过 2 像素重叠边界渐隐消除拼缝。在 46 帧动态开球测试中，该方案实现台布光线 2.67 倍提速（移动发光玻璃球零重训提速 2.41 倍），且完整保住斜纹织理。</p>
+            </div>
+          </div>
+          <div class="paired-plates">
+            <figure class="plate-card">
+              <div class="diagram-frame">
+                <svg viewBox="0 0 640 360" role="img" aria-label="24x24 feathered tile with 90 sparse probes reconstructed via 28 PCA bases">
+                  <!-- Tile with 2px feather border + sparse probes -->
+                  <rect x="40" y="84" width="164" height="164" fill="#dcfce7" fill-opacity="0.55" stroke="#166534" stroke-width="2" stroke-dasharray="6 4"/>
+                  <rect x="58" y="102" width="128" height="128" fill="#ffffff" stroke="#166534" stroke-width="2"/>
+                  <!-- Border & interior probe dots -->
+                  <g fill="#166534">
+                    <circle cx="64" cy="108" r="3.5"/><circle cx="96" cy="108" r="3.5"/><circle cx="128" cy="108" r="3.5"/><circle cx="160" cy="108" r="3.5"/><circle cx="180" cy="108" r="3.5"/>
+                    <circle cx="64" cy="224" r="3.5"/><circle cx="96" cy="224" r="3.5"/><circle cx="128" cy="224" r="3.5"/><circle cx="160" cy="224" r="3.5"/><circle cx="180" cy="224" r="3.5"/>
+                    <circle cx="64" cy="146" r="3.5"/><circle cx="64" cy="186" r="3.5"/><circle cx="180" cy="146" r="3.5"/><circle cx="180" cy="186" r="3.5"/>
+                    <circle cx="98" cy="142" r="3.5"/><circle cx="144" cy="148" r="3.5"/><circle cx="118" cy="176" r="3.5"/><circle cx="152" cy="192" r="3.5"/><circle cx="92" cy="194" r="3.5"/>
+                  </g>
+                  <!-- 1 outlier dot crossed -->
+                  <circle cx="136" cy="126" r="4" fill="#b91c1c"/>
+                  <text x="122" y="68" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-en">24&times;24 Tile (2px Feather)</text>
+                  <text x="122" y="68" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-zh">24&times;24 羽化瓦片</text>
+                  <text x="122" y="276" text-anchor="middle" font-size="12" fill="#6b7280" class="l-en">90 Probes + Trim-3</text>
+                  <text x="122" y="276" text-anchor="middle" font-size="12" fill="#6b7280" class="l-zh">90 探针 + 离群裁剪</text>
+
+                  <!-- Arrow to Basis stack -->
+                  <line x1="218" y1="166" x2="262" y2="166" stroke="#111827" stroke-width="2" marker-end="url(#arr-ink)"/>
+
+                  <!-- Basis stack -->
+                  <rect x="282" y="102" width="112" height="112" fill="#f3f4f6" stroke="#9ca3af" stroke-width="1.6"/>
+                  <rect x="296" y="114" width="112" height="112" fill="#e5e7eb" stroke="#6b7280" stroke-width="1.6"/>
+                  <rect x="310" y="126" width="112" height="112" fill="#ffffff" stroke="#166534" stroke-width="2"/>
+                  <!-- Soft gradient inside top basis -->
+                  <path d="M 310 178 Q 366 146 422 186 L 422 238 L 310 238 Z" fill="#dcfce7"/>
+                  <text x="360" y="276" text-anchor="middle" font-size="12" font-weight="600" fill="#111827" class="l-en">28 Bases + Ridge</text>
+                  <text x="360" y="276" text-anchor="middle" font-size="12" font-weight="600" fill="#111827" class="l-zh">28 基底 + 岭回归</text>
+
+                  <!-- Arrow to Reconstructed tile -->
+                  <line x1="436" y1="166" x2="474" y2="166" stroke="#166534" stroke-width="2.2" marker-end="url(#arr-pine)"/>
+                  <rect x="490" y="102" width="118" height="128" fill="#166534" fill-opacity="0.16" stroke="#166534" stroke-width="2.2"/>
+                  <line x1="490" y1="128" x2="608" y2="102" stroke="#166534" stroke-width="1" opacity="0.35"/>
+                  <line x1="490" y1="164" x2="608" y2="138" stroke="#166534" stroke-width="1" opacity="0.35"/>
+                  <line x1="490" y1="200" x2="608" y2="174" stroke="#166534" stroke-width="1" opacity="0.35"/>
+                  <text x="549" y="276" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-en">Full Tile (2.67&times;)</text>
+                  <text x="549" y="276" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-zh">无缝重建 (2.67&times;)</text>
+                </svg>
+              </div>
+              <figcaption>
+                <span class="l-en">Diagram: Sparse 90-point fitting over 28 local bases with 2-pixel overlapping feathering.</span>
+                <span class="l-zh">原理图：90 点稀疏采样经 28 组基底与 2 像素重叠羽化无缝重建整格台布。</span>
+              </figcaption>
+            </figure>
+            <figure class="plate-card render-frame">
+              <img src="media/story03_pca_before_after.jpg" width="1600" height="900" loading="lazy" alt="Direct 32-spp path tracing vs online 24x24 feathered PCA with 4x cloth weave zoom">
+              <figcaption>
+                <span class="l-en">Render: Direct 32-spp (left) vs online 24&times;24 PCA (right) with 4&times; felt zoom; zero visible tile seams.</span>
+                <span class="l-zh">效果图：左为 32-spp 直接追踪，右为在线 24&times;24 PCA 及 4&times; 放大，无可见拼缝。</span>
+              </figcaption>
+            </figure>
           </div>
         </article>
       </div>
@@ -520,92 +937,198 @@
     <section id="ablation">
       <div class="sec-head">
         <h2>
-          <span class="l-en">End-to-End Performance and Full Mainline Ablation</span>
+          <span class="l-en">End-to-End Performance &amp; Full Mainline Ablation</span>
           <span class="l-zh">端到端性能与最终主线全量消融</span>
         </h2>
         <p class="sec-sub">
           <span class="l-en">Measured on one NVIDIA H100 using a single compiled binary (1280&times;720, deterministic break sequence).</span>
-          <span class="l-zh">单张 NVIDIA H100 同二进制实测（1280&times;720，确定性开球序列，对比新鲜渲染的 4096-spp 无偏参考图）。</span>
+          <span class="l-zh">单张 NVIDIA H100 同二进制实测（1280&times;720，确定性开球序列，对比 4096-spp 无偏参考图）。</span>
         </p>
       </div>
       <img class="ablation-fig" src="media/ablation_mainline_h100.png" width="2684" height="2112" alt="Three-panel H100 ablation study: Panel A aligns frame time and image error across 5 cumulative stages; Panel B1 isolates speed penalties in milliseconds; Panel B2 isolates image error increases in percent">
       <div class="bench-notes l-en">
-        <p>Panel A aligns frame time (left) and image error (right) step by step from a naive 4-spp GPU path tracer to the final mainline. At the exact same sample count with zero denoiser, our unbiased algorithmic optimizations plus the 13-kernel wavefront scheduler speed up uniform 4-spp rendering by <span class="pine num">4.93&times;</span> (<span class="num">121.1 ms</span> down to <span class="num">24.5 ms</span>) and uniform 32-spp rendering by <span class="pine num">6.25&times;</span> (<span class="num">1,190 ms</span> down to <span class="num">190 ms</span>).</p>
+        <p>Panel A aligns frame time (left) and image error (right) step by step from a naive 4-spp GPU path tracer to the final mainline. At the exact same sample count with zero denoiser, our unbiased algorithmic optimizations plus the 13-kernel wavefront scheduler accelerate uniform 4-spp rendering by <span class="pine num">4.93&times;</span> (<span class="num">121.1 ms</span> down to <span class="num">24.5 ms</span>) and uniform 32-spp rendering by <span class="pine num">6.25&times;</span> (<span class="num">1,190 ms</span> down to <span class="num">190 ms</span>).</p>
         <p>Panel B separates leave-one-out ablation by primary role so each axis uses one clean unit: milliseconds for speed-critical modules (B1) and full-frame error increase in percent for quality-critical modules (B2). With all mainline optimizations active (adaptive 4-56 spp), the 240-frame break runs at <span class="pine num">63.6 FPS</span> median (<span class="num">15.71 ms</span>/frame, p95 <span class="num">16.99 ms</span>): <span class="pine num">102&times;</span> faster than an 8-core CPU 4-spp baseline (<span class="num">1,610 ms</span>), <span class="pine num">76&times;</span> faster with <span class="num">3.2&times;</span> lower error than naive 32-spp GPU rendering (<span class="num">1,190 ms</span>), and <span class="num">5.5&times;</span> cleaner than bare 4-spp GPU rendering.</p>
-        <p class="bench-caveat">In the 4-edge-LED scene tested above, the overhead area lamp is dimmed to 0.21&times; gain while the four side LEDs dominate direct illumination, so disabling Arvo's overhead control variate shifts final denoised error by only +0.3%. On the overhead-lit table without side LEDs, Arvo's control variate cuts raw cloth MSE by more than 50%. Online cloth PCA is evaluated separately on high-sample 32-spp CPU sequences and is turned off in the 63.6 FPS H100 wavefront path.</p>
+        <p class="bench-caveat">In the 4-edge-LED scene above, the overhead lamp is dimmed to 0.21&times; gain while four side LEDs dominate direct lighting, so disabling Arvo's overhead control variate shifts final denoised error by only +0.3%; on the overhead-lit table without side LEDs, Arvo cuts raw cloth MSE by more than 50%. Online cloth PCA is evaluated separately on 32-spp CPU sequences and is turned off in the 63.6 FPS H100 wavefront path.</p>
       </div>
       <div class="bench-notes l-zh">
-        <p>上图 A 将每一步的单帧耗时（左）与整图误差（右）逐行对齐，直观呈现从裸 4-spp GPU 路径追踪到最终主线的演进过程。在完全关闭降噪、严格保持相同采样数的前提下，无偏算法叠加 13 核 Wavefront 调度已将均匀 4-spp 加速 <span class="pine num">4.93&times;</span>（<span class="num">121.1 ms</span> 降至 <span class="num">24.5 ms</span>），将均匀 32-spp 加速 <span class="pine num">6.25&times;</span>（<span class="num">1,190 ms</span> 降至 <span class="num">190 ms</span>）。</p>
-        <p>下图 B 按模块主导作用拆成两张单一单位坐标图：左下 B1 只看速度代价（毫秒），右下 B2 只看画质代价（整图误差增幅 % 及具体失效现象）。最终主线全部开启后（自适应 4-56 spp），240 帧完整开球序列中位运行在 <span class="pine num">63.6 FPS</span>（<span class="num">15.71 ms</span>/帧，p95 <span class="num">16.99 ms</span>）：相对同场景 8 核 CPU 4-spp 基线（<span class="num">1,610 ms</span>）提速 <span class="pine num">102&times;</span>，相对裸 32-spp GPU（<span class="num">1,190 ms</span>）提速 <span class="pine num">76&times;</span> 且图像误差更低 <span class="num">3.2&times;</span>，相对裸 4-spp GPU 误差降低 <span class="num">5.5&times;</span>。</p>
-        <p class="bench-caveat">实验说明：在 4 边灯主场景中顶光增益被压暗至 0.21&times;、主要由 4 条物理边灯照明，因此关闭顶光 Arvo 控制变量对最终降噪整图误差仅影响 +0.3%；而在以顶光为主的场景下，Arvo 控制变量可将台布原始均方误差减半。在线台布 PCA 单独用于 32-spp 高采样 CPU 序列，在 63.6 FPS 的 H100 实时 Wavefront 路径中处于关闭状态。</p>
+        <p>上图 A 将每一步的单帧耗时（左）与整图误差（右）逐行对齐，清晰展现从裸 4-spp GPU 到最终主线的收益来源。在完全关闭降噪、严格相同采样数下，无偏算法叠加 13 核 Wavefront 调度已将均匀 4-spp 加速 <span class="pine num">4.93&times;</span>（<span class="num">121.1 ms</span> 降至 <span class="num">24.5 ms</span>），将均匀 32-spp 加速 <span class="pine num">6.25&times;</span>（<span class="num">1,190 ms</span> 降至 <span class="num">190 ms</span>）。</p>
+        <p>下图 B 按模块职责拆分为两张单一单位坐标图：左下 B1 衡量速度代价（毫秒），右下 B2 衡量画质代价（整图误差增幅 % 及具体失效现象）。最终主线全部开启（自适应 4-56 spp）后，240 帧完整开球中位运行在 <span class="pine num">63.6 FPS</span>（<span class="num">15.71 ms</span>/帧，p95 <span class="num">16.99 ms</span>）：相对同场景 8 核 CPU 4-spp 基线（<span class="num">1,610 ms</span>）提速 <span class="pine num">102&times;</span>，相对裸 32-spp GPU（<span class="num">1,190 ms</span>）提速 <span class="pine num">76&times;</span> 且误差更低 <span class="num">3.2&times;</span>，相对裸 4-spp GPU 误差降低 <span class="num">5.5&times;</span>。</p>
+        <p class="bench-caveat">实验说明：在 4 边灯场景中顶光增益压暗至 0.21&times;、主要由边灯照明，因此关闭顶光 Arvo 控制变量对降噪后整图误差仅影响 +0.3%；而在以顶光为主的场景下，Arvo 控制变量可将台布原始均方误差减半。在线台布 PCA 单独用于 32-spp CPU 序列，在 63.6 FPS 的 H100 实时主路径中处于关闭状态。</p>
       </div>
     </section>
 
     <section id="gpu">
       <div class="sec-head">
         <h2>
-          <span class="l-en">GPU Pipeline, Anti-Trail Filtering, and Neural Bonus</span>
+          <span class="l-en">GPU Pipeline, Anti-Trail Filtering &amp; Neural Bonus</span>
           <span class="l-zh">GPU 架构、抗拖影滤波与轻量神经附加项</span>
         </h2>
         <p class="sec-sub">
-          <span class="l-en">Mapping ray transport cleanly onto GPU hardware without register spills or moving-ball shadow smears.</span>
-          <span class="l-zh">消除巨核寄存器溢出与高速运动球阴影拖尾，并在末尾叠加极轻量的 Tensor Core 收尾滤波。</span>
+          <span class="l-en">Eliminating GPU register spills and moving-ball shadow trails, finished with a 0.85 ms Tensor Core bonus.</span>
+          <span class="l-zh">消除单核寄存器溢出与高速滚球阴影拖尾，并在滤波末端叠加 0.85 ms Tensor Core 轻量收尾。</span>
         </p>
       </div>
 
-      <div class="stories">
-        <article class="story">
-          <div class="story-media">
-            <img src="media/story01_motion_strip.jpg" width="1600" height="900" loading="lazy" alt="Three consecutive frames from the 62.5 FPS real-time break capture showing moving balls with clean shadow edges and no dark trails">
-            <p class="colophon">
-              <span class="l-en">Three frames from the live H100 break capture &middot; Fast-moving balls leave crisp shadows with zero dark trailing streaks</span>
-              <span class="l-zh">实时开球视频连续三帧切片 &middot; 高速滚球边缘锐利，无黑影拖尾</span>
-            </p>
-          </div>
-          <div>
-            <div class="story-idx">04</div>
+      <div class="method-list">
+        <!-- 07: 13-Kernel Wavefront, 4-LED Cache & Shadow-Wake Disocclusion -->
+        <article class="method-block">
+          <div class="method-text">
+            <div class="story-idx">07</div>
             <h3>
-              <span class="l-en">13-kernel zero-spill wavefront engine, 4-LED direct cache, and shadow-wake disocclusion</span>
-              <span class="l-zh">13 核零溢出 Wavefront 引擎、解耦边灯直光缓存与球影尾迹清空</span>
+              <span class="l-en">13-Kernel Zero-Spill Wavefront, Decoupled 4-LED Pass &amp; Shadow-Wake Anti-Trailing</span>
+              <span class="l-zh">13 核零溢出 Wavefront 调度、解耦边灯直光与球影尾迹抗拖影</span>
             </h3>
             <div class="l-en">
-              <p class="desc">Executing every material evaluation, glass branch, and light source inside a single monolithic GPU kernel saturates all 255 registers per thread and forces local-memory spills, reducing GPU occupancy and stalling warps. Restructuring ray transport into 13 specialized zero-spill wavefront kernels that group coherent ray states eliminates spills and reduces frame time by 4.15&times; (66.5 ms down to 16.1 ms) with identical image output. Separating the four physical edge LEDs into a dedicated depth-0 direct-lighting pass cuts another 2.6&times; in frame time (41.8 ms down to 16.1 ms) while lowering lighting error by 22%.</p>
-              <p class="desc">Temporal accumulation reduces low-sample noise across frames, but blindly reusing past pixels leaves dark shadow streaks behind fast-moving balls. Because ball motion and edge-lamp positions are known analytically, we compute the exact shadow corridor swept by each moving sphere under all four LEDs, reset temporal history only inside that disoccluded wake, and reproject moving spheres using their frame-to-frame rigid rotation. Disabling this anti-trail logic raises full-frame error by 70.3%. In parallel, a 1M-photon caustic pass projects focused refractive light pools beneath all four glass balls (disabling it raises error by 37.3%).</p>
+              <p class="desc">Evaluating every material, glass branch, and light source inside one monolithic GPU kernel exhausts all 255 registers per thread and forces spills into slow local memory, leaving warps stalled. Restructuring transport into 13 compact zero-spill wavefront kernels groups coherent rays together and cuts frame time by 4.15&times; (66.5 ms down to 16.1 ms) with identical output. Decoupling the four physical edge LEDs into a dedicated depth-0 direct pass saves another 2.6&times; in frame time (41.8 ms down to 16.1 ms) and lowers lighting error by 22%.</p>
+              <p class="desc">Blending previous frames smooths low-sample noise, yet naive history reuse smears dark trails behind fast-moving balls. Using exact analytical ball trajectories and lamp positions, we compute the shadow corridor swept by each moving sphere, clear stale history only inside that wake, reproject moving spheres by their rigid frame-to-frame rotation, and apply 3&times;3 neighborhood variance clamping. Disabling this anti-trail logic raises full-frame error by 70.3%, while a parallel 1M-photon caustic pass restores crisp light pools beneath glass balls (+37.3% error if disabled).</p>
             </div>
             <div class="l-zh">
-              <p class="desc">将所有材质着色、玻璃分支与多光源采样塞进同一个巨型 CUDA 核函数，会瞬间打满单线程 255 个寄存器上限并触发局部显存溢出（spill），大幅拉低显卡占用率。我们将路径追踪按职责拆分为 13 个零溢出的专用 Wavefront 核函数并聚合同类光线，在画面输出完全一致的前提下将单帧耗时压缩 4.15&times;（66.5 ms 降至 16.1 ms）。同时把 4 条物理边灯拆入独立的首跳直接光通道，进一步提速 2.6&times;（41.8 ms 降至 16.1 ms）并使光照误差再降 22%。</p>
-              <p class="desc">跨帧时域累积虽能压低低采样噪点，但若不区分运动区域，高速滚球身后就会残留暗影拖尾。利用球体运动轨迹与边灯位置的解析几何关系，我们精确算出每颗运动球在 4 条边灯下刚扫过的阴影尾迹走廊，仅在该区域清空过期历史，并对滚动球体做刚体旋转重投影；留一法显示关闭该抗拖影逻辑会导致整图误差暴涨 70.3%。此外，每帧并行追踪 100 万条焦散光子，在玻璃球下方投射出清晰的折射光斑（关闭后整图误差上升 37.3%）。</p>
+              <p class="desc">将所有材质着色、玻璃分支与多光源逻辑塞进单个巨型 GPU 核函数，会占满单线程 255 个寄存器上限并触发显存溢出，严重拉低并行占用率。我们按光线状态拆分为 13 个零溢出的小型 Wavefront 核函数，在画面输出完全一致的前提下将帧耗时压缩 4.15 倍（66.5 ms 降至 16.1 ms）；同时将 4 条物理边灯拆入独立的首跳直接光通道，进一步提速 2.6 倍（41.8 ms 降至 16.1 ms）并使光照误差再降 22%。</p>
+              <p class="desc">跨帧时域累积虽可有效平滑低采样噪声，但若直接复用过期历史，高速滚球身后会残留明显的暗影拖尾。依托球体轨迹与边灯位置的解析几何关系，我们精确求解每颗运动球刚扫过的阴影尾迹走廊，仅在该区域重置历史，并对运动球实施刚体旋转重投影与 3&times;3 邻域方差钳制；关闭该抗拖影逻辑会导致整图误差上升 70.3%。并行运行的 100 万条焦散光子则为玻璃球投射出清晰的底部折射光斑（关闭后误差上升 37.3%）。</p>
             </div>
+          </div>
+          <div class="paired-plates">
+            <figure class="plate-card">
+              <div class="diagram-frame">
+                <svg viewBox="0 0 640 360" role="img" aria-label="13-kernel zero-spill wavefront split and analytical moving-ball shadow wake disocclusion">
+                  <!-- Left: Monolithic spill vs 13 Wavefront 0-spill -->
+                  <text x="152" y="38" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-en">GPU Kernel Split</text>
+                  <text x="152" y="38" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-zh">核函数拆分</text>
+                  <rect x="44" y="60" width="216" height="58" rx="6" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.8"/>
+                  <text x="152" y="86" text-anchor="middle" font-size="12.5" font-weight="600" fill="#b91c1c" class="l-en">Monolithic (255r, spill)</text>
+                  <text x="152" y="86" text-anchor="middle" font-size="12.5" font-weight="600" fill="#b91c1c" class="l-zh">单巨核（255r 溢出）</text>
+                  <text x="152" y="106" text-anchor="middle" font-size="11.5" fill="#b91c1c">66.5 ms</text>
+
+                  <line x1="152" y1="126" x2="152" y2="162" stroke="#166534" stroke-width="2.2" marker-end="url(#arr-pine)"/>
+
+                  <!-- 4 sleek wavefront stages -->
+                  <rect x="34" y="176" width="52" height="54" rx="5" fill="#dcfce7" stroke="#166534" stroke-width="1.8"/>
+                  <rect x="96" y="176" width="52" height="54" rx="5" fill="#dcfce7" stroke="#166534" stroke-width="1.8"/>
+                  <rect x="158" y="176" width="52" height="54" rx="5" fill="#dcfce7" stroke="#166534" stroke-width="1.8"/>
+                  <rect x="220" y="176" width="52" height="54" rx="5" fill="#dcfce7" stroke="#166534" stroke-width="1.8"/>
+                  <text x="60" y="207" text-anchor="middle" font-size="11" font-weight="600" fill="#166534">Gen</text>
+                  <text x="122" y="207" text-anchor="middle" font-size="11" font-weight="600" fill="#166534">Hit</text>
+                  <text x="184" y="207" text-anchor="middle" font-size="11" font-weight="600" fill="#166534">Shade</text>
+                  <text x="246" y="207" text-anchor="middle" font-size="11" font-weight="600" fill="#166534">Shad</text>
+                  <text x="152" y="262" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-en">13 Wavefront (0 spill)</text>
+                  <text x="152" y="262" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-zh">13 核 Wavefront（零溢出）</text>
+                  <text x="152" y="284" text-anchor="middle" font-size="12" fill="#166534">16.1 ms (4.15&times;)</text>
+
+                  <!-- Divider -->
+                  <line x1="312" y1="32" x2="312" y2="328" stroke="#e5e7eb" stroke-width="1.2"/>
+
+                  <!-- Right: Analytical shadow wake wedge + rigid ball reprojection -->
+                  <text x="476" y="38" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-en">Shadow-Wake Reset</text>
+                  <text x="476" y="38" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-zh">解析影尾与重投影</text>
+                  <!-- Edge LED bar -->
+                  <rect x="336" y="132" width="12" height="96" rx="3" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+                  <!-- Swept wake wedge (soft red) -->
+                  <polygon points="434,132 604,96 604,198 468,202" fill="#fee2e2" fill-opacity="0.72" stroke="#b91c1c" stroke-width="1.4" stroke-dasharray="5 3"/>
+                  <!-- Current ball shadow (gray) -->
+                  <polygon points="468,202 604,198 604,268 468,238" fill="#e5e7eb" fill-opacity="0.85" stroke="#6b7280" stroke-width="1.4"/>
+                  <!-- Previous ball t-1 -->
+                  <circle cx="434" cy="150" r="18" fill="#ffffff" stroke="#9ca3af" stroke-width="1.8" stroke-dasharray="4 3"/>
+                  <!-- Current ball t -->
+                  <circle cx="468" cy="220" r="18" fill="#dcfce7" stroke="#166534" stroke-width="2.2"/>
+                  <!-- Rigid reprojection arrow -->
+                  <line x1="442" y1="168" x2="458" y2="200" stroke="#166534" stroke-width="2.2" marker-end="url(#arr-pine)"/>
+                  <text x="342" y="252" text-anchor="middle" font-size="11.5" font-weight="600" fill="#b45309">LED</text>
+                  <text x="536" y="152" text-anchor="middle" font-size="12" font-weight="600" fill="#b91c1c" class="l-en">Reset Wake</text>
+                  <text x="536" y="152" text-anchor="middle" font-size="12" font-weight="600" fill="#b91c1c" class="l-zh">清空旧影尾</text>
+                  <text x="412" y="148" text-anchor="end" font-size="11.5" fill="#6b7280">t-1</text>
+                  <text x="444" y="226" text-anchor="end" font-size="11.5" font-weight="600" fill="#166534">t</text>
+                  <text x="486" y="308" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-en">Rigid Reproject</text>
+                  <text x="486" y="308" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-zh">刚体球重投影</text>
+                </svg>
+              </div>
+              <figcaption>
+                <span class="l-en">Diagram: Zero-spill wavefront stages (left) and geometric shadow-wake history reset (right).</span>
+                <span class="l-zh">原理图：左为 13 核零溢出 Wavefront 拆分，右为运动球解析影尾清空与刚体重投影。</span>
+              </figcaption>
+            </figure>
+            <figure class="plate-card render-frame">
+              <img src="media/story01_motion_strip.jpg" width="1600" height="900" loading="lazy" alt="Three consecutive live frames showing clean fast-moving balls with zero dark shadow trails">
+              <figcaption>
+                <span class="l-en">Render: Three live 63.6 FPS break frames with crisp ball edges and zero dark trailing streaks.</span>
+                <span class="l-zh">效果图：63.6 FPS 实时开球连续三帧切片，高速滚球边缘清晰且无黑影拖尾。</span>
+              </figcaption>
+            </figure>
           </div>
         </article>
 
-        <article class="bonus-card rev">
-          <div class="story-media">
-            <div class="pair-head">
-              <span><span class="l-en">Bare 4-spp raw GPU (121 ms / 8.3 FPS)</span><span class="l-zh">裸 4-spp 原始 GPU（121 ms / 8.3 FPS）</span></span>
-              <span><span class="l-en">Final real-time mainline (16 ms / 62.3 FPS)</span><span class="l-zh">最终实时主线（16 ms / 62.3 FPS）</span></span>
-            </div>
-            <img src="media/story02_denoise_split.jpg" width="1280" height="720" loading="lazy" alt="Same-frame 50/50 split of frame 60: left shows raw 4-spp noisy Monte Carlo output, right shows final real-time mainline output">
-            <p class="colophon">
-              <span class="l-en">Exact same frame 60 split down the middle &middot; Analytical SVGF plus a 0.85 ms Tensor Core finishing bonus</span>
-              <span class="l-zh">同一第 60 帧中线对半切 &middot; 解析 SVGF 叠加 0.85 ms Tensor Core 轻量神经收尾</span>
-            </p>
-          </div>
-          <div>
+        <!-- Small Bonus: 0.85 ms FP16 Tensor Core Neural Denoiser -->
+        <article class="method-block">
+          <div class="method-text">
             <div class="bonus-tag">
               <span class="l-en">Small Bonus</span>
               <span class="l-zh">轻量附加项</span>
             </div>
             <h3>
-              <span class="l-en">Lightweight FP16 Tensor Core neural denoiser (0.85 ms)</span>
-              <span class="l-zh">0.85 ms FP16 Tensor Core 轻量神经降噪</span>
+              <span class="l-en">Albedo-Demodulated SVGF + 0.85 ms FP16 Tensor Core Finish</span>
+              <span class="l-zh">固有色去调制 SVGF 与 0.85 ms Tensor Core 轻量收尾</span>
             </h3>
             <div class="l-en">
-              <p class="desc">Our primary temporal and spatial filter (analytical SVGF) first demodulates surface albedo so the woven cloth texture stays sharp, blends temporal history safely, and finishes in roughly 1.1 ms. As a small finishing bonus on Tensor Cores, we added a compact FP16 neural kernel that predicts per-pixel filtering weights in 0.85 ms (adding 0.7 ms to wall time). In our leave-one-out ablation, this lightweight bonus removes residual speckle and lowers final full-frame error by another 4.7% without blurring cloth micro-normals or ball edges.</p>
+              <p class="desc">Spatial filtering blurs fine cloth weave and ball numerals if applied directly to shaded RGB pixels. Our analytical SVGF filter first divides out surface color (albedo demodulation), smooths only the illumination signal with separable edge-stopping passes that halt across object ID, normal, and depth boundaries (~1.1 ms), and multiplies texture color back in. As a small finishing bonus on Tensor Cores, a compact FP16 neural kernel predicts local filter weights in 0.85 ms (adding 0.7 ms wall time), removing residual speckle for an additional 4.7% error reduction without softening edges.</p>
             </div>
             <div class="l-zh">
-              <p class="desc">主滤波阶段由解析 SVGF 承担：先剥离固有色以保护台布斜纹与球号锐度，再完成安全时域融合与保边空域滤波，全套约耗 1.1 ms。在此基础上，我们接入了一个运行在 Tensor Core 上的极轻量 FP16 神经网络作为收尾小 bonus，仅耗 0.85 ms（端到端增时约 0.7 ms）逐像素预测局部滤波核权重；留一法实测在不糊掉斜纹微法线和球边的前提下，将最终整图误差再降低 4.7%。</p>
+              <p class="desc">若对渲染画面直接做空域平滑，台布斜纹与球面号码会被迅速糊掉。解析 SVGF 首先将表面固有色剥离（去调制），仅对低频光照分量执行跨物体 ID、法线与深度截断的分离式保边滤波（约 1.1 ms），最后再复调回原始纹理。在此基础上，我们接入了一个运行在 Tensor Core 上的轻量 FP16 神经网络作为收尾小 bonus，仅耗 0.85 ms（端到端增时约 0.7 ms）预测局部滤波权重，在不损伤斜纹与轮廓的前提下将最终整图误差再降 4.7%。</p>
             </div>
+          </div>
+          <div class="paired-plates">
+            <figure class="plate-card">
+              <div class="diagram-frame">
+                <svg viewBox="0 0 640 360" role="img" aria-label="Albedo demodulation bypass through analytical SVGF and 0.85 ms FP16 Tensor Core neural finish">
+                  <!-- Bypass curve for clean albedo -->
+                  <path d="M 164 148 C 164 62, 476 62, 476 148" fill="none" stroke="#166534" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-pine)"/>
+                  <text x="320" y="74" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-en">Clean Texture Bypass</text>
+                  <text x="320" y="74" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-zh">无损纹理旁路直传</text>
+
+                  <!-- Pipeline nodes -->
+                  <rect x="24" y="156" width="84" height="56" rx="6" fill="#f9fafb" stroke="#9ca3af" stroke-width="1.6"/>
+                  <text x="66" y="188" text-anchor="middle" font-size="12" font-weight="600" fill="#111827" class="l-en">Raw 4 spp</text>
+                  <text x="66" y="188" text-anchor="middle" font-size="12" font-weight="600" fill="#111827" class="l-zh">原始采样</text>
+
+                  <line x1="108" y1="184" x2="132" y2="184" stroke="#111827" stroke-width="1.8" marker-end="url(#arr-ink)"/>
+                  <circle cx="164" cy="184" r="24" fill="#ffffff" stroke="#166534" stroke-width="2"/>
+                  <text x="164" y="189" text-anchor="middle" font-size="13" font-weight="600" fill="#166534">&divide; Alb</text>
+
+                  <line x1="188" y1="184" x2="212" y2="184" stroke="#111827" stroke-width="1.8" marker-end="url(#arr-ink)"/>
+                  <rect x="218" y="152" width="102" height="64" rx="6" fill="#f3f4f6" stroke="#374151" stroke-width="1.8"/>
+                  <text x="269" y="180" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111827">SVGF</text>
+                  <text x="269" y="200" text-anchor="middle" font-size="11" fill="#6b7280">1.1 ms</text>
+
+                  <line x1="320" y1="184" x2="342" y2="184" stroke="#111827" stroke-width="1.8" marker-end="url(#arr-ink)"/>
+                  <rect x="348" y="152" width="100" height="64" rx="6" fill="#dcfce7" stroke="#166534" stroke-width="2"/>
+                  <text x="398" y="180" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-en">FP16 Net</text>
+                  <text x="398" y="180" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-zh">轻量神经</text>
+                  <text x="398" y="200" text-anchor="middle" font-size="11" fill="#166534">0.85 ms</text>
+
+                  <line x1="448" y1="184" x2="452" y2="184" stroke="#111827" stroke-width="1.8"/>
+                  <circle cx="476" cy="184" r="24" fill="#ffffff" stroke="#166534" stroke-width="2"/>
+                  <text x="476" y="189" text-anchor="middle" font-size="13" font-weight="600" fill="#166534">&times; Alb</text>
+
+                  <line x1="500" y1="184" x2="526" y2="184" stroke="#166534" stroke-width="2" marker-end="url(#arr-pine)"/>
+                  <rect x="532" y="156" width="86" height="56" rx="6" fill="#166534"/>
+                  <text x="575" y="188" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff" class="l-en">Clean</text>
+                  <text x="575" y="188" text-anchor="middle" font-size="12" font-weight="600" fill="#ffffff" class="l-zh">清晰输出</text>
+
+                  <text x="320" y="280" text-anchor="middle" font-size="12" fill="#6b7280" class="l-en">Edge-Stopping (ID / Normal / Depth) &rarr; -4.7% Final Error</text>
+                  <text x="320" y="280" text-anchor="middle" font-size="12" fill="#6b7280" class="l-zh">三通道保边截断（ID / 法线 / 深度）&rarr; 残余误差再降 4.7%</text>
+                </svg>
+              </div>
+              <figcaption>
+                <span class="l-en">Diagram: Surface texture bypasses filtering while SVGF and the 0.85 ms FP16 bonus clean illumination.</span>
+                <span class="l-zh">原理图：固有色走旁路保真，光照经解析 SVGF 与 0.85 ms FP16 神经核收尾后复调输出。</span>
+              </figcaption>
+            </figure>
+            <figure class="plate-card render-frame">
+              <img src="media/story02_denoise_split.jpg" width="1280" height="720" loading="lazy" alt="Exact frame 60 split: raw 4-spp noisy GPU on the left vs final 63.6 FPS real-time mainline on the right">
+              <figcaption>
+                <span class="l-en">Render: Same frame 60 split down the middle (left: bare 4-spp raw; right: final real-time mainline).</span>
+                <span class="l-zh">效果图：同一第 60 帧中线对半切（左为裸 4-spp 噪点，右为最终实时主线输出）。</span>
+              </figcaption>
+            </figure>
           </div>
         </article>
       </div>
@@ -614,20 +1137,20 @@
     <section id="optics">
       <div class="sec-head">
         <h2>
-          <span class="l-en">Optical Bonus Effects</span>
-          <span class="l-zh">光学拓展效果</span>
+          <span class="l-en">Optical Bonus &amp; Continuous Rigid-Body Physics</span>
+          <span class="l-zh">光学拓展与连续刚体物理</span>
         </h2>
         <p class="sec-sub">
-          <span class="l-en">Rendered by the same analytical engine through compile-time and runtime optical switches.</span>
-          <span class="l-zh">由同一套解析渲染引擎通过可选光学开关直接渲染。</span>
+          <span class="l-en">Additional Topic-1 rendering features and zero-tunneling physics built into the same analytical codebase.</span>
+          <span class="l-zh">同一套解析渲染与物理引擎支持的专项光学特性与零穿模仿真。</span>
         </p>
       </div>
       <div class="triptych">
         <figure>
           <img src="media/opt_hdr.jpg" width="1280" height="720" loading="lazy" alt="HDR sunset environment lighting reflected cleanly on chrome, glass, and brushed metal billiard balls">
           <figcaption>
-            <span class="l-en">HDR sunset environment with 2D-CDF importance sampling</span>
-            <span class="l-zh">HDR 日落环境光与 2D-CDF 重要性采样倒影</span>
+            <span class="l-en">HDR sunset environment with 2D-CDF importance sampling (3.5&times; lower error)</span>
+            <span class="l-zh">HDR 日落环境贴图与 2D-CDF 重要性采样（误差降 3.5&times;）</span>
           </figcaption>
         </figure>
         <figure>
@@ -646,8 +1169,8 @@
         </figure>
       </div>
       <p class="opt-note">
-        <span class="l-en">Additional supported optical modes include Cauchy spectral rainbow dispersion (shown in the teaser), per-channel 3D random-walk subsurface scattering (ivory and jade), heterogeneous chalk-dust volumetric fog, three-state translucent screen shadows, and cel shading with Sobel outlines.</span>
-        <span class="l-zh">仓库同时支持柯西光谱彩虹色散（见顶部代表图）、分通道 3D 随机游走次表面散射（象牙 / 翡翠）、非均匀巧克粉体积烟雾、三态半透明雕花影以及卡通着色与 Sobel 轮廓描边。</span>
+        <span class="l-en">Additional features verified in our oral defense and repository include: 10-level path-footprint analytical mipmaps (eliminating grazing-angle cloth moire, -18.1% error at 4 spp), Disney Principled BSDF with clearcoat, Cauchy spectral rainbow dispersion (in the top teaser), 3D random-walk RGB subsurface scattering, heterogeneous volumetric chalk fog, three-state translucent screen shadows, cel shading with three-channel Sobel ink outlines, continuous-shutter motion blur, and event-driven swept-circle continuous collision detection (max penetration 6.94&times;10<sup>-18</sup> m across 180 frames, zero tunneling).</span>
+        <span class="l-zh">答辩与仓库同时涵盖并验证了：10 级路径足迹解析 Mipmap（消除远端掠射摩尔纹，4-spp 误差降 18.1%）、含独立清漆层的 Disney Principled BSDF、柯西光谱彩虹色散（见顶部代表图）、分通道 3D 随机游走次表面散射、非均匀巧克粉体积雾、三态半透明雕花影、三通道 Sobel 描边卡通着色、连续快门运动模糊，以及事件驱动扫掠圆连续碰撞检测（180 帧最大穿透 6.94&times;10<sup>-18</sup> m，零穿模）。</span>
       </p>
     </section>
 
