@@ -44,7 +44,6 @@
       padding: 64px 28px 96px;
     }
 
-    /* Centered ACM SIGGRAPH / TOG Paper Masthead */
     .masthead {
       text-align: center;
       margin-bottom: 44px;
@@ -79,7 +78,6 @@
     }
     .nav-links a:hover { color: var(--pine); }
 
-    /* Full-Bleed Teaser Plate & Abstract */
     .teaser {
       margin-bottom: 88px;
     }
@@ -91,20 +89,19 @@
     }
     .colophon {
       margin: 10px 0 0;
-      font-size: 12px;
+      font-size: 12.5px;
       color: var(--muted);
       font-variant-numeric: tabular-nums;
       line-height: 1.55;
     }
     .abstract {
-      max-width: 780px;
-      margin: 32px auto 0;
+      max-width: 760px;
+      margin: 30px auto 0;
       font-size: 15.5px;
       color: var(--ink);
       line-height: 1.85;
     }
 
-    /* Sections */
     section {
       margin-bottom: 96px;
     }
@@ -125,7 +122,6 @@
       color: var(--muted);
     }
 
-    /* Real-Time Video */
     .rt-video {
       width: 100%;
       height: auto;
@@ -144,7 +140,6 @@
       font-variant-numeric: tabular-nums;
     }
 
-    /* Technical Stories */
     .stories {
       display: flex;
       flex-direction: column;
@@ -184,7 +179,6 @@
       line-height: 1.8;
     }
 
-    /* Quiet column headers above zero-text paired plates */
     .pair-head {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -195,7 +189,6 @@
       font-variant-numeric: tabular-nums;
     }
 
-    /* Minimal Inline SVG Charts */
     .chart-box {
       margin-top: 22px;
       padding-top: 16px;
@@ -213,7 +206,6 @@
       display: block;
     }
 
-    /* 1x3 Coherent Optical Triptych */
     .triptych {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -237,7 +229,6 @@
       color: var(--muted);
     }
 
-    /* Minimal Footer */
     footer {
       padding-top: 24px;
       border-top: 1px solid var(--rule);
@@ -271,63 +262,63 @@
   <div class="wrap">
     <header class="masthead">
       <h1>实时物理台球路径追踪</h1>
-      <p class="authors">杨鑫和 &nbsp;·&nbsp; 刘海峰</p>
-      <p class="venue">清华大学 · 高等计算机图形学（ACG 2026）</p>
+      <p class="authors">杨鑫和 &nbsp;&middot;&nbsp; 刘海峰</p>
+      <p class="venue">清华大学 &middot; 高等计算机图形学（ACG 2026）</p>
       <nav class="nav-links" aria-label="页面导航">
-        <a href="#video">实机视频</a>
-        <a href="#methods">核心方法</a>
+        <a href="#video">最终视频</a>
+        <a href="#methods">优化路径</a>
         <a href="#optics">光学效果</a>
         <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">MP4 原文件</a>
         <a href="media/representative_image_siggraph.png" target="_blank" rel="noopener">SIGGRAPH 代表图</a>
-        <a href="simulator.html">WebGL 2 模拟</a>
+        <a href="simulator.html">互动预览</a>
         <a href="https://github.com/yyyyxh998244353/acg-billiards-rendering" target="_blank" rel="noopener">GitHub 代码</a>
       </nav>
     </header>
 
     <div class="teaser">
-      <img class="plate" src="media/hero_4k_web.jpg" width="1920" height="1080" alt="零外部网格与贴图的 4 玻璃球 + 4 边灯台球桌 4096-spp 无偏参考渲染">
-      <p class="colophon">Fig. 1 &middot; 零外部网格与贴图解析场景（16 颗程序化多材质球含 4 颗折射玻璃球、斜向编织台布、4 条物理边灯）&middot; 4096-spp 无偏参考渲染</p>
+      <img class="plate" src="media/hero_4k_web.jpg" width="1920" height="1080" alt="零外部网格与贴图的 4 玻璃球 + 4 边灯台球桌无偏参考渲染">
+      <p class="colophon">零外部网格与贴图 &middot; 16 颗程序化多材质球（含 4 颗折射玻璃球）&middot; 4 条物理边灯</p>
       <p class="abstract">
-        我们没导入一个三角形网格，也没用一张外部贴图，全靠几何解析与 C++/CUDA 写出了一张 9 英尺台球桌和 16 颗不同材质的球。在单张无 RT Core 的 NVIDIA H100 上，4 颗折射玻璃球加 4 条边灯的 720p 实时波前光追引擎（未开 PCA）跑出中位 <span class="pine num">62.5 FPS</span>（极速档 <span class="num">92.2 FPS</span>，经典顶光 <span class="num">152.0 FPS</span>），第 60 帧画质对齐 4096-spp 参考图达 <span class="num">47.20 dB</span> PSNR；同时平行实现的 32-spp 严格在线 24&times;24 重叠羽化 PCA 模块让通过格少追 77.5% 光线、台布总体省 62.5% 光线，提速 <span class="num">2.67&times;</span>。
+        我们没有导入一个 3D 网格，也没用一张外部图片，全靠数学公式和 C++/CUDA 写出了一张 9 英尺台球桌与 16 颗多材质台球。在单张 NVIDIA H100 上，这套包含 4 颗折射玻璃球与 4 条边灯的 720p 路径追踪器实测跑到 <span class="pine num">62.5 FPS</span>（每帧 16 毫秒，比未优化 32 采样 GPU 快 <span class="num">67&times;</span>），画质对齐 4096 采样无偏参考图；针对高采样渲染，还配套实现了严格在线 24&times;24 重叠羽化 PCA，让绿台布总体省掉 <span class="num">62.5%</span> 光线（台布提速 <span class="num">2.67&times;</span>）。
       </p>
     </div>
 
     <section id="video">
       <div class="sec-head">
-        <h2>实机实时渲染视频</h2>
-        <p class="sec-sub">以下 240 帧开球动画由单卡 NVIDIA H100 实时逐帧路径追踪输出，非离线预渲染。</p>
+        <h2>最终实机实时视频</h2>
+        <p class="sec-sub">单卡 NVIDIA H100 实时逐帧路径追踪输出，非离线预渲染。</p>
       </div>
       <video class="rt-video" src="media/realtime_h100_62fps.mp4" poster="media/realtime_poster.jpg" width="1280" height="720" preload="metadata" autoplay loop muted controls playsinline></video>
       <div class="video-bar">
-        <span>Fig. 2 &middot; <span class="pine">NVIDIA H100 720p 实机渲染（PCA 关闭）</span> &middot; 240 帧中位渲染速度 62.5 FPS（16.0 ms/帧）&middot; 30 FPS 回放（8 秒）</span>
-        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">直接打开 MP4 原文件（1.2 MB）</a>
+        <span><span class="pine">实时渲染 62.5 FPS（16 ms/帧）</span> &middot; NVIDIA H100 &middot; 1280&times;720 &middot; 240 帧动态开球（30 FPS 正常速回放）</span>
+        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">直接打开 MP4（1.2 MB）</a>
       </div>
     </section>
 
     <section id="methods">
       <div class="sec-head">
-        <h2>核心方法与实测结果</h2>
-        <p class="sec-sub">所有配图均为渲染器直出纯画面，无文字压图与彩色框线。</p>
+        <h2>怎么做到 62.5 FPS？五步优化路径</h2>
+        <p class="sec-sub">全部配图均为渲染器直出纯画面，无文字与框线遮挡。</p>
       </div>
 
       <div class="stories">
         <article class="story">
           <div class="story-media">
             <img src="media/story01_motion_strip.jpg" width="1600" height="900" loading="lazy" alt="62.5 FPS 实时视频连续三帧运动切片，无黑影拖尾">
-            <p class="colophon">Fig. 3 &middot; 实时 62.5 FPS 序列运动切片（t = 1.5 s / 2.5 s / 3.5 s，锁定视角）&middot; 滚球边界与投影无拖尾</p>
+            <p class="colophon">实时 62.5 FPS 连续三帧切片 &middot; 高速滚球边缘干净、无黑影拖尾</p>
           </div>
           <div>
             <div class="story-idx">01</div>
             <h3>拆成 13 个轻小队双流跑满显卡，并解析清掉移动球影</h3>
-            <p class="desc">把所有材质和 4 条边灯塞进一个大函数会瞬间撑爆 GPU 寄存器，导致近九成算力空等。我们拆成 13 个零溢出的专职小函数，把边灯着色、焦散追踪和主光线放到双流里重叠执行，再直接用几何算出 4 条边灯下滚球影子刚扫过的区域清空历史，搭配微秒级二次方程连续碰撞（最大穿透 6.94&times;10<sup>&minus;18</sup> m），让复杂 4 玻璃场景跑满 62.5 FPS 且高速开球零黑尾、零穿模。</p>
+            <p class="desc">把所有材质和 4 条边灯塞进一个大函数会瞬间撑爆 GPU 寄存器，导致近九成算力空等。我们按职责拆成 13 个零溢出小函数并双流并行（边灯着色、焦散追踪与主光线重叠），再直接用几何算出 4 条边灯下球影刚扫过的区域清空历史，搭配微秒级二次方程连续碰撞防穿模，把最终场景推到 62.5 FPS 且高速滚球不拖黑尾。</p>
             <div class="chart-box">
-              <div class="chart-title">4 玻璃球 + 4 边灯 &middot; 720p 实时帧率对比（NVIDIA H100，PCA 关闭）</div>
-              <svg class="chart-svg" viewBox="0 0 460 112" role="img" aria-label="初版 32 spp 0.93 FPS，初版 2 spp 18.9 FPS，最终实时光追 62.5 FPS（快 67 倍）">
-                <text x="0" y="18" font-size="12" fill="#6b7280">初版 GPU（32 spp）</text>
+              <div class="chart-title">720p 实测帧率演进（单卡 NVIDIA H100）</div>
+              <svg class="chart-svg" viewBox="0 0 460 112" role="img" aria-label="初版 32 采样 GPU 0.93 FPS，初版 2 采样 GPU 18.9 FPS，最终实时光追 62.5 FPS（提速 67 倍）">
+                <text x="0" y="18" font-size="12" fill="#6b7280">初版 GPU（32 采样）</text>
                 <rect x="132" y="6" width="5" height="16" fill="rgba(17,24,39,0.16)"/>
                 <text x="145" y="18" font-size="12" fill="#6b7280" class="num">0.93 FPS（1,080 ms）</text>
 
-                <text x="0" y="54" font-size="12" fill="#6b7280">初版 GPU（2 spp）</text>
+                <text x="0" y="54" font-size="12" fill="#6b7280">初版 GPU（2 采样）</text>
                 <rect x="132" y="42" width="74" height="16" fill="rgba(17,24,39,0.16)"/>
                 <text x="214" y="54" font-size="12" fill="#6b7280" class="num">18.9 FPS（52.8 ms）</text>
 
@@ -342,50 +333,50 @@
         <article class="story rev">
           <div class="story-media">
             <div class="pair-head">
-              <span>未优化 2 spp 原始噪点</span>
-              <span>实时时空与轻量神经降噪</span>
+              <span>未优化 2 采样原始噪点</span>
+              <span>实时混合降噪后</span>
             </div>
-            <img src="media/story02_denoise_split.jpg" width="1280" height="720" loading="lazy" alt="同帧 50/50 竖切对照：左为 2 spp 原始噪点，右为实时降噪结果">
-            <p class="colophon">Fig. 4 &middot; 球群局部同帧 50/50 对半切 &middot; 整套降噪耗时 1.12 ms（0.27 ms 时空滤波 + 0.85 ms 轻量神经网络）</p>
+            <img src="media/story02_denoise_split.jpg" width="1280" height="720" loading="lazy" alt="同帧 50/50 竖切对照：左为 2 采样原始噪点，右为实时降噪结果">
+            <p class="colophon">同帧 50/50 对半切 &middot; 整套时空与轻量神经降噪仅耗时 1.12 ms</p>
           </div>
           <div>
             <div class="story-idx">02</div>
-            <h3>1.12 ms 混合降噪擦平残噪，保住斜纹与球边</h3>
-            <p class="desc">每帧只追几条光线肯定满屏雪花，可盲目做图像模糊会把台布斜纹和玻璃边缘糊掉。我们先剥离固有色做保边时空重投影，再用一个跑在 Hopper FP16 Tensor Core 上的小神经网络收尾（本体仅 0.85 ms），整套 1.12 ms 在第 60 帧稳住 47.20 dB PSNR。</p>
+            <h3>1.12 ms 混合降噪擦平残噪，保住台布斜纹与球边</h3>
+            <p class="desc">每帧只追几条光线肯定满屏雪花，可盲目做模糊又会把台布斜纹和玻璃边缘糊掉。我们先剥离固有色做保边时空重投影，再接一个跑在 Tensor Core 上仅花 0.85 ms 的轻量神经网络收尾，整套降噪 1.12 ms 就把低采样画面擦得和离线精渲一样干净。</p>
           </div>
         </article>
 
         <article class="story">
           <div class="story-media">
             <div class="pair-head">
-              <span>32-spp 直接路径追踪（400 px / 格）</span>
-              <span>32-spp 严格在线 24&times;24 PCA（90 px / 格 &middot; 2.67&times;）</span>
+              <span>32 采样直接光追（400 像素 / 格）</span>
+              <span>32 采样在线 24&times;24 PCA（90 像素 / 格 &middot; 2.67&times;）</span>
             </div>
             <img src="media/story03_pca_before_after.jpg" width="1600" height="900" loading="lazy" alt="直接路径追踪与严格在线 24x24 PCA 重建前后对比及 4 倍织纹放大">
-            <p class="colophon">Fig. 5 &middot; 640&times;360 32-spp 第 30 帧及台布 4&times; 局部放大 &middot; 46 帧接受率 80.70%、relL2 2.671%、接缝梯度 0.611/255</p>
+            <p class="colophon">高采样 32-spp 序列及台布 4&times; 放大 &middot; 通过格少追 77.5% 光线，无可见拼缝</p>
           </div>
           <div>
             <div class="story-idx">03</div>
             <h3>绿台布少算四分之三光线：24&times;24 重叠羽化在线 PCA</h3>
-            <p class="desc">绿台布大片光影很有低维规律，不用每个像素老实重追。离线在 24&times;24 重叠窗口用 413 个局部光练出 28 张底片，在线每块只追 90 个点（48 靠边 + 42 内部，省下 77.5% 光线），踢掉最跳的 3 个刺眼亮点后用小岭回归重建，相邻块靠 2 像素重叠渐隐融合，既保住了斜向织纹又几乎看不出接缝。在独立 32-spp 46 帧测试中台布提速 2.67 倍（移动发光玻璃球零重训提速 2.41 倍）。</p>
+            <p class="desc">高采样精渲时大片绿台布最耗时，可它的光影变化很有低维规律。我们提前在 24&times;24 重叠窗口用 413 个局部光练出 28 张底片，渲染时每块只追 90 个点（48 靠边 + 42 内部），扔掉 3 个最跳噪点后用小岭回归补全整块，再靠 2 像素重叠渐隐无缝拼接。46 帧测试通过率 80.7%，台布总体省 62.5% 光线、提速 2.67 倍（移动发光玻璃球零重训提速 2.41 倍），且保住了台布斜纹。</p>
           </div>
         </article>
 
         <article class="story rev">
           <div class="story-media">
             <img src="media/story04_rail_penumbra.jpg" width="1280" height="720" loading="lazy" alt="胡桃木轨、袋口与柔和半影局部特写">
-            <p class="colophon">Fig. 6 &middot; 木轨零遮挡区与台布软半影特写 &middot; Arvo 控制变量将台布均方误差减半，半影门控跳过 51.4% 阴影射线</p>
+            <p class="colophon">木轨免测阴影区与柔和半影 &middot; 台布均方误差减半，51.4% 阴影射线直接跳过</p>
           </div>
           <div>
             <div class="story-idx">04</div>
             <h3>先假设与角度无关积出大头，再把光线集中投给高方差暗边</h3>
-            <p class="desc">矩形顶灯卡在表面反光随入射角变化算不出直接公式。我们先假设它跟角度无关、用 Arvo 公式直接积出光能大头当控制变量，只靠随机采样补一小点残差（完全无偏，台布直接光方差降 1,188 倍、全管线均方误差减半）；木轨与 51.4% 无遮挡台面格子直接跳过查影子；再先打 2 spp 探针按真实方差给暗影边缘加光，等耗时下暗边误差直降 29.1%，同时证伪了“越亮分越多”的直觉（按亮度分配会让暗边反而恶化 29.2%）。</p>
+            <p class="desc">矩形顶灯因为反光随入射角变化算不出直接公式。我们先假设它与角度无关、用 Arvo 面积公式直接积出大头当控制变量，只随机抽一小点误差（完全无偏，台布均方误差减半）；木轨与 51.4% 无遮挡台面直接跳过查影子；再先打 2 条探针按波动方差给暗影边缘加光，等耗时下暗边误差直降 29.1%，同时证伪了“越亮分越多”的直觉。</p>
             <div class="chart-box">
-              <div class="chart-title">暗影边缘相对 RMSE（等耗时 16 spp，越短误差越低）</div>
-              <svg class="chart-svg" viewBox="0 0 460 112" role="img" aria-label="按亮度分配 1.29 倍（+29.2%），均匀采样 1.00 倍基准，按方差分配 0.71 倍（-29.1%）">
+              <div class="chart-title">暗影边缘相对误差对比（等耗时，越短越干净）</div>
+              <svg class="chart-svg" viewBox="0 0 460 112" role="img" aria-label="按亮度分配误差 1.29 倍，均匀采样 1.00 倍基准，按方差分配误差降到 0.71 倍">
                 <text x="0" y="18" font-size="12" fill="#6b7280">按亮度分配（证伪）</text>
                 <rect x="132" y="6" width="212" height="16" fill="rgba(17,24,39,0.16)"/>
-                <text x="352" y="18" font-size="12" fill="#6b7280" class="num">1.29&times;（+29.2%）</text>
+                <text x="352" y="18" font-size="12" fill="#6b7280" class="num">1.29&times;（恶化 29.2%）</text>
 
                 <text x="0" y="54" font-size="12" fill="#6b7280">均匀采样（基准）</text>
                 <rect x="132" y="42" width="164" height="16" fill="rgba(17,24,39,0.34)"/>
@@ -393,7 +384,7 @@
 
                 <text x="0" y="90" font-size="12" font-weight="600" fill="#111827">按方差分配</text>
                 <rect x="132" y="78" width="116" height="16" fill="#166534"/>
-                <text x="256" y="90" font-size="12" font-weight="600" fill="#166534" class="num">0.71&times;（&minus;29.1%）</text>
+                <text x="256" y="90" font-size="12" font-weight="600" fill="#166534" class="num">0.71&times;（下降 29.1%）</text>
               </svg>
             </div>
           </div>
@@ -402,12 +393,12 @@
         <article class="story">
           <div class="story-media">
             <img src="media/story05_glass_caustics.jpg" width="1280" height="720" loading="lazy" alt="透明与翡翠玻璃球折射焦散及拉丝金属球特写">
-            <p class="colophon">Fig. 7 &middot; 确定性玻璃拆路（&le; 4 条子光路）与焦散渲染 &middot; 关闭拆路会使球区均方误差上升 185%、闪烁翻倍</p>
+            <p class="colophon">玻璃球确定性拆路与焦散 &middot; 彻底消除白点闪烁</p>
           </div>
           <div>
             <div class="story-idx">05</div>
             <h3>玻璃球不赌运气：固定拆开光路，彻底消灭白点闪烁</h3>
-            <p class="desc">高透明玻璃正入射大约只有百分之三四的概率发生反射，按概率扔硬币一旦抽中亮灯就会炸出一颗刺眼白点。我们在进出玻璃球界面时不再抽签，直接固定拆成最多 4 条反射与折射路线一起算，彻底抹平玻璃闪烁，同时让 16 颗球按包围盒表面积精切、94.4% 的帧原地更新（省掉 99.3% 多余球面求交）。</p>
+            <p class="desc">高透明玻璃正入射大约只有百分之三四的概率反射，如果按概率扔硬币决定反射还是折射，偶尔抽中亮灯就会炸出一颗刺眼白点。我们在进出玻璃球界面时不再抽签，固定拆成最多 4 条反射与折射路线一起算，彻底抹平玻璃闪烁；16 颗球按包围盒表面积精切、94.4% 的帧原地更新，省掉 99.3% 多余求交。</p>
           </div>
         </article>
       </div>
@@ -415,33 +406,33 @@
 
     <section id="optics">
       <div class="sec-head">
-        <h2>程序化光学效果精选</h2>
-        <p class="sec-sub">同一套零外部网格与贴图解析渲染器按开关生成，未做后期润色。</p>
+        <h2>程序化光学效果</h2>
+        <p class="sec-sub">同一套零网格解析渲染器直出。</p>
       </div>
       <div class="triptych">
         <figure>
           <img src="media/opt_dispersion.jpg" width="1280" height="720" loading="lazy" alt="柯西光谱彩虹色散与玻璃焦散微距">
-          <figcaption>Fig. 8a &middot; 柯西光谱彩虹色散与焦散（380&ndash;700 nm 连续波长）</figcaption>
+          <figcaption>柯西光谱彩虹色散与焦散</figcaption>
         </figure>
         <figure>
           <img src="media/opt_dof.jpg" width="1280" height="720" loading="lazy" alt="薄透镜景深与程序编织台布微距">
-          <figcaption>Fig. 8b &middot; 薄透镜景深与程序微法线编织台布</figcaption>
+          <figcaption>薄透镜景深与编织台布微法线</figcaption>
         </figure>
         <figure>
           <img src="media/opt_glow.jpg" width="1280" height="720" loading="lazy" alt="移动发光核心玻璃球渲染">
-          <figcaption>Fig. 8c &middot; 移动发光核心玻璃球（在线 PCA 零重训场景）</figcaption>
+          <figcaption>移动发光核心玻璃球</figcaption>
         </figure>
       </div>
-      <p class="opt-note">同一引擎还支持按开关开启分通道 3D 随机游走次表面散射（象牙暖红 / 翡翠翠绿）、Woodcock 无偏非均匀巧克粉体积烟雾、三态非二值 Alpha 雕花投影、2D-CDF HDR 日落环境光与 Sobel 卡通描边。</p>
+      <p class="opt-note">同时支持分通道 3D 随机游走次表面散射（象牙 / 翡翠）、非均匀巧克粉体积烟雾、三态半透明雕花影、HDR 日落环境光与卡通描边。</p>
     </section>
 
     <footer>
       <span>杨鑫和 &middot; 刘海峰 &middot; 清华大学高等计算机图形学（ACG 2026）</span>
       <div class="foot-links">
         <a href="https://github.com/yyyyxh998244353/acg-billiards-rendering" target="_blank" rel="noopener">GitHub 仓库</a>
-        <a href="simulator.html">WebGL 2 光栅预览</a>
-        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">H100 实时 MP4</a>
-        <a href="media/representative_image_siggraph.png" download>SIGGRAPH 代表图 PNG</a>
+        <a href="simulator.html">浏览器互动预览</a>
+        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">下载实时 MP4</a>
+        <a href="media/representative_image_siggraph.png" download>SIGGRAPH 代表图</a>
       </div>
     </footer>
   </div>
