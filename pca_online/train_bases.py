@@ -1,6 +1,6 @@
 """Standalone trainer for the 308 per-tile edge-weighted local-light PCA bases (k=20).
 
-Requires compiling pca_online/pca_tiles_local_aa.cpp first (see pca_online/README.md).
+Requires compiling pca_online/pca_tiles_local_aa.cpp first (see README.md).
 """
 import argparse
 import json

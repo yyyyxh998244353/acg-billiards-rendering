@@ -37,7 +37,7 @@ def main():
     args = ap.parse_args()
 
     if not args.exe.exists():
-        raise SystemExit(f"missing renderer binary: {args.exe} (compile render.cu first; see pca_online/README.md)")
+        raise SystemExit(f"missing renderer binary: {args.exe} (compile render.cu first; see README.md)")
     exe = args.exe.resolve()
 
     out_dir = args.out.resolve()

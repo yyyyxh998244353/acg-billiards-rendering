@@ -162,9 +162,10 @@ int main(int argc, char** argv) {
         std::vector<unsigned char> valid(ROP, 1);
         for (int yy = 0; yy < ROI; ++yy) {
             for (int xx = 0; xx < ROI; ++xx) {
-                const int gx = (x0 + xx) / CORE;
-                const int gy = (y0 + yy) / CORE;
-                valid[yy * ROI + xx] = tile_set.count({gx, gy}) ? 1 : 0;
+                const int px = x0 + xx;
+                const int py = y0 + yy;
+                const bool in_bounds = (px >= 0 && px < W && py >= 0 && py < H);
+                valid[yy * ROI + xx] = (in_bounds && tile_set.count({px / CORE, py / CORE})) ? 1 : 0;
             }
         }
 
@@ -202,6 +203,7 @@ int main(int argc, char** argv) {
         std::size_t outoff = 0;
         for (int li = 0; li < nlights; ++li) {
             const Vec L = lights[li];
+            const int skip_lamp = (li < 12) ? (li / 3) : -1;
             for (int i = 0; i < ROP; ++i) {
                 Vec acc{};
                 if (valid[i]) {
@@ -217,7 +219,7 @@ int main(int argc, char** argv) {
                             const Ray ray{org, delta * (1.f / dist)};
                             const float limit = dist - 2.f * eps;
                             if (!(limit > eps)) continue;
-                            vis = visibility_with_inverse(ray, invdir(ray.d), limit, balls, 2, false, false, false, true);
+                            vis = visibility_with_inverse(ray, invdir(ray.d), limit, balls, 2, false, false, false, true, skip_lamp);
                             if (vis == 0.f) continue;
                         }
                         const Vec v = direct_sample(p, sn[idx], wo, org, L, unit_white,

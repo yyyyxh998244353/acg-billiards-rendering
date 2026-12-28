@@ -185,6 +185,7 @@ int main(int argc, char** argv) {
         std::size_t outoff = 0;
         for (int li = 0; li < nlights; ++li) {
             const Vec L = lights[li];
+            const int skip_lamp = (li < 12) ? (li / 3) : -1;
             for (int i = 0; i < ROP; ++i) {
                 Vec acc{};
                 for (int s = 0; s < ns; ++s) {
@@ -199,7 +200,7 @@ int main(int argc, char** argv) {
                         const Ray ray{org, delta * (1.f / dist)};
                         const float limit = dist - 2.f * eps;
                         if (!(limit > eps)) continue;
-                        vis = visibility_with_inverse(ray, invdir(ray.d), limit, balls, 2, false, false, false, true);
+                        vis = visibility_with_inverse(ray, invdir(ray.d), limit, balls, 2, false, false, false, true, skip_lamp);
                         if (vis == 0.f) continue;
                     }
                     const Vec v = direct_sample(p, sn[idx], wo, org, L, unit_white,
