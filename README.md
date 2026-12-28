@@ -15,7 +15,18 @@ Zero-mesh, zero-external-texture **analytical 9-foot tournament billiards path t
 
 ---
 
-## Key Measured Results (Wave-10 Final Checkpoint `92ed6c9`)
+## Key Measured Results
+
+### Final Real-Time H100 Path Tracing & Online 24×24 PCA Summary
+
+| Workload / Mode | Hardware | Resolution & Setting | Measured Speed | Quality / Notes |
+|---|---|---|---:|---|
+| **4-Glass + 4-LED Real-Time (`balanced`, default)** | NVIDIA H100 PCIe (`sm_90`, 0 RT Cores) | 1280×720 · 13-kernel zero-spill Wavefront + 1.12 ms SVGF/KPCN2 | **62.5 FPS** (`16.0 ms`) | **47.20 dB** vs 4096-spp GT · **67×** faster than unoptimized 32-spp GPU (`0.90 FPS`) · **3.3×** over unoptimized 2-spp GPU (`18.9 FPS`) |
+| **4-Glass + 4-LED Real-Time (`fast`)** | NVIDIA H100 PCIe | 1280×720 · real-time | **92.2 FPS** (`10.8 ms`) | **46.59 dB** vs 4096-spp GT · **4.9×** over unoptimized 2-spp GPU |
+| **Classic Overhead-Lit Real-Time (`balanced` / `fast`)** | NVIDIA H100 PCIe | 1280×720 · real-time | **111.6 – 152.0 FPS** | **200×+** over initial 8-core CPU (`0.8 FPS`) · **3.3–4.4×** over initial 2-spp GPU (`34.2 FPS`) |
+| **Strict Online 24×24 Feathered PCA (`pca_online/`)** | 46-frame dynamic break (`640×360`, 32 spp) | `k=28`, `new90_24` (90 px/tile), Trim-3, `Ridge=2e-4`, `2 px` feather | **2.67×** felt ray speedup (`1.29×` full-frame) | **80.70%** accept · **2.671%** relL2 · AA seam grad `0.611 / 255` · Moving glowing glass (zero retrain): **75.46%** / **2.839%** / **2.41×** felt |
+
+### Canonical Overhead-Lit Reference Benchmark (`92ed6c9`)
 
 All benchmarks use canonical deterministic break physics (`--seed 42`) and independent dual-stream 1024-spp ground truth (`ref_1024_ab/{A,B}`) for unbiased Noise-Free RMSE (`NF-RMSE`) and temporal flicker evaluation.
 
@@ -135,14 +146,16 @@ ssh -N -J i1 -L 8766:127.0.0.1:8765 i5
 > - HTTP/JSON endpoints: `GET /pt/stats` (separating `render_fps`, `delivered_fps`, `encoding`, and `avg_frame_kb`, with `render_ms` trace-exclusive and `svgf_ms` separate), `GET /pt/stream` (MJPEG), `GET /pt/frame` (single snapshot), `POST /control` (`set_pt_preset`, `set_pt_denoise`, `break_now`, `toggle_pause`, `set_mode`, `set_speed`).
 > - Explicit WebGL 2 raster hybrid preview remains available via `?engine=webgl` or the UI toggle (`WebGL 2 光栅预览（非光追）`, hidden under strict `--engine pt`) for free-camera / movable-light comparison.
 
-### 4. Haifeng's LHF Presentation Profile (`-DACG_SCENE_LHF=1`), Opt-In Glowing Glass Core & Self-Contained Online PCA (`pca_online/`, `docs/`)
+### 4. Haifeng's LHF Presentation Profile (`-DACG_SCENE_LHF=1`), Opt-In Glowing Glass Core & Self-Contained 24×24 Online PCA (`pca_online/`, `docs/`)
 
-`scene.h` defaults to `ACG_SCENE_LHF=0` and `ACG_GLASS_CORE_GAIN=0.0f` (guaranteed 0-byte identical to the frozen `v1.0.3-oral` canonical Wave-10 9-ft official benchmark via compile-time `if constexpr`: Mac CPU 5-frame SHA-256 `e8d2635e...`, H100 CUDA `sm_90` `733468cd...`). Compiling with `-DACG_SCENE_LHF=1` activates Haifeng Liu's v15 presentation scene (1.5× ball diameter `0.0428625 m`, pocketless `box` table physics matching `physics_ball150.py`, 4 glass balls `{1, 6, 9, 14}` with independent SVGF temporal caps, 4 × `0.24 m` rail-midpoint short line lights `ACG_EDGE_LIGHT_GAIN=1.50f` with facing cull + `visibility_to_light` + unbiased 1-of-4 secondary-bounce NEE, overhead `ACG_MAIN_LIGHT_GAIN=0.21f`, lifted felt `ACG_FELT_BG_GAIN=2.0f`; recommended on H100 for high live FPS). Adding `-DACG_GLASS_CORE_GAIN=0.22f` (default `0.0f`, optional artistic showcase where shadow rays ignore the emitting glass shell rather than solving physical refractive caustics) activates Haifeng's v17 glowing center core (`r=0.22*R`) inside glass ball 1.
+`scene.h` defaults to `ACG_SCENE_LHF=0` and `ACG_GLASS_CORE_GAIN=0.0f` (guaranteed 0-byte identical to the frozen `v1.0.3-oral` canonical 9-ft official benchmark via compile-time `if constexpr`: Mac CPU 5-frame SHA-256 `e8d2635e...`, H100 CUDA `sm_90` `733468cd...`). Compiling with `-DACG_SCENE_LHF=1` activates Haifeng Liu's presentation scene (1.5× ball diameter `0.0428625 m`, pocketless `box` table physics matching `physics_ball150.py`, 4 glass balls `{1, 6, 9, 14}` with independent SVGF temporal caps, 4 × `0.24 m` rail-midpoint short line lights `ACG_EDGE_LIGHT_GAIN=1.50f` with facing cull + `visibility_to_light` + unbiased 1-of-4 secondary-bounce NEE, overhead `ACG_MAIN_LIGHT_GAIN=0.21f`, lifted felt `ACG_FELT_BG_GAIN=2.0f`). Adding `-DACG_GLASS_CORE_GAIN=0.22f` (default `0.0f`) activates the glowing center core (`r=0.22*R`) inside glass ball 1.
 
-[`pca_online/`](pca_online/README.md) is **fully self-contained** (`tiles.txt` 308 tiles, standalone `train_bases.py`, `render_source.py`, `fit_and_chart.py`, `fit_glowing_glass.py`) for 46-frame `640×360, 32 spp` 8-bit PPM analytical interior speedup evaluation (separate from canonical Wave-10 H100 benchmarks):
-- **Non-glowing 3-angle zero-retrain generalization** (`k=20`, 56 samples, Ridge `λ=2e-3`, `TH=0.06`): default `74.66%` accept / `2.794%` display relL2 / `64.20%` analytical interior ray savings (**`2.79×`** interior / `1.30×` whole-frame); `angle-up` `74.04%` (`2.75×`); `angle-down` `77.67%` (`3.01×`).
-- **Moving glowing glass ball 1 (Robust Trim-3)** (`-DACG_SCENE_LHF=1 -DACG_GLASS_CORE_GAIN=0.22f`, same untouched bases, `TH=0.040`): `62.91%` accept / `3.038%` display relL2 / `54.10%` analytical interior ray savings (**`2.18×`** interior / `1.24×` whole-frame).
-- Complete 12-figure experimental journey & index: [`docs/README.md`](docs/README.md) and [`.agents/docs/pca-complete-journey-report.md`](.agents/docs/pca-complete-journey-report.md).
+[`pca_online/`](pca_online/README.md) is **fully self-contained** (`tiles.txt` 308 tiles, `pca_tiles_local_24.cpp`, `train_bases_24.py`, `sampling.py`, `fit_overlap.py`, `compare_layouts.py`, plus historical 20×20 scripts) for 46-frame `640×360, 32 spp` strict online PCA evaluation (separate from the real-time H100 wavefront benchmarks):
+- **Final 24×24 overlapping halo + 2-px feather (`k=28`, `new90_24` 90 samples = 48 border + 42 interior, Trim-3, `Ridge=2e-4`, `th=0.047`)**:
+  - Default break angle (46 frames): **80.70%** interior accept / **2.671%** display relL2 / **62.54%** interior ray savings (**2.67×** felt ray speedup, **1.29×** full-frame), AA seam gradient error `0.611 / 255` (`-15.4%` vs 70-sample non-overlapping).
+  - Moving glowing glass ball 1 (same untouched bases, zero retraining, 46 frames): **75.46%** interior accept / **2.839%** display relL2 / **58.48%** interior ray savings (**2.41×** felt ray speedup, **1.26×** full-frame), AA seam gradient error `0.688 / 255`.
+- **Historical 20×20 56-sample 3-angle baseline** (`k=20`, Ridge `λ=2e-3`): default `74.66%` (`2.79×`), `angle-up` `74.04%` (`2.75×`), `angle-down` `77.67%` (`3.01×`).
+- Implementation-grade technical report, project write-up & 36 figures: [`.agents/docs/pca-final-implementation-report.md`](.agents/docs/pca-final-implementation-report.md), [`.agents/docs/project-experience-pca.md`](.agents/docs/project-experience-pca.md), [`docs/README.md`](docs/README.md), and [`docs/figures/36-before-after-pca.png`](docs/figures/36-before-after-pca.png).
 
 ### 5. Opt-In Topic-1 Optical & Stylized Modes
 
@@ -202,7 +215,8 @@ This repository was developed collaboratively by **Xinhe Yang** and **Haifeng Li
 
 ## Documentation & Experimental Logs
 
-- [`docs/README.md`](docs/README.md) & [`.agents/docs/pca-complete-journey-report.md`](.agents/docs/pca-complete-journey-report.md) — Haifeng Liu's complete local-light online PCA journey, 12 experiment figures (`docs/figures/`), and Trim-3 glowing-glass evaluation.
+- [`docs/README.md`](docs/README.md), [`.agents/docs/pca-final-implementation-report.md`](.agents/docs/pca-final-implementation-report.md) & [`.agents/docs/project-experience-pca.md`](.agents/docs/project-experience-pca.md) — Haifeng Liu's final 24×24 overlapping-halo strict online PCA implementation, 7-layout ablation, and 36 experiment figures (`docs/figures/`).
+- [`.agents/docs/web-learning-submission.md`](.agents/docs/web-learning-submission.md) — Clean Spotlight showcase overview & Web Learning `<= 100 words` submission package.
 - [`.agents/docs/blueprint-optimizations.md`](.agents/docs/blueprint-optimizations.md) — Waves 1–10 optimization architecture, Pareto curves, 16-subregion Bias²/Var analysis, and Section 17 19-config H100 ablation study.
 - [`.agents/docs/h100-hybrid-sampling.md`](.agents/docs/h100-hybrid-sampling.md) — H100 offline 1080p30 cinema production & hybrid sampling records.
 - [`PLAN.md`](PLAN.md) & [`EXPERIMENTS.md`](EXPERIMENTS.md) — Original design plan and early Phase 1–4 CPU/GPU baselines.

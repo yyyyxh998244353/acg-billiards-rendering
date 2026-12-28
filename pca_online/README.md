@@ -57,9 +57,12 @@ This layout places 40 of 70 samples on the tile perimeter (including corners), c
 
 ### 6. 24×24 overlapping halo + 2-px feather, k=28 (recommended for seam removal)
 ```bash
-# compile the 24x24 halo sampler (MSVC example; use g++ on Linux/macOS)
-cl /nologo /O2 /std:c++17 /EHsc /utf-8 /TP /I . /DACG_EDGE_LIGHT_GAIN=1.50f \
-   pca_online\pca_tiles_local_24.cpp /Fe:pca_online\pca_tiles_local_24.exe
+# compile the 24x24 halo sampler (Linux/macOS; add -DACG_SCENE_LHF=1 on main)
+g++ -O2 -std=c++17 -I . -DACG_SCENE_LHF=1 -DACG_EDGE_LIGHT_GAIN=1.50f \
+   pca_online/pca_tiles_local_24.cpp -o pca_online/pca_tiles_local_24
+# Windows MSVC equivalent:
+# cl /nologo /O2 /std:c++17 /EHsc /utf-8 /TP /I . /DACG_SCENE_LHF=1 /DACG_EDGE_LIGHT_GAIN=1.50f \
+#    pca_online\pca_tiles_local_24.cpp /Fe:pca_online\pca_tiles_local_24.exe
 
 # train 24x24 bases (20x20 core + 2-px halo, k=28)
 python pca_online/train_bases_24.py --k 28 --out outputs/pca24-s28/bases24
