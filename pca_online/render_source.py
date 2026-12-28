@@ -38,6 +38,7 @@ def main():
 
     if not args.exe.exists():
         raise SystemExit(f"missing renderer binary: {args.exe} (compile render.cu first; see pca_online/README.md)")
+    exe = args.exe.resolve()
 
     out_dir = args.out.resolve()
     for sub in ("snapshots", "frames", "manifests", "logs"):
@@ -71,7 +72,7 @@ def main():
         log_csv = out_dir / "logs" / f"chunk-{i}.csv"
         log_txt = out_dir / "logs" / f"chunk-{i}.log"
         env = {k: v for k, v in os.environ.items() if not k.startswith("ACG_")}
-        cmd = [str(args.exe), "2", str(WIDTH), str(HEIGHT), str(args.spp), "--sequence", "0", str(manifest)]
+        cmd = [str(exe), "2", str(WIDTH), str(HEIGHT), str(args.spp), "--sequence", "0", str(manifest)]
         t0 = time.perf_counter()
         with log_csv.open("wb") as fo, log_txt.open("wb") as fe:
             subprocess.run(cmd, stdout=fo, stderr=fe, env=env, check=True)
@@ -100,7 +101,7 @@ def main():
         "frames": len(combined), "spp": args.spp, "resolution": [WIDTH, HEIGHT],
         "render_wall_seconds": round(wall, 2),
         "mean_render_ms_per_frame": round(sum(r["render_ms"] for r in combined) / len(combined), 2),
-        "renderer": str(args.exe),
+        "renderer": str(exe),
     }
     (out_dir / "render-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)
