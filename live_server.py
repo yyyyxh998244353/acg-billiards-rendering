@@ -190,7 +190,7 @@ PT_COMMON_ENV = {
     'ACG_KPCN': '2',
     'ACG_KPCN_GUARD': '59',
     'ACG_WAVEFRONT': '1',
-    # Frozen cross-platform reference traversal default (H100 + M5 Pro CPU).
+    # Frozen cross-platform reference traversal default (GPU + CPU).
     # Pass --pt-bvh sah (default in scripts/run_live_pt.sh h100) for ACG_BVH=auto ACG_BVH_SAH=1.
     'ACG_BVH': 'scan',
 }
