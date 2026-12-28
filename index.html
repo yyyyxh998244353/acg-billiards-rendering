@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>实时物理台球路径追踪 · 清华大学高等计算机图形学</title>
+  <title>Real-Time Analytical Billiards Path Tracing | Tsinghua ACG 2026</title>
   <style>
     :root {
       --bg: #ffffff;
@@ -11,8 +11,6 @@
       --muted: #6b7280;
       --pine: #166534;
       --rule: rgba(17, 24, 39, 0.08);
-      --bar-base: rgba(17, 24, 39, 0.16);
-      --bar-mid: rgba(17, 24, 39, 0.34);
     }
     * { box-sizing: border-box; }
     html { scroll-behavior: smooth; }
@@ -20,9 +18,9 @@
       margin: 0;
       background: var(--bg);
       color: var(--ink);
-      font-family: "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      font-size: 15px;
-      line-height: 1.75;
+      font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", "Segoe UI", Roboto, sans-serif;
+      font-size: 15.5px;
+      line-height: 1.72;
       -webkit-font-smoothing: antialiased;
     }
     a {
@@ -35,25 +33,29 @@
       color: var(--pine);
       border-bottom-color: var(--pine);
     }
+    a.plate-link {
+      display: block;
+      border-bottom: none;
+    }
     .num { font-variant-numeric: tabular-nums; }
     .pine { color: var(--pine); font-weight: 600; }
 
     .wrap {
       max-width: 1080px;
       margin: 0 auto;
-      padding: 64px 28px 96px;
+      padding: 60px 28px 92px;
     }
 
     .masthead {
       text-align: center;
-      margin-bottom: 44px;
+      margin-bottom: 40px;
     }
     .masthead h1 {
       margin: 0 0 10px;
       font-size: 36px;
       font-weight: 600;
       letter-spacing: -0.02em;
-      line-height: 1.2;
+      line-height: 1.18;
     }
     .authors {
       margin: 0 0 4px;
@@ -61,7 +63,7 @@
       color: var(--ink);
     }
     .venue {
-      margin: 0 0 20px;
+      margin: 0 0 18px;
       font-size: 13.5px;
       color: var(--muted);
     }
@@ -69,7 +71,7 @@
       display: flex;
       justify-content: center;
       flex-wrap: wrap;
-      gap: 10px 24px;
+      gap: 10px 22px;
       font-size: 14px;
     }
     .nav-links a {
@@ -79,7 +81,7 @@
     .nav-links a:hover { color: var(--pine); }
 
     .teaser {
-      margin-bottom: 88px;
+      margin-bottom: 84px;
     }
     .plate {
       width: 100%;
@@ -95,26 +97,26 @@
       line-height: 1.55;
     }
     .abstract {
-      max-width: 760px;
-      margin: 30px auto 0;
+      max-width: 820px;
+      margin: 28px auto 0;
       font-size: 15.5px;
       color: var(--ink);
-      line-height: 1.85;
+      line-height: 1.78;
     }
 
     section {
-      margin-bottom: 96px;
+      margin-bottom: 88px;
     }
     .sec-head {
-      margin-bottom: 36px;
+      margin-bottom: 34px;
       padding-top: 28px;
       border-top: 1px solid var(--rule);
     }
     h2 {
       margin: 0 0 6px;
-      font-size: 22px;
+      font-size: 23px;
       font-weight: 600;
-      letter-spacing: -0.01em;
+      letter-spacing: -0.015em;
     }
     .sec-sub {
       margin: 0;
@@ -143,15 +145,16 @@
     .stories {
       display: flex;
       flex-direction: column;
-      gap: 72px;
+      gap: 68px;
     }
-    .story {
+    .story, .bonus-card {
       display: grid;
-      grid-template-columns: 1.18fr 1fr;
+      grid-template-columns: 1.15fr 1fr;
       gap: 44px;
       align-items: start;
     }
-    .story.rev .story-media { order: 2; }
+    .story.rev .story-media,
+    .bonus-card.rev .story-media { order: 2; }
     .story-media img {
       width: 100%;
       aspect-ratio: 16 / 9;
@@ -166,18 +169,27 @@
       margin-bottom: 6px;
       font-variant-numeric: tabular-nums;
     }
-    .story h3 {
+    .bonus-tag {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      margin-bottom: 6px;
+    }
+    .story h3, .bonus-card h3 {
       margin: 0 0 12px;
       font-size: 19px;
       font-weight: 600;
-      line-height: 1.35;
+      line-height: 1.32;
     }
-    .story p.desc {
-      margin: 0;
+    .story p.desc, .bonus-card p.desc {
+      margin: 0 0 12px;
       font-size: 15px;
       color: var(--ink);
-      line-height: 1.8;
+      line-height: 1.76;
     }
+    .story p.desc:last-child, .bonus-card p.desc:last-child { margin-bottom: 0; }
 
     .pair-head {
       display: grid;
@@ -190,7 +202,7 @@
     }
 
     .chart-box {
-      margin-top: 22px;
+      margin-top: 20px;
       padding-top: 16px;
       border-top: 1px solid var(--rule);
     }
@@ -204,6 +216,25 @@
       width: 100%;
       height: auto;
       display: block;
+    }
+
+    .ablation-fig {
+      width: 100%;
+      height: auto;
+      display: block;
+      margin-bottom: 20px;
+    }
+    .bench-notes {
+      max-width: 840px;
+      font-size: 14.5px;
+      color: var(--ink);
+      line-height: 1.76;
+    }
+    .bench-notes p { margin: 0 0 12px; }
+    .bench-notes p:last-child { margin-bottom: 0; }
+    .bench-caveat {
+      font-size: 13.5px;
+      color: var(--muted);
     }
 
     .triptych {
@@ -224,8 +255,8 @@
       color: var(--muted);
     }
     .opt-note {
-      margin: 20px 0 0;
-      font-size: 13px;
+      margin: 18px 0 0;
+      font-size: 13.5px;
       color: var(--muted);
     }
 
@@ -251,80 +282,84 @@
     @media (max-width: 820px) {
       .wrap { padding: 40px 20px 72px; }
       .masthead h1 { font-size: 28px; }
-      .story { grid-template-columns: 1fr; gap: 18px; }
-      .story.rev .story-media { order: 0; }
+      .story, .bonus-card { grid-template-columns: 1fr; gap: 18px; }
+      .story.rev .story-media, .bonus-card.rev .story-media { order: 0; }
       .triptych { grid-template-columns: 1fr; gap: 24px; }
-      section { margin-bottom: 68px; }
+      section { margin-bottom: 64px; }
     }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header class="masthead">
-      <h1>实时物理台球路径追踪</h1>
-      <p class="authors">杨鑫和 &nbsp;&middot;&nbsp; 刘海峰</p>
-      <p class="venue">清华大学 &middot; 高等计算机图形学（ACG 2026）</p>
-      <nav class="nav-links" aria-label="页面导航">
-        <a href="#video">最终视频</a>
-        <a href="#methods">优化路径</a>
-        <a href="#optics">光学效果</a>
-        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">MP4 原文件</a>
-        <a href="media/representative_image_siggraph.png" target="_blank" rel="noopener">SIGGRAPH 代表图</a>
-        <a href="simulator.html">互动预览</a>
-        <a href="https://github.com/yyyyxh998244353/acg-billiards-rendering" target="_blank" rel="noopener">GitHub 代码</a>
+      <h1>Real-Time Analytical Billiards Path Tracing</h1>
+      <p class="authors">Xinhe Yang &nbsp;&middot;&nbsp; Haifeng Liu</p>
+      <p class="venue">Tsinghua University &middot; Advanced Computer Graphics (ACG 2026)</p>
+      <nav class="nav-links" aria-label="Page navigation">
+        <a href="#video">Real-Time Video</a>
+        <a href="#algorithms">Algorithms</a>
+        <a href="#ablation">Ablation</a>
+        <a href="#gpu">GPU Pipeline &amp; Bonus</a>
+        <a href="#optics">Optical Effects</a>
+        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">MP4 Video</a>
+        <a href="media/representative_image_siggraph.png" target="_blank" rel="noopener">Representative Image</a>
+        <a href="https://github.com/yyyyxh998244353/acg-billiards-rendering" target="_blank" rel="noopener">GitHub Code</a>
       </nav>
     </header>
 
     <div class="teaser">
-      <img class="plate" src="media/hero_4k_web.jpg" width="1920" height="1080" alt="零外部网格与贴图的 4 玻璃球 + 4 边灯台球桌无偏参考渲染">
-      <p class="colophon">零外部网格与贴图 &middot; 16 颗程序化多材质球（含 4 颗折射玻璃球）&middot; 4 条物理边灯</p>
+      <a class="plate-link" href="media/representative_image_siggraph.png" target="_blank" rel="noopener">
+        <img class="plate" src="media/representative_image_web.jpg" width="2000" height="577" alt="Representative SIGGRAPH diptych: full 9-foot billiards table with 4 glass balls and 4 edge LEDs on the left, uncut Cauchy spectral dispersion and glass caustic macro on the right">
+      </a>
+      <p class="colophon">Full 9-foot table with 4 refractive glass balls and 4 edge LEDs (left) &middot; Uncut spectral dispersion and caustic macro (right) &middot; Click for full 3908&times;1128 PNG</p>
       <p class="abstract">
-        我们没有导入一个 3D 网格，也没用一张外部图片，全靠数学公式和 C++/CUDA 写出了一张 9 英尺台球桌与 16 颗多材质台球。在单张 NVIDIA H100 上，这套包含 4 颗折射玻璃球与 4 条边灯的 720p 路径追踪器实测跑到 <span class="pine num">62.5 FPS</span>（每帧 16 毫秒，比未优化 32 采样 GPU 快 <span class="num">67&times;</span>），画质对齐 4096 采样无偏参考图；针对高采样渲染，还配套实现了严格在线 24&times;24 重叠羽化 PCA，让绿台布总体省掉 <span class="num">62.5%</span> 光线（台布提速 <span class="num">2.67&times;</span>）。
+        Real-time Monte Carlo path tracing on a dynamic 16-ball billiards table with four refractive glass spheres and four physical edge LEDs suffers from severe variance, glass flicker, moving-ball shadow trails, and GPU register spills. By combining unbiased algorithmic variance reduction (Arvo area-light control variates, geometric visibility skipping, variance-guided sampling, deterministic glass-path splitting, dynamic SAH BVH refitting, and online cloth PCA) with a 13-kernel zero-spill wavefront GPU scheduler and shadow-wake temporal filtering, our C++/CUDA engine renders live 720p breaks at <span class="pine num">63.6 FPS</span> median (<span class="num">15.7 ms</span>/frame over 240 frames) on one NVIDIA H100. Without any denoiser, our optimizations accelerate equal-sample rendering by <span class="num">4.93&times;</span> at 4 spp and <span class="num">6.25&times;</span> at 32 spp; with the full real-time pipeline enabled, image error drops <span class="num">5.5&times;</span> below a bare 4-spp GPU render while running <span class="num">7.7&times;</span> faster.
       </p>
     </div>
 
     <section id="video">
       <div class="sec-head">
-        <h2>最终实机实时视频</h2>
-        <p class="sec-sub">单卡 NVIDIA H100 实时逐帧路径追踪输出，非离线预渲染。</p>
+        <h2>Live-Rendered Real-Time Video</h2>
+        <p class="sec-sub">Frame-by-frame path tracing captured directly from one NVIDIA H100 (no hardware RT cores, no offline pre-rendering).</p>
       </div>
       <video class="rt-video" src="media/realtime_h100_62fps.mp4" poster="media/realtime_poster.jpg" width="1280" height="720" preload="metadata" autoplay loop muted controls playsinline></video>
       <div class="video-bar">
-        <span><span class="pine">实时渲染 62.5 FPS（16 ms/帧）</span> &middot; NVIDIA H100 &middot; 1280&times;720 &middot; 240 帧动态开球（30 FPS 正常速回放）</span>
-        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">直接打开 MP4（1.2 MB）</a>
+        <span><span class="pine">Real-time 62.5 to 63.6 FPS (15.7 to 16.0 ms/frame)</span> &middot; NVIDIA H100 &middot; 1280&times;720 &middot; 240-frame break (30 FPS playback)</span>
+        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">Open raw MP4 (1.2 MB)</a>
       </div>
     </section>
 
-    <section id="methods">
+    <section id="algorithms">
       <div class="sec-head">
-        <h2>怎么做到 62.5 FPS？五步优化路径</h2>
-        <p class="sec-sub">全部配图均为渲染器直出纯画面，无文字与框线遮挡。</p>
+        <h2>Core Algorithmic Optimizations</h2>
+        <p class="sec-sub">Mathematical and light-transport improvements that cut ray variance and wasted intersection tests before GPU scheduling begins.</p>
       </div>
 
       <div class="stories">
         <article class="story">
           <div class="story-media">
-            <img src="media/story01_motion_strip.jpg" width="1600" height="900" loading="lazy" alt="62.5 FPS 实时视频连续三帧运动切片，无黑影拖尾">
-            <p class="colophon">实时 62.5 FPS 连续三帧切片 &middot; 高速滚球边缘干净、无黑影拖尾</p>
+            <img src="media/story04_rail_penumbra.jpg" width="1280" height="720" loading="lazy" alt="Close-up of analytical walnut rail, pocket bevel, and soft penumbra on woven cloth">
+            <p class="colophon">Walnut rail, pocket bevel, and soft shadow border &middot; 51.4% of overhead shadow rays skipped by geometric certification</p>
           </div>
           <div>
             <div class="story-idx">01</div>
-            <h3>拆成 13 个轻小队双流跑满显卡，并解析清掉移动球影</h3>
-            <p class="desc">把所有材质和 4 条边灯塞进一个大函数会瞬间撑爆 GPU 寄存器，导致近九成算力空等。我们按职责拆成 13 个零溢出小函数并双流并行（边灯着色、焦散追踪与主光线重叠），再直接用几何算出 4 条边灯下球影刚扫过的区域清空历史，搭配微秒级二次方程连续碰撞防穿模，把最终场景推到 62.5 FPS 且高速滚球不拖黑尾。</p>
+            <h3>Arvo area-light control variates, visibility proofs, and variance-guided sampling</h3>
+            <p class="desc">Because surface reflectance depends on the incoming light angle, direct illumination from a large rectangular overhead lamp has no exact closed-form integral. To reduce Monte Carlo variance without introducing bias, we split the integral into an angle-independent baseline evaluated analytically via Arvo's polygon irradiance formula, plus a small angular residual estimated with random rays. Since the analytic term absorbs most of the lighting energy, raw felt variance on the overhead-lit table drops by more than half.</p>
+            <p class="desc">To avoid tracing redundant shadow rays, conservative geometric bounds certify which walnut rails and open felt tiles have an unobstructed path to the lamp, skipping 51.4% of overhead shadow tests and restricting analytic soft-shadow evaluation to the narrow 4.3% penumbra border. For sample placement, two pilot rays per pixel measure local sample disagreement so extra samples go to high-variance shadow boundaries instead of flat bright cloth. At equal render time, variance-guided allocation reduces shadow-edge error by 29.1%, whereas allocating more rays to brighter regions increases error by 29.2%.</p>
             <div class="chart-box">
-              <div class="chart-title">720p 实测帧率演进（单卡 NVIDIA H100）</div>
-              <svg class="chart-svg" viewBox="0 0 460 112" role="img" aria-label="初版 32 采样 GPU 0.93 FPS，初版 2 采样 GPU 18.9 FPS，最终实时光追 62.5 FPS（提速 67 倍）">
-                <text x="0" y="18" font-size="12" fill="#6b7280">初版 GPU（32 采样）</text>
-                <rect x="132" y="6" width="5" height="16" fill="rgba(17,24,39,0.16)"/>
-                <text x="145" y="18" font-size="12" fill="#6b7280" class="num">0.93 FPS（1,080 ms）</text>
+              <div class="chart-title">Shadow-edge relative error at equal render time (shorter is cleaner)</div>
+              <svg class="chart-svg" viewBox="0 0 460 112" role="img" aria-label="Brightness allocation 1.29x error, uniform baseline 1.00x, variance allocation 0.71x error">
+                <text x="0" y="18" font-size="12" fill="#6b7280">Brightness-based (falsified)</text>
+                <rect x="168" y="6" width="186" height="16" fill="rgba(17,24,39,0.16)"/>
+                <text x="362" y="18" font-size="12" fill="#6b7280" class="num">1.29&times; (+29.2%)</text>
 
-                <text x="0" y="54" font-size="12" fill="#6b7280">初版 GPU（2 采样）</text>
-                <rect x="132" y="42" width="74" height="16" fill="rgba(17,24,39,0.16)"/>
-                <text x="214" y="54" font-size="12" fill="#6b7280" class="num">18.9 FPS（52.8 ms）</text>
+                <text x="0" y="54" font-size="12" fill="#6b7280">Uniform sampling (base)</text>
+                <rect x="168" y="42" width="144" height="16" fill="rgba(17,24,39,0.34)"/>
+                <text x="320" y="54" font-size="12" fill="#6b7280" class="num">1.00&times;</text>
 
-                <text x="0" y="90" font-size="12" font-weight="600" fill="#111827">最终实时光追</text>
-                <rect x="132" y="78" width="244" height="16" fill="#166534"/>
-                <text x="384" y="90" font-size="12" font-weight="600" fill="#166534" class="num">62.5 FPS（67&times;）</text>
+                <text x="0" y="90" font-size="12" font-weight="600" fill="#111827">Variance-guided</text>
+                <rect x="168" y="78" width="102" height="16" fill="#166534"/>
+                <text x="278" y="90" font-size="12" font-weight="600" fill="#166534" class="num">0.71&times; (-29.1%)</text>
               </svg>
             </div>
           </div>
@@ -332,73 +367,82 @@
 
         <article class="story rev">
           <div class="story-media">
-            <div class="pair-head">
-              <span>未优化 2 采样原始噪点</span>
-              <span>实时混合降噪后</span>
-            </div>
-            <img src="media/story02_denoise_split.jpg" width="1280" height="720" loading="lazy" alt="同帧 50/50 竖切对照：左为 2 采样原始噪点，右为实时降噪结果">
-            <p class="colophon">同帧 50/50 对半切 &middot; 整套时空与轻量神经降噪仅耗时 1.12 ms</p>
+            <img src="media/opt_dispersion.jpg" width="1280" height="720" loading="lazy" alt="Close-up macro of a clear glass billiard ball showing stable surface reflection, clean refraction, and prism caustic without white fireflies">
+            <p class="colophon">Crystal glass sphere close-up &middot; Deterministic splitting cuts error across glass regions by 2.65&times;</p>
           </div>
           <div>
             <div class="story-idx">02</div>
-            <h3>1.12 ms 混合降噪擦平残噪，保住台布斜纹与球边</h3>
-            <p class="desc">每帧只追几条光线肯定满屏雪花，可盲目做模糊又会把台布斜纹和玻璃边缘糊掉。我们先剥离固有色做保边时空重投影，再接一个跑在 Tensor Core 上仅花 0.85 ms 的轻量神经网络收尾，整套降噪 1.12 ms 就把低采样画面擦得和离线精渲一样干净。</p>
+            <h3>Deterministic glass-ball light-path splitting to eliminate flicker</h3>
+            <p class="desc">At near-normal incidence on clear glass (refractive index 1.45), Fresnel physics reflects only 3% to 4% of incoming light while transmitting the remaining 96%. In standard Monte Carlo path tracing, each ray randomly selects only one of the two branches in proportion to those weights. When an infrequent 3.4% reflection sample happens to strike a bright edge LED, importance weighting divides its radiance by the 0.034 selection probability, amplifying that single sample by roughly 30&times; and producing isolated white speckles (fireflies) that flash unpredictably between frames.</p>
+            <p class="desc">To eliminate this variance spike at its source, our renderer replaces stochastic branch selection at dielectric interfaces with deterministic splitting: every primary ray entering or exiting a glass sphere evaluates both its reflected and refracted paths simultaneously, capped at four concurrent branches per ray to bound traversal cost. As a result, every pixel consistently integrates both the low-weight lamp highlight and the clean refracted transmission on every frame. In our H100 leave-one-out ablation, disabling deterministic splitting increases image error across the glass ball regions by 2.65&times;.</p>
           </div>
         </article>
 
         <article class="story">
           <div class="story-media">
             <div class="pair-head">
-              <span>32 采样直接光追（400 像素 / 格）</span>
-              <span>32 采样在线 24&times;24 PCA（90 像素 / 格 &middot; 2.67&times;）</span>
+              <span>Direct 32-spp path tracing (400 px / tile)</span>
+              <span>Online 24&times;24 feathered PCA (90 px / tile)</span>
             </div>
-            <img src="media/story03_pca_before_after.jpg" width="1600" height="900" loading="lazy" alt="直接路径追踪与严格在线 24x24 PCA 重建前后对比及 4 倍织纹放大">
-            <p class="colophon">高采样 32-spp 序列及台布 4&times; 放大 &middot; 通过格少追 77.5% 光线，无可见拼缝</p>
+            <img src="media/story03_pca_before_after.jpg" width="1600" height="900" loading="lazy" alt="Side-by-side comparison of direct 32-spp path tracing and online 24x24 feathered PCA with 4x cloth zoom">
+            <p class="colophon">High-sample 32-spp felt comparison &middot; 4&times; cloth zoom shows woven texture preserved with zero visible tile seams</p>
           </div>
           <div>
             <div class="story-idx">03</div>
-            <h3>绿台布少算四分之三光线：24&times;24 重叠羽化在线 PCA</h3>
-            <p class="desc">高采样精渲时大片绿台布最耗时，可它的光影变化很有低维规律。我们提前在 24&times;24 重叠窗口用 413 个局部光练出 28 张底片，渲染时每块只追 90 个点（48 靠边 + 42 内部），扔掉 3 个最跳噪点后用小岭回归补全整块，再靠 2 像素重叠渐隐无缝拼接。46 帧测试通过率 80.7%，台布总体省 62.5% 光线、提速 2.67 倍（移动发光玻璃球零重训提速 2.41 倍），且保住了台布斜纹。</p>
+            <h3>Dynamic SAH bounding tree, selective path termination, and online cloth PCA</h3>
+            <p class="desc">Testing every ray linearly against all 16 moving spheres creates unnecessary intersection overhead. Organizing the spheres in a surface-area-heuristic bounding volume hierarchy (SAH BVH) and refitting node bounds in place on 94.4% of frames, while rebuilding only when sibling box overlap exceeds a threshold, removes 99.3% of scalar sphere intersection tests with bit-exact results. Combined with selective Russian roulette (which terminates low-contribution indirect bounces early and saves 43.3% frame time in leave-one-out testing) and spatiotemporal blue noise (which pushes remaining error into high frequencies that filter cleanly), each ray budget produces lower variance.</p>
+            <p class="desc">For high-sample offline sequences where shading the broad green cloth dominates render time, we also implemented a 24&times;24 overlapping local-light PCA solver. Because cloth illumination across a small tile lies in a low-dimensional subspace, each tile learns a local basis offline, reconstructs live frames from sparse probe rays using outlier trimming and ridge regularization, and feathers 2-pixel overlapping borders so tile boundaries vanish while diagonal cloth normals stay intact.</p>
           </div>
         </article>
+      </div>
+    </section>
 
-        <article class="story rev">
+    <section id="ablation">
+      <div class="sec-head">
+        <h2>End-to-End Performance and Full Mainline Ablation</h2>
+        <p class="sec-sub">Measured on one NVIDIA H100 PCIe with a single compiled binary (1280&times;720, 4 glass balls + 4 edge LEDs).</p>
+      </div>
+      <img class="ablation-fig" src="media/ablation_mainline_h100.png" width="2684" height="2112" alt="Three-panel H100 ablation study: Panel A aligns frame time and image error across 5 cumulative stages; Panel B1 isolates speed penalties in milliseconds; Panel B2 isolates image error increases in percent">
+      <div class="bench-notes">
+        <p>Panel A tracks frame time and image error side by side from a naive 4-spp GPU path tracer to the final mainline. Keeping the exact same sample count with zero denoiser, our unbiased algorithmic optimizations plus the 13-kernel wavefront scheduler speed up uniform 4-spp rendering by <span class="pine num">4.93&times;</span> (<span class="num">121.1 ms</span> down to <span class="num">24.5 ms</span>) and uniform 32-spp rendering by <span class="pine num">6.25&times;</span> (<span class="num">1,190 ms</span> down to <span class="num">190 ms</span>).</p>
+        <p>Panel B separates leave-one-out ablation by primary role so each axis uses one clean unit. With every mainline optimization active, the 240-frame break sequence runs at <span class="pine num">63.6 FPS</span> median (<span class="num">15.71 ms</span>/frame, p95 <span class="num">16.99 ms</span>; <span class="num">62.3 FPS</span> and <span class="num">16.05 ms</span> across the 61-frame ablation window), cutting image error against a 4096-spp unbiased reference by <span class="num">82%</span> (<span class="num">5.5&times;</span> cleaner than bare 4 spp, and <span class="num">3.2&times;</span> cleaner than a <span class="num">1.19 s</span> bare 32-spp raw render via adaptive 4/56/32 sampling plus denoising).</p>
+        <p class="bench-caveat">In the 4-edge-LED scene above, the overhead area lamp is dimmed to 0.21&times; gain while the four side LEDs dominate direct illumination, so disabling Arvo's overhead control variate changes final denoised error by only +0.3%. On the overhead-lit table without side LEDs, Arvo's control variate cuts raw cloth MSE by more than 50%. Online cloth PCA is evaluated separately on high-sample 32-spp CPU sequences and is turned off in the 63.6 FPS H100 wavefront path.</p>
+      </div>
+    </section>
+
+    <section id="gpu">
+      <div class="sec-head">
+        <h2>GPU Pipeline, Anti-Trail Filtering, and Neural Bonus</h2>
+        <p class="sec-sub">Mapping ray transport cleanly onto Hopper hardware without register spills or moving-ball shadow smears.</p>
+      </div>
+
+      <div class="stories">
+        <article class="story">
           <div class="story-media">
-            <img src="media/story04_rail_penumbra.jpg" width="1280" height="720" loading="lazy" alt="胡桃木轨、袋口与柔和半影局部特写">
-            <p class="colophon">木轨免测阴影区与柔和半影 &middot; 台布均方误差减半，51.4% 阴影射线直接跳过</p>
+            <img src="media/story01_motion_strip.jpg" width="1600" height="900" loading="lazy" alt="Three consecutive frames from the 62.5 FPS real-time break capture showing moving balls with clean shadow edges and no dark trails">
+            <p class="colophon">Three frames from the live H100 break capture &middot; Fast-moving balls leave crisp shadows with zero dark trailing streaks</p>
           </div>
           <div>
             <div class="story-idx">04</div>
-            <h3>先假设与角度无关积出大头，再把光线集中投给高方差暗边</h3>
-            <p class="desc">矩形顶灯因为反光随入射角变化算不出直接公式。我们先假设它与角度无关、用 Arvo 面积公式直接积出大头当控制变量，只随机抽一小点误差（完全无偏，台布均方误差减半）；木轨与 51.4% 无遮挡台面直接跳过查影子；再先打 2 条探针按波动方差给暗影边缘加光，等耗时下暗边误差直降 29.1%，同时证伪了“越亮分越多”的直觉。</p>
-            <div class="chart-box">
-              <div class="chart-title">暗影边缘相对误差对比（等耗时，越短越干净）</div>
-              <svg class="chart-svg" viewBox="0 0 460 112" role="img" aria-label="按亮度分配误差 1.29 倍，均匀采样 1.00 倍基准，按方差分配误差降到 0.71 倍">
-                <text x="0" y="18" font-size="12" fill="#6b7280">按亮度分配（证伪）</text>
-                <rect x="132" y="6" width="212" height="16" fill="rgba(17,24,39,0.16)"/>
-                <text x="352" y="18" font-size="12" fill="#6b7280" class="num">1.29&times;（恶化 29.2%）</text>
-
-                <text x="0" y="54" font-size="12" fill="#6b7280">均匀采样（基准）</text>
-                <rect x="132" y="42" width="164" height="16" fill="rgba(17,24,39,0.34)"/>
-                <text x="304" y="54" font-size="12" fill="#6b7280" class="num">1.00&times;</text>
-
-                <text x="0" y="90" font-size="12" font-weight="600" fill="#111827">按方差分配</text>
-                <rect x="132" y="78" width="116" height="16" fill="#166534"/>
-                <text x="256" y="90" font-size="12" font-weight="600" fill="#166534" class="num">0.71&times;（下降 29.1%）</text>
-              </svg>
-            </div>
+            <h3>13-kernel zero-spill wavefront engine, 4-LED direct cache, and shadow-wake disocclusion</h3>
+            <p class="desc">Executing every material evaluation, glass branch, and light source inside a single monolithic GPU kernel saturates all 255 registers per thread and forces local-memory spills, reducing GPU occupancy and stalling warps. Restructuring ray transport into 13 specialized zero-spill wavefront kernels that group coherent ray states eliminates spills and reduces frame time by 4.15&times; (66.5 ms down to 16.1 ms) with identical image output. Separating the four physical edge LEDs into a dedicated depth-0 direct-lighting pass cuts another 2.6&times; in frame time (41.8 ms down to 16.1 ms) while lowering lighting error by 22%.</p>
+            <p class="desc">Temporal accumulation reduces low-sample noise across frames, but blindly reusing past pixels leaves dark shadow streaks behind fast-moving balls. Because ball motion and edge-lamp positions are known analytically, we compute the exact shadow corridor swept by each moving sphere under all four LEDs, reset temporal history only inside that disoccluded wake, and reproject moving spheres using their frame-to-frame rigid rotation. Disabling this anti-trail logic raises full-frame error by 70.3%. In parallel, a 1M-photon caustic pass projects focused refractive light pools beneath all four glass balls (disabling it raises error by 37.3%).</p>
           </div>
         </article>
 
-        <article class="story">
+        <article class="bonus-card rev">
           <div class="story-media">
-            <img src="media/story05_glass_caustics.jpg" width="1280" height="720" loading="lazy" alt="透明与翡翠玻璃球折射焦散及拉丝金属球特写">
-            <p class="colophon">玻璃球确定性拆路与焦散 &middot; 彻底消除白点闪烁</p>
+            <div class="pair-head">
+              <span>Bare 4-spp raw GPU (121 ms / 8.3 FPS)</span>
+              <span>Final real-time mainline (16 ms / 62.3 FPS)</span>
+            </div>
+            <img src="media/story02_denoise_split.jpg" width="1280" height="720" loading="lazy" alt="Same-frame 50/50 split of frame 60: left shows raw 4-spp noisy Monte Carlo output, right shows final real-time mainline output">
+            <p class="colophon">Exact same frame 60 split down the middle &middot; Analytical SVGF plus a 0.85 ms Tensor Core finishing bonus</p>
           </div>
           <div>
-            <div class="story-idx">05</div>
-            <h3>玻璃球不赌运气：固定拆开光路，彻底消灭白点闪烁</h3>
-            <p class="desc">高透明玻璃正入射大约只有百分之三四的概率反射，如果按概率扔硬币决定反射还是折射，偶尔抽中亮灯就会炸出一颗刺眼白点。我们在进出玻璃球界面时不再抽签，固定拆成最多 4 条反射与折射路线一起算，彻底抹平玻璃闪烁；16 颗球按包围盒表面积精切、94.4% 的帧原地更新，省掉 99.3% 多余求交。</p>
+            <div class="bonus-tag">Small Bonus</div>
+            <h3>Lightweight FP16 Tensor Core neural denoiser (0.85 ms)</h3>
+            <p class="desc">Our primary temporal and spatial filter (analytical SVGF) first demodulates surface albedo so the woven cloth texture stays sharp, blends temporal history safely, and finishes in roughly 1.1 ms. As a small finishing bonus on Hopper Tensor Cores, we added a compact FP16 neural kernel that predicts per-pixel filtering weights in 0.85 ms (adding 0.7 ms to wall time). In our leave-one-out ablation, this lightweight bonus removes residual speckle and lowers final full-frame error by another 4.7% without blurring cloth micro-normals or ball edges.</p>
           </div>
         </article>
       </div>
@@ -406,33 +450,32 @@
 
     <section id="optics">
       <div class="sec-head">
-        <h2>程序化光学效果</h2>
-        <p class="sec-sub">同一套零网格解析渲染器直出。</p>
+        <h2>Additional Optical Effects</h2>
+        <p class="sec-sub">Rendered by the same analytical engine through compile-time optical switches.</p>
       </div>
       <div class="triptych">
         <figure>
-          <img src="media/opt_dispersion.jpg" width="1280" height="720" loading="lazy" alt="柯西光谱彩虹色散与玻璃焦散微距">
-          <figcaption>柯西光谱彩虹色散与焦散</figcaption>
+          <img src="media/opt_hdr.jpg" width="1280" height="720" loading="lazy" alt="HDR sunset environment lighting reflected cleanly on chrome, glass, and brushed metal billiard balls">
+          <figcaption>HDR sunset environment with 2D-CDF importance sampling</figcaption>
         </figure>
         <figure>
-          <img src="media/opt_dof.jpg" width="1280" height="720" loading="lazy" alt="薄透镜景深与程序编织台布微距">
-          <figcaption>薄透镜景深与编织台布微法线</figcaption>
+          <img src="media/opt_dof.jpg" width="1280" height="720" loading="lazy" alt="Shallow thin-lens depth of field over procedural woven cloth and textured balls">
+          <figcaption>Thin-lens depth of field and procedural cloth micro-normals</figcaption>
         </figure>
         <figure>
-          <img src="media/opt_glow.jpg" width="1280" height="720" loading="lazy" alt="移动发光核心玻璃球渲染">
-          <figcaption>移动发光核心玻璃球</figcaption>
+          <img src="media/opt_glow.jpg" width="1280" height="720" loading="lazy" alt="Moving glowing-core glass ball casting colored illumination across the table">
+          <figcaption>Moving glowing-core glass sphere</figcaption>
         </figure>
       </div>
-      <p class="opt-note">同时支持分通道 3D 随机游走次表面散射（象牙 / 翡翠）、非均匀巧克粉体积烟雾、三态半透明雕花影、HDR 日落环境光与卡通描边。</p>
+      <p class="opt-note">Additional supported modes include Cauchy spectral rainbow dispersion (shown in the teaser), per-channel 3D random-walk subsurface scattering (ivory and jade), heterogeneous chalk-dust volumetric fog, three-state translucent screen shadows, and cel shading with Sobel outlines.</p>
     </section>
 
     <footer>
-      <span>杨鑫和 &middot; 刘海峰 &middot; 清华大学高等计算机图形学（ACG 2026）</span>
+      <span>Xinhe Yang &middot; Haifeng Liu &middot; Tsinghua University, Advanced Computer Graphics (ACG 2026)</span>
       <div class="foot-links">
-        <a href="https://github.com/yyyyxh998244353/acg-billiards-rendering" target="_blank" rel="noopener">GitHub 仓库</a>
-        <a href="simulator.html">浏览器互动预览</a>
-        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">下载实时 MP4</a>
-        <a href="media/representative_image_siggraph.png" download>SIGGRAPH 代表图</a>
+        <a href="https://github.com/yyyyxh998244353/acg-billiards-rendering" target="_blank" rel="noopener">GitHub Repository</a>
+        <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">Download MP4</a>
+        <a href="media/representative_image_siggraph.png" download>Representative Image (PNG)</a>
       </div>
     </footer>
   </div>
