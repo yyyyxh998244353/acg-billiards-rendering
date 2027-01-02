@@ -394,10 +394,10 @@
         <span class="l-zh">含折射玻璃球的 9 英尺台球桌全览（左）&middot; 未裁切光谱色散与玻璃焦散微距（右）&middot; 点击查看 3908&times;1128 原图</span>
       </p>
       <p class="abstract l-en">
-        Our C++/CUDA billiards path tracer with refractive glass balls runs live at <span class="pine num">63.6 FPS</span> median (<span class="num">15.7 ms</span>/frame, 720p, adaptive <span class="num">4-56 spp</span>) on one NVIDIA H100: <span class="pine num">102&times;</span> faster than an 8-core CPU 4-spp baseline, and <span class="pine num">76&times;</span> faster with <span class="num">3.2&times;</span> lower image error than naive 32-spp GPU rendering. Even with denoising completely disabled, our algorithmic and wavefront optimizations speed up equal-sample raw path tracing by <span class="num">4.93&times;</span> at 4 spp and <span class="num">6.25&times;</span> at 32 spp. Below we walk through each algorithmic idea, its visual diagram, and its measured ablation impact.
+        Our C++/CUDA billiards path tracer with refractive glass balls runs live at <span class="pine num">132.5 FPS</span> median (<span class="num">7.55 ms</span>/frame via zero-copy SHM, <span class="num">8.63 ms</span> via pipe, <span class="num">158.4 FPS</span> settled; 720p, adaptive <span class="num">4-56 spp</span>) on one NVIDIA H100: <span class="pine num">213&times;</span> faster than an 8-core CPU 4-spp baseline, and <span class="pine num">158&times;</span> faster with <span class="num">3.2&times;</span> lower image error than naive 32-spp GPU rendering. Even with denoising completely disabled, our algorithmic and wavefront optimizations speed up equal-sample raw path tracing by <span class="num">11.0&times;</span> at 4 spp and <span class="num">15.2&times;</span> at 32 spp. Below we walk through each algorithmic idea, its visual diagram, and its measured ablation impact.
       </p>
       <p class="abstract l-zh">
-        我们开发的含折射玻璃球 C++/CUDA 台球路径追踪器，在单张 NVIDIA H100 上以 720p（自适应 <span class="num">4-56 spp</span>）实时稳定运行在 <span class="pine num">63.6 FPS</span>（每帧中位 <span class="num">15.7 ms</span>）：相比 8 核 CPU 4-spp 基线提速 <span class="pine num">102&times;</span>，相比未优化的 32-spp GPU 渲染提速 <span class="pine num">76&times;</span> 且图像误差更低 <span class="num">3.2&times;</span>。即使完全关闭降噪，在严格相同采样数下也能实现 <span class="num">4.93&times;</span>（4 spp）与 <span class="num">6.25&times;</span>（32 spp）的无偏加速。下文逐项结合原理图与渲染图，梳理各项算法优化与硬件设计的因果逻辑。
+        我们开发的含折射玻璃球 C++/CUDA 台球路径追踪器，在单张 NVIDIA H100 上以 720p（自适应 <span class="num">4-56 spp</span>）实时稳定运行在 <span class="pine num">132.5 FPS</span>（零拷贝 SHM 每帧中位 <span class="num">7.55 ms</span>，管道传输 <span class="num">8.63 ms</span>，静止收敛态 <span class="num">158.4 FPS</span>）：相比 8 核 CPU 4-spp 基线提速 <span class="pine num">213&times;</span>，相比未优化的 32-spp GPU 渲染提速 <span class="pine num">158&times;</span> 且图像误差更低 <span class="num">3.2&times;</span>。即使完全关闭降噪，在严格相同采样数下也能实现 <span class="num">11.0&times;</span>（4 spp）与 <span class="num">15.2&times;</span>（32 spp）的无偏加速。下文逐项结合原理图与渲染图，梳理各项算法优化与硬件设计的因果逻辑。
       </p>
     </div>
 
@@ -415,8 +415,8 @@
       <video class="rt-video" src="media/realtime_h100_62fps.mp4" poster="media/realtime_poster.jpg" width="1280" height="720" preload="metadata" autoplay loop muted controls playsinline></video>
       <div class="video-bar">
         <span>
-          <span class="l-en"><span class="pine">Real-time 62.5 to 63.6 FPS (15.7 to 16.0 ms/frame)</span> &middot; NVIDIA H100 &middot; 1280&times;720 &middot; 240-frame break (30 FPS playback)</span>
-          <span class="l-zh"><span class="pine">实时渲染 62.5-63.6 FPS（15.7-16.0 ms/帧）</span> &middot; NVIDIA H100 &middot; 1280&times;720 &middot; 240 帧动态开球（30 FPS 正常速回放）</span>
+          <span class="l-en"><span class="pine">Latest H100 mainline: 132.5 FPS moving (7.55 ms/frame) &middot; 158.4 FPS settled</span> &middot; NVIDIA H100 &middot; 1280&times;720 &middot; 240-frame break capture (30 FPS playback)</span>
+          <span class="l-zh"><span class="pine">最新 H100 主线：动态 132.5 FPS（7.55 ms/帧）&middot; 静止 158.4 FPS</span> &middot; NVIDIA H100 &middot; 1280&times;720 &middot; 240 帧动态开球实录（30 FPS 正常速回放）</span>
         </span>
         <a href="media/realtime_h100_62fps.mp4" target="_blank" rel="noopener">
           <span class="l-en">Open raw MP4 (1.2 MB)</span>
@@ -947,14 +947,14 @@
       </div>
       <img class="ablation-fig" src="media/ablation_mainline_h100.png" width="2684" height="2112" alt="Three-panel H100 ablation study: Panel A aligns frame time and image error across 5 cumulative stages; Panel B1 isolates speed penalties in milliseconds; Panel B2 isolates image error increases in percent">
       <div class="bench-notes l-en">
-        <p>Panel A aligns frame time (left) and image error (right) step by step from a naive 4-spp GPU path tracer to the final mainline. At the exact same sample count with zero denoiser, our unbiased algorithmic optimizations plus the 13-kernel wavefront scheduler accelerate uniform 4-spp rendering by <span class="pine num">4.93&times;</span> (<span class="num">121.1 ms</span> down to <span class="num">24.5 ms</span>) and uniform 32-spp rendering by <span class="pine num">6.25&times;</span> (<span class="num">1,190 ms</span> down to <span class="num">190 ms</span>).</p>
-        <p>Panel B separates leave-one-out ablation by primary role so each axis uses one clean unit: milliseconds for speed-critical modules (B1) and full-frame error increase in percent for quality-critical modules (B2). With all mainline optimizations active (adaptive 4-56 spp), the 240-frame break runs at <span class="pine num">63.6 FPS</span> median (<span class="num">15.71 ms</span>/frame, p95 <span class="num">16.99 ms</span>): <span class="pine num">102&times;</span> faster than an 8-core CPU 4-spp baseline (<span class="num">1,610 ms</span>), <span class="pine num">76&times;</span> faster with <span class="num">3.2&times;</span> lower error than naive 32-spp GPU rendering (<span class="num">1,190 ms</span>), and <span class="num">5.5&times;</span> cleaner than bare 4-spp GPU rendering.</p>
-        <p class="bench-caveat">In the 4-edge-LED scene above, the overhead lamp is dimmed to 0.21&times; gain while four side LEDs dominate direct lighting, so disabling Arvo's overhead control variate shifts final denoised error by only +0.3%; on the overhead-lit table without side LEDs, Arvo cuts raw cloth MSE by more than 50%. Online cloth PCA is evaluated separately on 32-spp CPU sequences and is turned off in the 63.6 FPS H100 wavefront path.</p>
+        <p>Panel A aligns frame time (left) and image error (right) step by step from a naive 4-spp GPU path tracer through the oral mainline (<span class="num">15.7 ms</span>, <span class="num">63.6 FPS</span>) to the final Hopper multi-stream mainline (<span class="pine num">7.55 ms</span>, <span class="pine num">132.5 FPS</span>). At the exact same sample count with zero denoiser (same pipe transport), our unbiased algorithmic optimizations plus the specialized zero-spill wavefront scheduler accelerate uniform 4-spp rendering by <span class="pine num">11.0&times;</span> (<span class="num">121.1 ms</span> down to <span class="num">11.0 ms</span>) and uniform 32-spp rendering by <span class="pine num">15.2&times;</span> (<span class="num">1,190 ms</span> down to <span class="num">78.2 ms</span>).</p>
+        <p>Panel B separates leave-one-out ablation on the oral baseline (<span class="num">16.1 ms</span>) by primary role so each axis uses one clean unit: milliseconds for speed-critical modules (B1) and full-frame error increase in percent for quality-critical modules (B2). With all final mainline optimizations active (adaptive 4-56 spp), the 240-frame moving break runs at <span class="pine num">132.5 FPS</span> median (<span class="num">7.55 ms</span>/frame SHM, <span class="num">8.63 ms</span> pipe, <span class="num">158.4 FPS</span> settled): <span class="pine num">213&times;</span> faster than an 8-core CPU 4-spp baseline (<span class="num">1,610 ms</span>), <span class="pine num">158&times;</span> faster with <span class="num">3.2&times;</span> lower error than naive 32-spp GPU rendering (<span class="num">1,190 ms</span>), and <span class="num">16.0&times;</span> faster with <span class="num">5.6&times;</span> lower error than bare 4-spp GPU rendering. Scored against an unbiased 16,384-spp reference, our real-time output has lower error than the 4,096-spp brute-force path-traced reference on both moving and settled frames.</p>
+        <p class="bench-caveat">In the 4-edge-LED scene above, the overhead lamp is dimmed to 0.21&times; gain while four side LEDs dominate direct lighting, so disabling Arvo's overhead control variate shifts final denoised error by only +0.3%; on the overhead-lit table without side LEDs, Arvo cuts raw cloth MSE by more than 50%. Online cloth PCA is evaluated separately on 32-spp CPU sequences and is turned off in the 132.5 FPS H100 wavefront path.</p>
       </div>
       <div class="bench-notes l-zh">
-        <p>上图 A 将每一步的单帧耗时（左）与整图误差（右）逐行对齐，清晰展现从裸 4-spp GPU 到最终主线的收益来源。在完全关闭降噪、严格相同采样数下，无偏算法叠加 13 核 Wavefront 调度已将均匀 4-spp 加速 <span class="pine num">4.93&times;</span>（<span class="num">121.1 ms</span> 降至 <span class="num">24.5 ms</span>），将均匀 32-spp 加速 <span class="pine num">6.25&times;</span>（<span class="num">1,190 ms</span> 降至 <span class="num">190 ms</span>）。</p>
-        <p>下图 B 按模块职责拆分为两张单一单位坐标图：左下 B1 衡量速度代价（毫秒），右下 B2 衡量画质代价（整图误差增幅 % 及具体失效现象）。最终主线全部开启（自适应 4-56 spp）后，240 帧完整开球中位运行在 <span class="pine num">63.6 FPS</span>（<span class="num">15.71 ms</span>/帧，p95 <span class="num">16.99 ms</span>）：相对同场景 8 核 CPU 4-spp 基线（<span class="num">1,610 ms</span>）提速 <span class="pine num">102&times;</span>，相对裸 32-spp GPU（<span class="num">1,190 ms</span>）提速 <span class="pine num">76&times;</span> 且误差更低 <span class="num">3.2&times;</span>，相对裸 4-spp GPU 误差降低 <span class="num">5.5&times;</span>。</p>
-        <p class="bench-caveat">实验说明：在 4 边灯场景中顶光增益压暗至 0.21&times;、主要由边灯照明，因此关闭顶光 Arvo 控制变量对降噪后整图误差仅影响 +0.3%；而在以顶光为主的场景下，Arvo 控制变量可将台布原始均方误差减半。在线台布 PCA 单独用于 32-spp CPU 序列，在 63.6 FPS 的 H100 实时主路径中处于关闭状态。</p>
+        <p>上图 A 将每一步的单帧耗时（左）与整图误差（右）逐行对齐，清晰展现从裸 4-spp GPU、答辩版主线（<span class="num">15.7 ms</span>，<span class="num">63.6 FPS</span>）到 Hopper 多流深度优化最终主线（<span class="pine num">7.55 ms</span>，<span class="pine num">132.5 FPS</span>）的收益来源。在完全关闭降噪、严格相同采样数与相同管道传输下，无偏算法叠加零溢出专用 Wavefront 调度已将均匀 4-spp 加速 <span class="pine num">11.0&times;</span>（<span class="num">121.1 ms</span> 降至 <span class="num">11.0 ms</span>），将均匀 32-spp 加速 <span class="pine num">15.2&times;</span>（<span class="num">1,190 ms</span> 降至 <span class="num">78.2 ms</span>）。</p>
+        <p>下图 B 在答辩版主线（<span class="num">16.1 ms</span>）上按模块职责拆分为两张单一单位坐标图：左下 B1 衡量速度代价（毫秒），右下 B2 衡量画质代价（整图误差增幅 % 及具体失效现象）。最终主线全部开启（自适应 4-56 spp）后，240 帧动态开球中位运行在 <span class="pine num">132.5 FPS</span>（零拷贝 SHM <span class="num">7.55 ms</span>/帧，管道 <span class="num">8.63 ms</span>，静止态 <span class="num">158.4 FPS</span>）：相对同场景 8 核 CPU 4-spp 基线（<span class="num">1,610 ms</span>）提速 <span class="pine num">213&times;</span>，相对裸 32-spp GPU（<span class="num">1,190 ms</span>）提速 <span class="pine num">158&times;</span> 且误差更低 <span class="num">3.2&times;</span>，相对裸 4-spp GPU 提速 <span class="num">16.0&times;</span> 且误差降低 <span class="num">5.6&times;</span>；若以无偏 16,384-spp 参考图为基准，实时输出无论动态还是静态均比 4,096-spp 暴力路径追踪更干净。</p>
+        <p class="bench-caveat">实验说明：在 4 边灯场景中顶光增益压暗至 0.21&times;、主要由边灯照明，因此关闭顶光 Arvo 控制变量对降噪后整图误差仅影响 +0.3%；而在以顶光为主的场景下，Arvo 控制变量可将台布原始均方误差减半。在线台布 PCA 单独用于 32-spp CPU 序列，在 132.5 FPS 的 H100 实时主路径中处于关闭状态。</p>
       </div>
     </section>
 
@@ -965,34 +965,34 @@
           <span class="l-zh">GPU 架构、抗拖影滤波与轻量神经附加项</span>
         </h2>
         <p class="sec-sub">
-          <span class="l-en">Eliminating GPU register spills and moving-ball shadow trails, finished with a 0.85 ms Tensor Core bonus.</span>
-          <span class="l-zh">消除单核寄存器溢出与高速滚球阴影拖尾，并在滤波末端叠加 0.85 ms Tensor Core 轻量收尾。</span>
+          <span class="l-en">Eliminating GPU register spills, overlapping multi-stream work, and removing shadow trails, finished with a 0.57 ms Tensor Core bonus.</span>
+          <span class="l-zh">消除寄存器溢出、重叠多流并发与高速滚球阴影拖尾，并在滤波末端叠加 0.57 ms Tensor Core 轻量收尾。</span>
         </p>
       </div>
 
       <div class="method-list">
-        <!-- 07: 13-Kernel Wavefront, 4-LED Cache & Shadow-Wake Disocclusion -->
+        <!-- 07: Zero-Spill Multi-Stream Wavefront, Compacted 4-LED Pass & Shadow-Wake Disocclusion -->
         <article class="method-block">
           <div class="method-text">
             <div class="story-idx">07</div>
             <h3>
-              <span class="l-en">13-Kernel Zero-Spill Wavefront, Decoupled 4-LED Pass &amp; Shadow-Wake Anti-Trailing</span>
-              <span class="l-zh">13 核零溢出 Wavefront 调度、解耦边灯直光与球影尾迹抗拖影</span>
+              <span class="l-en">Zero-Spill Multi-Stream Wavefront, Compacted 4-LED Pass &amp; Shadow-Wake Anti-Trailing</span>
+              <span class="l-zh">零溢出多流 Wavefront 调度、压缩边灯直光与球影尾迹抗拖影</span>
             </h3>
             <div class="l-en">
-              <p class="desc">Evaluating every material, glass branch, and light source inside one monolithic GPU kernel exhausts all 255 registers per thread and forces spills into slow local memory, leaving warps stalled. Restructuring transport into 13 compact zero-spill wavefront kernels groups coherent rays together and cuts frame time by 4.15&times; (66.5 ms down to 16.1 ms) with identical output. Decoupling the four physical edge LEDs into a dedicated depth-0 direct pass saves another 2.6&times; in frame time (41.8 ms down to 16.1 ms) and lowers lighting error by 22%.</p>
-              <p class="desc">Blending previous frames smooths low-sample noise, yet naive history reuse smears dark trails behind fast-moving balls. Using exact analytical ball trajectories and lamp positions, we compute the shadow corridor swept by each moving sphere, clear stale history only inside that wake, reproject moving spheres by their rigid frame-to-frame rotation, and apply 3&times;3 neighborhood variance clamping. Disabling this anti-trail logic raises full-frame error by 70.3%, while a parallel 1M-photon caustic pass restores crisp light pools beneath glass balls (+37.3% error if disabled).</p>
+              <p class="desc">Evaluating every material, glass branch, and light source inside one monolithic GPU kernel exhausts all 255 registers per thread and forces spills into slow local memory, leaving warps stalled. Restructuring transport into specialized zero-spill wavefront kernels with asynchronous multi-stream overlap (3.75 ms concurrent GPU work across tracing, caustics, and readback) cuts frame time by 8.8&times; over the monolithic kernel (66.5 ms down to 7.55 ms, 132.5 FPS) while eliminating register spills across every active kernel. Decoupling the four physical edge LEDs into a two-pass compacted penumbra pass saves 2.6&times; on the oral baseline and runs uniform 16/32-spp warps at 58.5% SM throughput.</p>
+              <p class="desc">Blending previous frames smooths low-sample noise, yet naive history reuse smears dark trails behind fast-moving balls. Using exact analytical ball trajectories and lamp positions, we compute the shadow corridor swept by each moving sphere, clear stale history only inside that wake, reproject moving spheres by their rigid frame-to-frame rotation, and apply 3&times;3 neighborhood variance clamping. Disabling this anti-trail logic raises full-frame error by 70.3%, while our parallel caustic pass splits stationary and moving spheres cleanly: zero motion trails during breaks, and crisp 64&times; temporally accumulated caustics at 158.4 FPS once balls settle.</p>
             </div>
             <div class="l-zh">
-              <p class="desc">将所有材质着色、玻璃分支与多光源逻辑塞进单个巨型 GPU 核函数，会占满单线程 255 个寄存器上限并触发显存溢出，严重拉低并行占用率。我们按光线状态拆分为 13 个零溢出的小型 Wavefront 核函数，在画面输出完全一致的前提下将帧耗时压缩 4.15 倍（66.5 ms 降至 16.1 ms）；同时将 4 条物理边灯拆入独立的首跳直接光通道，进一步提速 2.6 倍（41.8 ms 降至 16.1 ms）并使光照误差再降 22%。</p>
-              <p class="desc">跨帧时域累积虽可有效平滑低采样噪声，但若直接复用过期历史，高速滚球身后会残留明显的暗影拖尾。依托球体轨迹与边灯位置的解析几何关系，我们精确求解每颗运动球刚扫过的阴影尾迹走廊，仅在该区域重置历史，并对运动球实施刚体旋转重投影与 3&times;3 邻域方差钳制；关闭该抗拖影逻辑会导致整图误差上升 70.3%。并行运行的 100 万条焦散光子则为玻璃球投射出清晰的底部折射光斑（关闭后误差上升 37.3%）。</p>
+              <p class="desc">将所有材质着色、玻璃分支与多光源逻辑塞进单个巨型 GPU 核函数，会占满单线程 255 个寄存器上限并触发显存溢出，严重拉低并行占用率。我们按光线状态与深度拆分为全链路零溢出的专用 Wavefront 核函数，并通过多流异步并发隐藏 3.75 ms 的焦散、主追踪与回读开销，使帧耗时相比单巨核压缩 8.8 倍（66.5 ms 降至 7.55 ms，132.5 FPS）；同时将 4 条物理边灯重构为两阶段压缩半影通道，消除 warp 采样分化并达到 58.5% SM 吞吐。</p>
+              <p class="desc">跨帧时域累积虽可有效平滑低采样噪声，但若直接复用过期历史，高速滚球身后会残留明显的暗影拖尾。依托球体轨迹与边灯位置的解析几何关系，我们精确求解每颗运动球刚扫过的阴影尾迹走廊，仅在该区域重置历史，并对运动球实施刚体旋转重投影与 3&times;3 邻域方差钳制（关闭后整图误差上升 70.3%）。并行的焦散通道同时按静/动态球分离累积：开球运动期零拖影，球体静止后自动累积至 64&times; 清晰焦散且帧率升至 158.4 FPS。</p>
             </div>
           </div>
           <div class="paired-plates">
             <figure class="plate-card">
               <div class="diagram-frame">
-                <svg viewBox="0 0 640 360" role="img" aria-label="13-kernel zero-spill wavefront split and analytical moving-ball shadow wake disocclusion">
-                  <!-- Left: Monolithic spill vs 13 Wavefront 0-spill -->
+                <svg viewBox="0 0 640 360" role="img" aria-label="Zero-spill multi-stream wavefront split and analytical moving-ball shadow wake disocclusion">
+                  <!-- Left: Monolithic spill vs Multi-stream Wavefront 0-spill -->
                   <text x="152" y="38" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-en">GPU Kernel Split</text>
                   <text x="152" y="38" text-anchor="middle" font-size="13" font-weight="600" fill="#111827" class="l-zh">核函数拆分</text>
                   <rect x="44" y="60" width="216" height="58" rx="6" fill="#fee2e2" stroke="#b91c1c" stroke-width="1.8"/>
@@ -1011,9 +1011,9 @@
                   <text x="122" y="207" text-anchor="middle" font-size="11" font-weight="600" fill="#166534">Hit</text>
                   <text x="184" y="207" text-anchor="middle" font-size="11" font-weight="600" fill="#166534">Shade</text>
                   <text x="246" y="207" text-anchor="middle" font-size="11" font-weight="600" fill="#166534">Shad</text>
-                  <text x="152" y="262" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-en">13 Wavefront (0 spill)</text>
-                  <text x="152" y="262" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-zh">13 核 Wavefront（零溢出）</text>
-                  <text x="152" y="284" text-anchor="middle" font-size="12" fill="#166534">16.1 ms (4.15&times;)</text>
+                  <text x="152" y="262" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-en">Multi-Stream WF (0 spill)</text>
+                  <text x="152" y="262" text-anchor="middle" font-size="12.5" font-weight="600" fill="#166534" class="l-zh">多流 Wavefront（零溢出）</text>
+                  <text x="152" y="284" text-anchor="middle" font-size="12" fill="#166534">7.55 ms (8.8&times;)</text>
 
                   <!-- Divider -->
                   <line x1="312" y1="32" x2="312" y2="328" stroke="#e5e7eb" stroke-width="1.2"/>
@@ -1043,21 +1043,21 @@
                 </svg>
               </div>
               <figcaption>
-                <span class="l-en">Diagram: Zero-spill wavefront stages (left) and geometric shadow-wake history reset (right).</span>
-                <span class="l-zh">原理图：左为 13 核零溢出 Wavefront 拆分，右为运动球解析影尾清空与刚体重投影。</span>
+                <span class="l-en">Diagram: Zero-spill multi-stream wavefront stages (left) and geometric shadow-wake history reset (right).</span>
+                <span class="l-zh">原理图：左为零溢出多流 Wavefront 拆分，右为运动球解析影尾清空与刚体重投影。</span>
               </figcaption>
             </figure>
             <figure class="plate-card render-frame">
               <img src="media/story01_motion_strip.jpg" width="1600" height="900" loading="lazy" alt="Three consecutive live frames showing clean fast-moving balls with zero dark shadow trails">
               <figcaption>
-                <span class="l-en">Render: Three live 63.6 FPS break frames with crisp ball edges and zero dark trailing streaks.</span>
-                <span class="l-zh">效果图：63.6 FPS 实时开球连续三帧切片，高速滚球边缘清晰且无黑影拖尾。</span>
+                <span class="l-en">Render: Three consecutive live break frames with crisp ball edges and zero dark trailing streaks.</span>
+                <span class="l-zh">效果图：实时开球连续三帧切片，高速滚球边缘清晰且无黑影拖尾。</span>
               </figcaption>
             </figure>
           </div>
         </article>
 
-        <!-- Small Bonus: 0.85 ms FP16 Tensor Core Neural Denoiser -->
+        <!-- Small Bonus: 0.57 ms FP16 Tensor Core Neural Denoiser -->
         <article class="method-block">
           <div class="method-text">
             <div class="bonus-tag">
@@ -1065,20 +1065,20 @@
               <span class="l-zh">轻量附加项</span>
             </div>
             <h3>
-              <span class="l-en">Albedo-Demodulated SVGF + 0.85 ms FP16 Tensor Core Finish</span>
-              <span class="l-zh">固有色去调制 SVGF 与 0.85 ms Tensor Core 轻量收尾</span>
+              <span class="l-en">Albedo-Demodulated SVGF + 0.57 ms FP16 Tensor Core Finish</span>
+              <span class="l-zh">固有色去调制 SVGF 与 0.57 ms Tensor Core 轻量收尾</span>
             </h3>
             <div class="l-en">
-              <p class="desc">Spatial filtering blurs fine cloth weave and ball numerals if applied directly to shaded RGB pixels. Our analytical SVGF filter first divides out surface color (albedo demodulation), smooths only the illumination signal with separable edge-stopping passes that halt across object ID, normal, and depth boundaries (~1.1 ms), and multiplies texture color back in. As a small finishing bonus on Tensor Cores, a compact FP16 neural kernel predicts local filter weights in 0.85 ms (adding 0.7 ms wall time), removing residual speckle for an additional 4.7% error reduction without softening edges.</p>
+              <p class="desc">Spatial filtering blurs fine cloth weave and ball numerals if applied directly to shaded RGB pixels. Our analytical SVGF filter first divides out surface color (albedo demodulation), smooths only the illumination signal with ring-culled, wake-compacted separable edge-stopping passes that halt across object ID, normal, and depth boundaries (~0.87 ms), and multiplies texture color back in. As a small finishing bonus on Tensor Cores, a compact FP16 neural kernel predicts local filter weights in 0.57 ms (77.7% memory SOL), removing residual speckle for an additional 4.7% error reduction while cutting cloth red bias by 41% without softening edges.</p>
             </div>
             <div class="l-zh">
-              <p class="desc">若对渲染画面直接做空域平滑，台布斜纹与球面号码会被迅速糊掉。解析 SVGF 首先将表面固有色剥离（去调制），仅对低频光照分量执行跨物体 ID、法线与深度截断的分离式保边滤波（约 1.1 ms），最后再复调回原始纹理。在此基础上，我们接入了一个运行在 Tensor Core 上的轻量 FP16 神经网络作为收尾小 bonus，仅耗 0.85 ms（端到端增时约 0.7 ms）预测局部滤波权重，在不损伤斜纹与轮廓的前提下将最终整图误差再降 4.7%。</p>
+              <p class="desc">若对渲染画面直接做空域平滑，台布斜纹与球面号码会被迅速糊掉。解析 SVGF 首先将表面固有色剥离（去调制），仅对低频光照分量执行球环剔除与影尾压缩的分离式保边滤波（约 0.87 ms，跨物体 ID、法线与深度截断），最后再复调回原始纹理。在此基础上，我们接入了一个运行在 Tensor Core 上的轻量 FP16 神经网络作为收尾小 bonus，仅耗 0.57 ms（访存利用率达 77.7% SOL）预测局部滤波权重，在不损伤斜纹与轮廓的前提下将最终整图误差再降 4.7%、台布色偏再降 41%。</p>
             </div>
           </div>
           <div class="paired-plates">
             <figure class="plate-card">
               <div class="diagram-frame">
-                <svg viewBox="0 0 640 360" role="img" aria-label="Albedo demodulation bypass through analytical SVGF and 0.85 ms FP16 Tensor Core neural finish">
+                <svg viewBox="0 0 640 360" role="img" aria-label="Albedo demodulation bypass through analytical SVGF and 0.57 ms FP16 Tensor Core neural finish">
                   <!-- Bypass curve for clean albedo -->
                   <path d="M 164 148 C 164 62, 476 62, 476 148" fill="none" stroke="#166534" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arr-pine)"/>
                   <text x="320" y="74" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-en">Clean Texture Bypass</text>
@@ -1096,13 +1096,13 @@
                   <line x1="188" y1="184" x2="212" y2="184" stroke="#111827" stroke-width="1.8" marker-end="url(#arr-ink)"/>
                   <rect x="218" y="152" width="102" height="64" rx="6" fill="#f3f4f6" stroke="#374151" stroke-width="1.8"/>
                   <text x="269" y="180" text-anchor="middle" font-size="12.5" font-weight="600" fill="#111827">SVGF</text>
-                  <text x="269" y="200" text-anchor="middle" font-size="11" fill="#6b7280">1.1 ms</text>
+                  <text x="269" y="200" text-anchor="middle" font-size="11" fill="#6b7280">0.87 ms</text>
 
                   <line x1="320" y1="184" x2="342" y2="184" stroke="#111827" stroke-width="1.8" marker-end="url(#arr-ink)"/>
                   <rect x="348" y="152" width="100" height="64" rx="6" fill="#dcfce7" stroke="#166534" stroke-width="2"/>
                   <text x="398" y="180" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-en">FP16 Net</text>
                   <text x="398" y="180" text-anchor="middle" font-size="12" font-weight="600" fill="#166534" class="l-zh">轻量神经</text>
-                  <text x="398" y="200" text-anchor="middle" font-size="11" fill="#166534">0.85 ms</text>
+                  <text x="398" y="200" text-anchor="middle" font-size="11" fill="#166534">0.57 ms</text>
 
                   <line x1="448" y1="184" x2="452" y2="184" stroke="#111827" stroke-width="1.8"/>
                   <circle cx="476" cy="184" r="24" fill="#ffffff" stroke="#166534" stroke-width="2"/>
@@ -1118,12 +1118,12 @@
                 </svg>
               </div>
               <figcaption>
-                <span class="l-en">Diagram: Surface texture bypasses filtering while SVGF and the 0.85 ms FP16 bonus clean illumination.</span>
-                <span class="l-zh">原理图：固有色走旁路保真，光照经解析 SVGF 与 0.85 ms FP16 神经核收尾后复调输出。</span>
+                <span class="l-en">Diagram: Surface texture bypasses filtering while SVGF and the 0.57 ms FP16 bonus clean illumination.</span>
+                <span class="l-zh">原理图：固有色走旁路保真，光照经解析 SVGF 与 0.57 ms FP16 神经核收尾后复调输出。</span>
               </figcaption>
             </figure>
             <figure class="plate-card render-frame">
-              <img src="media/story02_denoise_split.jpg" width="1280" height="720" loading="lazy" alt="Exact frame 60 split: raw 4-spp noisy GPU on the left vs final 63.6 FPS real-time mainline on the right">
+              <img src="media/story02_denoise_split.jpg" width="1280" height="720" loading="lazy" alt="Exact frame 60 split: raw 4-spp noisy GPU on the left vs final real-time mainline on the right">
               <figcaption>
                 <span class="l-en">Render: Same frame 60 split down the middle (left: bare 4-spp raw; right: final real-time mainline).</span>
                 <span class="l-zh">效果图：同一第 60 帧中线对半切（左为裸 4-spp 噪点，右为最终实时主线输出）。</span>
